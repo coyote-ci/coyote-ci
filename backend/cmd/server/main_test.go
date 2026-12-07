@@ -55,7 +55,7 @@ func TestMainFailsForInvalidDatabaseURLFile(t *testing.T) {
 }
 
 func TestNewWorkspaceHelperHandlerIsControlledByHelperConfiguration(t *testing.T) {
-	workspaceHelperHandler, handlerErr := newWorkspaceHelperHandler(config.Config{ExecutionBackend: "docker"}, nil)
+	workspaceHelperHandler, handlerErr := newWorkspaceHelperHandler(config.Config{ExecutionBackend: "docker"}, nil, nil)
 	if handlerErr != nil {
 		t.Fatalf("new handler: %v", handlerErr)
 	}
@@ -69,7 +69,7 @@ func TestNewWorkspaceHelperHandlerIsControlledByHelperConfiguration(t *testing.T
 		WorkspaceHelperKubeconfig:        "/server/kubeconfig",
 		WorkspaceHelperServiceAccount:    "workspace-helper",
 		WorkspaceHelperCapabilitySecret:  strings.Repeat("a", 32),
-	}, memoryrepo.NewExecutionJobRepository(), func(kubeconfig string, serviceAccount string) (service.WorkloadIdentityVerifier, error) {
+	}, memoryrepo.NewExecutionJobRepository(), memoryrepo.NewBuildRepository(), func(kubeconfig string, serviceAccount string) (service.WorkloadIdentityVerifier, error) {
 		if kubeconfig != "/server/kubeconfig" || serviceAccount != "workspace-helper" {
 			t.Fatalf("verifier config kubeconfig=%q serviceAccount=%q", kubeconfig, serviceAccount)
 		}
@@ -85,13 +85,13 @@ func TestNewWorkspaceHelperHandlerIsControlledByHelperConfiguration(t *testing.T
 
 func TestWorkspaceHelperCompositionFailuresAndRevisionStoreSelection(t *testing.T) {
 	verifierErr := errors.New("verifier unavailable")
-	_, handlerErr := newWorkspaceHelperHandlerWithVerifier(config.Config{WorkspaceHelperCapabilityEnabled: true}, memoryrepo.NewExecutionJobRepository(), func(string, string) (service.WorkloadIdentityVerifier, error) {
+	_, handlerErr := newWorkspaceHelperHandlerWithVerifier(config.Config{WorkspaceHelperCapabilityEnabled: true}, memoryrepo.NewExecutionJobRepository(), memoryrepo.NewBuildRepository(), func(string, string) (service.WorkloadIdentityVerifier, error) {
 		return nil, verifierErr
 	})
 	if !errors.Is(handlerErr, verifierErr) {
 		t.Fatalf("verifier error=%v", handlerErr)
 	}
-	_, handlerErr = newWorkspaceHelperHandlerWithVerifier(config.Config{WorkspaceHelperCapabilityEnabled: true, WorkspaceHelperCapabilitySecret: "short"}, memoryrepo.NewExecutionJobRepository(), func(string, string) (service.WorkloadIdentityVerifier, error) {
+	_, handlerErr = newWorkspaceHelperHandlerWithVerifier(config.Config{WorkspaceHelperCapabilityEnabled: true, WorkspaceHelperCapabilitySecret: "short"}, memoryrepo.NewExecutionJobRepository(), memoryrepo.NewBuildRepository(), func(string, string) (service.WorkloadIdentityVerifier, error) {
 		return &workspaceHelperIdentityVerifier{}, nil
 	})
 	if handlerErr == nil {
@@ -110,7 +110,7 @@ func TestWorkspaceHelperCompositionFailuresAndRevisionStoreSelection(t *testing.
 func TestConfigureWorkspaceHelperServices(t *testing.T) {
 	executionJobs := memoryrepo.NewExecutionJobRepository()
 	revisions := memoryrepo.NewWorkspaceRevisionRepository(executionJobs)
-	workspaceHelperHandler, handlerErr := newWorkspaceHelperHandlerWithVerifier(config.Config{WorkspaceHelperCapabilityEnabled: true, WorkspaceHelperCapabilitySecret: strings.Repeat("a", 32)}, executionJobs, func(string, string) (service.WorkloadIdentityVerifier, error) {
+	workspaceHelperHandler, handlerErr := newWorkspaceHelperHandlerWithVerifier(config.Config{WorkspaceHelperCapabilityEnabled: true, WorkspaceHelperCapabilitySecret: strings.Repeat("a", 32)}, executionJobs, memoryrepo.NewBuildRepository(), func(string, string) (service.WorkloadIdentityVerifier, error) {
 		return &workspaceHelperIdentityVerifier{}, nil
 	})
 	if handlerErr != nil {

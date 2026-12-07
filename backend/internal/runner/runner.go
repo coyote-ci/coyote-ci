@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"time"
+
+	"github.com/radiation/coyote-ci/backend/internal/domain"
 )
 
 type StepOutputStream string
@@ -67,13 +69,14 @@ const (
 
 // RunStepResult is the outcome returned by a runner after executing a step.
 type RunStepResult struct {
-	Status     RunStepStatus
-	ExitCode   int
-	TimedOut   bool
-	Stdout     string
-	Stderr     string
-	StartedAt  time.Time
-	FinishedAt time.Time
+	CleanupTarget *domain.WorkloadCleanupTarget `json:"-"`
+	Status        RunStepStatus
+	ExitCode      int
+	TimedOut      bool
+	Stdout        string
+	Stderr        string
+	StartedAt     time.Time
+	FinishedAt    time.Time
 }
 
 const (

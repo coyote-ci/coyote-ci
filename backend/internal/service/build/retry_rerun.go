@@ -59,6 +59,22 @@ func (s *BuildService) RetryJob(ctx context.Context, jobID string) (RetryJobResu
 	rerunFrom := failedJob.StepIndex
 	newBuild := buildAttemptFromSource(sourceBuild, now, &rerunFrom)
 	newStep := cloneStepForAttempt(newBuild.ID, *sourceStep, 0)
+	snapshot, snapshotErr := s.replayResources(sourceBuild, *sourceStep, failedJob)
+	if snapshotErr != nil {
+		return RetryJobResult{}, snapshotErr
+	}
+	if snapshot != nil {
+		job := cloneRetryJobAttempt(failedJob, newBuild.ID, newStep, now)
+		outputs, outputErr := s.outputsForReplay(ctx, map[string]string{failedJob.ID: job.ID}, newBuild.ID)
+		if outputErr != nil {
+			return RetryJobResult{}, outputErr
+		}
+		created, createErr := s.admitReplay(ctx, newBuild, []domain.BuildStep{newStep}, []domain.ExecutionJob{job}, outputs)
+		if createErr != nil {
+			return RetryJobResult{}, createErr
+		}
+		return RetryJobResult{Build: created, Job: job}, nil
+	}
 	createdBuild, err := s.buildRepo.CreateQueuedBuild(ctx, newBuild, []domain.BuildStep{newStep})
 	if err != nil {
 		return RetryJobResult{}, err
@@ -120,11 +136,6 @@ func (s *BuildService) RerunBuildFromStep(ctx context.Context, buildID string, s
 		originalStepByNewIndex[idx] = sourceStep.StepIndex
 	}
 
-	createdBuild, err := s.buildRepo.CreateQueuedBuild(ctx, newBuild, newSteps)
-	if err != nil {
-		return domain.Build{}, err
-	}
-
 	sourceJobs, err := s.executionJobRepo.GetJobsByBuildID(ctx, sourceBuild.ID)
 	if err != nil {
 		return domain.Build{}, err
@@ -133,19 +144,36 @@ func (s *BuildService) RerunBuildFromStep(ctx context.Context, buildID string, s
 
 	jobsToCreate := make([]domain.ExecutionJob, 0, len(newSteps))
 	sourceToCreatedJobID := map[string]string{}
+	profiled := false
 	for _, step := range newSteps {
 		originalIdx := originalStepByNewIndex[step.StepIndex]
+		snapshot, snapshotErr := s.replayResources(sourceBuild, selectedSteps[step.StepIndex], latestJobByStep[originalIdx])
+		if snapshotErr != nil {
+			return domain.Build{}, snapshotErr
+		}
+		profiled = profiled || snapshot != nil
 		if sourceJob, ok := latestJobByStep[originalIdx]; ok {
-			cloned := cloneJobAttemptFromPrior(sourceJob, createdBuild.ID, step, now)
+			cloned := cloneJobAttemptFromPrior(sourceJob, newBuild.ID, step, now)
 			jobsToCreate = append(jobsToCreate, cloned)
 			sourceToCreatedJobID[sourceJob.ID] = cloned.ID
 			continue
 		}
 
-		fallback := fallbackRerunJobFromStep(createdBuild, step, s.resolveExecutionImage(sourceBuild), now)
+		fallback := fallbackRerunJobFromStep(newBuild, step, s.resolveExecutionImage(sourceBuild), now)
 		jobsToCreate = append(jobsToCreate, fallback)
 	}
 
+	if profiled {
+		outputs, outputErr := s.outputsForReplay(ctx, sourceToCreatedJobID, newBuild.ID)
+		if outputErr != nil {
+			return domain.Build{}, outputErr
+		}
+		return s.admitReplay(ctx, newBuild, newSteps, jobsToCreate, outputs)
+	}
+	createdBuild, err := s.buildRepo.CreateQueuedBuild(ctx, newBuild, newSteps)
+	if err != nil {
+		return domain.Build{}, err
+	}
 	_, createJobsErr := s.executionJobRepo.CreateJobsForBuild(ctx, jobsToCreate)
 	if createJobsErr != nil {
 		return domain.Build{}, createJobsErr
@@ -179,9 +207,40 @@ func (s *BuildService) RerunBuild(ctx context.Context, buildID string) (domain.B
 
 	now := time.Now().UTC()
 	newBuild := buildAttemptFromSource(sourceBuild, now, nil)
+	var sourceJobs []domain.ExecutionJob
+	if s.executionJobRepo != nil {
+		sourceJobs, err = s.executionJobRepo.GetJobsByBuildID(ctx, sourceBuild.ID)
+		if err != nil {
+			return domain.Build{}, err
+		}
+	}
+	byStep := latestJobsByStepIndex(sourceJobs)
+	profiled := false
 	newSteps := make([]domain.BuildStep, 0, len(sourceSteps))
 	for index, sourceStep := range sourceSteps {
-		newSteps = append(newSteps, cloneStepForAttempt(newBuild.ID, sourceStep, index))
+		prior := byStep[sourceStep.StepIndex]
+		if prior.ID != "" && prior.StepID != sourceStep.ID {
+			return domain.Build{}, ErrBuildRerunUnavailable
+		}
+		snapshot, snapshotErr := s.replayResources(sourceBuild, sourceStep, prior)
+		if snapshotErr != nil {
+			return domain.Build{}, snapshotErr
+		}
+		step := cloneStepForAttempt(newBuild.ID, sourceStep, index)
+		step.Resources = snapshot
+		profiled = profiled || snapshot != nil
+		newSteps = append(newSteps, step)
+	}
+	if profiled {
+		jobs, planErr := s.executionPlanner.Plan(newBuild, newSteps, s.resolveExecutionImage(newBuild))
+		if planErr != nil {
+			return domain.Build{}, planErr
+		}
+		outputs, outputErr := s.declaredOutputsForBuild(newBuild, jobs)
+		if outputErr != nil {
+			return domain.Build{}, outputErr
+		}
+		return s.admitReplay(ctx, newBuild, newSteps, jobs, outputs)
 	}
 
 	createdBuild, err := s.buildRepo.CreateQueuedBuild(ctx, newBuild, newSteps)
@@ -347,6 +406,7 @@ func cloneJobAttempt(prior domain.ExecutionJob, newBuildID string, newStep domai
 		ID:               uuid.NewString(),
 		BuildID:          newBuildID,
 		StepID:           newStep.ID,
+		NodeID:           newStep.NodeID,
 		Name:             prior.Name,
 		StepIndex:        newStep.StepIndex,
 		AttemptNumber:    maxInt(attemptNumber, 1),
@@ -436,15 +496,24 @@ func latestJobsByStepIndex(jobs []domain.ExecutionJob) map[int]domain.ExecutionJ
 }
 
 func (s *BuildService) cloneDeclaredOutputsForAttempts(ctx context.Context, sourceToCreatedJobID map[string]string, newBuildID string) error {
+	outputs, err := s.outputsForReplay(ctx, sourceToCreatedJobID, newBuildID)
+	if err != nil || len(outputs) == 0 {
+		return err
+	}
+	_, err = s.executionOutputRepo.CreateMany(ctx, outputs)
+	return err
+}
+
+func (s *BuildService) outputsForReplay(ctx context.Context, sourceToCreatedJobID map[string]string, newBuildID string) ([]domain.ExecutionJobOutput, error) {
 	if s.executionOutputRepo == nil || len(sourceToCreatedJobID) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	clonedOutputs := make([]domain.ExecutionJobOutput, 0)
 	for sourceJobID, createdJobID := range sourceToCreatedJobID {
 		sourceOutputs, err := s.executionOutputRepo.ListByJobID(ctx, sourceJobID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, output := range sourceOutputs {
 			clonedOutputs = append(clonedOutputs, domain.ExecutionJobOutput{
@@ -459,9 +528,5 @@ func (s *BuildService) cloneDeclaredOutputsForAttempts(ctx context.Context, sour
 			})
 		}
 	}
-	if len(clonedOutputs) == 0 {
-		return nil
-	}
-	_, err := s.executionOutputRepo.CreateMany(ctx, clonedOutputs)
-	return err
+	return clonedOutputs, nil
 }

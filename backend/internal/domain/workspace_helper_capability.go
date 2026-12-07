@@ -19,6 +19,9 @@ func (r WorkspaceHelperRole) Valid() bool {
 // WorkspaceHelperCapability is the provider-neutral, execution-scoped authority
 // granted after a trusted workload identity exchange.
 type WorkspaceHelperCapability struct {
+	LaunchDigest   string
+	PodName        string
+	JobUID         string
 	ExecutionJobID string
 	PodUID         string
 	Role           WorkspaceHelperRole

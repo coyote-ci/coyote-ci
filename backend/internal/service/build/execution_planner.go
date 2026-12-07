@@ -49,6 +49,7 @@ func (p *BuildExecutionPlanner) Plan(build domain.Build, steps []domain.BuildSte
 
 		timeout := step.TimeoutSeconds
 		spec := domain.ExecutionJobSpec{
+			Resources:        step.Resources,
 			Version:          p.specVersion,
 			ExecutionKind:    executionKind,
 			Image:            stepImage,
@@ -67,6 +68,9 @@ func (p *BuildExecutionPlanner) Plan(build domain.Build, steps []domain.BuildSte
 			RemoteImageBuild: cloneRemoteImageBuildSpec(step.RemoteImageBuild),
 		}
 
+		if spec.Resources != nil {
+			spec.Version = 2
+		}
 		specJSON, err := spec.ToJSON()
 		if err != nil {
 			return nil, err
@@ -100,7 +104,7 @@ func (p *BuildExecutionPlanner) Plan(build domain.Build, steps []domain.BuildSte
 			PipelineFilePath: optionalPointer(pipelinePath),
 			ContextDir:       optionalPointer(contextDir),
 			Source:           spec.Source,
-			SpecVersion:      p.specVersion,
+			SpecVersion:      spec.Version,
 			SpecDigest:       domain.BuildSpecDigest(specJSON),
 			ResolvedSpecJSON: specJSON,
 			CreatedAt:        p.clock().UTC(),

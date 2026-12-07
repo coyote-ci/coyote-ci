@@ -56,6 +56,7 @@ export function StepList({
 }
 
 export function StepDetails({ step }: { step: BuildStep }) {
+  const resources = step.job?.resources;
   return (
     <>
       <pre className="investigation-command">{step.command}</pre>
@@ -74,6 +75,25 @@ export function StepDetails({ step }: { step: BuildStep }) {
         <dd>{formatTime(step.finished_at)}</dd>
         <dt>Duration</dt>
         <dd>{formatDuration(step.started_at, step.finished_at)}</dd>
+        {resources && (
+          <>
+            <dt>Resource profile</dt>
+            <dd>
+              {resources.profile} ({resources.backend})
+            </dd>
+            <dt>Requested CPU / memory</dt>
+            <dd>
+              {resources.requested_cpu_millis} mCPU /{" "}
+              {resources.requested_memory_mib} MiB
+            </dd>
+            <dt>Observed Pod requests and limits</dt>
+            <dd>
+              {resources.observed
+                ? `${resources.observed.cpu_millis} mCPU / ${resources.observed.memory_mib} MiB at ${formatTime(resources.observed.observed_at)}`
+                : "Not yet verified"}
+            </dd>
+          </>
+        )}
         {step.job?.timing?.phases.map((phase) => (
           <div className="investigation-phase" key={phase.name}>
             <dt>{phase.name.replace(/_/g, " ")}</dt>

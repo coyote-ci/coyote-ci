@@ -13,6 +13,8 @@ const (
 )
 
 type BuildStep struct {
+	ResourceProfile  string              `json:"-"`
+	Resources        *ExecutionResources `json:"-"`
 	ID               string
 	BuildID          string
 	StepIndex        int

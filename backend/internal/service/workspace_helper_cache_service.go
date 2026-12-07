@@ -191,7 +191,7 @@ func (s *WorkspaceHelperCacheService) Save(ctx context.Context, capabilityToken 
 		log.Printf("INFO cache publish skipped writer_busy job_id=%s preset=%s key=%s", jobID, preset, cacheKey)
 		return nil
 	}
-	return s.saveWithClaim(ctx, build, step, preset, cacheKey, archive, publication, claim, &metrics)
+	return s.saveWithClaim(ctx, build, step, preset, cacheKey, archive, publication, claim, &metrics, capabilityToken, executionJobID, podUID)
 }
 
 func (s *WorkspaceHelperCacheService) ClaimPublish(ctx context.Context, capabilityToken string, executionJobID string, podUID string, preset string, cacheKey string) (WorkspaceHelperCachePublishClaim, error) {
@@ -242,7 +242,7 @@ func (s *WorkspaceHelperCacheService) SaveClaimed(ctx context.Context, capabilit
 	metrics := cacheTransferMetrics{operation: "save", preset: preset, cacheKey: cacheKey, compressedBytes: valueOrZero(publication.SizeBytes), claimLifecycle: "validated"}
 	started := time.Now()
 	defer func() { logCacheTransferMetrics(metrics, time.Since(started)) }()
-	return s.saveWithClaim(ctx, build, step, preset, cacheKey, archive, publication, claim, &metrics)
+	return s.saveWithClaim(ctx, build, step, preset, cacheKey, archive, publication, claim, &metrics, capabilityToken, executionJobID, podUID)
 }
 
 func (s *WorkspaceHelperCacheService) ReleasePublishClaim(ctx context.Context, capabilityToken string, executionJobID string, podUID string, preset string, cacheKey string, claimToken string) error {
@@ -268,7 +268,7 @@ func (s *WorkspaceHelperCacheService) ReleasePublishClaim(ctx context.Context, c
 	return s.entries.ReleasePublishClaim(ctx, claim)
 }
 
-func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build domain.Build, step domain.BuildStep, preset string, cacheKey string, archive io.Reader, publication domain.WorkspaceRevisionPublication, claim domain.CachePublishClaim, metrics *cacheTransferMetrics) error {
+func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build domain.Build, step domain.BuildStep, preset string, cacheKey string, archive io.Reader, publication domain.WorkspaceRevisionPublication, claim domain.CachePublishClaim, metrics *cacheTransferMetrics, capabilityToken, executionJobID, podUID string) error {
 	jobID := cacheJobID(build)
 	if claim.Reclaimed {
 		log.Printf("INFO cache publish claim reclaimed job_id=%s preset=%s key=%s", jobID, preset, cacheKey)
@@ -298,7 +298,28 @@ func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build d
 	}
 	limits := workspace.WorkspaceRevisionRestoreLimits{MaxUncompressedBytes: s.maxUncompressedBytes, MaxEntries: s.maxArchiveEntries}
 	objectKey := cacheObjectKey(jobID, preset, cacheKey, publication.ContentDigest)
-	saved, archiveMetrics, saveErr := s.saveArchive(ctx, objectKey, claim.ClaimToken, archive, publication, limits)
+	job, jobErr := s.executionJobs.GetJobByID(ctx, executionJobID)
+	if jobErr != nil {
+		return jobErr
+	}
+	snapshot, snapshotErr := job.ResourceSnapshot()
+	if snapshotErr != nil {
+		return snapshotErr
+	}
+	verify := func() (string, error) {
+		if snapshot == nil {
+			return "", nil
+		}
+		proof, verifyErr := s.capabilities.Authorize(ctx, capabilityToken, executionJobID, podUID, domain.WorkspaceHelperRoleCacheSave)
+		if verifyErr != nil {
+			return "", verifyErr
+		}
+		if proof.ClaimDigest == "" {
+			return "", repository.ErrWorkloadDenied
+		}
+		return proof.ClaimDigest, nil
+	}
+	saved, archiveMetrics, saveErr := s.saveArchive(ctx, objectKey, claim.ClaimToken, archive, publication, limits, verify)
 	metrics.archive = archiveMetrics
 	if saveErr != nil {
 		metrics.outcome = "publish_error"
@@ -307,7 +328,15 @@ func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build d
 		return saveErr
 	}
 	finalizationStarted := time.Now()
-	entry, upsertErr := s.entries.CompletePublishClaim(ctx, claim, repository.CacheEntryUpsertInput{JobID: jobID, Preset: preset, CacheKey: cacheKey, StorageProvider: s.store.Provider(), ObjectKey: objectKey, SizeBytes: saved.SizeBytes, Checksum: saved.Checksum, ContentDigest: publication.ContentDigest, Compression: saved.Compression, Status: domain.CacheEntryStatusReady, CreatedByBuildID: build.ID, CreatedByStepID: step.ID}, s.now())
+	input := repository.CacheEntryUpsertInput{JobID: jobID, Preset: preset, CacheKey: cacheKey, StorageProvider: s.store.Provider(), ObjectKey: objectKey, SizeBytes: saved.SizeBytes, Checksum: saved.Checksum, ContentDigest: publication.ContentDigest, Compression: saved.Compression, Status: domain.CacheEntryStatusReady, CreatedByBuildID: build.ID, CreatedByStepID: step.ID}
+	if snapshot != nil {
+		digest, verifyErr := verify()
+		if verifyErr != nil {
+			return verifyErr
+		}
+		input.ExecutionID, input.ExecutionClaimDigest = executionJobID, digest
+	}
+	entry, upsertErr := s.entries.CompletePublishClaim(ctx, claim, input, s.now())
 	metrics.finalizationDuration = time.Since(finalizationStarted)
 	if errors.Is(upsertErr, repository.ErrCachePublishClaimReplaced) {
 		metrics.outcome = "deduplicated_publish"
@@ -336,7 +365,7 @@ func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build d
 	return nil
 }
 
-func (s *WorkspaceHelperCacheService) saveArchive(ctx context.Context, objectKey string, claimToken string, archive io.Reader, publication domain.WorkspaceRevisionPublication, limits workspace.WorkspaceRevisionRestoreLimits) (cachepkg.SaveResult, cacheArchiveMetrics, error) {
+func (s *WorkspaceHelperCacheService) saveArchive(ctx context.Context, objectKey string, claimToken string, archive io.Reader, publication domain.WorkspaceRevisionPublication, limits workspace.WorkspaceRevisionRestoreLimits, verify func() (string, error)) (cachepkg.SaveResult, cacheArchiveMetrics, error) {
 	archiveStore, ok := s.store.(cachepkg.ArchiveStore)
 	if !ok {
 		directory, directoryErr := os.MkdirTemp("", "coyote-cache-save-*")
@@ -347,6 +376,9 @@ func (s *WorkspaceHelperCacheService) saveArchive(ctx context.Context, objectKey
 		payloadRoot := filepath.Join(directory, "payload")
 		if restoreErr := workspace.RestoreArchiveWithLimits(ctx, archive, publication, payloadRoot, limits); restoreErr != nil {
 			return cachepkg.SaveResult{}, cacheArchiveMetrics{}, fmt.Errorf("%w: cache archive: %w", ErrWorkspaceHelperCacheInvalidInput, restoreErr)
+		}
+		if _, verifyErr := verify(); verifyErr != nil {
+			return cachepkg.SaveResult{}, cacheArchiveMetrics{}, verifyErr
 		}
 		saved, saveErr := s.store.Save(ctx, objectKey, payloadRoot)
 		return saved, cacheArchiveMetrics{}, saveErr
@@ -388,6 +420,9 @@ func (s *WorkspaceHelperCacheService) saveArchive(ctx context.Context, objectKey
 		return cachepkg.SaveResult{}, metrics, fmt.Errorf("%w: cache archive storage result does not match validated archive", ErrWorkspaceHelperCacheInvalidInput)
 	}
 	promotionStarted := time.Now()
+	if _, verifyErr := verify(); verifyErr != nil {
+		return cachepkg.SaveResult{}, metrics, verifyErr
+	}
 	if promoteErr := archiveStore.PromoteArchive(ctx, stagingKey, objectKey); promoteErr != nil {
 		return cachepkg.SaveResult{}, metrics, promoteErr
 	}

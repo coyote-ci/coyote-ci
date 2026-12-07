@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,64 @@ type BuildRepository struct {
 	buildSteps          map[string][]domain.BuildStep
 	nextAnonymousNumber int64
 	nextNumberByJob     map[string]int64
+}
+
+type QueuedPlanRepository struct {
+	*BuildRepository
+	jobs    *ExecutionJobRepository
+	outputs *ExecutionJobOutputRepository
+}
+
+func NewQueuedPlanRepository(builds *BuildRepository, jobs *ExecutionJobRepository, outputs *ExecutionJobOutputRepository) *QueuedPlanRepository {
+	return &QueuedPlanRepository{BuildRepository: builds, jobs: jobs, outputs: outputs}
+}
+
+func (r *QueuedPlanRepository) CreateQueuedPlan(_ context.Context, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
+	r.jobs.mu.Lock()
+	defer r.jobs.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.outputs.mu.Lock()
+	defer r.outputs.mu.Unlock()
+	if _, exists := r.builds[build.ID]; build.ID == "" || exists {
+		return domain.Build{}, errors.New("invalid build in queued execution plan")
+	}
+	existingSteps := map[string]bool{}
+	for _, stored := range r.buildSteps {
+		for _, step := range stored {
+			existingSteps[step.ID] = true
+		}
+	}
+	stepIDs := map[string]bool{}
+	for _, step := range steps {
+		if step.ID == "" || existingSteps[step.ID] || stepIDs[step.ID] || (step.BuildID != "" && step.BuildID != build.ID) {
+			return domain.Build{}, errors.New("invalid step in queued execution plan")
+		}
+		stepIDs[step.ID] = true
+	}
+	jobIDs := map[string]bool{}
+	for _, job := range jobs {
+		_, exists := r.jobs.jobsByID[job.ID]
+		if job.ID == "" || exists || jobIDs[job.ID] || job.BuildID != build.ID || !stepIDs[job.StepID] {
+			return domain.Build{}, errors.New("invalid job in queued execution plan")
+		}
+		jobIDs[job.ID] = true
+	}
+	outputIDs := map[string]bool{}
+	for _, output := range outputs {
+		_, exists := r.outputs.outputsByID[output.ID]
+		if output.ID == "" || exists || outputIDs[output.ID] || output.BuildID != build.ID || !jobIDs[output.JobID] {
+			return domain.Build{}, errors.New("invalid output in queued execution plan")
+		}
+		outputIDs[output.ID] = true
+	}
+	created, err := r.createQueuedBuildLocked(build, steps)
+	if err != nil {
+		return domain.Build{}, err
+	}
+	r.jobs.insertJobsLocked(jobs)
+	r.outputs.insertOutputsLocked(outputs)
+	return created, nil
 }
 
 func NewBuildRepository() *BuildRepository {

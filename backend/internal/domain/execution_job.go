@@ -72,6 +72,7 @@ type WorkspaceInputPlan struct {
 
 // ExecutionJobSpec captures the immutable worker-facing runtime contract.
 type ExecutionJobSpec struct {
+	Resources        *ExecutionResources   `json:"resources,omitempty"`
 	Version          int                   `json:"version"`
 	ExecutionKind    ExecutionKind         `json:"execution_kind"`
 	Image            string                `json:"image"`

@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubernetesfake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 func TestClientsetDelegatesKubernetesResources(t *testing.T) {
@@ -32,8 +33,17 @@ func TestClientsetDelegatesKubernetesResources(t *testing.T) {
 	if pods, err := client.ListPods(ctx, "ci", "job-name=job-1"); err != nil || len(pods) != 1 {
 		t.Fatalf("list pods=%d err=%v", len(pods), err)
 	}
-	if err := client.DeleteJob(ctx, "ci", "job-1"); err != nil {
+	if err := client.DeleteJob(ctx, "ci", "job-1", "observed-uid"); err != nil {
 		t.Fatalf("delete job: %v", err)
+	}
+	actions := fake.Actions()
+	deletion, ok := actions[len(actions)-1].(clienttesting.DeleteAction)
+	if !ok {
+		t.Fatalf("expected delete action, got %T", actions[len(actions)-1])
+	}
+	options := deletion.GetDeleteOptions()
+	if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != "observed-uid" || options.PropagationPolicy == nil || *options.PropagationPolicy != metav1.DeletePropagationForeground {
+		t.Fatalf("unfenced delete: %+v", options)
 	}
 }
 

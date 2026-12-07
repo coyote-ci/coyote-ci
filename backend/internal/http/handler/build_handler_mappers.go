@@ -272,8 +272,12 @@ func toExecutionJobResponse(job *domain.ExecutionJob, outputs []domain.Execution
 		Timing:           toExecutionTimingResponse(job.Timing),
 		Outputs:          make([]api.ExecutionJobOutputResponse, 0, len(outputs)),
 	}
-	for key, value := range job.Environment {
-		resp.Environment[key] = value
+	if request, snapshotErr := job.ResourceSnapshot(); snapshotErr == nil && request != nil {
+		resp.Resources = &api.ExecutionResourceSummary{Profile: request.Profile, RequestedCPU: request.CPUMillis, RequestedMemory: request.MemoryMiB, Backend: "kubernetes", Enforcement: "build_container_requests_and_limits"}
+		if job.Timing != nil && job.Timing.ObservedAllocation != nil {
+			observed := job.Timing.ObservedAllocation
+			resp.Resources.Observed = &api.ExecutionAllocationResponse{CPUMillis: observed.CPUMillis, MemoryMiB: observed.MemoryMiB, ObservedAt: observed.ObservedAt.UTC().Format(time.RFC3339)}
+		}
 	}
 	if job.StartedAt != nil {
 		v := job.StartedAt.Format(time.RFC3339)

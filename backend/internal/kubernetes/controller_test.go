@@ -535,6 +535,210 @@ func TestControllerDoesNotCompleteAfterStaleClaim(t *testing.T) {
 	}
 }
 
+type profileExecutionFixture struct {
+	*fakeExecutionService
+	started       time.Time
+	binding       repository.WorkloadBinding
+	writeRejected bool
+	writeErr      error
+}
+
+func (s *profileExecutionFixture) UpdateRunnableStepTiming(ctx context.Context, step workersvc.WorkerRunnableStep, timing domain.ExecutionTiming) (bool, error) {
+	if s.writeRejected || s.writeErr != nil {
+		return false, s.writeErr
+	}
+	return s.fakeExecutionService.UpdateRunnableStepTiming(ctx, step, timing)
+}
+
+func (s *profileExecutionFixture) GetExecutionJob(ctx context.Context, id string) (domain.ExecutionJob, error) {
+	job, err := s.fakeExecutionService.GetExecutionJob(ctx, id)
+	job.StartedAt = &s.started
+	job.Timing = &s.timing
+	return job, err
+}
+
+func (s *profileExecutionFixture) VerifyKubernetesWorkload(_ context.Context, step workersvc.WorkerRunnableStep, identity repository.WorkloadBinding, digest string) error {
+	if digest != domain.ExecutionJobClaimDigest(step.ClaimToken) || (s.binding.PodUID != "" && s.binding != identity) {
+		return repository.ErrWorkloadDenied
+	}
+	s.binding = identity
+	return nil
+}
+
+func TestControllerProfiledJobUnavailable(t *testing.T) {
+	step := testStep()
+	step.Resources = &domain.ExecutionResources{Profile: "large", CPUMillis: 4000, MemoryMiB: 8192}
+	started := time.Now().UTC()
+	svc := &profileExecutionFixture{fakeExecutionService: &fakeExecutionService{step: step, found: true}, started: started}
+	client := newFakeClient()
+	client.createErr = errors.New("quota refusal")
+	controller := NewController(client, svc, nil, "ci")
+	controller.now = func() time.Time { return started }
+	if err := controller.Reconcile(t.Context()); err != nil || svc.renewCalls != 1 || svc.completeCalls != 0 {
+		t.Fatal(err, svc.renewCalls, svc.completeCalls)
+	}
+	controller.now = func() time.Time { return started.Add(5 * time.Minute) }
+	if err := controller.Reconcile(t.Context()); err != nil || svc.completeCalls != 1 || svc.result.Status != runner.RunStepStatusFailed {
+		t.Fatal(err, svc.result)
+	}
+}
+
+func TestProfileFailureCleanup(t *testing.T) {
+	for _, scenario := range []string{"controller-retry", "helper-restart", "other-uid", "other-claim", "ordinary-failure", "stale-completion"} {
+		t.Run(scenario, func(t *testing.T) {
+			step := testStep()
+			client := newFakeClient()
+			job := buildJob("ci", step)
+			job.UID = "original"
+			client.jobs[job.Name] = job
+			target := &domain.WorkloadCleanupTarget{JobUID: string(job.UID), LaunchDigest: domain.ExecutionJobClaimDigest(step.ClaimToken)}
+			svc := &profileExecutionFixture{fakeExecutionService: &fakeExecutionService{durableStatus: domain.ExecutionJobStatusFailed}}
+			svc.timing.CleanupTarget = target
+			controller := NewController(client, svc, nil, "ci")
+			switch scenario {
+			case "controller-retry":
+				controller.active[step.JobID] = &step
+				client.deleteErr = errors.New("temporary delete failure")
+				if err := controller.handleProfileEvidenceError(t.Context(), step, domain.ExecutionJob{}, target, errors.New("mismatch")); err == nil || controller.inFlightCount() != 1 || svc.result.CleanupTarget != target {
+					t.Fatal("lost cleanup on error", err)
+				}
+				client.deleteErr = nil
+				if err := controller.Reconcile(t.Context()); err != nil || client.jobs[job.Name] != nil || controller.inFlightCount() != 1 {
+					t.Fatal("did not retry foreground delete", err)
+				}
+				if err := controller.Reconcile(t.Context()); err != nil || controller.inFlightCount() != 0 {
+					t.Fatal("slot not released after disappearance", err)
+				}
+				return
+			case "other-uid":
+				job.UID = "replacement"
+			case "other-claim":
+				job.Spec.Template.Annotations[executionClaimDigestAnnotation] = domain.ExecutionJobClaimDigest("replacement")
+			case "ordinary-failure":
+				svc.timing.CleanupTarget = nil
+			case "stale-completion":
+				svc.completeOutcome = repository.StepCompletionStaleClaim
+				if err := controller.handleProfileEvidenceError(t.Context(), step, domain.ExecutionJob{}, target, errors.New("mismatch")); err != nil || client.deleteCalls != 0 {
+					t.Fatal("stale completion deleted workload", err)
+				}
+				return
+			}
+			if err := controller.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if deleted := client.jobs[job.Name] == nil; deleted != (scenario == "helper-restart") {
+				t.Fatalf("deleted=%t", deleted)
+			}
+			if scenario == "helper-restart" && (controller.inFlightCount() != 1 || svc.claimCalls != 0) {
+				t.Fatal("recovered cleanup did not retain a slot")
+			}
+		})
+	}
+}
+
+func TestControllerProfiledRestart(t *testing.T) {
+	for _, scenario := range []string{"match", "changed-uid", "mutated-pod", "missing", "missing-exit", "write-rejected", "write-unavailable", "recovered-outage"} {
+		t.Run(scenario, func(t *testing.T) {
+			step := testStep()
+			step.Resources = &domain.ExecutionResources{Profile: "large", CPUMillis: 4000, MemoryMiB: 8192}
+			started := time.Now().UTC()
+			svc := &profileExecutionFixture{fakeExecutionService: &fakeExecutionService{step: step, found: true}, started: started}
+			client := newFakeClient()
+			controller := NewController(client, svc, nil, "ci")
+			if err := controller.Reconcile(t.Context()); err != nil || svc.completeCalls != 0 || svc.renewCalls != 1 {
+				t.Fatal(err, svc.completeCalls, svc.renewCalls)
+			}
+			job := client.jobs[jobName(step.JobID)]
+			job.UID = "job-uid"
+			pod := terminatedBuildPod(0, "Completed", "")
+			pod.Namespace = "ci"
+			pod.UID = "first-pod"
+			pod.Labels = job.Spec.Template.Labels
+			pod.Annotations = job.Spec.Template.Annotations
+			pod.Spec = *job.Spec.Template.Spec.DeepCopy()
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))}
+			client.pods = []corev1.Pod{pod}
+			if err := controller.Reconcile(t.Context()); err != nil || svc.timing.ObservedAllocation == nil || svc.binding.PodUID != "first-pod" {
+				t.Fatalf("binding=%+v timing=%+v err=%v", svc.binding, svc.timing, err)
+			}
+			if scenario == "recovered-outage" {
+				reconcileAt := func(minutes int, wantCompletions int) {
+					t.Helper()
+					controller.now = func() time.Time { return started.Add(time.Duration(minutes) * time.Minute) }
+					if err := controller.Reconcile(t.Context()); err != nil || svc.completeCalls != wantCompletions {
+						t.Fatalf("minute %d: completions=%d, err=%v", minutes, svc.completeCalls, err)
+					}
+				}
+				svc.writeErr = errors.New("observation store unavailable")
+				reconcileAt(60, 0)
+				svc.writeErr = nil
+				reconcileAt(64, 0)
+				client.listPodsErr = errors.New("Pod list unavailable")
+				reconcileAt(66, 0)
+				if since := svc.timing.EvidenceUnavailableSince; since == nil || !since.Equal(started.Add(66*time.Minute)) || svc.timing.ObservedAllocation == nil {
+					t.Fatalf("second outage did not preserve its start and prior observation: %+v", svc.timing)
+				}
+				svc.claimUsed = false
+				controller = NewController(client, svc, nil, "ci")
+				reconcileAt(70, 0)
+				reconcileAt(71, 1)
+				if svc.result.Status != runner.RunStepStatusFailed || client.jobs[job.Name] != nil {
+					t.Fatal("continuous outage did not fail and clean up the verified Job")
+				}
+				return
+			}
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+			client.pods[0].Status.Phase = corev1.PodSucceeded
+			switch scenario {
+			case "changed-uid":
+				svc.binding = repository.WorkloadBinding{}
+				client.pods[0].UID = "other-pod"
+			case "write-rejected":
+				svc.writeRejected = true
+			case "write-unavailable":
+				svc.writeErr = errors.New("unavailable")
+			case "mutated-pod":
+				delete(client.pods[0].Spec.Containers[0].Resources.Limits, corev1.ResourceCPU)
+			case "missing":
+				client.pods = nil
+			case "missing-exit":
+				client.pods[0].Status.ContainerStatuses = nil
+			}
+			svc.claimUsed = false
+			restarted := NewController(client, svc, nil, "ci")
+			restarted.now = func() time.Time { return started.Add(6 * time.Minute) }
+			if err := restarted.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "missing" || scenario == "missing-exit" || scenario == "write-unavailable" {
+				if svc.completeCalls != 0 {
+					t.Fatal("new outage failed a previously healthy execution immediately")
+				}
+				restarted.now = func() time.Time { return started.Add(11 * time.Minute) }
+				if err := restarted.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := runner.RunStepStatusFailed
+			if scenario == "write-rejected" {
+				if svc.completeCalls != 0 {
+					t.Fatal("completed with rejected observation")
+				}
+				return
+			}
+			if scenario == "match" {
+				want = runner.RunStepStatusSuccess
+			}
+			if svc.completeCalls != 1 || svc.result.Status != want || client.createCalls != 1 {
+				t.Fatalf("complete=%d result=%+v creations=%d", svc.completeCalls, svc.result, client.createCalls)
+			}
+			if deleted := client.jobs[job.Name] == nil; deleted != (want == runner.RunStepStatusFailed) {
+				t.Fatalf("verified job deleted=%t after status %s", deleted, want)
+			}
+		})
+	}
+}
+
 func TestControllerCompletesTerminalJobWithoutPod(t *testing.T) {
 	step := testStep()
 	service := &fakeExecutionService{step: step, found: true}
@@ -615,10 +819,11 @@ func TestControllerPersistsTerminalLogsAsStepChunks(t *testing.T) {
 
 func TestControllerCancellationDeletesJobWithoutCompletion(t *testing.T) {
 	step := testStep()
-	service := &fakeExecutionService{step: step, found: true, durableStatus: domain.ExecutionJobStatusCanceled}
+	service := &fakeExecutionService{durableStatus: domain.ExecutionJobStatusCanceled}
 	client := newFakeClient()
 	client.jobs[jobName(step.JobID)] = buildJob("default", step)
 	controller := NewController(client, service, nil, "default")
+	controller.active[step.JobID] = &step
 
 	if err := controller.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -1282,7 +1487,7 @@ func TestClientsetDelegatesKubernetesOperations(t *testing.T) {
 	if _, logErr := client.GetPodLogs(context.Background(), "default", "pod", "build"); logErr == nil {
 		t.Log("fake client supplied a pod log stream")
 	}
-	if deleteErr := client.DeleteJob(context.Background(), "default", created.Name); deleteErr != nil {
+	if deleteErr := client.DeleteJob(context.Background(), "default", created.Name, ""); deleteErr != nil {
 		t.Fatalf("delete: %v", deleteErr)
 	}
 	if _, getErr := client.GetJob(context.Background(), "default", created.Name); !apierrors.IsNotFound(getErr) {
@@ -1425,8 +1630,11 @@ func (c *fakeClient) CreateJob(_ context.Context, _ string, job *batchv1.Job) (*
 	c.jobs[job.Name] = job
 	return job, nil
 }
-func (c *fakeClient) DeleteJob(_ context.Context, _ string, name string) error {
+func (c *fakeClient) DeleteJob(_ context.Context, _ string, name, expectedUID string) error {
 	c.deleteCalls++
+	if expectedUID != "" && (c.jobs[name] == nil || string(c.jobs[name].UID) != expectedUID) {
+		return errors.New("UID precondition failed")
+	}
 	if c.deleteErr != nil {
 		return c.deleteErr
 	}

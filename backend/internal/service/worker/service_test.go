@@ -736,6 +736,24 @@ func TestExecutionWorkerService_ClaimRunnableStep_FromJobClaim_PromotesPendingBu
 	}
 }
 
+func TestClaimRunnableStepProfileNeverUsesLegacyFallback(t *testing.T) {
+	source := "version: 1\npipeline:\n  name: compile\nsteps:\n  - name: compile\n    resource_profile: large\n    run: make\n"
+	for _, status := range []domain.BuildStepStatus{domain.BuildStepStatusPending, domain.BuildStepStatusRunning} {
+		t.Run(string(status), func(t *testing.T) {
+			expired := time.Now().Add(-time.Hour)
+			step := domain.BuildStep{ID: "step", BuildID: "build", NodeID: domain.FallbackNodeID(0), Name: "compile", Status: status, LeaseExpiresAt: &expired}
+			boundary := &fakeExecutionWorkerBoundary{
+				listBuildsResp: []domain.Build{{ID: "build", Status: domain.BuildStatusRunning, PipelineConfigYAML: &source}},
+				stepsByBuildID: map[string][]domain.BuildStep{"build": {step}},
+			}
+			worker := NewExecutionWorkerServiceWithLease(boundary, "worker", time.Minute)
+			if run, found, claimErr := worker.ClaimRunnableStep(t.Context()); found || claimErr != nil {
+				t.Fatalf("missing execution job: runnable=%+v found=%v err=%v", run, found, claimErr)
+			}
+		})
+	}
+}
+
 func TestExecutionWorkerService_ClaimRunnableStep_DoesNotBindPersistedJobSpecWhenClaimNotAcquired(t *testing.T) {
 	now := time.Now().UTC()
 	boundary := &fakeExecutionWorkerBoundary{

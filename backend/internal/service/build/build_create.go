@@ -216,7 +216,25 @@ func (s *BuildService) CreateBuildFromPipeline(ctx context.Context, input Create
 }
 
 func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Build, steps []domain.BuildStep, trigger *CreateBuildTriggerInput) (domain.Build, error) {
-	if trigger != nil && trigger.PersistArtifactBuild != nil {
+	profiled := false
+	for index := range steps {
+		step := &steps[index]
+		if step.ResourceProfile == "" {
+			continue
+		}
+		profiled = true
+		if s.executionBackend != "kubernetes" || step.ExecutionKind != domain.ExecutionKindShell || s.resourceProfiles == nil {
+			return domain.Build{}, pipeline.ValidationErrors{{Field: step.Name + ".resource_profile", Message: "explicit resource profiles require configured Kubernetes command execution"}}
+		}
+		resources, resolveErr := s.resourceProfiles.Resolve(build.ProjectID, step.ResourceProfile)
+		if resolveErr != nil {
+			return domain.Build{}, pipeline.ValidationErrors{{Field: step.Name + ".resource_profile", Message: resolveErr.Error()}}
+		}
+		step.Resources = &resources
+	}
+	writer, atomic := s.buildRepo.(queuedPlanWriter)
+	artifactAdmission := trigger != nil && trigger.PersistArtifactBuild != nil
+	if artifactAdmission || (atomic && s.executionJobRepo != nil && s.executionOutputRepo != nil) {
 		jobs, err := s.executionPlanner.Plan(build, steps, s.resolveExecutionImage(build))
 		if err != nil {
 			return domain.Build{}, err
@@ -225,11 +243,19 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 		if err != nil {
 			return domain.Build{}, err
 		}
-		created, err := trigger.PersistArtifactBuild(ctx, repository.ArtifactBuildPlan{Build: build, Steps: steps, Jobs: jobs, Outputs: outputs})
+		var created domain.Build
+		if artifactAdmission {
+			created, err = trigger.PersistArtifactBuild(ctx, repository.ArtifactBuildPlan{Build: build, Steps: steps, Jobs: jobs, Outputs: outputs})
+		} else {
+			created, err = writer.CreateQueuedPlan(ctx, build, steps, jobs, outputs)
+		}
 		if err == nil && created.ID == build.ID {
 			s.notifySCMBuildStatus(ctx, created)
 		}
 		return created, err
+	}
+	if profiled {
+		return domain.Build{}, fmt.Errorf("resource profiles require atomic execution-plan admission")
 	}
 	queuedBuild, err := s.buildRepo.CreateQueuedBuild(ctx, build, steps)
 	if err != nil {

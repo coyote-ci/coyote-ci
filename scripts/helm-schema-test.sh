@@ -302,6 +302,18 @@ with_consumers = render(root, overrides: {"mcp" => {"enabled" => true}, "images"
   abort "#{name} must receive only the database" unless sources.length == 1 && sources.first.dig("secret", "name") == "coyote-database"
 end
 
+profile = {"cpu_millis" => 4000, "memory_mib" => 8192, "project_ids" => []}
+catalog = {"compute-large" => profile}
+configured = render(root, overrides: {"execution" => {"profiles" => catalog}})
+configured_catalog = configured.map { |doc| doc.dig("data", "COYOTE_EXECUTION_PROFILES_JSON") }.compact
+abort "incorrect execution profile catalog" unless configured_catalog.map { |value| JSON.parse(value) } == [catalog]
+[
+  [{"Invalid" => profile}, "propertyName"], [{"large" => profile.merge("cpu_millis" => 99)}, "minimum"],
+  [{"large" => profile.merge("memory_mib" => 1048577)}, "maximum"], [{"large" => profile.reject { |key, _| key == "project_ids" }}, "project_ids"],
+  [{"large" => profile.merge("project_ids" => ["not-a-uuid"])}, "pattern"],
+  [{"large" => profile.merge("project_ids" => ["00000000-0000-0000-0000-000000000000"])}, "not"]
+].each { |invalid, message| render(root, overrides: {"execution" => {"profiles" => invalid}}, failure: message) }
+
 %w[databaseUrl workspaceHelperCapability oidcClient session].each do |key|
   %w[name key].each do |field|
     render(root, overrides: {"secrets" => {"existingSecrets" => {key => {field => ""}}}}, failure: "requires name and key")

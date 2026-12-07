@@ -139,9 +139,19 @@ func (s *WorkspacePublishService) Publish(ctx context.Context, capabilityToken s
 	if closeErr != nil {
 		return domain.WorkspaceRevision{}, closeErr
 	}
+	if capability.PodName != "" {
+		if _, verifyErr := s.capabilities.Authorize(ctx, capabilityToken, executionJobID, podUID, domain.WorkspaceHelperRolePublish); verifyErr != nil {
+			return domain.WorkspaceRevision{}, verifyErr
+		}
+	}
 	durablePublication, publishErr := s.store.Publish(ctx, workspacePublishObjectID(revisionID, capability.ClaimDigest), restoredRoot)
 	if publishErr != nil {
 		return domain.WorkspaceRevision{}, fmt.Errorf("publishing workspace revision: %w", publishErr)
+	}
+	if capability.PodName != "" {
+		if _, verifyErr := s.capabilities.Authorize(ctx, capabilityToken, executionJobID, podUID, domain.WorkspaceHelperRolePublish); verifyErr != nil {
+			return domain.WorkspaceRevision{}, verifyErr
+		}
 	}
 	published, markErr := s.revisions.MarkPublishedIfClaimed(ctx, revisionID, claimToken, durablePublication, time.Now().UTC())
 	if errors.Is(markErr, repository.ErrWorkspaceRevisionStaleClaim) {

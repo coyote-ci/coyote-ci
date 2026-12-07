@@ -16,6 +16,8 @@ For a Go repository, start with `preset: go` under `pipeline.cache`. Run the sam
 
 ## Pin the execution environment
 
+For a Kubernetes command that needs an operator-granted allocation, select a [command resource profile](../reference/pipeline.md#command-resource-profiles). Open the build's step details to compare the requested CPU and memory with the last observed Pod settings. An absent observation is not a zero allocation or a usage reading.
+
 In **Create Job > Managed Build Image**, enable automation only for a repository-backed pipeline you can write back to. Configure its pipeline path, managed image and authorized write-back credential. The refresh uses a dependency fingerprint to look up an existing version or record an immutable image reference. Review the resulting pipeline change before using it. The local publisher resolves mutable image refs via Docker pull/inspect; this is not a dependency-image build service. Do not assume a socketless control plane can resolve mutable refs or expose the host socket to make this work.
 
 A step that **produces** a container image via `image_build` is different from the image that **runs** a step. Kubernetes image production requires a configured external build controller, not just an ordinary Kubernetes Job. See [Kubernetes execution](../../backend/docs/kubernetes-execution.md) and [workspace helper capabilities](../workspace-helper-capabilities.md) before moving a Docker pipeline to Kubernetes.

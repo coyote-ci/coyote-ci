@@ -50,6 +50,18 @@
       }
     },
     "auth": {"type": "object", "required": ["mode", "bootstrapAdminEmails", "oidc", "publicURL"], "properties": {"mode": {"type": "string", "enum": ["oidc"]}, "bootstrapAdminEmails": {"type": "string", "minLength": 1}, "publicURL": {"type": "string", "pattern": "^https://"}, "oidc": {"type": "object", "required": ["issuerURL", "clientID", "redirectURL"], "properties": {"issuerURL": {"type": "string", "pattern": "^https://"}, "clientID": {"type": "string", "minLength": 1}, "redirectURL": {"type": "string", "pattern": "^https://"}}}}},
+    "execution": {
+      "type": "object", "additionalProperties": false, "required": ["profiles"],
+      "properties": {"profiles": {
+        "type": "object", "propertyNames": {"pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", "maxLength": 63},
+        "additionalProperties": {"type": "object", "additionalProperties": false,
+          "required": ["cpu_millis", "memory_mib", "project_ids"], "properties": {
+            "cpu_millis": {"type": "integer", "minimum": 100, "maximum": 128000},
+            "memory_mib": {"type": "integer", "minimum": 128, "maximum": 1048576},
+            "project_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "not": {"const": "00000000-0000-0000-0000-000000000000"}}}
+          }}
+      }}
+    },
     "worker": {
       "type": "object",
       "additionalProperties": false,

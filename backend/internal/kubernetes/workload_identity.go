@@ -62,7 +62,10 @@ func (v *WorkloadIdentityVerifier) VerifyWorkspaceHelper(ctx context.Context, to
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
 	review, err := v.client.CreateTokenReview(ctx, &authenticationv1.TokenReview{Spec: authenticationv1.TokenReviewSpec{Token: token, Audiences: []string{audience}}})
-	if err != nil || review == nil || !review.Status.Authenticated || !containsString(review.Status.Audiences, audience) {
+	if err != nil || review == nil || review.Status.Error != "" {
+		return service.VerifiedWorkloadIdentity{}, service.ErrResourceEvidenceUnavailable
+	}
+	if !review.Status.Authenticated || !containsString(review.Status.Audiences, audience) {
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
 	namespace, serviceAccountOK := serviceAccountNamespace(review.Status.User.Username, v.expectedServiceAccount)
@@ -72,7 +75,10 @@ func (v *WorkloadIdentityVerifier) VerifyWorkspaceHelper(ctx context.Context, to
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
 	pod, err := v.client.GetPod(ctx, namespace, podName)
-	if err != nil || pod == nil || string(pod.UID) != tokenPodUID || pod.Labels["coyote-ci.io/execution-job-id"] != strings.TrimSpace(executionJobID) {
+	if err != nil || pod == nil {
+		return service.VerifiedWorkloadIdentity{}, service.ErrResourceEvidenceUnavailable
+	}
+	if string(pod.UID) != tokenPodUID || pod.Labels["coyote-ci.io/execution-job-id"] != strings.TrimSpace(executionJobID) {
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
 	claimDigest := strings.TrimSpace(pod.Annotations[executionClaimDigestAnnotation])
@@ -83,7 +89,22 @@ func (v *WorkloadIdentityVerifier) VerifyWorkspaceHelper(ctx context.Context, to
 	if pod.Namespace != namespace || owner == nil || owner.APIVersion != "batch/v1" || owner.Kind != "Job" || owner.Name != jobName(executionJobID) || owner.UID == "" {
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
-	return service.VerifiedWorkloadIdentity{Namespace: namespace, JobUID: string(owner.UID), ExecutionJobID: strings.TrimSpace(executionJobID), PodUID: tokenPodUID, ClaimDigest: claimDigest}, nil
+	return service.VerifiedWorkloadIdentity{PodName: podName, Namespace: namespace, JobUID: string(owner.UID), ExecutionJobID: strings.TrimSpace(executionJobID), PodUID: tokenPodUID, ClaimDigest: claimDigest}, nil
+}
+
+func (v *WorkloadIdentityVerifier) VerifyPodResources(ctx context.Context, capability domain.WorkspaceHelperCapability, resources domain.ExecutionResources) error {
+	pod, err := v.client.GetPod(ctx, v.expectedNamespace, capability.PodName)
+	if err != nil || pod == nil {
+		return service.ErrResourceEvidenceUnavailable
+	}
+	owner := metav1.GetControllerOf(pod)
+	if pod.Namespace != v.expectedNamespace || string(pod.UID) != capability.PodUID || pod.Labels["coyote-ci.io/execution-job-id"] != capability.ExecutionJobID || owner == nil || owner.APIVersion != "batch/v1" || owner.Kind != "Job" || owner.Name != jobName(capability.ExecutionJobID) || string(owner.UID) != capability.JobUID {
+		return ErrWorkloadIdentityUnauthorized
+	}
+	if evidenceErr := verifyPodResources(pod, &resources); evidenceErr != nil {
+		return fmt.Errorf("%w: %v", service.ErrResourceMismatch, evidenceErr)
+	}
+	return nil
 }
 
 func workspaceHelperAudience(role domain.WorkspaceHelperRole) (string, error) {

@@ -32,6 +32,7 @@ const (
 	managedByLabel                = "app.kubernetes.io/managed-by"
 	terminalLogChunkSize          = 32 * 1024
 	cancellationCleanupInterval   = 30 * time.Second
+	profileEvidenceGracePeriod    = 5 * time.Minute
 	workspaceHelperTokenPath      = "/var/run/secrets/coyote/workspace/token"
 	workspaceKubernetesTokenDir   = "/var/run/secrets/kubernetes.io/serviceaccount"
 	cacheHelperRoot               = "/coyote-cache"
@@ -61,7 +62,7 @@ type WorkspaceHelperConfig struct {
 type Client interface {
 	GetJob(context.Context, string, string) (*batchv1.Job, error)
 	CreateJob(context.Context, string, *batchv1.Job) (*batchv1.Job, error)
-	DeleteJob(context.Context, string, string) error
+	DeleteJob(context.Context, string, string, string) error
 	ListJobs(context.Context, string, string) ([]batchv1.Job, error)
 	ListPods(context.Context, string, string) ([]corev1.Pod, error)
 	GetPodLogs(context.Context, string, string, string) (io.ReadCloser, error)
@@ -93,6 +94,7 @@ type Controller struct {
 	activeImageBuilds           map[string]*workersvc.WorkerRunnableStep
 	imageBuildController        imageBuildController
 	terminalLogsPersisted       map[string]bool
+	evidenceUnavailableSince    map[string]time.Time
 	lastCancellationCleanupAt   time.Time
 	now                         func() time.Time
 }
@@ -103,7 +105,7 @@ func (c *Controller) WithImageBuildController(controller imageBuildController) *
 }
 
 func NewController(client Client, service executionService, logSink logs.LogSink, namespace string) *Controller {
-	return &Controller{client: client, service: service, logSink: logSink, namespace: defaultNamespace(namespace), maxInFlightJobs: 1, active: map[string]*workersvc.WorkerRunnableStep{}, activeImageBuilds: map[string]*workersvc.WorkerRunnableStep{}, terminalLogsPersisted: map[string]bool{}, now: func() time.Time { return time.Now().UTC() }}
+	return &Controller{client: client, service: service, logSink: logSink, namespace: defaultNamespace(namespace), maxInFlightJobs: 1, active: map[string]*workersvc.WorkerRunnableStep{}, activeImageBuilds: map[string]*workersvc.WorkerRunnableStep{}, terminalLogsPersisted: map[string]bool{}, evidenceUnavailableSince: map[string]time.Time{}, now: func() time.Time { return time.Now().UTC() }}
 }
 
 func (c *Controller) WithMaxInFlightJobs(maxInFlightJobs int) *Controller {
@@ -155,6 +157,9 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 		}
 	}
 
+	if cleanupErr := c.cleanupCanceledJobsIfDue(ctx); cleanupErr != nil {
+		reconcileErrors = append(reconcileErrors, cleanupErr)
+	}
 	for c.inFlightCount() < c.maxInFlightJobs {
 		step, found, err := c.service.ClaimRunnableStep(ctx)
 		if err != nil {
@@ -169,13 +174,13 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 			break
 		}
 	}
-	if cleanupErr := c.cleanupCanceledJobsIfDue(ctx); cleanupErr != nil {
-		reconcileErrors = append(reconcileErrors, cleanupErr)
-	}
 	return errors.Join(reconcileErrors...)
 }
 
 func (c *Controller) reconcileClaimed(ctx context.Context, step workersvc.WorkerRunnableStep) error {
+	if step.Resources != nil && (!step.Resources.Valid() || step.ExecutionKind == domain.ExecutionKindImageBuild) {
+		return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: "invalid resource profile or unsupported execution kind", StartedAt: c.now(), FinishedAt: c.now()})
+	}
 	if step.ExecutionKind == domain.ExecutionKindImageBuild {
 		if c.imageBuildController == nil {
 			return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: "image build execution controller is not configured", StartedAt: c.now(), FinishedAt: c.now()})
@@ -226,6 +231,11 @@ func (c *Controller) activeImageBuildSteps() []workersvc.WorkerRunnableStep {
 }
 
 func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerRunnableStep) error {
+	defer func() {
+		if _, active := c.active[step.JobID]; !active {
+			delete(c.evidenceUnavailableSince, step.JobID)
+		}
+	}()
 	durable, err := c.service.GetExecutionJob(ctx, step.JobID)
 	if err != nil {
 		return err
@@ -235,15 +245,84 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 		return c.deleteJob(ctx, jobName(step.JobID))
 	}
 	if domain.IsTerminalExecutionJobStatus(durable.Status) {
+		if target := profileCleanupTarget(durable); target != nil {
+			return c.cleanupActiveFailure(ctx, step, target)
+		}
 		delete(c.active, step.JobID)
 		return nil
 	}
+	var target *domain.WorkloadCleanupTarget
+	if durable.Timing != nil && durable.Timing.ObservedAllocation != nil {
+		prior := durable.Timing.ObservedAllocation
+		target = &domain.WorkloadCleanupTarget{JobUID: prior.JobUID, LaunchDigest: prior.LaunchDigest}
+	}
 	job, ensureErr := c.ensureJob(ctx, step)
 	if ensureErr != nil {
+		if step.Resources != nil {
+			return c.handleProfileEvidenceError(ctx, step, durable, target, fmt.Errorf("cannot obtain admitted Kubernetes Job: %w", errPodEvidenceUnavailable))
+		}
 		return ensureErr
 	}
-	c.recordTiming(ctx, step, durable, job)
-	if terminal, result := c.terminalResult(ctx, job, step); terminal {
+	var observed *corev1.Pod
+	if step.Resources != nil {
+		launchDigest := job.Spec.Template.Annotations[executionClaimDigestAnnotation]
+		if target == nil && job.UID != "" && step.ClaimToken != "" && launchDigest == domain.ExecutionJobClaimDigest(step.ClaimToken) {
+			target = &domain.WorkloadCleanupTarget{JobUID: string(job.UID), LaunchDigest: launchDigest}
+		}
+		pods, listErr := c.client.ListPods(ctx, c.namespace, labels.Set{"job-name": job.Name}.String())
+		if listErr == nil && len(pods) == 1 && job.UID != "" && pods[0].UID != "" && pods[0].Namespace == c.namespace && metav1.IsControlledBy(&pods[0], job) && pods[0].Labels["coyote-ci.io/execution-job-id"] == step.JobID {
+			observed = &pods[0]
+		}
+		evidenceErr := errPodEvidenceUnavailable
+		if observed != nil {
+			binder, ok := c.service.(interface {
+				VerifyKubernetesWorkload(context.Context, workersvc.WorkerRunnableStep, repository.WorkloadBinding, string) error
+			})
+			if ok {
+				binding := repository.WorkloadBinding{Namespace: c.namespace, JobUID: string(job.UID), PodUID: string(observed.UID)}
+				bindErr := binder.VerifyKubernetesWorkload(ctx, step, binding, observed.Annotations[executionClaimDigestAnnotation])
+				if durable.Timing != nil && durable.Timing.ObservedAllocation != nil {
+					prior := durable.Timing.ObservedAllocation
+					if prior.JobUID != binding.JobUID || prior.PodUID != binding.PodUID {
+						bindErr = repository.ErrWorkloadDenied
+					}
+				}
+				if bindErr == nil {
+					if launchDigest != "" && launchDigest == observed.Annotations[executionClaimDigestAnnotation] {
+						target = &domain.WorkloadCleanupTarget{JobUID: binding.JobUID, LaunchDigest: launchDigest}
+					}
+					evidenceErr = verifyPodResources(observed, step.Resources)
+				} else if errors.Is(bindErr, repository.ErrWorkloadDenied) {
+					evidenceErr = errors.New("observed Pod does not match the durable execution workload binding")
+				}
+			}
+			for _, condition := range job.Status.Conditions {
+				if evidenceErr == nil && condition.Type == batchv1.JobComplete && condition.Status == corev1.ConditionTrue && (observed.Status.Phase != corev1.PodSucceeded || !buildContainerTerminated(*observed)) {
+					evidenceErr = errPodEvidenceUnavailable
+				}
+			}
+		}
+		if evidenceErr == nil {
+			timing := executionTiming(durable, job, observed)
+			timing.ObservedAllocation = &domain.ObservedExecutionAllocation{LaunchDigest: observed.Annotations[executionClaimDigestAnnotation], JobUID: string(job.UID), PodUID: string(observed.UID), CPUMillis: step.Resources.CPUMillis, MemoryMiB: step.Resources.MemoryMiB, ObservedAt: c.now().UTC()}
+			accepted, writeErr := c.service.UpdateRunnableStepTiming(ctx, step, timing)
+			if writeErr != nil {
+				evidenceErr = fmt.Errorf("persist admitted Pod observation: %w", errPodEvidenceUnavailable)
+			} else if !accepted {
+				delete(c.active, step.JobID)
+				return nil
+			} else {
+				delete(c.evidenceUnavailableSince, step.JobID)
+			}
+		}
+		if evidenceErr != nil {
+			return c.handleProfileEvidenceError(ctx, step, durable, target, evidenceErr)
+		}
+	}
+	if observed == nil {
+		c.recordTiming(ctx, step, durable, job)
+	}
+	if terminal, result := c.terminalResult(ctx, job, step, observed); terminal {
 		logErr := c.collectTerminalLogs(ctx, step, job.Name)
 		if logErr != nil {
 			stdlog.Printf("WARN Kubernetes terminal log collection failed job=%s: %v", job.Name, logErr)
@@ -265,6 +344,43 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 		}
 	}
 	return nil
+}
+
+func (c *Controller) handleProfileEvidenceError(ctx context.Context, step workersvc.WorkerRunnableStep, durable domain.ExecutionJob, target *domain.WorkloadCleanupTarget, evidenceErr error) error {
+	now := c.now().UTC()
+	if errors.Is(evidenceErr, errPodEvidenceUnavailable) {
+		var timing domain.ExecutionTiming
+		if durable.Timing != nil {
+			timing = *durable.Timing
+		}
+		since := timing.EvidenceUnavailableSince
+		if since == nil {
+			first, recorded := c.evidenceUnavailableSince[step.JobID]
+			if !recorded {
+				first = now
+				c.evidenceUnavailableSince[step.JobID] = first
+			}
+			since = &first
+			timing.EvidenceUnavailableSince = since
+			accepted, writeErr := c.service.UpdateRunnableStepTiming(ctx, step, timing)
+			if writeErr == nil && !accepted {
+				delete(c.active, step.JobID)
+				return nil
+			}
+		}
+		if now.Before(since.Add(profileEvidenceGracePeriod)) {
+			continued, renewErr := c.service.RenewRunnableStepLease(ctx, step)
+			if !continued && renewErr == nil {
+				delete(c.active, step.JobID)
+			}
+			return renewErr
+		}
+	}
+	started := durable.CreatedAt
+	if durable.StartedAt != nil {
+		started = *durable.StartedAt
+	}
+	return c.complete(ctx, step, runner.RunStepResult{CleanupTarget: target, Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: evidenceErr.Error(), StartedAt: started, FinishedAt: now})
 }
 
 func (c *Controller) recordTiming(ctx context.Context, step workersvc.WorkerRunnableStep, durable domain.ExecutionJob, job *batchv1.Job) {
@@ -311,17 +427,21 @@ func (c *Controller) ensureJob(ctx context.Context, step workersvc.WorkerRunnabl
 	return job, nil
 }
 
-func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step workersvc.WorkerRunnableStep) (bool, runner.RunStepResult) {
+func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step workersvc.WorkerRunnableStep, observed *corev1.Pod) (bool, runner.RunStepResult) {
 	for _, condition := range job.Status.Conditions {
 		if (condition.Type != batchv1.JobComplete && condition.Type != batchv1.JobFailed) || condition.Status != corev1.ConditionTrue {
 			continue
 		}
 		result := terminalJobResult(condition, c.now())
-		pods, listErr := c.client.ListPods(ctx, c.namespace, labels.Set{"job-name": job.Name}.String())
-		if listErr == nil && len(pods) > 0 {
-			result = podResult(newestPod(pods), c.now())
+		if observed != nil {
+			result = podResult(*observed, c.now())
+		} else {
+			pods, listErr := c.client.ListPods(ctx, c.namespace, labels.Set{"job-name": job.Name}.String())
+			if listErr == nil && len(pods) > 0 {
+				result = podResult(newestPod(pods), c.now())
+			}
 		}
-		if condition.Type == batchv1.JobComplete {
+		if condition.Type == batchv1.JobComplete && observed == nil {
 			result.Status = runner.RunStepStatusSuccess
 			result.ExitCode = 0
 		}
@@ -419,20 +539,55 @@ func (c *Controller) complete(ctx context.Context, step workersvc.WorkerRunnable
 	if err != nil {
 		return err
 	}
-	if outcome == repository.StepCompletionStaleClaim || outcome == repository.StepCompletionDuplicateTerminal {
-		delete(c.active, step.JobID)
-		return nil
+	if outcome == repository.StepCompletionCompleted && result.CleanupTarget != nil {
+		return c.cleanupActiveFailure(ctx, step, result.CleanupTarget)
 	}
 	delete(c.active, step.JobID)
 	return nil
 }
 
 func (c *Controller) deleteJob(ctx context.Context, name string) error {
-	err := c.client.DeleteJob(ctx, c.namespace, name)
+	err := c.client.DeleteJob(ctx, c.namespace, name, "")
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	return err
+}
+
+func profileCleanupTarget(job domain.ExecutionJob) *domain.WorkloadCleanupTarget {
+	if job.Status == domain.ExecutionJobStatusFailed && job.Timing != nil {
+		return job.Timing.CleanupTarget
+	}
+	return nil
+}
+
+func (c *Controller) deleteFailedWorkload(ctx context.Context, job *batchv1.Job, executionID string, target *domain.WorkloadCleanupTarget) (bool, error) {
+	if target.JobUID == "" || target.LaunchDigest == "" || job.Namespace != c.namespace || job.Name != jobName(executionID) || !belongsToExecution(job, executionID) || string(job.UID) != target.JobUID || job.Spec.Template.Annotations[executionClaimDigestAnnotation] != target.LaunchDigest {
+		return false, nil
+	}
+	if job.DeletionTimestamp != nil {
+		return true, nil
+	}
+	err := c.client.DeleteJob(ctx, c.namespace, job.Name, target.JobUID)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return true, err
+}
+
+func (c *Controller) cleanupActiveFailure(ctx context.Context, step workersvc.WorkerRunnableStep, target *domain.WorkloadCleanupTarget) error {
+	job, err := c.client.GetJob(ctx, c.namespace, jobName(step.JobID))
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil {
+		pending, deleteErr := c.deleteFailedWorkload(ctx, job, step.JobID, target)
+		if pending || deleteErr != nil {
+			return deleteErr
+		}
+	}
+	delete(c.active, step.JobID)
+	return nil
 }
 
 func (c *Controller) cleanupCanceledJobs(ctx context.Context) error {
@@ -440,6 +595,7 @@ func (c *Controller) cleanupCanceledJobs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var cleanupErrors []error
 	for _, job := range jobs {
 		executionJobID := strings.TrimSpace(job.Labels["coyote-ci.io/execution-job-id"])
 		if executionJobID == "" || job.Name != jobName(executionJobID) {
@@ -450,15 +606,24 @@ func (c *Controller) cleanupCanceledJobs(ctx context.Context) error {
 		}
 		durable, getErr := c.service.GetExecutionJob(ctx, executionJobID)
 		if getErr != nil {
-			return getErr
+			cleanupErrors = append(cleanupErrors, getErr)
+			continue
 		}
 		if durable.Status == domain.ExecutionJobStatusCanceled {
 			if deleteErr := c.deleteJob(ctx, job.Name); deleteErr != nil {
-				return deleteErr
+				cleanupErrors = append(cleanupErrors, deleteErr)
+			}
+		} else if target := profileCleanupTarget(durable); target != nil {
+			pending, deleteErr := c.deleteFailedWorkload(ctx, &job, executionJobID, target)
+			if pending {
+				c.active[executionJobID] = &workersvc.WorkerRunnableStep{JobID: executionJobID}
+			}
+			if deleteErr != nil {
+				cleanupErrors = append(cleanupErrors, deleteErr)
 			}
 		}
 	}
-	return nil
+	return errors.Join(cleanupErrors...)
 }
 
 func (c *Controller) cleanupCanceledJobsIfDue(ctx context.Context) error {
@@ -495,7 +660,7 @@ func buildJobWithNodeName(namespace string, step workersvc.WorkerRunnableStep, h
 			Name: "build", Image: step.Image, Command: []string{step.Command}, Args: append([]string(nil), step.Args...),
 			Env: environment(step.Env), WorkingDir: workspace.ResolveVisibleWorkingDir(workspace.DefaultContainerRoot, step.WorkingDir),
 			VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspace.DefaultContainerRoot}},
-			Resources:    buildContainerResources(),
+			Resources:    buildContainerResources(step.Resources),
 		}},
 	}
 	podSpec.NodeName = strings.TrimSpace(nodeName)
@@ -608,12 +773,18 @@ func artifactCollectContainer(config WorkspaceHelperConfig, step workersvc.Worke
 	return corev1.Container{Name: "artifact-collect", Image: config.Image, ImagePullPolicy: corev1.PullAlways, Command: []string{"/app/worker", "artifact", "collect-after-build"}, Env: env, VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspace.DefaultContainerRoot}, {Name: "artifact-collect-token", MountPath: "/var/run/secrets/coyote/workspace", ReadOnly: true}, {Name: "workspace-kubernetes-api", MountPath: workspaceKubernetesTokenDir, ReadOnly: true}}, Resources: helperContainerResources()}
 }
 
-func buildContainerResources() corev1.ResourceRequirements {
+func buildContainerResources(profiles ...*domain.ExecutionResources) corev1.ResourceRequirements {
 	resources := ephemeralStorageResources(buildEphemeralStorageRequest, buildEphemeralStorageLimit)
 	resources.Requests[corev1.ResourceCPU] = resource.MustParse(buildCPURequest)
 	resources.Limits[corev1.ResourceCPU] = resource.MustParse(buildCPULimit)
 	resources.Requests[corev1.ResourceMemory] = resource.MustParse(buildMemoryRequest)
 	resources.Limits[corev1.ResourceMemory] = resource.MustParse(buildMemoryLimit)
+	if len(profiles) != 0 && profiles[0] != nil {
+		cpu := *resource.NewMilliQuantity(profiles[0].CPUMillis, resource.DecimalSI)
+		memory := *resource.NewQuantity(profiles[0].MemoryMiB*1024*1024, resource.BinarySI)
+		resources.Requests[corev1.ResourceCPU], resources.Limits[corev1.ResourceCPU] = cpu, cpu
+		resources.Requests[corev1.ResourceMemory], resources.Limits[corev1.ResourceMemory] = memory, memory
+	}
 	return resources
 }
 

@@ -505,6 +505,14 @@ func handleWorkspaceCacheError(w http.ResponseWriter, err error) {
 }
 
 func writeLeaseTransition(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, service.ErrResourceEvidenceUnavailable) {
+		writeErrorJSON(w, http.StatusTooEarly, "resource_evidence_unavailable", "admitted Pod resource evidence is temporarily unavailable")
+		return true
+	}
+	if errors.Is(err, service.ErrResourceMismatch) {
+		writeErrorJSON(w, http.StatusUnprocessableEntity, "resource_mismatch", err.Error())
+		return true
+	}
 	if !errors.Is(err, repository.ErrWorkloadLeaseTransition) {
 		return false
 	}

@@ -55,6 +55,8 @@ const (
 
 // BuildService coordinates build lifecycle state transitions and delegates step execution to a runner.
 type BuildService struct {
+	resourceProfiles        ResourceProfiles
+	executionBackend        string
 	buildRepo               repository.BuildRepository
 	executionJobRepo        repository.ExecutionJobRepository
 	executionPlanner        *BuildExecutionPlanner
@@ -108,6 +110,8 @@ type ReleaseSnapshotter interface {
 // BuildServiceConfig groups all optional dependencies for BuildService. Zero
 // values are safe — each field is only used when set.
 type BuildServiceConfig struct {
+	ResourceProfiles       ResourceProfiles
+	ExecutionBackend       string
 	ExecutionJobRepo       repository.ExecutionJobRepository
 	ExecutionOutputRepo    repository.ExecutionJobOutputRepository
 	RepoFetcher            source.RepoFetcher
@@ -134,6 +138,8 @@ type BuildServiceConfig struct {
 // NewBuildServiceFromConfig creates a fully-wired BuildService in one call.
 func NewBuildServiceFromConfig(buildRepo repository.BuildRepository, stepRunner runner.Runner, logSink logs.LogSink, cfg BuildServiceConfig) *BuildService {
 	svc := NewBuildService(buildRepo, stepRunner, logSink)
+	svc.resourceProfiles = cfg.ResourceProfiles
+	svc.executionBackend = strings.ToLower(strings.TrimSpace(cfg.ExecutionBackend))
 	svc.SetExecutionJobRepository(cfg.ExecutionJobRepo)
 	svc.workspaceRevisionRepo = cfg.WorkspaceRevisionRepo
 	svc.workspaceRevisionStore = cfg.WorkspaceRevisionStore

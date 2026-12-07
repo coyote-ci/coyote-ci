@@ -6057,6 +6057,20 @@ const docTemplate = `{
                 }
             }
         },
+        "api.ExecutionAllocationResponse": {
+            "type": "object",
+            "properties": {
+                "cpu_millis": {
+                    "type": "integer"
+                },
+                "memory_mib": {
+                    "type": "integer"
+                },
+                "observed_at": {
+                    "type": "string"
+                }
+            }
+        },
         "api.ExecutionJobOutputResponse": {
             "type": "object",
             "properties": {
@@ -6155,6 +6169,9 @@ const docTemplate = `{
                 "pipeline_file_path": {
                     "type": "string"
                 },
+                "resources": {
+                    "$ref": "#/definitions/api.ExecutionResourceSummary"
+                },
                 "retry_of_job_id": {
                     "type": "string"
                 },
@@ -6207,6 +6224,29 @@ const docTemplate = `{
                 },
                 "started_at": {
                     "type": "string"
+                }
+            }
+        },
+        "api.ExecutionResourceSummary": {
+            "type": "object",
+            "properties": {
+                "backend": {
+                    "type": "string"
+                },
+                "enforcement": {
+                    "type": "string"
+                },
+                "observed": {
+                    "$ref": "#/definitions/api.ExecutionAllocationResponse"
+                },
+                "profile": {
+                    "type": "string"
+                },
+                "requested_cpu_millis": {
+                    "type": "integer"
+                },
+                "requested_memory_mib": {
+                    "type": "integer"
                 }
             }
         },

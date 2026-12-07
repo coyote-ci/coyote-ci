@@ -79,6 +79,16 @@ func (s *BuildService) GetJobsByBuildID(ctx context.Context, buildID string) ([]
 	return jobs, nil
 }
 
+func (s *BuildService) VerifyWorkload(ctx context.Context, jobID string, identity repository.WorkloadBinding, launchDigest string) (string, error) {
+	binder, ok := s.executionJobRepo.(interface {
+		VerifyWorkload(context.Context, string, repository.WorkloadBinding, string) (string, error)
+	})
+	if !ok {
+		return "", ErrExecutionJobRepoNotConfigured
+	}
+	return binder.VerifyWorkload(ctx, jobID, identity, launchDigest)
+}
+
 func (s *BuildService) GetJobByID(ctx context.Context, jobID string) (domain.ExecutionJob, error) {
 	if s.executionJobRepo == nil {
 		return domain.ExecutionJob{}, ErrExecutionJobRepoNotConfigured
@@ -91,9 +101,10 @@ func (s *BuildService) GetJobByID(ctx context.Context, jobID string) (domain.Exe
 		return domain.ExecutionJob{}, err
 	}
 	timing, timingErr := s.getJobTiming(ctx, job.ID)
-	if timingErr == nil {
-		job.Timing = timing
+	if timingErr != nil && job.SpecVersion >= 2 {
+		return domain.ExecutionJob{}, timingErr
 	}
+	job.Timing = timing
 	return job, nil
 }
 

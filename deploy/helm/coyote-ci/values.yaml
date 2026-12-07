@@ -45,6 +45,9 @@ serviceAccounts:
     gsaEmail: ""
     annotations: {}
 
+execution:
+  profiles: {}
+
 worker:
   enabled: false
   name: coyote-kubernetes-worker

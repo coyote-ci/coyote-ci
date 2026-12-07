@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +58,32 @@ func TestToBuildResponse_MapsApplicationVersion(t *testing.T) {
 	})
 	if response.ApplicationVersion != nil {
 		t.Fatalf("application version=%v, want nil", response.ApplicationVersion)
+	}
+}
+
+func TestToExecutionJobResponseResourceVisibility(t *testing.T) {
+	resources := domain.ExecutionResources{Profile: "large", CPUMillis: 4000, MemoryMiB: 8192}
+	spec := domain.ExecutionJobSpec{Version: 2, ExecutionKind: domain.ExecutionKindShell, Resources: &resources}
+	encoded, err := spec.ToJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := domain.ExecutionJob{SpecVersion: 2, ResolvedSpecJSON: encoded, SpecDigest: domain.BuildSpecDigest(encoded), Environment: map[string]string{"SECRET": "private-value"}}
+	response := toExecutionJobResponse(&job, nil)
+	if response.Resources == nil || response.Resources.Profile != "large" || response.Resources.RequestedCPU != 4000 || response.Resources.Observed != nil {
+		t.Fatal(response.Resources)
+	}
+	job.Timing = &domain.ExecutionTiming{ObservedAllocation: &domain.ObservedExecutionAllocation{CPUMillis: 4000, MemoryMiB: 8192, ObservedAt: time.Unix(100, 0)}}
+	response = toExecutionJobResponse(&job, nil)
+	if response.Resources.Observed == nil || response.Resources.Observed.MemoryMiB != 8192 {
+		t.Fatal(response.Resources)
+	}
+	body, marshalErr := json.Marshal(response)
+	if marshalErr != nil || strings.Contains(string(body), "private-value") || strings.Contains(string(body), "resolved_spec") {
+		t.Fatal("unsafe job response", marshalErr)
+	}
+	if toExecutionJobResponse(&domain.ExecutionJob{}, nil).Resources != nil {
+		t.Fatal("legacy job has a resource summary")
 	}
 }
 

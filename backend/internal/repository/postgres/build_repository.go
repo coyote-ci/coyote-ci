@@ -223,6 +223,28 @@ func (r *BuildRepository) CreateQueuedBuild(ctx context.Context, build domain.Bu
 	return created, nil
 }
 
+func (r *BuildRepository) CreateQueuedPlan(ctx context.Context, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Build{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	created, err := insertQueuedBuild(ctx, tx, build, steps)
+	if err != nil {
+		return domain.Build{}, err
+	}
+	if _, jobsErr := insertExecutionJobs(ctx, tx, jobs); jobsErr != nil {
+		return domain.Build{}, jobsErr
+	}
+	if outputsErr := insertExecutionOutputs(ctx, tx, outputs); outputsErr != nil {
+		return domain.Build{}, outputsErr
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.Build{}, commitErr
+	}
+	return created, nil
+}
+
 func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
 	var err error
 	const createQuery = `

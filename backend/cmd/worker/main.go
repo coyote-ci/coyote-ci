@@ -89,6 +89,11 @@ func main() {
 		return
 	}
 	cfg := config.Load()
+	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
+	if profilesErr != nil {
+		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
+	}
+	log.Printf("execution configuration backend=%q profiles_digest=%s", cfg.ExecutionBackend, profilesDigest)
 	log.Printf("database config: %s", dbopen.ConfigMode(cfg))
 	logEmailNotificationConfig(cfg)
 	logNotificationLinkConfig(cfg.PublicURL)
@@ -173,6 +178,7 @@ func main() {
 	}
 	applicationReleaseService := releasesvc.NewService(applicationReleaseRepo)
 	buildService := buildsvc.NewBuildServiceFromConfig(buildRepo, stepRunner, logSink, newWorkerBuildServiceConfig(cfg, buildsvc.BuildServiceConfig{
+		ResourceProfiles: profiles, ExecutionBackend: cfg.ExecutionBackend,
 		ExecutionJobRepo:    executionJobRepo,
 		ExecutionOutputRepo: executionJobOutputRepo,
 		BuildNotifier:       buildNotificationService,

@@ -91,7 +91,7 @@ func (kubernetesfakeClient) GetJob(context.Context, string, string) (*batchv1.Jo
 func (kubernetesfakeClient) CreateJob(context.Context, string, *batchv1.Job) (*batchv1.Job, error) {
 	return nil, nil
 }
-func (kubernetesfakeClient) DeleteJob(context.Context, string, string) error { return nil }
+func (kubernetesfakeClient) DeleteJob(context.Context, string, string, string) error { return nil }
 func (kubernetesfakeClient) ListJobs(context.Context, string, string) ([]batchv1.Job, error) {
 	return nil, nil
 }

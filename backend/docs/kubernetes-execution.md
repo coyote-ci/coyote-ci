@@ -1,12 +1,37 @@
 # Kubernetes execution backend
 
+## Execution resource profiles
+
+The catalog defaults to `{}`. Set `COYOTE_EXECUTION_PROFILES_JSON` on every server and worker, or use these Helm values (example only):
+
+```yaml
+execution:
+	profiles:
+		compute-large:
+			cpu_millis: 4000
+			memory_mib: 8192
+			project_ids: ["688f295a-7656-4dee-b432-11920f2698ce"]
+```
+
+The environment value is the JSON representation of the `profiles` object, not the surrounding Helm keys. CPU is an integer from 100 to 128000 millicores; memory is an integer from 128 to 1048576 binary MiB. Grants are explicit canonical project UUIDs. An empty list grants nobody. Invalid catalogs fail startup. Everyone able to submit a pipeline to a granted project, including through untrusted contributions, may request that allocation. Review admission rights and quotas before granting it. Standalone Kubernetes installations must also set `WORKER_EXECUTION_BACKEND=kubernetes` consistently; passing a catalog through standard Docker Compose does not enable Kubernetes enforcement.
+
+**Upgrade:** roll out compatible server, worker/controller and helper images with the catalog empty. Verify all instances and their startup backend and catalog digest before enabling any selection. Change the startup configuration and restart all readers consistently. No old-reader negotiation or hot reload is implied. A scheduling delay, quota refusal or OOM is not a profile grant denial: a grant defines permitted settings, not available or consumed resources.
+
+**Removal and downgrade:** remove grants or empty the catalog and restart the admitting instances to stop new profiled admissions. Leave compatible controllers and helpers running until admitted work drains. Do not hand pending or running profiled jobs to older workers. Older admission or replay code cannot be relied on to interpret historical snapshots: keep profile-aware readers while those executions can be retried or replayed. A catalog rollback alone does not make an older binary compatible.
+
+**What is verified:** only the named build container's CPU and memory requests and limits are changed. Helpers and ephemeral-storage settings keep their defaults. The execution details distinguish the requested allocation from the last verified settings on the admitted, owned Pod. They are not usage metrics. Trusted helper capabilities, publication and successful completion require matching evidence; unavailable evidence denies protected operations and a confirmed mismatch fails the attempt. Checks are observations, not continuous enforcement between reads and metadata commits. A command might already have run or caused external side effects. An unreferenced blob is not a published artifact, ready cache entry or published workspace revision.
+
+After a resource-verification failure commits, the controller retries foreground deletion of the identified Job, including after a helper records the failure or the controller restarts. Cleanup matches the execution labels and launch-claim digest and uses a Job UID delete precondition. An active controller retains its slot while that Job is terminating. If ownership cannot be proven, cleanup does not delete by name; inspect the workload before removing it manually.
+
+## Recovery and publication
+
 For the published 0.0.35 concurrency and controller-replacement evidence, see [production architecture](../../deploy/docs/production-architecture.md#what-survives-a-failure). The contract below describes authorization and execution, not a node-loss or disaster-recovery guarantee.
 
 **Recovery contract (schema 63).** The first authenticated helper exchange pins the execution attempt to its namespace, controlling Job UID and token-bound Pod UID while the launch claim is live. A replacement controller rotates the lease; only the same registered workload may exchange for a fresh operation-scoped capability. Old signed capabilities cannot authorize new work. Loss of the controller before registration, replacement Pods or Jobs, and retries of a different attempt do not inherit this trust.
 
 The helper retries only an explicit HTTP `425` transition response. Backoff starts at 250 ms, doubles to a four-second cap, and stops after 90 seconds from the first transition or on cancellation. This accommodates the chart's 45-second lease and ten-second polling interval but does not guarantee recovery for longer site-specific outages. Each retry re-reads the projected token and repeats exchange. The signed capability format and ten-minute lifetime are unchanged.
 
-**Publication after claim rotation.** Once a replacement execution claim commits, the old claim cannot mark a workspace revision as published or create artifact metadata. Cache publication uses a separate cache-publish claim: an in-flight cache save checks that claim at completion, not the current execution claim. Claim rotation is distinct from wall-clock lease expiry. It has not been verified that expiry alone prevents a write when a publication transaction is waiting for a lock.
+**Publication after claim rotation.** Once a replacement execution claim commits, the old claim cannot mark a workspace revision as published or create artifact metadata. Cache publication checks its cache-key claim at completion. Profiled cache saves additionally check the live execution claim inside that transaction. Claim rotation is distinct from wall-clock lease expiry. It has not been verified that expiry alone prevents a write when a publication transaction is waiting for a lock.
 
 A rejected metadata write can leave previously streamed blob bytes unreferenced. Upload failure alone is not grounds to delete a blob; check for references before cleanup.
 

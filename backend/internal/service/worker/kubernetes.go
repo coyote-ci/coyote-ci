@@ -118,6 +118,23 @@ func (w *ExecutionWorkerService) RenewRunnableStepLease(ctx context.Context, ste
 	return w.renewStepLease(ctx, step)
 }
 
+func (w *ExecutionWorkerService) VerifyKubernetesWorkload(ctx context.Context, step WorkerRunnableStep, identity repository.WorkloadBinding, launchDigest string) error {
+	binder, ok := w.builds.(interface {
+		VerifyWorkload(context.Context, string, repository.WorkloadBinding, string) (string, error)
+	})
+	if !ok {
+		return errKubernetesExecutionCapabilityUnavailable
+	}
+	digest, err := binder.VerifyWorkload(ctx, step.JobID, identity, launchDigest)
+	if err != nil {
+		return err
+	}
+	if digest != domain.ExecutionJobClaimDigest(step.ClaimToken) {
+		return repository.ErrWorkloadLeaseTransition
+	}
+	return nil
+}
+
 func (w *ExecutionWorkerService) GetExecutionJob(ctx context.Context, jobID string) (domain.ExecutionJob, error) {
 	boundary, ok := w.builds.(kubernetesExecutionBoundary)
 	if !ok {

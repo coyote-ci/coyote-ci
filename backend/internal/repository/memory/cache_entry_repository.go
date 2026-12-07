@@ -13,17 +13,23 @@ import (
 )
 
 type CacheEntryRepository struct {
-	mu      sync.RWMutex
-	entries map[string]domain.CacheEntry
-	index   map[string]string
-	claims  map[string]domain.CachePublishClaim
+	executions *ExecutionJobRepository
+	mu         sync.RWMutex
+	entries    map[string]domain.CacheEntry
+	index      map[string]string
+	claims     map[string]domain.CachePublishClaim
 }
 
 func NewCacheEntryRepository() *CacheEntryRepository {
+	return NewClaimFencedCacheEntryRepository(nil)
+}
+
+func NewClaimFencedCacheEntryRepository(executions *ExecutionJobRepository) *CacheEntryRepository {
 	return &CacheEntryRepository{
-		entries: make(map[string]domain.CacheEntry),
-		index:   make(map[string]string),
-		claims:  make(map[string]domain.CachePublishClaim),
+		executions: executions,
+		entries:    make(map[string]domain.CacheEntry),
+		index:      make(map[string]string),
+		claims:     make(map[string]domain.CachePublishClaim),
 	}
 }
 
@@ -80,6 +86,17 @@ func (r *CacheEntryRepository) ValidatePublishClaimOwnership(_ context.Context, 
 }
 
 func (r *CacheEntryRepository) CompletePublishClaim(_ context.Context, claim domain.CachePublishClaim, input repository.CacheEntryUpsertInput, now time.Time) (domain.CacheEntry, error) {
+	if input.ExecutionID != "" {
+		if r.executions == nil {
+			return domain.CacheEntry{}, repository.ErrWorkloadDenied
+		}
+		r.executions.mu.RLock()
+		defer r.executions.mu.RUnlock()
+		job := r.executions.jobsByID[input.ExecutionID]
+		if job.BuildID != input.CreatedByBuildID || job.StepID != input.CreatedByStepID || job.Status != domain.ExecutionJobStatusRunning || job.ClaimExpiresAt == nil || !job.ClaimExpiresAt.After(now) || job.ClaimToken == nil || domain.ExecutionJobClaimDigest(*job.ClaimToken) != input.ExecutionClaimDigest {
+			return domain.CacheEntry{}, repository.ErrWorkloadDenied
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	key := composeCacheKey(claim.JobID, claim.Preset, claim.CacheKey)

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/radiation/coyote-ci/backend/internal/pipeline"
 	"github.com/radiation/coyote-ci/backend/internal/repository"
 	"github.com/radiation/coyote-ci/backend/internal/runner"
 	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
@@ -34,6 +35,21 @@ func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step W
 	}
 	if buildErr != nil && !errors.Is(buildErr, buildsvc.ErrBuildNotFound) {
 		return report, buildErr
+	}
+	requested, profileErr := pipeline.ResourceProfileForNode(build.PipelineConfigYAML, step.NodeID)
+	if profileErr != nil || requested != "" || step.Resources != nil {
+		now := w.clock().UTC()
+		message := "explicit resource profiles require Kubernetes command execution"
+		if profileErr != nil {
+			message = profileErr.Error()
+		}
+		report.Result = runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: message, StartedAt: now, FinishedAt: now}
+		report.Step.Status = domain.BuildStepStatusFailed
+		if step.JobID == "" {
+			return report, errors.New(message)
+		}
+		_, completeErr := w.CompleteKubernetesRunnableStep(ctx, step, report.Result)
+		return report, completeErr
 	}
 
 	log.Printf("claimed runnable work: build_id=%s step=%s", step.BuildID, step.StepName)

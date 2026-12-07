@@ -13,18 +13,20 @@ var ErrCachePublishClaimStale = errors.New("cache publish claim is stale")
 var ErrCachePublishClaimReplaced = errors.New("cache publish claim was replaced")
 
 type CacheEntryUpsertInput struct {
-	JobID            string
-	Preset           string
-	CacheKey         string
-	StorageProvider  domain.StorageProvider
-	ObjectKey        string
-	SizeBytes        int64
-	Checksum         string
-	ContentDigest    string
-	Compression      string
-	Status           domain.CacheEntryStatus
-	CreatedByBuildID string
-	CreatedByStepID  string
+	ExecutionID          string
+	ExecutionClaimDigest string
+	JobID                string
+	Preset               string
+	CacheKey             string
+	StorageProvider      domain.StorageProvider
+	ObjectKey            string
+	SizeBytes            int64
+	Checksum             string
+	ContentDigest        string
+	Compression          string
+	Status               domain.CacheEntryStatus
+	CreatedByBuildID     string
+	CreatedByStepID      string
 }
 
 type CacheEntryRepository interface {

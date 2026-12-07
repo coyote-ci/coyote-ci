@@ -42,18 +42,19 @@ type ReleaseDef struct {
 
 // StepDef is the YAML-facing definition for a single step.
 type StepDef struct {
-	Group          *StepGroupDef     `yaml:"group,omitempty"`
-	Name           string            `yaml:"name"`
-	DependsOn      *[]string         `yaml:"depends_on,omitempty"`
-	Image          string            `yaml:"image,omitempty"`
-	ImageBuild     *ImageBuildDef    `yaml:"image_build,omitempty"`
-	Run            string            `yaml:"run"`
-	Command        string            `yaml:"command,omitempty"`
-	TimeoutSeconds *int              `yaml:"timeout_seconds"`
-	WorkingDir     string            `yaml:"working_dir"`
-	Env            map[string]string `yaml:"env"`
-	Artifacts      ArtifactDef       `yaml:"artifacts,omitempty"`
-	Cache          *CacheDef         `yaml:"cache,omitempty"`
+	ResourceProfile yaml.Node         `yaml:"resource_profile,omitempty"`
+	Group           *StepGroupDef     `yaml:"group,omitempty"`
+	Name            string            `yaml:"name"`
+	DependsOn       *[]string         `yaml:"depends_on,omitempty"`
+	Image           string            `yaml:"image,omitempty"`
+	ImageBuild      *ImageBuildDef    `yaml:"image_build,omitempty"`
+	Run             string            `yaml:"run"`
+	Command         string            `yaml:"command,omitempty"`
+	TimeoutSeconds  *int              `yaml:"timeout_seconds"`
+	WorkingDir      string            `yaml:"working_dir"`
+	Env             map[string]string `yaml:"env"`
+	Artifacts       ArtifactDef       `yaml:"artifacts,omitempty"`
+	Cache           *CacheDef         `yaml:"cache,omitempty"`
 }
 
 type ImageBuildDef struct {

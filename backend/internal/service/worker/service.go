@@ -37,6 +37,7 @@ type executionJobTimingUpdater interface {
 }
 
 type WorkerRunnableStep struct {
+	Resources        *domain.ExecutionResources
 	BuildID          string
 	JobID            string
 	StepID           string

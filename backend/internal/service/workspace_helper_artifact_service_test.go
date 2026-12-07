@@ -31,6 +31,72 @@ func (r *rotationReader) Read(buffer []byte) (int, error) {
 	return r.source.Read(buffer)
 }
 
+func TestProfiledPublicationRequiresMatchingEvidence(t *testing.T) {
+	for _, route := range []string{"artifact", "workspace", "cache", "claimed-cache"} {
+		for _, when := range []string{"initial", "during-upload"} {
+			t.Run(route+"/"+when, func(t *testing.T) {
+				auth := &workspacePublishCapabilityFake{capability: domain.WorkspaceHelperCapability{PodName: "build", ClaimDigest: domain.ExecutionJobClaimDigest("claim-1")}}
+				wrap := func(source io.Reader) io.Reader {
+					if when == "initial" {
+						auth.err = ErrResourceMismatch
+						return source
+					}
+					return &rotationReader{source: source, rotate: func() { auth.err = ErrResourceMismatch }}
+				}
+				var rejected error
+				switch route {
+				case "artifact":
+					h := newWorkspaceHelperArtifactHarness(t)
+					h.service.capabilities = auth
+					rejected = h.service.Upload(t.Context(), "token", h.job.ID, "pod-uid", "", "shared/output.txt", true, wrap(strings.NewReader("data")))
+					rows, err := h.artifacts.ListByBuildID(t.Context(), h.build.ID)
+					if err != nil || len(rows) != 0 {
+						t.Fatal(rows, err)
+					}
+				case "workspace":
+					h := newWorkspacePublishServiceHarness(t)
+					h.service.capabilities = auth
+					_, rejected = h.service.Publish(t.Context(), "token", h.job.ID, "pod-1", wrap(strings.NewReader(string(workspacePublishArchiveForTest(t, "data")))))
+					if h.store.calls != 0 {
+						t.Fatal("promoted rejected workspace")
+					}
+				default:
+					h := newWorkspaceHelperCacheServiceTestHarness(t)
+					h.service.capabilities = auth
+					spec := domain.ExecutionJobSpec{Version: 2, ExecutionKind: domain.ExecutionKindShell, Resources: &domain.ExecutionResources{Profile: "large", CPUMillis: 4000, MemoryMiB: 8192}}
+					raw, err := spec.ToJSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+					h.job.SpecVersion, h.job.ResolvedSpecJSON, h.job.SpecDigest = 2, raw, domain.BuildSpecDigest(raw)
+					h.service.executionJobs = &workspaceHelperCacheExecutionJobFake{job: h.job}
+					archive := cacheArchive(t, "module", "data")
+					t.Cleanup(func() {
+						if closeErr := archive.archive.Close(); closeErr != nil {
+							t.Error(closeErr)
+						}
+					})
+					if route == "claimed-cache" {
+						claim, claimErr := h.service.ClaimPublish(t.Context(), "token", h.job.ID, "pod-uid", "go", h.cacheKey)
+						if claimErr != nil || !claim.Acquired {
+							t.Fatal(claim, claimErr)
+						}
+						rejected = h.service.SaveClaimed(t.Context(), "token", h.job.ID, "pod-uid", "go", h.cacheKey, claim.ClaimToken, wrap(archive.archive), archive.publication)
+					} else {
+						rejected = h.service.Save(t.Context(), "token", h.job.ID, "pod-uid", "go", h.cacheKey, wrap(archive.archive), archive.publication)
+					}
+					if _, ready, lookupErr := h.entries.FindReadyByKey(t.Context(), cacheJobID(h.build), "go", h.cacheKey); ready || lookupErr != nil || h.store.archivePromoteCalls != 0 {
+						t.Fatal(ready, lookupErr, h.store.archivePromoteCalls)
+					}
+				}
+				if !errors.Is(rejected, ErrResourceMismatch) {
+					t.Fatalf("expected mismatch, got %v", rejected)
+				}
+			})
+		}
+	}
+}
+
 func TestWorkspaceArtifactRotationDuringStream(t *testing.T) {
 	harness := newWorkspaceHelperArtifactHarness(t)
 	executions := memory.NewExecutionJobRepository()

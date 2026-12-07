@@ -48,6 +48,7 @@ services:
     restart: unless-stopped
     environment:
       <<: *storage
+      COYOTE_EXECUTION_PROFILES_JSON: ${COYOTE_EXECUTION_PROFILES_JSON:-}
       AUTH_MODE: oidc
       BOOTSTRAP_ADMIN_EMAILS: ${BOOTSTRAP_ADMIN_EMAILS:-}
       COYOTE_PUBLIC_URL: ${COYOTE_PUBLIC_URL:-}
@@ -74,6 +75,7 @@ services:
     environment:
       <<: *storage
       WORKER_EXECUTION_BACKEND: docker
+      COYOTE_EXECUTION_PROFILES_JSON: ${COYOTE_EXECUTION_PROFILES_JSON:-}
       WORKER_STATUS_ADDR: '127.0.0.1:8082'
       WORKER_EXECUTION_WORKSPACE_ROOT: ${WORKSPACE_ROOT:?set absolute host workspace directory}
       WORKER_MOUNT_DOCKER_SOCKET: ${WORKER_MOUNT_DOCKER_SOCKET:-false}

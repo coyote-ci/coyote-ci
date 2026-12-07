@@ -15,6 +15,7 @@ This file is a navigational summary of the main domain relationships. Use it to 
 - Queue items represent scheduled or claimable execution work for builds/jobs.
 - Job priority influences queue ordering and should be checked alongside queue-item and worker behavior.
 - Workers claim queue work and report execution progress/results back into persisted build and step state.
+- A command step may select an operator-defined resource profile. Admission checks the build project's grant and stores the exact allocation in the execution job spec. Replay reauthorizes that allocation; Kubernetes verifies admitted Pod requests and limits, not resource usage. See [Kubernetes execution](../../backend/docs/kubernetes-execution.md).
 - Execution support code prepares workspaces, source materialization, caches, and runner context around a build.
 
 ## Artifacts, versions, and releases

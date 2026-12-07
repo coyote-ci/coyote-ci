@@ -23,6 +23,23 @@ steps:
 
 Declare files to collect on their producing step. Artifact paths are workspace-relative; give a named output a concrete path rather than a wildcard. For top-level versioned declarations, `pipeline.application_version` and `pipeline.release`, see [application releases](../../backend/docs/application-releases.md). A step with `image_build` produces an image instead of executing a shell `run`; it is not how you select the container for a command. See [Kubernetes execution](../../backend/docs/kubernetes-execution.md) for backend requirements.
 
+## Command resource profiles
+
+Put `resource_profile` next to `run` on a command step, including a command inside a group:
+
+```yaml
+steps:
+  - name: compile
+    resource_profile: compute-large
+    run: make
+```
+
+Omit the field for the normal backend defaults. An explicit selection never means "try this size, otherwise use the default". Names start with a lowercase ASCII letter, use lowercase letters, digits and single internal hyphens, and are at most 63 characters. Nulls, empty names, inline quantities, group-level selections and selections on `image_build` are invalid. Only Kubernetes command execution supports explicit profiles. This setting does not choose a Cloud Build machine, increase concurrency, reserve cluster capacity or measure consumption.
+
+The operator must grant the profile to the build's project. Admission records the name and exact CPU and memory in the immutable job specification. Retry, partial rerun and full rerun are new admissions: they retain the original quantities only if today's grant permits both. If denied, request a fresh build to resolve the current profile. Removing a grant does not resize or revoke an already admitted attempt.
+
+See [operator configuration](../../backend/docs/kubernetes-execution.md#execution-resource-profiles) for rollout and enforcement limits.
+
 ## Groups and dependencies
 
 By default, top-level entries run in order. A `group` contains a `name` and a list of ordinary `steps`. Its children share the preceding dependencies and can run concurrently when capacity permits; the next entry normally waits for all of them. The **wrapper** groups steps: do not put `run`, `image`, `cache`, `depends_on`, or other execution settings on it. Put those on the **child**. Groups cannot nest.

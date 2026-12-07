@@ -38,7 +38,16 @@ func NewExecutionJobRepository() *ExecutionJobRepository {
 func (r *ExecutionJobRepository) SetBuildRepository(builds repository.BuildRepository) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if queued, ok := builds.(*QueuedPlanRepository); ok {
+		builds = queued.BuildRepository
+	}
 	r.builds = builds
+}
+
+func (r *ExecutionJobRepository) VerifyWorkload(_ context.Context, jobID string, identity repository.WorkloadBinding, launchDigest string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return repository.WorkloadClaim(r.jobsByID[jobID], r.bindings[jobID], identity, launchDigest, time.Now())
 }
 
 func (r *ExecutionJobRepository) BindWorkload(_ context.Context, jobID string, identity repository.WorkloadBinding, launchDigest string) (string, error) {
@@ -559,6 +568,10 @@ func cloneExecutionTiming(timing *domain.ExecutionTiming) *domain.ExecutionTimin
 		return nil
 	}
 	clone := &domain.ExecutionTiming{Phases: make([]domain.ExecutionPhaseTiming, len(timing.Phases))}
+	if timing.ObservedAllocation != nil {
+		observed := *timing.ObservedAllocation
+		clone.ObservedAllocation = &observed
+	}
 	for index, phase := range timing.Phases {
 		clone.Phases[index] = phase
 		if phase.StartedAt != nil {

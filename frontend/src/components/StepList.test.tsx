@@ -63,4 +63,40 @@ it("shows full command, phase timings and failure details", () => {
   ])
     expect(screen.getByText(text)).toBeVisible();
   expect(screen.getAllByText("1m 5s")).toHaveLength(2);
+  expect(screen.queryByText("Resource profile")).toBeNull();
+});
+
+it("distinguishes requested resources from a timestamped Pod observation", () => {
+  const resources = {
+    profile: "compute-large",
+    requested_cpu_millis: 4000,
+    requested_memory_mib: 8192,
+    backend: "kubernetes",
+    enforcement: "build_container_requests_and_limits",
+  };
+  const { rerender } = render(
+    <StepDetails step={{ ...step, job: { resources } }} />,
+  );
+  expect(screen.getByText("compute-large (kubernetes)")).toBeVisible();
+  expect(screen.getByText("4000 mCPU / 8192 MiB")).toBeVisible();
+  expect(screen.getByText("Not yet verified")).toBeVisible();
+  rerender(
+    <StepDetails
+      step={{
+        ...step,
+        job: {
+          resources: {
+            ...resources,
+            observed: {
+              cpu_millis: 4000,
+              memory_mib: 8192,
+              observed_at: "2026-04-01T00:01:00Z",
+            },
+          },
+        },
+      }}
+    />,
+  );
+  expect(screen.getByText(/4000 mCPU \/ 8192 MiB at/)).toBeVisible();
+  expect(screen.queryByText("Not yet verified")).toBeNull();
 });

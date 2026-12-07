@@ -34,6 +34,7 @@ func pipelineStepsToDomain(buildID string, steps []pipeline.ResolvedStep) []doma
 			}
 		}
 		out = append(out, domain.BuildStep{
+			ResourceProfile:   rs.ResourceProfile,
 			ID:                uuid.NewString(),
 			BuildID:           buildID,
 			StepIndex:         idx,

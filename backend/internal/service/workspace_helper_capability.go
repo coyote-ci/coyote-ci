@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/radiation/coyote-ci/backend/internal/pipeline"
 	"github.com/radiation/coyote-ci/backend/internal/repository"
 )
 
@@ -25,6 +26,7 @@ var (
 )
 
 type VerifiedWorkloadIdentity struct {
+	PodName        string
 	Namespace      string
 	JobUID         string
 	ExecutionJobID string
@@ -39,21 +41,26 @@ type WorkloadIdentityVerifier interface {
 }
 
 type WorkspaceHelperCapabilityService struct {
+	builds        helperSourceReader
 	executionJobs repository.ExecutionJobRepository
 	identities    WorkloadIdentityVerifier
 	signingKey    []byte
 	now           func() time.Time
 }
 
-func NewWorkspaceHelperCapabilityService(executionJobs repository.ExecutionJobRepository, identities WorkloadIdentityVerifier, signingSecret string) (*WorkspaceHelperCapabilityService, error) {
-	if executionJobs == nil || identities == nil {
+type helperSourceReader interface {
+	GetByID(context.Context, string) (domain.Build, error)
+}
+
+func NewWorkspaceHelperCapabilityService(executionJobs repository.ExecutionJobRepository, builds helperSourceReader, identities WorkloadIdentityVerifier, signingSecret string) (*WorkspaceHelperCapabilityService, error) {
+	if executionJobs == nil || builds == nil || identities == nil {
 		return nil, errors.New("workspace helper capability service requires execution job repository and workload identity verifier")
 	}
 	key := []byte(strings.TrimSpace(signingSecret))
 	if len(key) < 32 {
 		return nil, errors.New("workspace helper capability signing secret must be at least 32 bytes")
 	}
-	return &WorkspaceHelperCapabilityService{executionJobs: executionJobs, identities: identities, signingKey: key, now: time.Now}, nil
+	return &WorkspaceHelperCapabilityService{executionJobs: executionJobs, builds: builds, identities: identities, signingKey: key, now: time.Now}, nil
 }
 
 func (s *WorkspaceHelperCapabilityService) Exchange(ctx context.Context, projectedToken string, requested domain.WorkspaceHelperCapability) (string, domain.WorkspaceHelperCapability, error) {
@@ -61,6 +68,9 @@ func (s *WorkspaceHelperCapabilityService) Exchange(ctx context.Context, project
 		return "", domain.WorkspaceHelperCapability{}, err
 	}
 	identity, err := s.identities.VerifyWorkspaceHelper(ctx, strings.TrimSpace(projectedToken), requested.ExecutionJobID, requested.PodUID, requested.Role)
+	if errors.Is(err, ErrResourceEvidenceUnavailable) {
+		return "", domain.WorkspaceHelperCapability{}, err
+	}
 	if err != nil || identity.ExecutionJobID != requested.ExecutionJobID || identity.PodUID != requested.PodUID {
 		return "", domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperUnauthorized
 	}
@@ -79,6 +89,21 @@ func (s *WorkspaceHelperCapabilityService) Exchange(ctx context.Context, project
 	}
 	capability := requested
 	capability.ClaimDigest = digest
+	job, lookupErr := s.validateActiveExecution(ctx, requested.ExecutionJobID)
+	if lookupErr != nil {
+		return "", domain.WorkspaceHelperCapability{}, lookupErr
+	}
+	capability.PodName, capability.JobUID = identity.PodName, identity.JobUID
+	if digest != domain.ExecutionJobClaimDigest(*job.ClaimToken) {
+		return "", domain.WorkspaceHelperCapability{}, repository.ErrWorkloadLeaseTransition
+	}
+	profiled, evidenceErr := s.verifyResources(ctx, job, capability)
+	if evidenceErr != nil {
+		return "", domain.WorkspaceHelperCapability{}, evidenceErr
+	}
+	if !profiled {
+		capability.PodName, capability.JobUID = "", ""
+	}
 	capability.ExpiresAt = s.now().UTC().Add(workspaceHelperCapabilityLifetime)
 	token, err := s.sign(capability)
 	if err != nil {
@@ -102,7 +127,63 @@ func (s *WorkspaceHelperCapabilityService) Authorize(ctx context.Context, token 
 	if !hmac.Equal([]byte(capability.ClaimDigest), []byte(domain.ExecutionJobClaimDigest(*job.ClaimToken))) {
 		return domain.WorkspaceHelperCapability{}, errors.Join(ErrWorkspaceHelperUnauthorized, repository.ErrWorkloadLeaseTransition)
 	}
+	if _, evidenceErr := s.verifyResources(ctx, job, capability); evidenceErr != nil {
+		return domain.WorkspaceHelperCapability{}, evidenceErr
+	}
 	return capability, nil
+}
+
+var ErrResourceEvidenceUnavailable = errors.New("resource evidence temporarily unavailable")
+var ErrResourceMismatch = errors.New("admitted workload does not match the durable resource profile")
+
+func (s *WorkspaceHelperCapabilityService) verifyResources(ctx context.Context, job domain.ExecutionJob, capability domain.WorkspaceHelperCapability) (bool, error) {
+	snapshot, err := job.ResourceSnapshot()
+	if err != nil {
+		return true, err
+	}
+	build, readErr := s.builds.GetByID(ctx, job.BuildID)
+	if readErr != nil {
+		return true, ErrResourceEvidenceUnavailable
+	}
+	profile, sourceErr := pipeline.ResourceProfileForNode(build.PipelineConfigYAML, job.NodeID)
+	if sourceErr != nil || (snapshot == nil && profile != "") || (snapshot != nil && snapshot.Profile != profile) {
+		return true, ErrWorkspaceHelperUnauthorized
+	}
+	if snapshot == nil {
+		return false, nil
+	}
+	verifier, ok := s.identities.(interface {
+		VerifyPodResources(context.Context, domain.WorkspaceHelperCapability, domain.ExecutionResources) error
+	})
+	if !ok || capability.PodName == "" || capability.JobUID == "" {
+		return true, ErrResourceEvidenceUnavailable
+	}
+	evidenceErr := verifier.VerifyPodResources(ctx, capability, *snapshot)
+	if !errors.Is(evidenceErr, ErrResourceMismatch) {
+		return true, evidenceErr
+	}
+	completion, supported := s.executionJobs.(repository.ExecutionJobCompletionRepository)
+	if !supported {
+		return true, errors.New("cannot record resource mismatch: execution repository lacks atomic completion")
+	}
+	finished := s.now().UTC()
+	message := fmt.Sprintf("resource verification failed: profile=%s pod_uid=%s: %v", snapshot.Profile, capability.PodUID, evidenceErr)
+	claim := *job.ClaimToken
+	_, _, outcome, failureErr := completion.CompleteFailedStepAndJob(ctx, repository.CompleteFailedStepAndJobRequest{
+		JobID: job.ID, ClaimToken: claim, FinishedAt: finished, ErrorMessage: message, FailureKind: domain.ExecutionFailureKindExecution,
+		StepRequest: repository.CompleteStepRequest{BuildID: job.BuildID, StepIndex: job.StepIndex, ClaimToken: claim, RequireClaim: true,
+			Update: repository.StepUpdate{Status: domain.BuildStepStatusFailed, FinishedAt: &finished, ErrorMessage: &message}},
+	})
+	if failureErr != nil {
+		return true, fmt.Errorf("persist resource verification failure: %w", failureErr)
+	}
+	if outcome == repository.StepCompletionStaleClaim {
+		return true, repository.ErrWorkloadLeaseTransition
+	}
+	if outcome != repository.StepCompletionCompleted && outcome != repository.StepCompletionDuplicateTerminal {
+		return true, fmt.Errorf("cannot persist resource verification failure: %s", outcome)
+	}
+	return true, evidenceErr
 }
 
 func (s *WorkspaceHelperCapabilityService) validateActiveExecution(ctx context.Context, executionJobID string) (domain.ExecutionJob, error) {
@@ -123,6 +204,8 @@ func (s *WorkspaceHelperCapabilityService) validateActiveExecution(ctx context.C
 }
 
 type workspaceHelperCapabilityClaims struct {
+	PodName        string                     `json:"pod_name,omitempty"`
+	JobUID         string                     `json:"job_uid,omitempty"`
 	Version        int                        `json:"v"`
 	Issuer         string                     `json:"iss"`
 	ExecutionJobID string                     `json:"execution_job_id"`
@@ -133,7 +216,7 @@ type workspaceHelperCapabilityClaims struct {
 }
 
 func (s *WorkspaceHelperCapabilityService) sign(capability domain.WorkspaceHelperCapability) (string, error) {
-	claims, err := json.Marshal(workspaceHelperCapabilityClaims{Version: workspaceHelperCapabilityVersion, Issuer: workspaceHelperCapabilityIssuer, ExecutionJobID: capability.ExecutionJobID, PodUID: capability.PodUID, Role: capability.Role, ClaimDigest: capability.ClaimDigest, ExpiresAt: capability.ExpiresAt.UTC().Unix()})
+	claims, err := json.Marshal(workspaceHelperCapabilityClaims{PodName: capability.PodName, JobUID: capability.JobUID, Version: workspaceHelperCapabilityVersion, Issuer: workspaceHelperCapabilityIssuer, ExecutionJobID: capability.ExecutionJobID, PodUID: capability.PodUID, Role: capability.Role, ClaimDigest: capability.ClaimDigest, ExpiresAt: capability.ExpiresAt.UTC().Unix()})
 	if err != nil {
 		return "", err
 	}
@@ -165,7 +248,7 @@ func (s *WorkspaceHelperCapabilityService) verify(token string) (domain.Workspac
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
 	}
-	capability := domain.WorkspaceHelperCapability{ExecutionJobID: claims.ExecutionJobID, PodUID: claims.PodUID, Role: claims.Role, ClaimDigest: claims.ClaimDigest, ExpiresAt: time.Unix(claims.ExpiresAt, 0).UTC()}
+	capability := domain.WorkspaceHelperCapability{PodName: claims.PodName, JobUID: claims.JobUID, ExecutionJobID: claims.ExecutionJobID, PodUID: claims.PodUID, Role: claims.Role, ClaimDigest: claims.ClaimDigest, ExpiresAt: time.Unix(claims.ExpiresAt, 0).UTC()}
 	if claims.Version != workspaceHelperCapabilityVersion || claims.Issuer != workspaceHelperCapabilityIssuer || !capability.ExpiresAt.After(s.now().UTC()) {
 		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperUnauthorized
 	}

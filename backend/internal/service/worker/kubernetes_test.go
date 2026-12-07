@@ -31,6 +31,43 @@ func (b *kubernetesBoundary) HandleStepResult(_ context.Context, _ runner.RunSte
 	return buildsvc.StepCompletionReport{SideEffectErr: b.sideEffectErr}, b.resultErr
 }
 
+func TestCorruptClaimFailsWithoutDispatch(t *testing.T) {
+	for _, test := range []struct{ name, source, spec, diagnostic string }{
+		{"corrupt-spec", "", "{", "invalid durable execution specification"},
+		{"unreadable-source", "version: 1\nimage: obsolete", "", "cannot verify original pipeline"},
+		{"missing-allocation", "version: 1\npipeline: {image: alpine}\nsteps:\n  - {name: test, run: echo, resource_profile: large}\n", "", "does not match the admitted resource profile"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			build := domain.Build{ID: "build", Status: domain.BuildStatusRunning, PipelineConfigYAML: &test.source}
+			step := domain.BuildStep{ID: "step", BuildID: build.ID, NodeID: "node-000", Status: domain.BuildStepStatusPending}
+			job := domain.ExecutionJob{ID: "job", BuildID: build.ID, StepID: step.ID, NodeID: step.NodeID, Status: domain.ExecutionJobStatusQueued, ResolvedSpecJSON: test.spec}
+			boundary := &kubernetesBoundary{fakeExecutionWorkerBoundary: &fakeExecutionWorkerBoundary{listBuildsResp: []domain.Build{build}, stepsByBuildID: map[string][]domain.BuildStep{build.ID: {step}}, jobsQueue: []domain.ExecutionJob{job}}}
+			worker := NewExecutionWorkerServiceWithLease(boundary, "worker", time.Minute)
+			_, found, err := worker.ClaimRunnableStep(t.Context())
+			if err == nil || found || boundary.result.Status != runner.RunStepStatusFailed || !strings.Contains(boundary.result.Stderr, test.diagnostic) {
+				t.Fatalf("found=%t result=%+v err=%v", found, boundary.result, err)
+			}
+		})
+	}
+}
+
+func TestLocalExecutionCannotRunProfiledSource(t *testing.T) {
+	source := "version: 1\npipeline: {image: alpine}\nsteps:\n  - {name: test, run: echo, resource_profile: large}\n"
+	build := domain.Build{ID: "build", Status: domain.BuildStatusRunning, PipelineConfigYAML: &source}
+	boundary := &kubernetesBoundary{fakeExecutionWorkerBoundary: &fakeExecutionWorkerBoundary{listBuildsResp: []domain.Build{build}}}
+	worker := NewExecutionWorkerServiceWithLease(boundary, "worker", time.Minute)
+	step := WorkerRunnableStep{BuildID: build.ID, StepID: "step", NodeID: "node-000", JobID: "job"}
+	report, err := worker.ExecuteRunnableStep(t.Context(), step)
+	if err != nil || boundary.runStepCalls != 0 || boundary.result.Status != runner.RunStepStatusFailed || report.Result.Status != runner.RunStepStatusFailed {
+		t.Fatal(report, err)
+	}
+	step.JobID = ""
+	source = "invalid yaml: ["
+	if _, localErr := worker.ExecuteRunnableStep(t.Context(), step); localErr == nil || boundary.runStepCalls != 0 {
+		t.Fatal("unreadable source dispatched", localErr)
+	}
+}
+
 func TestValidateKubernetesRunnableStep(t *testing.T) {
 	validSpec := `{"workspace_input":{"mode":"source"}}`
 	validJob := domain.ExecutionJob{ID: "job-1", ResolvedSpecJSON: validSpec}

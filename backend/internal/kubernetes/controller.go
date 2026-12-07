@@ -176,6 +176,9 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 }
 
 func (c *Controller) reconcileClaimed(ctx context.Context, step workersvc.WorkerRunnableStep) error {
+	if step.Resources != nil && (!step.Resources.Valid() || step.ExecutionKind == domain.ExecutionKindImageBuild) {
+		return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: "invalid resource profile or unsupported execution kind", StartedAt: c.now(), FinishedAt: c.now()})
+	}
 	if step.ExecutionKind == domain.ExecutionKindImageBuild {
 		if c.imageBuildController == nil {
 			return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: "image build execution controller is not configured", StartedAt: c.now(), FinishedAt: c.now()})
@@ -240,10 +243,62 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 	}
 	job, ensureErr := c.ensureJob(ctx, step)
 	if ensureErr != nil {
+		if step.Resources != nil {
+			return c.handleProfileEvidenceError(ctx, step, durable, fmt.Errorf("cannot obtain admitted Kubernetes Job: %w", errPodEvidenceUnavailable))
+		}
 		return ensureErr
 	}
-	c.recordTiming(ctx, step, durable, job)
-	if terminal, result := c.terminalResult(ctx, job, step); terminal {
+	var observed *corev1.Pod
+	if step.Resources != nil {
+		pods, listErr := c.client.ListPods(ctx, c.namespace, labels.Set{"job-name": job.Name}.String())
+		if listErr == nil && len(pods) == 1 && job.UID != "" && pods[0].UID != "" && pods[0].Namespace == c.namespace && metav1.IsControlledBy(&pods[0], job) && pods[0].Labels["coyote-ci.io/execution-job-id"] == step.JobID {
+			observed = &pods[0]
+		}
+		evidenceErr := errPodEvidenceUnavailable
+		if observed != nil {
+			binder, ok := c.service.(interface {
+				VerifyKubernetesWorkload(context.Context, workersvc.WorkerRunnableStep, repository.WorkloadBinding, string) error
+			})
+			if ok {
+				binding := repository.WorkloadBinding{Namespace: c.namespace, JobUID: string(job.UID), PodUID: string(observed.UID)}
+				bindErr := binder.VerifyKubernetesWorkload(ctx, step, binding, observed.Annotations[executionClaimDigestAnnotation])
+				if durable.Timing != nil && durable.Timing.ObservedAllocation != nil {
+					prior := durable.Timing.ObservedAllocation
+					if prior.JobUID != binding.JobUID || prior.PodUID != binding.PodUID {
+						bindErr = repository.ErrWorkloadDenied
+					}
+				}
+				if bindErr == nil {
+					evidenceErr = verifyPodResources(observed, step.Resources)
+				} else if errors.Is(bindErr, repository.ErrWorkloadDenied) {
+					evidenceErr = errors.New("observed Pod does not match the durable execution workload binding")
+				}
+			}
+			for _, condition := range job.Status.Conditions {
+				if evidenceErr == nil && condition.Type == batchv1.JobComplete && condition.Status == corev1.ConditionTrue && (observed.Status.Phase != corev1.PodSucceeded || !buildContainerTerminated(*observed)) {
+					evidenceErr = errPodEvidenceUnavailable
+				}
+			}
+		}
+		if evidenceErr == nil {
+			timing := executionTiming(durable, job, observed)
+			timing.ObservedAllocation = &domain.ObservedExecutionAllocation{JobUID: string(job.UID), PodUID: string(observed.UID), CPUMillis: step.Resources.CPUMillis, MemoryMiB: step.Resources.MemoryMiB, ObservedAt: c.now().UTC()}
+			accepted, writeErr := c.service.UpdateRunnableStepTiming(ctx, step, timing)
+			if writeErr != nil {
+				evidenceErr = fmt.Errorf("persist admitted Pod observation: %w", errPodEvidenceUnavailable)
+			} else if !accepted {
+				delete(c.active, step.JobID)
+				return nil
+			}
+		}
+		if evidenceErr != nil {
+			return c.handleProfileEvidenceError(ctx, step, durable, evidenceErr)
+		}
+	}
+	if observed == nil {
+		c.recordTiming(ctx, step, durable, job)
+	}
+	if terminal, result := c.terminalResult(ctx, job, step, observed); terminal {
 		logErr := c.collectTerminalLogs(ctx, step, job.Name)
 		if logErr != nil {
 			stdlog.Printf("WARN Kubernetes terminal log collection failed job=%s: %v", job.Name, logErr)
@@ -265,6 +320,21 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 		}
 	}
 	return nil
+}
+
+func (c *Controller) handleProfileEvidenceError(ctx context.Context, step workersvc.WorkerRunnableStep, durable domain.ExecutionJob, evidenceErr error) error {
+	started := durable.CreatedAt
+	if durable.StartedAt != nil {
+		started = *durable.StartedAt
+	}
+	if errors.Is(evidenceErr, errPodEvidenceUnavailable) && c.now().Before(started.Add(5*time.Minute)) {
+		continued, renewErr := c.service.RenewRunnableStepLease(ctx, step)
+		if !continued && renewErr == nil {
+			delete(c.active, step.JobID)
+		}
+		return renewErr
+	}
+	return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: evidenceErr.Error(), StartedAt: started, FinishedAt: c.now()})
 }
 
 func (c *Controller) recordTiming(ctx context.Context, step workersvc.WorkerRunnableStep, durable domain.ExecutionJob, job *batchv1.Job) {
@@ -311,17 +381,21 @@ func (c *Controller) ensureJob(ctx context.Context, step workersvc.WorkerRunnabl
 	return job, nil
 }
 
-func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step workersvc.WorkerRunnableStep) (bool, runner.RunStepResult) {
+func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step workersvc.WorkerRunnableStep, observed *corev1.Pod) (bool, runner.RunStepResult) {
 	for _, condition := range job.Status.Conditions {
 		if (condition.Type != batchv1.JobComplete && condition.Type != batchv1.JobFailed) || condition.Status != corev1.ConditionTrue {
 			continue
 		}
 		result := terminalJobResult(condition, c.now())
-		pods, listErr := c.client.ListPods(ctx, c.namespace, labels.Set{"job-name": job.Name}.String())
-		if listErr == nil && len(pods) > 0 {
-			result = podResult(newestPod(pods), c.now())
+		if observed != nil {
+			result = podResult(*observed, c.now())
+		} else {
+			pods, listErr := c.client.ListPods(ctx, c.namespace, labels.Set{"job-name": job.Name}.String())
+			if listErr == nil && len(pods) > 0 {
+				result = podResult(newestPod(pods), c.now())
+			}
 		}
-		if condition.Type == batchv1.JobComplete {
+		if condition.Type == batchv1.JobComplete && observed == nil {
 			result.Status = runner.RunStepStatusSuccess
 			result.ExitCode = 0
 		}
@@ -495,7 +569,7 @@ func buildJobWithNodeName(namespace string, step workersvc.WorkerRunnableStep, h
 			Name: "build", Image: step.Image, Command: []string{step.Command}, Args: append([]string(nil), step.Args...),
 			Env: environment(step.Env), WorkingDir: workspace.ResolveVisibleWorkingDir(workspace.DefaultContainerRoot, step.WorkingDir),
 			VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspace.DefaultContainerRoot}},
-			Resources:    buildContainerResources(),
+			Resources:    buildContainerResources(step.Resources),
 		}},
 	}
 	podSpec.NodeName = strings.TrimSpace(nodeName)
@@ -608,12 +682,18 @@ func artifactCollectContainer(config WorkspaceHelperConfig, step workersvc.Worke
 	return corev1.Container{Name: "artifact-collect", Image: config.Image, ImagePullPolicy: corev1.PullAlways, Command: []string{"/app/worker", "artifact", "collect-after-build"}, Env: env, VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspace.DefaultContainerRoot}, {Name: "artifact-collect-token", MountPath: "/var/run/secrets/coyote/workspace", ReadOnly: true}, {Name: "workspace-kubernetes-api", MountPath: workspaceKubernetesTokenDir, ReadOnly: true}}, Resources: helperContainerResources()}
 }
 
-func buildContainerResources() corev1.ResourceRequirements {
+func buildContainerResources(profiles ...*domain.ExecutionResources) corev1.ResourceRequirements {
 	resources := ephemeralStorageResources(buildEphemeralStorageRequest, buildEphemeralStorageLimit)
 	resources.Requests[corev1.ResourceCPU] = resource.MustParse(buildCPURequest)
 	resources.Limits[corev1.ResourceCPU] = resource.MustParse(buildCPULimit)
 	resources.Requests[corev1.ResourceMemory] = resource.MustParse(buildMemoryRequest)
 	resources.Limits[corev1.ResourceMemory] = resource.MustParse(buildMemoryLimit)
+	if len(profiles) != 0 && profiles[0] != nil {
+		cpu := *resource.NewMilliQuantity(profiles[0].CPUMillis, resource.DecimalSI)
+		memory := *resource.NewQuantity(profiles[0].MemoryMiB*1024*1024, resource.BinarySI)
+		resources.Requests[corev1.ResourceCPU], resources.Limits[corev1.ResourceCPU] = cpu, cpu
+		resources.Requests[corev1.ResourceMemory], resources.Limits[corev1.ResourceMemory] = memory, memory
+	}
 	return resources
 }
 

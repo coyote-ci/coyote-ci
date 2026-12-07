@@ -264,6 +264,7 @@ type BuildStepResponse struct {
 }
 
 type ExecutionJobResponse struct {
+	Resources        *ExecutionResourceSummary    `json:"resources,omitempty"`
 	ID               string                       `json:"id"`
 	BuildID          string                       `json:"build_id"`
 	StepID           string                       `json:"step_id"`
@@ -292,6 +293,21 @@ type ExecutionJobResponse struct {
 	ErrorMessage     *string                      `json:"error_message,omitempty"`
 	Timing           *ExecutionTimingResponse     `json:"timing,omitempty"`
 	Outputs          []ExecutionJobOutputResponse `json:"outputs"`
+}
+
+type ExecutionResourceSummary struct {
+	Profile         string                       `json:"profile"`
+	RequestedCPU    int64                        `json:"requested_cpu_millis"`
+	RequestedMemory int64                        `json:"requested_memory_mib"`
+	Backend         string                       `json:"backend"`
+	Enforcement     string                       `json:"enforcement"`
+	Observed        *ExecutionAllocationResponse `json:"observed,omitempty"`
+}
+
+type ExecutionAllocationResponse struct {
+	CPUMillis  int64  `json:"cpu_millis"`
+	MemoryMiB  int64  `json:"memory_mib"`
+	ObservedAt string `json:"observed_at"`
 }
 
 type ExecutionTimingResponse struct {

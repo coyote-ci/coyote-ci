@@ -196,6 +196,19 @@ func (r *CacheEntryRepository) CompletePublishClaim(ctx context.Context, claim d
 	}
 	defer func() { _ = tx.Rollback() }()
 	var claimToken string
+	if input.ExecutionID != "" {
+		var token string
+		lookupErr := tx.QueryRowContext(ctx, `SELECT claim_token FROM build_jobs WHERE id=$1 AND build_id=$2 AND step_id=$3 AND status='running' AND claim_token IS NOT NULL AND claim_expires_at > clock_timestamp() FOR UPDATE`, input.ExecutionID, input.CreatedByBuildID, input.CreatedByStepID).Scan(&token)
+		if errors.Is(lookupErr, sql.ErrNoRows) {
+			return domain.CacheEntry{}, repository.ErrWorkloadDenied
+		}
+		if lookupErr != nil {
+			return domain.CacheEntry{}, lookupErr
+		}
+		if domain.ExecutionJobClaimDigest(token) != input.ExecutionClaimDigest {
+			return domain.CacheEntry{}, repository.ErrWorkloadDenied
+		}
+	}
 	err = tx.QueryRowContext(ctx, `SELECT claim_token FROM cache_publish_claims WHERE job_id = $1 AND preset = $2 AND cache_key = $3 FOR UPDATE`, claim.JobID, claim.Preset, claim.CacheKey).Scan(&claimToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.CacheEntry{}, repository.ErrCachePublishClaimStale

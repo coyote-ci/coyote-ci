@@ -297,6 +297,10 @@ func TestBuildService_ReadQueue_ExecutionJobWrappers(t *testing.T) {
 	if unavailableTimingErr != nil || jobWithUnavailableTiming.ID != job.ID || jobWithUnavailableTiming.Timing != nil {
 		t.Fatalf("expected job without optional timing, job=%+v err=%v", jobWithUnavailableTiming, unavailableTimingErr)
 	}
+	jobRepo.jobByID.SpecVersion = 2
+	if _, evidenceErr := svc.GetJobByID(ctx, "job-1"); !errors.Is(evidenceErr, jobRepo.timingErr) {
+		t.Fatalf("expected required observation read failure, got %v", evidenceErr)
+	}
 	jobRepo.timingErr = nil
 	jobRepo.jobByIDErr = repository.ErrExecutionJobNotFound
 	_, missingJobErr := svc.GetJobByID(ctx, "missing")

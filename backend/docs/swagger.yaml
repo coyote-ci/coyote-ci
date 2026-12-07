@@ -1006,6 +1006,15 @@ definitions:
       error:
         $ref: '#/definitions/api.ErrorBody'
     type: object
+  api.ExecutionAllocationResponse:
+    properties:
+      cpu_millis:
+        type: integer
+      memory_mib:
+        type: integer
+      observed_at:
+        type: string
+    type: object
   api.ExecutionJobOutputResponse:
     properties:
       build_id:
@@ -1071,6 +1080,8 @@ definitions:
         type: array
       pipeline_file_path:
         type: string
+      resources:
+        $ref: '#/definitions/api.ExecutionResourceSummary'
       retry_of_job_id:
         type: string
       source_commit_sha:
@@ -1106,6 +1117,21 @@ definitions:
         type: string
       started_at:
         type: string
+    type: object
+  api.ExecutionResourceSummary:
+    properties:
+      backend:
+        type: string
+      enforcement:
+        type: string
+      observed:
+        $ref: '#/definitions/api.ExecutionAllocationResponse'
+      profile:
+        type: string
+      requested_cpu_millis:
+        type: integer
+      requested_memory_mib:
+        type: integer
     type: object
   api.ExecutionTimingResponse:
     properties:

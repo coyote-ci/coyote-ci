@@ -117,7 +117,9 @@ spec:
   {{- end }}
   selector: {matchLabels: {app.kubernetes.io/name: {{ $worker.name }}}}
   template:
-    metadata: {labels: {app.kubernetes.io/name: {{ $worker.name }}}}
+    metadata:
+      labels: {app.kubernetes.io/name: {{ $worker.name }}}
+      annotations: {coyote-ci/profiles-digest: {{ .Values.execution.profiles | toJson | sha256sum | quote }}}
     spec:
       serviceAccountName: {{ $account.name }}
       {{- with $worker.nodeSelector }}
@@ -140,6 +142,7 @@ spec:
           env:
             - {name: DATABASE_URL_FILE, value: /var/run/secrets/coyote/database-url}
             - {name: WORKER_EXECUTION_BACKEND, value: kubernetes}
+            - {name: COYOTE_EXECUTION_PROFILES_JSON, value: {{ .Values.execution.profiles | toJson | quote }}}
             - {name: WORKER_KUBERNETES_NAMESPACE, value: {{ $namespace }}}
             {{- if .Values.cloudBuild.enabled }}
             - {name: GOOGLE_CLOUD_PROJECT, value: {{ .Values.cloudBuild.project | quote }}}

@@ -93,6 +93,11 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 
 func main() {
 	cfg := config.Load()
+	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
+	if profilesErr != nil {
+		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
+	}
+	log.Printf("execution configuration backend=%q profiles_digest=%s", cfg.ExecutionBackend, profilesDigest)
 	emailSender, emailSenderErr := notificationRecoveryEmailSender(cfg)
 	if emailSenderErr != nil {
 		log.Fatalf("failed to configure email sender: %v", emailSenderErr)
@@ -229,6 +234,7 @@ func main() {
 	artifactService := artifactsvc.NewService(artifactRepo)
 	applicationReleaseService := releasesvc.NewService(applicationReleaseRepo)
 	buildService := buildsvc.NewBuildServiceFromConfig(buildRepo, nil, logSink, buildsvc.BuildServiceConfig{
+		ResourceProfiles: profiles, ExecutionBackend: cfg.ExecutionBackend,
 		ExecutionJobRepo:      executionJobRepo,
 		ExecutionOutputRepo:   executionJobOutputRepo,
 		BuildNotifier:         buildNotificationService,
@@ -273,7 +279,7 @@ func main() {
 	workerVisibilityService.SetProjectRepository(projectRepo)
 	workerVisibilityService.SetJobRepository(jobRepo)
 	workerHandler := handler.NewWorkerHandler(workerVisibilityService)
-	workspaceHelperHandler, workspaceHelperErr := newWorkspaceHelperHandler(cfg, executionJobRepo)
+	workspaceHelperHandler, workspaceHelperErr := newWorkspaceHelperHandler(cfg, executionJobRepo, buildRepo)
 	if workspaceHelperErr != nil {
 		log.Fatalf("failed to configure workspace helper capability exchange: %v", workspaceHelperErr)
 	}
@@ -466,8 +472,8 @@ func databaseConfigError(err error) string {
 	return fmt.Sprintf("failed to resolve database configuration: %v", err)
 }
 
-func newWorkspaceHelperHandler(cfg config.Config, executionJobs repository.ExecutionJobRepository) (*handler.WorkspaceHelperHandler, error) {
-	return newWorkspaceHelperHandlerWithVerifier(cfg, executionJobs, func(kubeconfig string, serviceAccount string) (service.WorkloadIdentityVerifier, error) {
+func newWorkspaceHelperHandler(cfg config.Config, executionJobs repository.ExecutionJobRepository, builds repository.BuildRepository) (*handler.WorkspaceHelperHandler, error) {
+	return newWorkspaceHelperHandlerWithVerifier(cfg, executionJobs, builds, func(kubeconfig string, serviceAccount string) (service.WorkloadIdentityVerifier, error) {
 		return kubernetesexec.NewWorkloadIdentityVerifier(kubeconfig, serviceAccount, cfg.WorkerKubernetesNamespace)
 	})
 }
@@ -574,7 +580,7 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 	return nil
 }
 
-func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repository.ExecutionJobRepository, newVerifier func(string, string) (service.WorkloadIdentityVerifier, error)) (*handler.WorkspaceHelperHandler, error) {
+func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repository.ExecutionJobRepository, builds repository.BuildRepository, newVerifier func(string, string) (service.WorkloadIdentityVerifier, error)) (*handler.WorkspaceHelperHandler, error) {
 	if !cfg.WorkspaceHelperCapabilityEnabled {
 		return nil, nil
 	}
@@ -586,7 +592,7 @@ func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repo
 	if err != nil {
 		return nil, err
 	}
-	capabilities, err := service.NewWorkspaceHelperCapabilityService(executionJobs, verifier, capabilitySecret)
+	capabilities, err := service.NewWorkspaceHelperCapabilityService(executionJobs, builds, verifier, capabilitySecret)
 	if err != nil {
 		return nil, err
 	}

@@ -28,6 +28,7 @@ type ResolvedRelease struct {
 
 // ResolvedStep is a single normalized step ready for conversion to a canonical build step.
 type ResolvedStep struct {
+	ResourceProfile  string
 	NodeID           string
 	GroupName        string
 	DependsOnNodeIDs []string

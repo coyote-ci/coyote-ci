@@ -22,6 +22,14 @@ func NewExecutionJobRepository(db *sql.DB) *ExecutionJobRepository {
 }
 
 func (r *ExecutionJobRepository) BindWorkload(ctx context.Context, jobID string, identity repository.WorkloadBinding, launchDigest string) (string, error) {
+	return r.checkWorkload(ctx, jobID, identity, launchDigest, true)
+}
+
+func (r *ExecutionJobRepository) VerifyWorkload(ctx context.Context, jobID string, identity repository.WorkloadBinding, launchDigest string) (string, error) {
+	return r.checkWorkload(ctx, jobID, identity, launchDigest, false)
+}
+
+func (r *ExecutionJobRepository) checkWorkload(ctx context.Context, jobID string, identity repository.WorkloadBinding, launchDigest string, register bool) (string, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
@@ -44,7 +52,7 @@ func (r *ExecutionJobRepository) BindWorkload(ctx context.Context, jobID string,
 	if claimErr != nil {
 		return "", claimErr
 	}
-	if existing == (repository.WorkloadBinding{}) {
+	if register && existing == (repository.WorkloadBinding{}) {
 		result, insertErr := tx.ExecContext(ctx, `INSERT INTO execution_workload_bindings (execution_job_id, namespace, job_uid, pod_uid) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, jobID, identity.Namespace, identity.JobUID, identity.PodUID)
 		if insertErr != nil {
 			return "", insertErr

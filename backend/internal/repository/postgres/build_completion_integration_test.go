@@ -12,10 +12,141 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/radiation/coyote-ci/backend/internal/platform/config"
 	"github.com/radiation/coyote-ci/backend/internal/repository"
 	"github.com/radiation/coyote-ci/backend/internal/runner"
+	"github.com/radiation/coyote-ci/backend/internal/service"
 	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
 )
+
+type profilePodEvidence struct {
+	identity service.VerifiedWorkloadIdentity
+	err      error
+}
+
+func (p *profilePodEvidence) VerifyWorkspaceHelper(context.Context, string, string, string, domain.WorkspaceHelperRole) (service.VerifiedWorkloadIdentity, error) {
+	return p.identity, nil
+}
+func (p *profilePodEvidence) VerifyPodResources(context.Context, domain.WorkspaceHelperCapability, domain.ExecutionResources) error {
+	return p.err
+}
+
+func TestProfileMismatchFencesSuccessAndCache_Postgres(t *testing.T) {
+	f := newBuildCompletionFixture(t, 1)
+	jobs := NewExecutionJobRepository(f.db)
+	id := f.jobs[0]
+	digest := domain.ExecutionJobClaimDigest(f.tokens[0])
+	spec := domain.ExecutionJobSpec{Version: 2, ExecutionKind: domain.ExecutionKindShell, Resources: &domain.ExecutionResources{Profile: "large", CPUMillis: 4000, MemoryMiB: 8192}}
+	encoded, err := spec.ToJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, `UPDATE build_jobs SET spec_version=2, spec_digest=$1, resolved_spec_json=$2 WHERE id=$3`, *domain.BuildSpecDigest(encoded), encoded, id)
+	identity := &profilePodEvidence{identity: service.VerifiedWorkloadIdentity{Namespace: "ci", PodName: "build", PodUID: "pod", JobUID: "job", ExecutionJobID: id, ClaimDigest: digest}}
+	f.exec(t, `UPDATE builds SET pipeline_config_yaml=$1 WHERE id=$2`, "version: 1\nsteps: [{name: sibling, run: echo, resource_profile: large}]", f.buildID)
+	f.exec(t, `UPDATE build_jobs SET node_id='node-000' WHERE id=$1`, id)
+	caps, err := service.NewWorkspaceHelperCapabilityService(jobs, NewBuildRepository(f.db), identity, strings.Repeat("a", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := domain.WorkspaceHelperCapability{ExecutionJobID: id, PodUID: "pod", Role: domain.WorkspaceHelperRoleCacheSave}
+	if _, verifyErr := jobs.VerifyWorkload(f.ctx, id, repository.WorkloadBinding{Namespace: "ci", JobUID: "job", PodUID: "pod"}, digest); verifyErr != nil {
+		t.Fatal(verifyErr)
+	}
+	var registered bool
+	if lookupErr := f.db.QueryRowContext(f.ctx, `SELECT EXISTS(SELECT 1 FROM execution_workload_bindings WHERE execution_job_id=$1)`, id).Scan(&registered); lookupErr != nil || registered {
+		t.Fatal("controller registered helper", registered, lookupErr)
+	}
+	token, _, err := caps.Exchange(f.ctx, "projected", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewCacheEntryRepository(f.db)
+	f.exec(t, `UPDATE build_jobs SET spec_version=1, resolved_spec_json='{}' WHERE id=$1`, id)
+	if _, authErr := caps.Authorize(f.ctx, token, id, "pod", request.Role); !errors.Is(authErr, service.ErrWorkspaceHelperUnauthorized) {
+		t.Fatal(authErr)
+	}
+	if _, _, issueErr := caps.Exchange(f.ctx, "projected", request); !errors.Is(issueErr, service.ErrWorkspaceHelperUnauthorized) {
+		t.Fatal(issueErr)
+	}
+	f.exec(t, `UPDATE build_jobs SET spec_version=2, resolved_spec_json=$1 WHERE id=$2`, encoded, id)
+	var parent, step string
+	if lookupErr := f.db.QueryRowContext(f.ctx, `SELECT b.job_id, j.step_id FROM build_jobs j JOIN builds b ON b.id=j.build_id WHERE j.id=$1`, id).Scan(&parent, &step); lookupErr != nil {
+		t.Fatal(lookupErr)
+	}
+	claim, acquired, err := cache.TryAcquirePublishClaim(f.ctx, parent, "go", "profile-test", id, time.Now(), time.Minute)
+	if err != nil || !acquired {
+		t.Fatal(acquired, err)
+	}
+	identity.err = service.ErrResourceEvidenceUnavailable
+	if _, authErr := caps.Authorize(f.ctx, token, id, "pod", request.Role); !errors.Is(authErr, service.ErrResourceEvidenceUnavailable) {
+		t.Fatal(authErr)
+	}
+	identity.err = service.ErrResourceMismatch
+	if _, authErr := caps.Authorize(f.ctx, token, id, "pod", request.Role); !errors.Is(authErr, service.ErrResourceMismatch) {
+		t.Fatal(authErr)
+	}
+	identity.err = nil
+	if _, _, issueErr := caps.Exchange(f.ctx, "projected", request); !errors.Is(issueErr, service.ErrWorkspaceHelperUnauthorized) {
+		t.Fatal(issueErr)
+	}
+	if _, authErr := caps.Authorize(f.ctx, token, id, "pod", request.Role); !errors.Is(authErr, service.ErrWorkspaceHelperUnauthorized) {
+		t.Fatal(authErr)
+	}
+	if result := f.complete(0, domain.BuildStepStatusSuccess, true, f.tokens[0]); result.err != nil || result.outcome != repository.StepCompletionDuplicateTerminal {
+		t.Fatal(result)
+	}
+	f.assertStates(t, domain.BuildStatusFailed, []domain.BuildStepStatus{domain.BuildStepStatusFailed})
+	input := repository.CacheEntryUpsertInput{ExecutionID: id, ExecutionClaimDigest: digest, CreatedByBuildID: f.buildID, CreatedByStepID: step}
+	if _, publishErr := cache.CompletePublishClaim(f.ctx, claim, input, time.Now()); !errors.Is(publishErr, repository.ErrWorkloadDenied) {
+		t.Fatal(publishErr)
+	}
+	if _, ready, lookupErr := cache.FindReadyByKey(f.ctx, parent, "go", "profile-test"); ready || lookupErr != nil {
+		t.Fatal(ready, lookupErr)
+	}
+}
+
+func TestProfilePlanAdmission_Postgres(t *testing.T) {
+	f := newBuildCompletionFixture(t, 0)
+	var project, parent string
+	if lookupErr := f.db.QueryRowContext(f.ctx, `SELECT project_id,job_id FROM builds WHERE id=$1`, f.buildID).Scan(&project, &parent); lookupErr != nil {
+		t.Fatal(lookupErr)
+	}
+	f.exec(t, `UPDATE jobs SET next_build_number=2 WHERE id=$1`, parent)
+	builds, jobs, outputs := NewBuildRepository(f.db), NewExecutionJobRepository(f.db), NewExecutionJobOutputRepository(f.db)
+	catalog := config.ExecutionProfiles{"large": {CPUMillis: 4000, MemoryMiB: 8192, ProjectIDs: []string{project}}}
+	svc := buildsvc.NewBuildServiceFromConfig(builds, nil, nil, buildsvc.BuildServiceConfig{ExecutionBackend: "kubernetes", ResourceProfiles: catalog, ExecutionJobRepo: jobs, ExecutionOutputRepo: outputs})
+	input := buildsvc.CreatePipelineBuildInput{ProjectID: project, JobID: &parent, PipelineYAML: "version: 1\npipeline:\n  name: compile\nsteps:\n  - name: compile\n    resource_profile: large\n    run: make\n"}
+	build, err := svc.CreateBuildFromPipeline(f.ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdID := build.ID
+	t.Cleanup(func() { _, _ = f.db.Exec(`DELETE FROM builds WHERE id=$1`, createdID) })
+	planned, err := jobs.GetJobsByBuildID(f.ctx, build.ID)
+	if err != nil || len(planned) != 1 {
+		t.Fatal(len(planned), err)
+	}
+	allocation, err := planned[0].ResourceSnapshot()
+	if err != nil || allocation == nil || allocation.CPUMillis != 4000 {
+		t.Fatal(allocation, err)
+	}
+	steps, err := builds.GetStepsByBuildID(f.ctx, build.ID)
+	if err != nil || len(steps) != 1 {
+		t.Fatal(steps, err)
+	}
+	build.ID, build.BuildNumber = uuid.NewString(), 0
+	steps[0].ID, steps[0].BuildID = uuid.NewString(), build.ID
+	planned[0].ID, planned[0].StepID, planned[0].BuildID = uuid.NewString(), steps[0].ID, build.ID
+	badOutput := domain.ExecutionJobOutput{ID: uuid.NewString(), BuildID: build.ID, JobID: uuid.NewString()}
+	if _, failErr := builds.CreateQueuedPlan(f.ctx, build, steps, planned, []domain.ExecutionJobOutput{badOutput}); failErr == nil || !strings.Contains(failErr.Error(), "foreign key") {
+		t.Fatalf("expected output parent failure, got %v", failErr)
+	}
+	var residual int
+	if lookupErr := f.db.QueryRowContext(f.ctx, `SELECT (SELECT count(*) FROM builds WHERE id=$1)+(SELECT count(*) FROM build_steps WHERE build_id=$1)+(SELECT count(*) FROM build_jobs WHERE build_id=$1)`, build.ID).Scan(&residual); lookupErr != nil || residual != 0 {
+		t.Fatal(residual, lookupErr)
+	}
+}
 
 func TestBuildCompletionConcurrentSiblings_Postgres(t *testing.T) {
 	for _, modes := range []struct {

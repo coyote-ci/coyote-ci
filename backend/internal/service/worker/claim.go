@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"sort"
 	"strings"
 	"sync/atomic"
 
 	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/radiation/coyote-ci/backend/internal/pipeline"
 	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/radiation/coyote-ci/backend/internal/runner"
 	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
 	executionsvc "github.com/radiation/coyote-ci/backend/internal/service/execution"
 )
@@ -62,6 +65,13 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 		if !runnable {
 			continue
 		}
+		profile, profileErr := pipeline.ResourceProfileForNode(build.PipelineConfigYAML, nextStep.NodeID)
+		if profileErr != nil {
+			return WorkerRunnableStep{}, false, profileErr
+		}
+		if profile != "" {
+			continue
+		}
 
 		claim := w.newStepClaim()
 		claimedStep, claimed, err := w.builds.ClaimPendingStep(ctx, build.ID, nextStep.StepIndex, claim)
@@ -78,6 +88,7 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 			BuildID:        build.ID,
 			JobID:          "",
 			StepID:         claimedStep.ID,
+			NodeID:         claimedStep.NodeID,
 			StepIndex:      claimedStep.StepIndex,
 			StepName:       claimedStep.Name,
 			WorkerID:       claim.WorkerID,
@@ -114,6 +125,13 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 		if !reclaimable {
 			continue
 		}
+		profile, profileErr := pipeline.ResourceProfileForNode(build.PipelineConfigYAML, runningStep.NodeID)
+		if profileErr != nil {
+			return WorkerRunnableStep{}, false, profileErr
+		}
+		if profile != "" {
+			continue
+		}
 
 		claim := w.newStepClaim()
 		reclaimedStep, claimed, err := w.builds.ReclaimExpiredStep(ctx, build.ID, runningStep.StepIndex, claim.ClaimedAt, claim)
@@ -132,6 +150,7 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 			BuildID:        build.ID,
 			JobID:          "",
 			StepID:         reclaimedStep.ID,
+			NodeID:         reclaimedStep.NodeID,
 			StepIndex:      reclaimedStep.StepIndex,
 			StepName:       reclaimedStep.Name,
 			WorkerID:       claim.WorkerID,
@@ -177,7 +196,28 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 	claimCount := atomic.AddInt64(&w.claimsWon, 1)
 	log.Printf("job claim succeeded: job_id=%s build_id=%s step_index=%d worker_id=%s claim_count=%d", job.ID, job.BuildID, job.StepIndex, claim.WorkerID, claimCount)
 
+	reject := func(cause error) (WorkerRunnableStep, bool, error) {
+		step := WorkerRunnableStep{BuildID: job.BuildID, JobID: job.ID, StepID: claimedStep.ID, StepIndex: job.StepIndex, StepName: job.Name, WorkerID: claim.WorkerID, ClaimToken: claim.ClaimToken}
+		now := w.clock().UTC()
+		_, completeErr := w.CompleteKubernetesRunnableStep(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: cause.Error(), StartedAt: now, FinishedAt: now})
+		return WorkerRunnableStep{}, false, errors.Join(cause, completeErr)
+	}
 	var spec domain.ExecutionJobSpec
+	snapshot, snapshotErr := job.ResourceSnapshot()
+	if snapshotErr != nil {
+		return reject(snapshotErr)
+	}
+	build, buildErr := w.builds.GetBuild(ctx, job.BuildID)
+	if buildErr != nil {
+		return WorkerRunnableStep{}, false, buildErr
+	}
+	requested, profileErr := pipeline.ResourceProfileForNode(build.PipelineConfigYAML, claimedStep.NodeID)
+	if profileErr != nil {
+		return reject(profileErr)
+	}
+	if (snapshot == nil && requested != "") || (snapshot != nil && (snapshot.Profile != requested || job.StepID != claimedStep.ID || job.NodeID != claimedStep.NodeID)) {
+		return reject(fmt.Errorf("execution %s does not match the admitted resource profile of step %s", job.ID, claimedStep.ID))
+	}
 	if strings.TrimSpace(job.ResolvedSpecJSON) != "" {
 		if unmarshalErr := json.Unmarshal([]byte(job.ResolvedSpecJSON), &spec); unmarshalErr != nil {
 			return WorkerRunnableStep{}, false, unmarshalErr
@@ -198,6 +238,7 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 		StepIndex:        job.StepIndex,
 		StepName:         job.Name,
 		ExecutionKind:    executionKind,
+		Resources:        snapshot,
 		RemoteImageBuild: cloneRemoteImageBuildSpec(spec.RemoteImageBuild),
 		WorkerID:         claim.WorkerID,
 		ClaimToken:       claim.ClaimToken,
@@ -333,6 +374,11 @@ func (w *ExecutionWorkerService) bindRunnableStepFromJob(ctx context.Context, st
 	}
 
 	step.JobID = job.ID
+	snapshot, snapshotErr := job.ResourceSnapshot()
+	if snapshotErr != nil {
+		return WorkerRunnableStep{}, snapshotErr
+	}
+	step.Resources = snapshot
 	step.Image = job.Image
 	step.Command = workerCommandFromJob(job)
 	step.Args = workerArgsFromJob(job)

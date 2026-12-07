@@ -10,6 +10,25 @@ import (
 	"github.com/radiation/coyote-ci/backend/internal/repository"
 )
 
+func TestQueuedPlanRejectsConflictingIDsAtomically(t *testing.T) {
+	repo := NewQueuedPlanRepository(NewBuildRepository(), NewExecutionJobRepository(), NewExecutionJobOutputRepository())
+	admit := func(build, step, job, output string) error {
+		_, err := repo.CreateQueuedPlan(t.Context(), domain.Build{ID: build}, []domain.BuildStep{{ID: step, BuildID: build}}, []domain.ExecutionJob{{ID: job, StepID: step, BuildID: build}}, []domain.ExecutionJobOutput{{ID: output, JobID: job, BuildID: build}})
+		return err
+	}
+	if err := admit("build", "step", "job", "output"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ids := range [][4]string{{"build", "new-step", "new-job", "new-output"}, {"new-build", "step", "new-job", "new-output"}, {"new-build", "new-step", "job", "new-output"}, {"new-build", "new-step", "new-job", "output"}} {
+		if err := admit(ids[0], ids[1], ids[2], ids[3]); err == nil {
+			t.Fatalf("admitted %v", ids)
+		}
+	}
+	if len(repo.builds) != 1 || len(repo.buildSteps) != 1 || len(repo.jobs.jobsByID) != 1 || len(repo.outputs.outputsByID) != 1 || repo.outputs.outputsByID["output"].BuildID != "build" {
+		t.Fatal("rejected plan changed persisted state")
+	}
+}
+
 func TestBuildRepository_ListSCMTerminalBuilds(t *testing.T) {
 	repo := NewBuildRepository()
 	ctx := context.Background()

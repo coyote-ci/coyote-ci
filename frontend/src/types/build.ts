@@ -133,6 +133,14 @@ export interface ExecutionTimingPhase {
 }
 
 export interface ExecutionJob {
+  resources?: {
+    profile: string;
+    requested_cpu_millis: number;
+    requested_memory_mib: number;
+    backend: string;
+    enforcement: string;
+    observed?: { cpu_millis: number; memory_mib: number; observed_at: string };
+  };
   timing?: { phases: ExecutionTimingPhase[] } | null;
 }
 

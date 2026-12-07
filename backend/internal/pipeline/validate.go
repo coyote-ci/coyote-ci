@@ -308,6 +308,9 @@ func validTargetPlatform(value string) bool {
 
 func validateGroupWrapperStep(step StepDef, prefix string) ValidationErrors {
 	var errs ValidationErrors
+	if !step.ResourceProfile.IsZero() {
+		errs = append(errs, ValidationError{Field: prefix + ".resource_profile", Message: "group wrapper must not select resources"})
+	}
 
 	if strings.TrimSpace(step.Name) != "" {
 		errs = append(errs, ValidationError{Field: prefix + ".name", Message: "group wrapper must not set name"})
@@ -348,6 +351,9 @@ func validateGroupWrapperStep(step StepDef, prefix string) ValidationErrors {
 
 func validateStepDef(step StepDef, prefix string, seen map[string]bool) ValidationErrors {
 	var errs ValidationErrors
+	if profile := step.ResourceProfile; !profile.IsZero() && (step.ImageBuild != nil || profile.ShortTag() != "!!str" || !domain.ValidResourceProfileName(profile.Value)) {
+		errs = append(errs, ValidationError{Field: prefix + ".resource_profile", Message: "expected a named resource profile on a command step"})
+	}
 
 	name := strings.TrimSpace(step.Name)
 	if name == "" {

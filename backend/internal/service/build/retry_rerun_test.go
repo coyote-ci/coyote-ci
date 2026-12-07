@@ -820,7 +820,7 @@ func seedRerunnableBuild(t *testing.T, buildRepo *memoryrepo.BuildRepository, st
 	t.Helper()
 	now := time.Now().UTC()
 	jobID := "job-1"
-	pipelineConfig := "version: 1\nimage: golang:1.24\nsteps:\n  - name: setup\n    run: echo setup\n  - name: test\n    run: go test ./...\n"
+	pipelineConfig := "version: 1\npipeline: {image: golang:1.24}\nsteps:\n  - name: setup\n    run: echo setup\n  - name: test\n    run: go test ./...\n"
 	pipelineName := "ci"
 	pipelineSource := "repo"
 	pipelinePath := ".coyote/pipeline.yml"

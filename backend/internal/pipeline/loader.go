@@ -13,6 +13,27 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func ResourceProfileForNode(source *string, nodeID string) (string, error) {
+	if source == nil {
+		return "", nil
+	}
+	resolved, err := LoadAndResolve([]byte(*source))
+	if err != nil {
+		return "", fmt.Errorf("cannot verify original pipeline: %w", err)
+	}
+	hasProfiles := false
+	for _, step := range resolved.Steps {
+		if step.NodeID == nodeID {
+			return step.ResourceProfile, nil
+		}
+		hasProfiles = hasProfiles || step.ResourceProfile != ""
+	}
+	if hasProfiles {
+		return "", fmt.Errorf("cannot identify node %q in original profiled pipeline", nodeID)
+	}
+	return "", nil
+}
+
 // Parse decodes raw YAML bytes into a PipelineFile.
 // Unknown YAML fields are rejected.
 func Parse(data []byte) (*PipelineFile, error) {
@@ -260,16 +281,17 @@ func resolveStepDef(sd StepDef, pipelineEnv map[string]string, pipelineCache *do
 	}
 
 	step := ResolvedStep{
-		Name:           sd.Name,
-		ExecutionKind:  domain.ExecutionKindShell,
-		Image:          strings.TrimSpace(sd.Image),
-		Run:            sd.Run,
-		WorkingDir:     sd.WorkingDir,
-		Env:            merged,
-		TimeoutSeconds: timeout,
-		ArtifactPaths:  append([]string{}, sd.Artifacts.Paths...),
-		ArtifactDecls:  append([]domain.ArtifactDeclaration(nil), sd.Artifacts.Declarations...),
-		Cache:          stepCache.Clone(),
+		ResourceProfile: sd.ResourceProfile.Value,
+		Name:            sd.Name,
+		ExecutionKind:   domain.ExecutionKindShell,
+		Image:           strings.TrimSpace(sd.Image),
+		Run:             sd.Run,
+		WorkingDir:      sd.WorkingDir,
+		Env:             merged,
+		TimeoutSeconds:  timeout,
+		ArtifactPaths:   append([]string{}, sd.Artifacts.Paths...),
+		ArtifactDecls:   append([]domain.ArtifactDeclaration(nil), sd.Artifacts.Declarations...),
+		Cache:           stepCache.Clone(),
 	}
 	if sd.ImageBuild != nil {
 		step.ExecutionKind = domain.ExecutionKindImageBuild

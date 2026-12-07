@@ -15,7 +15,7 @@ func TestWorkspaceHelperCapabilityServiceExchangeAndAuthorize(t *testing.T) {
 	now := time.Date(2026, time.September, 2, 12, 0, 0, 0, time.UTC)
 	jobs := &workspaceHelperExecutionJobs{job: activeWorkspaceHelperJob(now)}
 	identities := &workspaceHelperIdentityVerifier{identity: verifiedWorkspaceHelperIdentity("pod-1", "claim")}
-	service, err := NewWorkspaceHelperCapabilityService(jobs, identities, strings.Repeat("a", 32))
+	service, err := NewWorkspaceHelperCapabilityService(jobs, &workspaceHelperCacheBuildFake{}, identities, strings.Repeat("a", 32))
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestWorkspaceHelperCapabilityReclaimsBoundWorkload(t *testing.T) {
 	now := time.Date(2026, time.September, 2, 12, 0, 0, 0, time.UTC)
 	jobs := &workspaceHelperExecutionJobs{job: activeWorkspaceHelperJob(now)}
 	identity := &workspaceHelperIdentityVerifier{identity: verifiedWorkspaceHelperIdentity("pod-1", "claim")}
-	svc, err := NewWorkspaceHelperCapabilityService(jobs, identity, strings.Repeat("a", 32))
+	svc, err := NewWorkspaceHelperCapabilityService(jobs, &workspaceHelperCacheBuildFake{}, identity, strings.Repeat("a", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestWorkspaceHelperCapabilityServiceExchangeRejectsIdentityAndExecutionStat
 		{name: "execution lookup failure", identity: verifiedWorkspaceHelperIdentity("pod-1", "claim"), jobErr: executionLookupErr, wantErr: executionLookupErr},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			service, err := NewWorkspaceHelperCapabilityService(&workspaceHelperExecutionJobs{job: testCase.job, err: testCase.jobErr}, &workspaceHelperIdentityVerifier{identity: testCase.identity, err: testCase.identityErr}, strings.Repeat("a", 32))
+			service, err := NewWorkspaceHelperCapabilityService(&workspaceHelperExecutionJobs{job: testCase.job, err: testCase.jobErr}, &workspaceHelperCacheBuildFake{}, &workspaceHelperIdentityVerifier{identity: testCase.identity, err: testCase.identityErr}, strings.Repeat("a", 32))
 			if err != nil {
 				t.Fatalf("new service: %v", err)
 			}
@@ -128,18 +128,18 @@ func TestWorkspaceHelperCapabilityServiceExchangeRejectsIdentityAndExecutionStat
 }
 
 func TestNewWorkspaceHelperCapabilityServiceValidatesDependenciesAndSecret(t *testing.T) {
-	_, nilDependenciesErr := NewWorkspaceHelperCapabilityService(nil, nil, strings.Repeat("a", 32))
+	_, nilDependenciesErr := NewWorkspaceHelperCapabilityService(nil, nil, nil, strings.Repeat("a", 32))
 	if nilDependenciesErr == nil {
 		t.Fatal("expected missing dependencies to fail")
 	}
-	_, shortSecretErr := NewWorkspaceHelperCapabilityService(&workspaceHelperExecutionJobs{}, &workspaceHelperIdentityVerifier{}, "short")
+	_, shortSecretErr := NewWorkspaceHelperCapabilityService(&workspaceHelperExecutionJobs{}, &workspaceHelperCacheBuildFake{}, &workspaceHelperIdentityVerifier{}, "short")
 	if shortSecretErr == nil {
 		t.Fatal("expected short signing secret to fail")
 	}
 }
 
 func TestWorkspaceHelperCapabilityServiceRejectsMalformedRequestsAndTokens(t *testing.T) {
-	service, err := NewWorkspaceHelperCapabilityService(&workspaceHelperExecutionJobs{}, &workspaceHelperIdentityVerifier{}, strings.Repeat("a", 32))
+	service, err := NewWorkspaceHelperCapabilityService(&workspaceHelperExecutionJobs{}, &workspaceHelperCacheBuildFake{}, &workspaceHelperIdentityVerifier{}, strings.Repeat("a", 32))
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestWorkspaceHelperCapabilityServiceRejectsMalformedRequestsAndTokens(t *te
 func TestWorkspaceHelperCapabilityServiceAuthorizeRevalidatesExecution(t *testing.T) {
 	now := time.Date(2026, time.September, 2, 12, 0, 0, 0, time.UTC)
 	jobs := &workspaceHelperExecutionJobs{job: activeWorkspaceHelperJob(now)}
-	service, err := NewWorkspaceHelperCapabilityService(jobs, &workspaceHelperIdentityVerifier{identity: verifiedWorkspaceHelperIdentity("pod-1", "claim")}, strings.Repeat("a", 32))
+	service, err := NewWorkspaceHelperCapabilityService(jobs, &workspaceHelperCacheBuildFake{}, &workspaceHelperIdentityVerifier{identity: verifiedWorkspaceHelperIdentity("pod-1", "claim")}, strings.Repeat("a", 32))
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}

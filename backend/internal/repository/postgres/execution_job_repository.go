@@ -361,6 +361,7 @@ func (r *ExecutionJobRepository) RenewJobLease(ctx context.Context, jobID string
 }
 
 func (r *ExecutionJobRepository) UpdateJobTiming(ctx context.Context, jobID string, claimToken string, timing domain.ExecutionTiming) (domain.ExecutionJob, repository.StepCompletionOutcome, error) {
+	timing.CleanupTarget = nil
 	timingJSON, err := json.Marshal(timing)
 	if err != nil {
 		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, err
@@ -370,6 +371,7 @@ func (r *ExecutionJobRepository) UpdateJobTiming(ctx context.Context, jobID stri
 		SELECT id, $3::jsonb, NOW()
 		FROM build_jobs
 		WHERE id = $1 AND status = 'running' AND claim_token = $2
+			FOR UPDATE
 		ON CONFLICT (execution_job_id) DO UPDATE
 		SET timing_json = EXCLUDED.timing_json, updated_at = EXCLUDED.updated_at
 		RETURNING execution_job_id
@@ -598,6 +600,14 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(ctx context.Context, r
 	}
 	if _, advanceErr := advanceBuildAfterStepCompletionTx(ctx, tx, request.StepRequest.BuildID, request.StepRequest.StepIndex, domain.BuildStepStatusFailed, nil); advanceErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, advanceErr
+	}
+	if target := request.CleanupTarget; target != nil {
+		_, markErr := tx.ExecContext(ctx, `INSERT INTO execution_job_timings (execution_job_id, timing_json, updated_at)
+			VALUES ($1, jsonb_build_object('cleanup_target', jsonb_build_object('job_uid', $2::text, 'launch_digest', $3::text)), NOW())
+			ON CONFLICT (execution_job_id) DO UPDATE SET timing_json = execution_job_timings.timing_json || EXCLUDED.timing_json, updated_at = NOW()`, request.JobID, target.JobUID, target.LaunchDigest)
+		if markErr != nil {
+			return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, markErr
+		}
 	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, commitErr

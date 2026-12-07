@@ -21,6 +21,8 @@ The environment value is the JSON representation of the `profiles` object, not t
 
 **What is verified:** only the named build container's CPU and memory requests and limits are changed. Helpers and ephemeral-storage settings keep their defaults. The execution details distinguish the requested allocation from the last verified settings on the admitted, owned Pod. They are not usage metrics. Trusted helper capabilities, publication and successful completion require matching evidence; unavailable evidence denies protected operations and a confirmed mismatch fails the attempt. Checks are observations, not continuous enforcement between reads and metadata commits. A command might already have run or caused external side effects. An unreferenced blob is not a published artifact, ready cache entry or published workspace revision.
 
+After a resource-verification failure commits, the controller retries foreground deletion of the identified Job, including after a helper records the failure or the controller restarts. Cleanup matches the execution labels and launch-claim digest and uses a Job UID delete precondition. An active controller retains its slot while that Job is terminating. If ownership cannot be proven, cleanup does not delete by name; inspect the workload before removing it manually.
+
 ## Recovery and publication
 
 For the published 0.0.35 concurrency and controller-replacement evidence, see [production architecture](../../deploy/docs/production-architecture.md#what-survives-a-failure). The contract below describes authorization and execution, not a node-loss or disaster-recovery guarantee.

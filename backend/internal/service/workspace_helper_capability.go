@@ -94,6 +94,7 @@ func (s *WorkspaceHelperCapabilityService) Exchange(ctx context.Context, project
 		return "", domain.WorkspaceHelperCapability{}, lookupErr
 	}
 	capability.PodName, capability.JobUID = identity.PodName, identity.JobUID
+	capability.LaunchDigest = identity.ClaimDigest
 	if digest != domain.ExecutionJobClaimDigest(*job.ClaimToken) {
 		return "", domain.WorkspaceHelperCapability{}, repository.ErrWorkloadLeaseTransition
 	}
@@ -103,6 +104,7 @@ func (s *WorkspaceHelperCapabilityService) Exchange(ctx context.Context, project
 	}
 	if !profiled {
 		capability.PodName, capability.JobUID = "", ""
+		capability.LaunchDigest = ""
 	}
 	capability.ExpiresAt = s.now().UTC().Add(workspaceHelperCapabilityLifetime)
 	token, err := s.sign(capability)
@@ -170,7 +172,8 @@ func (s *WorkspaceHelperCapabilityService) verifyResources(ctx context.Context, 
 	message := fmt.Sprintf("resource verification failed: profile=%s pod_uid=%s: %v", snapshot.Profile, capability.PodUID, evidenceErr)
 	claim := *job.ClaimToken
 	_, _, outcome, failureErr := completion.CompleteFailedStepAndJob(ctx, repository.CompleteFailedStepAndJobRequest{
-		JobID: job.ID, ClaimToken: claim, FinishedAt: finished, ErrorMessage: message, FailureKind: domain.ExecutionFailureKindExecution,
+		CleanupTarget: &domain.WorkloadCleanupTarget{JobUID: capability.JobUID, LaunchDigest: capability.LaunchDigest},
+		JobID:         job.ID, ClaimToken: claim, FinishedAt: finished, ErrorMessage: message, FailureKind: domain.ExecutionFailureKindExecution,
 		StepRequest: repository.CompleteStepRequest{BuildID: job.BuildID, StepIndex: job.StepIndex, ClaimToken: claim, RequireClaim: true,
 			Update: repository.StepUpdate{Status: domain.BuildStepStatusFailed, FinishedAt: &finished, ErrorMessage: &message}},
 	})
@@ -204,6 +207,7 @@ func (s *WorkspaceHelperCapabilityService) validateActiveExecution(ctx context.C
 }
 
 type workspaceHelperCapabilityClaims struct {
+	LaunchDigest   string                     `json:"launch_digest,omitempty"`
 	PodName        string                     `json:"pod_name,omitempty"`
 	JobUID         string                     `json:"job_uid,omitempty"`
 	Version        int                        `json:"v"`
@@ -216,7 +220,7 @@ type workspaceHelperCapabilityClaims struct {
 }
 
 func (s *WorkspaceHelperCapabilityService) sign(capability domain.WorkspaceHelperCapability) (string, error) {
-	claims, err := json.Marshal(workspaceHelperCapabilityClaims{PodName: capability.PodName, JobUID: capability.JobUID, Version: workspaceHelperCapabilityVersion, Issuer: workspaceHelperCapabilityIssuer, ExecutionJobID: capability.ExecutionJobID, PodUID: capability.PodUID, Role: capability.Role, ClaimDigest: capability.ClaimDigest, ExpiresAt: capability.ExpiresAt.UTC().Unix()})
+	claims, err := json.Marshal(workspaceHelperCapabilityClaims{LaunchDigest: capability.LaunchDigest, PodName: capability.PodName, JobUID: capability.JobUID, Version: workspaceHelperCapabilityVersion, Issuer: workspaceHelperCapabilityIssuer, ExecutionJobID: capability.ExecutionJobID, PodUID: capability.PodUID, Role: capability.Role, ClaimDigest: capability.ClaimDigest, ExpiresAt: capability.ExpiresAt.UTC().Unix()})
 	if err != nil {
 		return "", err
 	}
@@ -248,7 +252,7 @@ func (s *WorkspaceHelperCapabilityService) verify(token string) (domain.Workspac
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
 	}
-	capability := domain.WorkspaceHelperCapability{PodName: claims.PodName, JobUID: claims.JobUID, ExecutionJobID: claims.ExecutionJobID, PodUID: claims.PodUID, Role: claims.Role, ClaimDigest: claims.ClaimDigest, ExpiresAt: time.Unix(claims.ExpiresAt, 0).UTC()}
+	capability := domain.WorkspaceHelperCapability{LaunchDigest: claims.LaunchDigest, PodName: claims.PodName, JobUID: claims.JobUID, ExecutionJobID: claims.ExecutionJobID, PodUID: claims.PodUID, Role: claims.Role, ClaimDigest: claims.ClaimDigest, ExpiresAt: time.Unix(claims.ExpiresAt, 0).UTC()}
 	if claims.Version != workspaceHelperCapabilityVersion || claims.Issuer != workspaceHelperCapabilityIssuer || !capability.ExpiresAt.After(s.now().UTC()) {
 		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperUnauthorized
 	}

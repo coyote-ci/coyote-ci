@@ -406,6 +406,7 @@ func cloneJobAttempt(prior domain.ExecutionJob, newBuildID string, newStep domai
 		ID:               uuid.NewString(),
 		BuildID:          newBuildID,
 		StepID:           newStep.ID,
+		NodeID:           newStep.NodeID,
 		Name:             prior.Name,
 		StepIndex:        newStep.StepIndex,
 		AttemptNumber:    maxInt(attemptNumber, 1),

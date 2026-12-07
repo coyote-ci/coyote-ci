@@ -92,7 +92,8 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 			message = *stepError
 		}
 		completed, _, outcome, completeErr := atomicRepo.CompleteFailedStepAndJob(ctx, repository.CompleteFailedStepAndJobRequest{
-			JobID: request.JobID, ClaimToken: claimToken, FinishedAt: result.FinishedAt, ErrorMessage: message, FailureKind: executionFailureKind(result), ExitCode: &exitCode,
+			CleanupTarget: result.CleanupTarget,
+			JobID:         request.JobID, ClaimToken: claimToken, FinishedAt: result.FinishedAt, ErrorMessage: message, FailureKind: executionFailureKind(result), ExitCode: &exitCode,
 			StepRequest: repository.CompleteStepRequest{BuildID: request.BuildID, StepIndex: request.StepIndex, ClaimToken: claimToken, RequireClaim: true, Update: completionUpdate},
 		})
 		if completeErr != nil {

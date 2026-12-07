@@ -13,7 +13,7 @@ import (
 
 func TestResourceProfileAdmissionAndReplay(t *testing.T) {
 	const project = "688f295a-7656-4dee-b432-11920f2698ce"
-	const data = "version: 1\npipeline:\n  name: compile\nsteps:\n  - name: compile\n    resource_profile: large\n    run: make\n"
+	const data = "version: 1\npipeline:\n  name: compile\nsteps:\n  - name: prepare\n    run: pwd\n  - name: compile\n    resource_profile: large\n    run: make\n"
 	jobs, outputs := memory.NewExecutionJobRepository(), memory.NewExecutionJobOutputRepository()
 	builds := memory.NewQueuedPlanRepository(memory.NewBuildRepository(), jobs, outputs)
 	profiles := config.ExecutionProfiles{"large": {CPUMillis: 4000, MemoryMiB: 8192, ProjectIDs: []string{project}}}
@@ -35,10 +35,11 @@ func TestResourceProfileAdmissionAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	prior, err := jobs.GetJobsByBuildID(t.Context(), build.ID)
-	if err != nil || len(prior) != 1 {
+	if err != nil || len(prior) != 2 {
 		t.Fatal(prior, err)
 	}
-	snapshot, err := prior[0].ResourceSnapshot()
+	compile := prior[1]
+	snapshot, err := compile.ResourceSnapshot()
 	if err != nil || snapshot == nil || snapshot.CPUMillis != 4000 {
 		t.Fatal(snapshot, err)
 	}
@@ -49,10 +50,10 @@ func TestResourceProfileAdmissionAndReplay(t *testing.T) {
 	if _, statusErr := builds.UpdateStatus(t.Context(), build.ID, domain.BuildStatusRunning, nil); statusErr != nil {
 		t.Fatal(statusErr)
 	}
-	if _, claimed, claimErr := jobs.ClaimJobByStepID(t.Context(), prior[0].StepID, repository.StepClaim{ClaimToken: "source", WorkerID: "worker", ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)}); claimErr != nil || !claimed {
+	if _, claimed, claimErr := jobs.ClaimJobByStepID(t.Context(), compile.StepID, repository.StepClaim{ClaimToken: "source", WorkerID: "worker", ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)}); claimErr != nil || !claimed {
 		t.Fatal(claimed, claimErr)
 	}
-	if _, outcome, failureErr := jobs.CompleteJobFailure(t.Context(), prior[0].ID, "source", now, "fixture", domain.ExecutionFailureKindExecution, nil, nil); failureErr != nil || outcome != repository.StepCompletionCompleted {
+	if _, outcome, failureErr := jobs.CompleteJobFailure(t.Context(), compile.ID, "source", now, "fixture", domain.ExecutionFailureKindExecution, nil, nil); failureErr != nil || outcome != repository.StepCompletionCompleted {
 		t.Fatal(outcome, failureErr)
 	}
 	if _, statusErr := builds.UpdateStatus(t.Context(), build.ID, domain.BuildStatusFailed, nil); statusErr != nil {
@@ -63,30 +64,35 @@ func TestResourceProfileAdmissionAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs, err := jobs.GetJobsByBuildID(t.Context(), replay.ID)
-	if err != nil || len(runs) != 1 || *runs[0].SpecDigest != *prior[0].SpecDigest {
+	if err != nil || len(runs) != 2 || *runs[1].SpecDigest != *compile.SpecDigest {
 		t.Fatal(runs, err)
 	}
-	partial, partialErr := svc.RerunBuildFromStep(t.Context(), build.ID, 0)
+	partial, partialErr := svc.RerunBuildFromStep(t.Context(), build.ID, compile.StepIndex)
 	if partialErr != nil {
 		t.Fatal(partialErr)
 	}
-	partialJobs, listErr := jobs.GetJobsByBuildID(t.Context(), partial.ID)
-	if listErr != nil || len(partialJobs) != 1 || *partialJobs[0].SpecDigest != *prior[0].SpecDigest {
-		t.Fatal(partialJobs, listErr)
-	}
-	retry, retryErr := svc.RetryJob(t.Context(), prior[0].ID)
-	if retryErr != nil || *retry.Job.SpecDigest != *prior[0].SpecDigest {
+	retry, retryErr := svc.RetryJob(t.Context(), compile.ID)
+	if retryErr != nil || *retry.Job.SpecDigest != *compile.SpecDigest {
 		t.Fatal(retry, retryErr)
+	}
+	for _, attempt := range []domain.Build{partial, retry.Build} {
+		replayed, listErr := jobs.GetJobsByBuildID(t.Context(), attempt.ID)
+		if listErr != nil || len(replayed) != 1 || *replayed[0].SpecDigest != *compile.SpecDigest {
+			t.Fatal(replayed, listErr)
+		}
+		if job := replayed[0]; job.StepIndex != 0 || job.NodeID != compile.NodeID {
+			t.Errorf("replayed job at index %d has node %q; want index 0 and original node %q", job.StepIndex, job.NodeID, compile.NodeID)
+		}
 	}
 	assertDenied := func() {
 		t.Helper()
 		if _, denied := svc.RerunBuild(t.Context(), build.ID); denied == nil {
 			t.Fatal("full rerun admitted")
 		}
-		if _, denied := svc.RerunBuildFromStep(t.Context(), build.ID, 0); denied == nil {
+		if _, denied := svc.RerunBuildFromStep(t.Context(), build.ID, compile.StepIndex); denied == nil {
 			t.Fatal("partial rerun admitted")
 		}
-		if _, denied := svc.RetryJob(t.Context(), prior[0].ID); denied == nil {
+		if _, denied := svc.RetryJob(t.Context(), compile.ID); denied == nil {
 			t.Fatal("retry admitted")
 		}
 	}

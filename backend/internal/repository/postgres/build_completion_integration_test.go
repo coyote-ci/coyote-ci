@@ -86,6 +86,10 @@ func TestProfileMismatchFencesSuccessAndCache_Postgres(t *testing.T) {
 	if _, authErr := caps.Authorize(f.ctx, token, id, "pod", request.Role); !errors.Is(authErr, service.ErrResourceMismatch) {
 		t.Fatal(authErr)
 	}
+	timing, readErr := jobs.GetJobTiming(f.ctx, id)
+	if readErr != nil || timing == nil || timing.CleanupTarget == nil || timing.CleanupTarget.JobUID != "job" || timing.CleanupTarget.LaunchDigest != digest {
+		t.Fatalf("missing durable helper cleanup target: %+v, %v", timing, readErr)
+	}
 	identity.err = nil
 	if _, _, issueErr := caps.Exchange(f.ctx, "projected", request); !errors.Is(issueErr, service.ErrWorkspaceHelperUnauthorized) {
 		t.Fatal(issueErr)

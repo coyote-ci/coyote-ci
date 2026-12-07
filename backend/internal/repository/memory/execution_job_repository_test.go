@@ -234,7 +234,7 @@ func TestExecutionJobRepository_GetJobTimingsReturnsIndependentObservedTimings(t
 	if _, claimed, claimErr := repo.ClaimJobByStepID(context.Background(), "step-1", claim); claimErr != nil || !claimed {
 		t.Fatalf("claim job: claimed=%t err=%v", claimed, claimErr)
 	}
-	timing := domain.ExecutionTiming{Phases: []domain.ExecutionPhaseTiming{{Name: "scheduling", StartedAt: &now}}}
+	timing := domain.ExecutionTiming{EvidenceUnavailableSince: &now, Phases: []domain.ExecutionPhaseTiming{{Name: "scheduling", StartedAt: &now}}}
 	if _, outcome, updateErr := repo.UpdateJobTiming(context.Background(), "job-timed", claim.ClaimToken, timing); updateErr != nil || outcome != repository.StepCompletionCompleted {
 		t.Fatalf("update timing: outcome=%q err=%v", outcome, updateErr)
 	}
@@ -243,8 +243,12 @@ func TestExecutionJobRepository_GetJobTimingsReturnsIndependentObservedTimings(t
 		t.Fatalf("timings=%+v err=%v", timings, getErr)
 	}
 	timings["job-timed"].Phases[0].Name = "mutated"
+	if timings["job-timed"].EvidenceUnavailableSince == nil {
+		t.Fatal("missing outage timestamp")
+	}
+	*timings["job-timed"].EvidenceUnavailableSince = now.Add(time.Hour)
 	persisted, persistedErr := repo.GetJobTiming(context.Background(), "job-timed")
-	if persistedErr != nil || persisted.Phases[0].Name != "scheduling" {
+	if persistedErr != nil || persisted.Phases[0].Name != "scheduling" || !persisted.EvidenceUnavailableSince.Equal(now) {
 		t.Fatalf("persisted=%+v err=%v", persisted, persistedErr)
 	}
 }

@@ -369,6 +369,7 @@ func (r *ExecutionJobRepository) UpdateJobTiming(_ context.Context, jobID string
 		return cloneExecutionJob(job), repository.StepCompletionStaleClaim, nil
 	}
 
+	timing.CleanupTarget = nil
 	job.Timing = cloneExecutionTiming(&timing)
 	r.jobsByID[jobID] = job
 	return cloneExecutionJob(job), repository.StepCompletionCompleted, nil
@@ -466,6 +467,14 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(_ context.Context, req
 	}
 	message := request.ErrorMessage
 	jobResult, outcome, jobErr := r.completeJobLocked(request.JobID, request.ClaimToken, request.FinishedAt, domain.ExecutionJobStatusFailed, &message, &request.FailureKind, request.ExitCode, nil)
+	if jobErr == nil && outcome == repository.StepCompletionCompleted && request.CleanupTarget != nil {
+		if jobResult.Timing == nil {
+			jobResult.Timing = &domain.ExecutionTiming{}
+		}
+		target := *request.CleanupTarget
+		jobResult.Timing.CleanupTarget = &target
+		r.jobsByID[request.JobID] = cloneExecutionJob(jobResult)
+	}
 	return stepResult, jobResult, outcome, jobErr
 }
 
@@ -568,6 +577,14 @@ func cloneExecutionTiming(timing *domain.ExecutionTiming) *domain.ExecutionTimin
 		return nil
 	}
 	clone := &domain.ExecutionTiming{Phases: make([]domain.ExecutionPhaseTiming, len(timing.Phases))}
+	if timing.EvidenceUnavailableSince != nil {
+		since := *timing.EvidenceUnavailableSince
+		clone.EvidenceUnavailableSince = &since
+	}
+	if timing.CleanupTarget != nil {
+		target := *timing.CleanupTarget
+		clone.CleanupTarget = &target
+	}
 	if timing.ObservedAllocation != nil {
 		observed := *timing.ObservedAllocation
 		clone.ObservedAllocation = &observed

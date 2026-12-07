@@ -5,11 +5,11 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 type sampleBuildEmailSender interface {

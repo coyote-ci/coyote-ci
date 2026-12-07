@@ -7,7 +7,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func TestWorkerRepository_UpsertHeartbeatAndList(t *testing.T) {

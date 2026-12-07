@@ -11,7 +11,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 const defaultGitHubAPIBaseURL = "https://api.github.com"

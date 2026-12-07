@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 var ErrJobNotFound = errors.New("job not found")

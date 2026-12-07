@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	artifactmatch "github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
-	"github.com/radiation/coyote-ci/backend/internal/versioning"
+	artifactmatch "github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
 )
 
 func (s *BuildService) GetBuild(ctx context.Context, id string) (domain.Build, error) {

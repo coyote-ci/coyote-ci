@@ -5,9 +5,9 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/authorization"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
 )
 
 const (

@@ -1,11 +1,11 @@
 package handler
 
 import (
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	"github.com/radiation/coyote-ci/backend/internal/authorization"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
 )
 
 type BuildHandler struct {

@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	workspacepkg "github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	workspacepkg "github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"

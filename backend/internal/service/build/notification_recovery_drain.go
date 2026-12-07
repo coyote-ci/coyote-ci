@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/observability"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 const (

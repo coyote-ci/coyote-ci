@@ -11,8 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/radiation/coyote-ci/backend/internal/cli/output"
-	releases "github.com/radiation/coyote-ci/backend/internal/release"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/output"
+	releases "github.com/coyote-ci/coyote-ci/backend/internal/release"
 )
 
 const releaseFetchNotFoundExitCode = 3

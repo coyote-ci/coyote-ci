@@ -6,9 +6,9 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/versioning"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
 )
 
 const maxVersionTagLength = 255

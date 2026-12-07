@@ -3,7 +3,7 @@ package artifact
 import (
 	"fmt"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 // StoreResolver maps storage providers to their Store implementations and

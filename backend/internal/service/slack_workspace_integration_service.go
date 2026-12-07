@@ -9,9 +9,9 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformslack "github.com/radiation/coyote-ci/backend/internal/platform/slack"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 var ErrSlackWorkspaceBotTokenRequired = errors.New("slack bot token is required")

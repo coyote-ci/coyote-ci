@@ -6,8 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	repositorymemory "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/service"
+	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 func TestSourceCredentialHandler_CRUD(t *testing.T) {

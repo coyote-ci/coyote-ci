@@ -19,13 +19,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
-	cachepkg "github.com/radiation/coyote-ci/backend/internal/cache"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	workersvc "github.com/radiation/coyote-ci/backend/internal/service/worker"
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 const (

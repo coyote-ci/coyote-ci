@@ -18,7 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 // CollectedArtifact is a collected artifact payload ready for metadata persistence.

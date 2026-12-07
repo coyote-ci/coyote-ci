@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	workspacepkg "github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	workspacepkg "github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 func TestBoundedHelperRetry(t *testing.T) {

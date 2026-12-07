@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformgithubapp "github.com/radiation/coyote-ci/backend/internal/platform/githubapp"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 type publisherConnectionRepoFake struct {

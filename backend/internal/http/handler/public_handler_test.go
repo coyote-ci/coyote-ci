@@ -11,10 +11,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 func TestPublicHandler_OnlyExposesPublicProjectBuildsAndRedactedDTOs(t *testing.T) {

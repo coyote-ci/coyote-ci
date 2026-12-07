@@ -3,8 +3,8 @@ package pipeline
 import (
 	"strings"
 
-	cachepkg "github.com/radiation/coyote-ci/backend/internal/cache"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func resolveCache(def *CacheDef) *domain.StepCacheConfig {

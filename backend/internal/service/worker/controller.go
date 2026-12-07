@@ -4,7 +4,7 @@ import (
 	"context"
 	"log"
 
-	"github.com/radiation/coyote-ci/backend/internal/service/execution"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
 )
 
 type synchronousExecutionService interface {

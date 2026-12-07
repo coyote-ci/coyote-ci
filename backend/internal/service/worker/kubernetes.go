@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	cachepkg "github.com/radiation/coyote-ci/backend/internal/cache"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
+	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 var errKubernetesExecutionCapabilityUnavailable = errors.New("kubernetes execution capability is unavailable")

@@ -9,10 +9,10 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/radiation/coyote-ci/backend/internal/authorization"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	artifactsvc "github.com/radiation/coyote-ci/backend/internal/service/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	artifactsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/artifact"
 )
 
 const (

@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformgithubapp "github.com/radiation/coyote-ci/backend/internal/platform/githubapp"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	repositorymemory "github.com/radiation/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
 func TestSCMAdminService_CreateConnectionAndRepository(t *testing.T) {

@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 )
 
 type ResourceProfiles interface {

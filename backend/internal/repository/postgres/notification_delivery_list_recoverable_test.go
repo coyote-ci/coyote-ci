@@ -8,7 +8,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 func TestNotificationDeliveryRepository_ListRecoverable_ValidationAndQuery(t *testing.T) {

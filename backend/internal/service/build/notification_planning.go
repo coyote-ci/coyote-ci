@@ -8,9 +8,9 @@ import (
 	"net/mail"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformslack "github.com/radiation/coyote-ci/backend/internal/platform/slack"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 func (s *BuildNotificationService) planTerminalBuild(ctx context.Context, build domain.Build, eventType domain.NotificationEventType) ([]notificationDestination, error) {

@@ -4,10 +4,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 func toBuildResponse(build domain.Build, project ...*domain.Project) api.BuildResponse {

@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	releasesvc "github.com/radiation/coyote-ci/backend/internal/service/release"
+	releasesvc "github.com/coyote-ci/coyote-ci/backend/internal/service/release"
 )
 
 func TestApplicationReleaseHandlerGetByBuildRejectsUnavailableAndMissingBuildID(t *testing.T) {

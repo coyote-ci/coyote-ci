@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
 func TestDeliveryIngressService_RegisterReceived_NormalizesAndMarksDuplicate(t *testing.T) {
@@ -151,7 +151,7 @@ func sampleWebhookTrigger() WebhookTriggerInput {
 		EventType:       "push",
 		RepositoryOwner: "radiation",
 		RepositoryName:  "coyote-ci",
-		RepositoryURL:   "https://github.com/radiation/coyote-ci.git",
+		RepositoryURL:   "https://github.com/coyote-ci/coyote-ci.git",
 		RawRef:          "refs/heads/main",
 		Ref:             "refs/heads/main",
 		RefType:         "branch",

@@ -41,7 +41,7 @@ test "$(sha256 "$archive")" = "$(entry sha256)"
 tar -xzf "$archive" -C bin coyote
 ./bin/coyote release resolve --release "$VERSION" --release-source "$PWD/store" --output release-overlay.yaml
 commit=$(jq -er '.assembly.source.commit' "$M")
-curl -fsSL "https://raw.githubusercontent.com/radiation/coyote-ci/$commit/deploy/helm/examples/generic-values.yaml" -o generic-values.yaml
+curl -fsSL "https://raw.githubusercontent.com/coyote-ci/coyote-ci/$commit/deploy/helm/examples/generic-values.yaml" -o generic-values.yaml
 CHART=$(jq -er '.helm.repository' "$M")
 test "$(jq -er '.helm.version' "$M")" = "$VERSION"
 digest=$(jq -er '.helm.digest' "$M")

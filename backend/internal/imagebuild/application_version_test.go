@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
 func TestControllerApplicationVersionBuildArgument(t *testing.T) {

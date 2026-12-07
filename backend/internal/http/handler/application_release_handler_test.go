@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	releasesvc "github.com/radiation/coyote-ci/backend/internal/service/release"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	releasesvc "github.com/coyote-ci/coyote-ci/backend/internal/service/release"
 )
 
 func TestApplicationReleaseHandler_Authorization(t *testing.T) {

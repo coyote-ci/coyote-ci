@@ -9,10 +9,10 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/google/uuid"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
 )
 
 // Service owns generic release lifecycle decisions. Workers may create a

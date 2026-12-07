@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func TestFilesystemWorkspaceRevisionStorePublishRestoreAndDelete(t *testing.T) {

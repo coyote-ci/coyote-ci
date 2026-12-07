@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	coyotemcp "github.com/radiation/coyote-ci/backend/internal/mcp"
-	"github.com/radiation/coyote-ci/backend/internal/platform/config"
-	platformdb "github.com/radiation/coyote-ci/backend/internal/platform/db"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	coyotemcp "github.com/coyote-ci/coyote-ci/backend/internal/mcp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	platformdb "github.com/coyote-ci/coyote-ci/backend/internal/platform/db"
 )
 
 func TestValidateAuthMode(t *testing.T) {

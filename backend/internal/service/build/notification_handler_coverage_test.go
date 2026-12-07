@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformemail "github.com/radiation/coyote-ci/backend/internal/platform/email"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
 func TestBuildNotificationService_NotifyTerminalBuild_NoSenderReturnsError(t *testing.T) {

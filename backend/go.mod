@@ -1,4 +1,4 @@
-module github.com/radiation/coyote-ci/backend
+module github.com/coyote-ci/coyote-ci/backend
 
 go 1.27.4
 

@@ -9,8 +9,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/google/uuid"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
 )
 
 type ExecutionProfile struct {

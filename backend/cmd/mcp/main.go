@@ -15,19 +15,19 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	"github.com/radiation/coyote-ci/backend/internal/authorization"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	coyotemcp "github.com/radiation/coyote-ci/backend/internal/mcp"
-	"github.com/radiation/coyote-ci/backend/internal/platform/config"
-	platformdb "github.com/radiation/coyote-ci/backend/internal/platform/db"
-	"github.com/radiation/coyote-ci/backend/internal/platform/dbopen"
-	repositorypostgres "github.com/radiation/coyote-ci/backend/internal/repository/postgres"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	artifactsvc "github.com/radiation/coyote-ci/backend/internal/service/artifact"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
-	"github.com/radiation/coyote-ci/backend/internal/versioninfo"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	coyotemcp "github.com/coyote-ci/coyote-ci/backend/internal/mcp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	platformdb "github.com/coyote-ci/coyote-ci/backend/internal/platform/db"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/dbopen"
+	repositorypostgres "github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	artifactsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/artifact"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioninfo"
 )
 
 func main() {

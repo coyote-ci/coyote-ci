@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformemail "github.com/radiation/coyote-ci/backend/internal/platform/email"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 func TestBuildNotificationService_MarkDeliveryFailedRoutesPersistence(t *testing.T) {

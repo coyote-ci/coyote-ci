@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	"github.com/radiation/coyote-ci/backend/internal/service"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 type AuthHandler struct {

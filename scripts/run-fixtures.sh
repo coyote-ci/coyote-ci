@@ -3,7 +3,7 @@ set -euo pipefail
 
 API_URL="${API_URL:-http://localhost:8080}"
 PROJECT_ID="${PROJECT_ID:-fixtures}"
-FIXTURE_REPO_URL="${FIXTURE_REPO_URL:-https://github.com/radiation/coyote-ci-fixtures.git}"
+FIXTURE_REPO_URL="${FIXTURE_REPO_URL:-https://github.com/coyote-ci/coyote-ci-fixtures.git}"
 FIXTURE_REF="${FIXTURE_REF:-main}"
 TRIGGER_WAIT_TIMEOUT_SECONDS="${TRIGGER_WAIT_TIMEOUT_SECONDS:-120}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-2}"
@@ -54,7 +54,7 @@ Scenarios:
 Optional environment variables:
   API_URL            Default: http://localhost:8080
   PROJECT_ID         Default: fixtures
-  FIXTURE_REPO_URL   Default: https://github.com/radiation/coyote-ci-fixtures.git
+  FIXTURE_REPO_URL   Default: https://github.com/coyote-ci/coyote-ci-fixtures.git
   FIXTURE_REF        Default: main
   TRIGGER_WAIT_TIMEOUT_SECONDS  Default: 120
   POLL_INTERVAL_SECONDS         Default: 2

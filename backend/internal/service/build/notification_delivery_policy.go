@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"time"
 
-	platformemail "github.com/radiation/coyote-ci/backend/internal/platform/email"
-	platformslack "github.com/radiation/coyote-ci/backend/internal/platform/slack"
+	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
 )
 
 const defaultNotificationDeliveryMaxAttempts = 3

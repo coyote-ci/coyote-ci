@@ -21,9 +21,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/cli/config"
-	"github.com/radiation/coyote-ci/backend/internal/cli/credentials"
-	releases "github.com/radiation/coyote-ci/backend/internal/release"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/credentials"
+	releases "github.com/coyote-ci/coyote-ci/backend/internal/release"
 )
 
 func TestReleasePublishCoyote(t *testing.T) {

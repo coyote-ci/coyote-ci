@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 var ErrJobManagedImageConfigNotFound = errors.New("job managed image config not found")

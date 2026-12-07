@@ -11,11 +11,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/observability"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	webhooksvc "github.com/radiation/coyote-ci/backend/internal/service/webhook"
-	githubwebhook "github.com/radiation/coyote-ci/backend/internal/webhook/github"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	webhooksvc "github.com/coyote-ci/coyote-ci/backend/internal/service/webhook"
+	githubwebhook "github.com/coyote-ci/coyote-ci/backend/internal/webhook/github"
 )
 
 type EventHandler struct {

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 )
 
 func resolveRepoPipelinePath(repoRoot string, requestedPath string) (string, string, error) {

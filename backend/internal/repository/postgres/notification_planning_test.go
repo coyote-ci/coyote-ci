@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 	"github.com/google/uuid"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
 )
 
 func TestNotificationPlanMarkerFailure(t *testing.T) {

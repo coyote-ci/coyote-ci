@@ -13,7 +13,7 @@ import (
 
 	"cloud.google.com/go/storage"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 type GCSStoreConfig struct {

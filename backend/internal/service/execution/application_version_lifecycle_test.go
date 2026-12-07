@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	executionsvc "github.com/radiation/coyote-ci/backend/internal/service/execution"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	executionsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
 )
 
 func TestApplicationVersionLifecycle_PersistsBeforeExecutionContextBuild(t *testing.T) {

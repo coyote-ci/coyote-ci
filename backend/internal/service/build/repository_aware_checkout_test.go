@@ -5,11 +5,11 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformgithubapp "github.com/radiation/coyote-ci/backend/internal/platform/githubapp"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/service/execution"
-	"github.com/radiation/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 )
 
 type checkoutRegistrationFake struct {

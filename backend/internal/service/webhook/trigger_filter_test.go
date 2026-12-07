@@ -3,7 +3,7 @@ package webhook
 import (
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func TestShouldTriggerBuild(t *testing.T) {

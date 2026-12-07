@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func TestBuildServiceDeclaredOutputsForBuild(t *testing.T) {

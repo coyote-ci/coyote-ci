@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"errors"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/google/uuid"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
 )
 
 func (r *NotificationDeliveryRepository) ListUnplannedBuildIDs(ctx context.Context, after string, limit int) (ids []string, err error) {

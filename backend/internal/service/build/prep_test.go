@@ -21,9 +21,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 )
 
 // TestPrepareBuildExecution_TransitionsQueuedToRunning verifies the happy-path

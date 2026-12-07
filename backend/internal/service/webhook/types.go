@@ -1,6 +1,6 @@
 package webhook
 
-import "github.com/radiation/coyote-ci/backend/internal/domain"
+import "github.com/coyote-ci/coyote-ci/backend/internal/domain"
 
 type WebhookMatchedBuild struct {
 	Job   domain.Job

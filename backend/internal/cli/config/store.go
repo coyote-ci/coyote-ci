@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/cli/atomicfile"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/atomicfile"
 )
 
 const (

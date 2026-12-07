@@ -1,6 +1,6 @@
 package repository
 
-import "github.com/radiation/coyote-ci/backend/internal/domain"
+import "github.com/coyote-ci/coyote-ci/backend/internal/domain"
 
 // StepCompletionDecision describes whether a completion request may mutate state.
 type StepCompletionDecision struct {

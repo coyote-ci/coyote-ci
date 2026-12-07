@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	artifactpkg "github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	workersvc "github.com/radiation/coyote-ci/backend/internal/service/worker"
+	artifactpkg "github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
 )
 
 func TestControllerStagesSubmitsRenewsAndCompletesImageBuild(t *testing.T) {

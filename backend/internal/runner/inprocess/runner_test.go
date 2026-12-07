@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
 
 func TestRunner_RunStep_Success(t *testing.T) {

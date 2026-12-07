@@ -14,8 +14,8 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 func buildColumnPosition(columns []string, want string) int {

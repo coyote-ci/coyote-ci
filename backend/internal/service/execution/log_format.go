@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func formatBuildStartLines(image string, workspacePath string, totalSteps int) []string {

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	artifactpkg "github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository/memory"
+	artifactpkg "github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
 type fakeArtifactStore struct{}

@@ -11,8 +11,8 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 var externalImageBuildMockColumns = []string{"execution_job_id", "provider", "submission_state", "external_build_id", "external_resource_name", "source_bucket", "source_object", "source_generation", "consumed_artifacts", "target_image_reference", "published_image_reference", "published_image_digest_reference", "submitted_at", "last_provider_status", "terminal_result", "image_digest", "external_log_url", "failure_detail", "created_at", "updated_at"}

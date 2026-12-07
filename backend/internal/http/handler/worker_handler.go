@@ -4,9 +4,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	workersvc "github.com/radiation/coyote-ci/backend/internal/service/worker"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
 )
 
 type WorkerHandler struct {

@@ -19,7 +19,7 @@ import (
 	"testing"
 
 	"cloud.google.com/go/storage"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func TestNewGCSStore_ValidatesConfigAndTrimsPrefix(t *testing.T) {

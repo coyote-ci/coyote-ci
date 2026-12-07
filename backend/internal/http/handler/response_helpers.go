@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 )
 
 func writeDataJSON(w http.ResponseWriter, status int, payload any) {

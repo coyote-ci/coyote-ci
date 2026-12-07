@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 func TestCollector_CollectsMatchingFiles(t *testing.T) {

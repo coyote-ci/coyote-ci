@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/service"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 // GetNotificationDefaults godoc

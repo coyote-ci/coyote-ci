@@ -44,7 +44,7 @@ cat > bin/curl <<'SH'
 while [ "$#" -gt 3 ]; do shift; done
 case "$1" in
   */releases/1.2.3.json) cp "$FIXTURE" "$3";;
-  https://raw.githubusercontent.com/radiation/coyote-ci/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/*)
+  https://raw.githubusercontent.com/coyote-ci/coyote-ci/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/*)
     [ "${FAIL_ASSETS:-}" != yes ] || exit 22
     cp "$repo/${1#*/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/}" "$3";;
   *) exit 1;;
@@ -87,7 +87,7 @@ for invalid in '' a "$(printf '%064d' 0 | tr 0 z)"; do
 done
 cp site/secrets/push_event fixture-push-event
 [[ $(push_start) == "$(cat site/secrets/push_event)" ]]
-tree=https://github.com/radiation/coyote-ci/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+tree=https://github.com/coyote-ci/coyote-ci/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 links=$(grep -Eo '\]\([^)]+\)' "$R/single-host-compose.md")
 while IFS= read -r link; do
   target=${link:2:${#link}-3}

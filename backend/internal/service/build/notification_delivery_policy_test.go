@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	platformemail "github.com/radiation/coyote-ci/backend/internal/platform/email"
+	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
 )
 
 func TestMinimumNotificationClaimDuration(t *testing.T) {

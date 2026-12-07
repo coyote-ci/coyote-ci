@@ -14,12 +14,12 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/radiation/coyote-ci/backend/internal/apiclient"
-	cliconfig "github.com/radiation/coyote-ci/backend/internal/cli/config"
-	"github.com/radiation/coyote-ci/backend/internal/cli/credentials"
-	"github.com/radiation/coyote-ci/backend/internal/cli/output"
-	releases "github.com/radiation/coyote-ci/backend/internal/release"
-	"github.com/radiation/coyote-ci/backend/internal/versioninfo"
+	"github.com/coyote-ci/coyote-ci/backend/internal/apiclient"
+	cliconfig "github.com/coyote-ci/coyote-ci/backend/internal/cli/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/credentials"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/output"
+	releases "github.com/coyote-ci/coyote-ci/backend/internal/release"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioninfo"
 )
 
 type ConfigStore interface {

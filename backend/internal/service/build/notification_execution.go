@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/observability"
-	platformemail "github.com/radiation/coyote-ci/backend/internal/platform/email"
-	platformslack "github.com/radiation/coyote-ci/backend/internal/platform/slack"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
+	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 func (s *BuildNotificationService) sendTerminalNotification(ctx context.Context, build domain.Build, eventType domain.NotificationEventType, destinations []notificationDestination) error {

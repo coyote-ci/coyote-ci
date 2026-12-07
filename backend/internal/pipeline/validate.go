@@ -7,9 +7,9 @@ import (
 	"regexp"
 	"strings"
 
-	cachepkg "github.com/radiation/coyote-ci/backend/internal/cache"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/versioning"
+	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
 )
 
 // validEnvKey matches POSIX-style environment variable names: letters, digits, underscore, starting with letter or underscore.

@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/apiclient"
-	"github.com/radiation/coyote-ci/backend/internal/cli/config"
-	"github.com/radiation/coyote-ci/backend/internal/cli/credentials"
-	"github.com/radiation/coyote-ci/backend/internal/versioninfo"
+	"github.com/coyote-ci/coyote-ci/backend/internal/apiclient"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/credentials"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioninfo"
 )
 
 func TestMain(tests *testing.M) {

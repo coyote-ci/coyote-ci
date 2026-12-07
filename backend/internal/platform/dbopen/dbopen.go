@@ -3,8 +3,8 @@ package dbopen
 import (
 	"fmt"
 
-	"github.com/radiation/coyote-ci/backend/internal/platform/config"
-	platformdb "github.com/radiation/coyote-ci/backend/internal/platform/db"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	platformdb "github.com/coyote-ci/coyote-ci/backend/internal/platform/db"
 )
 
 func ConfigMode(cfg config.Config) string {

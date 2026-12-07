@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	cachepkg "github.com/radiation/coyote-ci/backend/internal/cache"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 func TestWorkspaceHelperCacheServiceRestoreHitMarksAccessed(t *testing.T) {

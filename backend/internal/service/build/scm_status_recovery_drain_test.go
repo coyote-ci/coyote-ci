@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
 
 func newTerminalTestDrain(t *testing.T, builds *memoryrepo.BuildRepository, publisher *recordingSCMPublisher, batchSize int) *SCMStatusRecoveryDrain {

@@ -10,8 +10,8 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 var apiTokenMockColumns = []string{"id", "user_id", "name", "scopes", "token_hash", "token_prefix", "expires_at", "last_used_at", "revoked_at", "created_at", "updated_at"}

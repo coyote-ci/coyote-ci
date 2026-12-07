@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	"github.com/radiation/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 )
 
 type fakeWorkspace struct {

@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
 
 func TestStepExecutionContextBuilder_ApplicationVersionOverridesUserEnvironment(t *testing.T) {

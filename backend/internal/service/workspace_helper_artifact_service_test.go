@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 type stalledArtifactFetcher struct{ t *testing.T }

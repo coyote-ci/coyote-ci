@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 )
 
 type buildStatusPayload struct {

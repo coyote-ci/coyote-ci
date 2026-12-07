@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformslack "github.com/radiation/coyote-ci/backend/internal/platform/slack"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	repositorymemory "github.com/radiation/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
 type fakeSlackDirectoryClient struct {

@@ -6,8 +6,8 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 const artifactBrowseIdentityExpression = `COALESCE(b.job_id::text, b.id::text) || '::' || a.logical_path`

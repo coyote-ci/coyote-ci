@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	"github.com/radiation/coyote-ci/backend/internal/source"
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 type ServerSourceArchivePreparer struct {

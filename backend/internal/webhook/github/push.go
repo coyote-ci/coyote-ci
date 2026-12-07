@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 var ErrUnsupportedEvent = errors.New("unsupported github webhook event")

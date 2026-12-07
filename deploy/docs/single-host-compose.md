@@ -9,7 +9,7 @@ Start in a new private installation directory. Select an exact published [produc
 ```sh
 umask 077
 mkdir coyote-install && cd coyote-install
-curl -fSLo install-assets.sh "https://raw.githubusercontent.com/radiation/coyote-ci/$INSTALLER_COMMIT/deploy/compose/install-assets.sh"
+curl -fSLo install-assets.sh "https://raw.githubusercontent.com/coyote-ci/coyote-ci/$INSTALLER_COMMIT/deploy/compose/install-assets.sh"
 sh install-assets.sh "$VERSION"
 R="$PWD/releases/$VERSION"
 sh "$R/install-assets.sh" init

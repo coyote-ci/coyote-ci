@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 var ErrWorkspaceHelperArtifactInvalidInput = errors.New("invalid workspace helper artifact input")

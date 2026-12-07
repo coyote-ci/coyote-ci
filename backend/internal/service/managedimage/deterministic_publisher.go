@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 )
 
 // DeterministicPublisher is a local-first publisher used for this slice.

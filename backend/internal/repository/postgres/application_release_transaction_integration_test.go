@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	releasesvc "github.com/coyote-ci/coyote-ci/backend/internal/service/release"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
+	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
 	"github.com/google/uuid"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	releasesvc "github.com/radiation/coyote-ci/backend/internal/service/release"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
-	workersvc "github.com/radiation/coyote-ci/backend/internal/service/worker"
 )
 
 func TestApplicationReleaseRepository_FinalizationAndPromotionTransactions_Postgres(t *testing.T) {

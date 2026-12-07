@@ -6,7 +6,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 func executionTiming(job domain.ExecutionJob, kubernetesJob *batchv1.Job, pod *corev1.Pod) domain.ExecutionTiming {

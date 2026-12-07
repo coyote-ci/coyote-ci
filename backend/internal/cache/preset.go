@@ -5,7 +5,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 var ErrUnknownPreset = errors.New("unknown cache preset")

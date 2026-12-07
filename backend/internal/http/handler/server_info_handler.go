@@ -3,8 +3,8 @@ package handler
 import (
 	"net/http"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/versioninfo"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioninfo"
 )
 
 type ServerInfoHandler struct{}

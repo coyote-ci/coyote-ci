@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/platform/config"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/service"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 type stubProjectRepository struct {

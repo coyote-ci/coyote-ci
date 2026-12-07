@@ -5,7 +5,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 type RecoveryService struct {

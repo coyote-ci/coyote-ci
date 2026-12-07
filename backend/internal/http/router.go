@@ -9,8 +9,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/http/handler"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 )
 
 // maxRequestBodySize is the default limit applied to POST/PUT/PATCH request

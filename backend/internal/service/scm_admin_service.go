@@ -8,10 +8,10 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformgithubapp "github.com/radiation/coyote-ci/backend/internal/platform/githubapp"
-	platformsecret "github.com/radiation/coyote-ci/backend/internal/platform/secret"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
+	platformsecret "github.com/coyote-ci/coyote-ci/backend/internal/platform/secret"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 var ErrSCMConnectionDisplayNameRequired = errors.New("display_name is required")

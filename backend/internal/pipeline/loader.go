@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/versioning"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
 
 	"gopkg.in/yaml.v3"
 )

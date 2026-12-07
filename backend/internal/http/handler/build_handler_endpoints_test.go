@@ -19,14 +19,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	repositorymemory "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
 )
 
 const testProjectID = "11111111-1111-1111-1111-111111111111"

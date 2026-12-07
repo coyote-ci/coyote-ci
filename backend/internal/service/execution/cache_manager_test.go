@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	cachepkg "github.com/radiation/coyote-ci/backend/internal/cache"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
+	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
 
 func TestStepCacheManager_PrepareRestoreHitAddsMountsAndMarksEntry(t *testing.T) {

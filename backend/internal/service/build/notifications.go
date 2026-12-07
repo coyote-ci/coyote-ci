@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/observability"
-	platformemail "github.com/radiation/coyote-ci/backend/internal/platform/email"
-	platformslack "github.com/radiation/coyote-ci/backend/internal/platform/slack"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
+	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 var ErrEmailNotificationsDisabled = errors.New("email notifications are disabled")

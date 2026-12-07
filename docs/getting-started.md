@@ -9,7 +9,7 @@ Use the [single-host installation guide](../deploy/docs/single-host-compose.md#f
 ## Save a job
 
 1. In **Projects > Project directory**, expand **Create Project**. Enter `Demo` for Name and `demo` for Slug, then create the project.
-2. Open **Projects > All jobs**, then **Create Job**. Select Demo, name the job `Proof`, and set Repository URL to `https://github.com/radiation/coyote-ci-fixtures.git` and default ref to `main`. Leave the job enabled for manual runs.
+2. Open **Projects > All jobs**, then **Create Job**. Select Demo, name the job `Proof`, and set Repository URL to `https://github.com/coyote-ci/coyote-ci-fixtures.git` and default ref to `main`. Leave the job enabled for manual runs.
 3. Choose **Inline YAML** and paste the complete pipeline below. Save the job. Inline means the pipeline definition lives with the job; the build still checks out source from Git. Both server and worker need access to GitHub, and Docker must be able to pull the public Alpine image.
 
 ```yaml

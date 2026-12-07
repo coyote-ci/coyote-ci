@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/cli/config"
-	"github.com/radiation/coyote-ci/backend/internal/cli/credentials"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/credentials"
 )
 
 func TestProjectDiscoveryCommands(t *testing.T) {

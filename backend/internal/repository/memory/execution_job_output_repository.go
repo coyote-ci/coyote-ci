@@ -5,7 +5,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 type ExecutionJobOutputRepository struct {

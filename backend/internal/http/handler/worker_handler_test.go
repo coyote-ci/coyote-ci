@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	workersvc "github.com/radiation/coyote-ci/backend/internal/service/worker"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
 )
 
 type workerHandlerBuildBoundary struct{}

@@ -10,9 +10,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	repositorymemory "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
 )
 
 func TestVersionTagHandler_CreateAndList(t *testing.T) {

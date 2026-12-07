@@ -15,13 +15,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	workersvc "github.com/radiation/coyote-ci/backend/internal/service/worker"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
 )
 
 func TestControllerCreatesDeterministicSecureJob(t *testing.T) {

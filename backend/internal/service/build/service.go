@@ -6,16 +6,16 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/radiation/coyote-ci/backend/internal/artifact"
-	cachepkg "github.com/radiation/coyote-ci/backend/internal/cache"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	"github.com/radiation/coyote-ci/backend/internal/service/execution"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
-	"github.com/radiation/coyote-ci/backend/internal/source"
-	workspacepkg "github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
+	workspacepkg "github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 var ErrBuildNotFound = errors.New("build not found")

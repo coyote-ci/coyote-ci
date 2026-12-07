@@ -9,11 +9,11 @@ import (
 
 	"github.com/google/uuid"
 
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	webhooksvc "github.com/radiation/coyote-ci/backend/internal/service/webhook"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	webhooksvc "github.com/coyote-ci/coyote-ci/backend/internal/service/webhook"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 var ErrJobNotFound = errors.New("job not found")

@@ -1,8 +1,8 @@
 package pipeline
 
 import (
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/versioning"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
 )
 
 // ResolvedPipeline is the internal normalized representation of a pipeline config.

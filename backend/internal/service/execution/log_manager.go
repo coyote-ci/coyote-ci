@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 type ExecutionLogManager struct {

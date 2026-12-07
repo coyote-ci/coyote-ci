@@ -12,11 +12,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/apiclient"
-	"github.com/radiation/coyote-ci/backend/internal/cli/config"
-	"github.com/radiation/coyote-ci/backend/internal/cli/credentials"
-	"github.com/radiation/coyote-ci/backend/internal/cli/output"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/apiclient"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/credentials"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli/output"
 )
 
 type failWriter struct{}

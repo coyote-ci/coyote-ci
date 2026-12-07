@@ -4,7 +4,7 @@
 
 **Resilient CI. Agent-native workflows. First-class artifacts.**
 
-[![CI](https://github.com/radiation/coyote-ci/actions/workflows/ci.yml/badge.svg)](https://github.com/radiation/coyote-ci/actions/workflows/ci.yml) [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/coyote-ci/coyote-ci/actions/workflows/ci.yml/badge.svg)](https://github.com/coyote-ci/coyote-ci/actions/workflows/ci.yml) [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 
 Coyote CI is an open-source, self-hosted continuous integration server and artifact repository for engineering teams and autonomous coding agents. Run a saved job from the web or CLI, inspect the steps and logs, and trace a published artifact back to the build and source revision that produced it.
 
@@ -47,7 +47,7 @@ Use a dedicated trusted Linux amd64 or arm64 Docker host with Compose 2.24.4+, B
   INSTALLER_COMMIT=a188bb5d0896d4771114f3985c330c660f43b8e1
   umask 077
   mkdir coyote-install && cd coyote-install
-  curl -fSLo install-assets.sh "https://raw.githubusercontent.com/radiation/coyote-ci/$INSTALLER_COMMIT/deploy/compose/install-assets.sh"
+  curl -fSLo install-assets.sh "https://raw.githubusercontent.com/coyote-ci/coyote-ci/$INSTALLER_COMMIT/deploy/compose/install-assets.sh"
   sha256() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
   test "$(sha256 install-assets.sh)" = 2b50ab639da957a177c858853d5f368b5cd836c4d05c0a53b92d5fb58083b52d
   sh install-assets.sh "$VERSION"
@@ -69,7 +69,7 @@ Open `http://127.0.0.1:3000`. For authenticated deployments, external PostgreSQL
 
 ## Run your first pipeline
 
-In **Projects > Project directory**, create `Demo` with slug `demo`. Under **Projects > All jobs**, create an enabled job named `Proof` in Demo. Set its repository to `https://github.com/radiation/coyote-ci-fixtures.git` and default ref to `main`. Choose **Inline YAML**:
+In **Projects > Project directory**, create `Demo` with slug `demo`. Under **Projects > All jobs**, create an enabled job named `Proof` in Demo. Set its repository to `https://github.com/coyote-ci/coyote-ci-fixtures.git` and default ref to `main`. Choose **Inline YAML**:
 
 ```yaml
 version: 1

@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

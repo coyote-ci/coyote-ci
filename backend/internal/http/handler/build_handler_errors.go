@@ -4,7 +4,7 @@ import (
 	"errors"
 	"net/http"
 
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 func (h *BuildHandler) writeServiceError(w http.ResponseWriter, err error) {

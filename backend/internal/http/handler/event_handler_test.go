@@ -15,12 +15,12 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/observability"
-	repositorymemory "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/service"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	webhooksvc "github.com/radiation/coyote-ci/backend/internal/service/webhook"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
+	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	webhooksvc "github.com/coyote-ci/coyote-ci/backend/internal/service/webhook"
 )
 
 func TestEventHandler_IngestPushEvent(t *testing.T) {

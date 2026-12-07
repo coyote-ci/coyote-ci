@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	"github.com/radiation/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 )
 
 type fakeFetcher struct {

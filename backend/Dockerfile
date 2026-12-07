@@ -47,8 +47,8 @@ ARG COYOTE_SERVER_VERSION=
 ARG COYOTE_WORKER_VERSION=
 ARG COYOTE_COMMIT=unknown
 ARG COYOTE_BUILD_DATE=
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/radiation/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_SERVER_VERSION:-$COYOTE_APPLICATION_VERSION} -X github.com/radiation/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/radiation/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o server ./cmd/server
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/radiation/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_WORKER_VERSION:-$COYOTE_APPLICATION_VERSION} -X github.com/radiation/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/radiation/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o worker ./cmd/worker
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_SERVER_VERSION:-$COYOTE_APPLICATION_VERSION} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_WORKER_VERSION:-$COYOTE_APPLICATION_VERSION} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o worker ./cmd/worker
 
 FROM source AS mcp-builder
 
@@ -57,7 +57,7 @@ ARG TARGETARCH
 ARG COYOTE_APPLICATION_VERSION=dev
 ARG COYOTE_COMMIT=unknown
 ARG COYOTE_BUILD_DATE=
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/radiation/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_APPLICATION_VERSION} -X github.com/radiation/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/radiation/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o mcp ./cmd/mcp
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_APPLICATION_VERSION} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o mcp ./cmd/mcp
 
 FROM source AS migration-builder
 

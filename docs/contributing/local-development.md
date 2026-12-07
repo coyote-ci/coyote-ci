@@ -7,7 +7,7 @@ This stack runs trusted development workloads on a local Docker daemon. It is no
 Install Git and Docker Engine with Compose v2 (Docker Desktop on macOS). You do not need host Go, Node, a cloud account, or repository credentials for the stack. A cold start needs network access to public container registries, Debian packages, Go modules and npm. From a new checkout:
 
 ```bash
-git clone https://github.com/radiation/coyote-ci.git
+git clone https://github.com/coyote-ci/coyote-ci.git
 cd coyote-ci
 cp .env.example .env
 docker compose up -d --build
@@ -61,7 +61,7 @@ To run native processes instead of their Compose counterparts, start only `docke
 
 In the development stack's disabled auth mode, the sample `POST /api/dev/notifications/sample-build` exercises the real SMTP sender. Check the message in Mailpit at `http://localhost:8025` or inspect `/api/v1/messages` there. Set `EMAIL_NOTIFICATIONS_ENABLED`, `EMAIL_NOTIFICATION_RECIPIENTS`, `SMTP_HOST`, `SMTP_PORT` and `SMTP_FROM_ADDRESS`; optional SMTP credentials are not needed for local Mailpit. To check a real terminal event, configure a target and subscription for your fixture project and run a failing job. See [notification settings](../guides/builds-and-notifications.md) and [REST contracts](../../backend/docs/swagger.yaml).
 
-For repeatable build/queue examples use the [fixture runner](../../scripts/run-fixtures.sh) with the public `radiation/coyote-ci-fixtures` repository. Success, intentional failure, long logs and artifact collection use different repository pipeline paths. The optional `real-network` group needs external registries and package hosts. For cache investigation run the same cache job twice; compare lookup, restore and save messages, not just elapsed time. Point all clients at the local fixture instance, not a shared server.
+For repeatable build/queue examples use the [fixture runner](../../scripts/run-fixtures.sh) with the public `coyote-ci/coyote-ci-fixtures` repository. Success, intentional failure, long logs and artifact collection use different repository pipeline paths. The optional `real-network` group needs external registries and package hosts. For cache investigation run the same cache job twice; compare lookup, restore and save messages, not just elapsed time. Point all clients at the local fixture instance, not a shared server.
 
 ## Optional MCP smoke check
 

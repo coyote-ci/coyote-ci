@@ -12,11 +12,11 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	"github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	buildsvc "github.com/radiation/coyote-ci/backend/internal/service/build"
-	webhooksvc "github.com/radiation/coyote-ci/backend/internal/service/webhook"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	webhooksvc "github.com/coyote-ci/coyote-ci/backend/internal/service/webhook"
 )
 
 type selectorAwareProjectRepo struct {

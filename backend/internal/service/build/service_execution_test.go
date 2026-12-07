@@ -16,16 +16,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/artifact"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	steprunner "github.com/radiation/coyote-ci/backend/internal/runner"
-	inprocessrunner "github.com/radiation/coyote-ci/backend/internal/runner/inprocess"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
-	"github.com/radiation/coyote-ci/backend/internal/source"
-	workspacepkg "github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	steprunner "github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	inprocessrunner "github.com/coyote-ci/coyote-ci/backend/internal/runner/inprocess"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
+	workspacepkg "github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 type recordingWorkspaceRevisionStore struct {

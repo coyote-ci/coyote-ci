@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	releasesvc "github.com/radiation/coyote-ci/backend/internal/service/release"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	releasesvc "github.com/coyote-ci/coyote-ci/backend/internal/service/release"
 )
 
 func TestApplicationReleaseHandlerGetByBuild(t *testing.T) {

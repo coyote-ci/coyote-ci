@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/platform/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 )
 
 func TestConfigMode_UsesDatabaseURL(t *testing.T) {

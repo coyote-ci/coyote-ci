@@ -16,7 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/radiation/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 )
 
 const defaultTimeout = 10 * time.Second

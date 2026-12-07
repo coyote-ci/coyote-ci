@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 )
 
 func TestResolveRepoPipelinePath(t *testing.T) {

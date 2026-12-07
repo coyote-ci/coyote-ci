@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 )
 
 func TestClassifyBuildSourceFailureReason(t *testing.T) {

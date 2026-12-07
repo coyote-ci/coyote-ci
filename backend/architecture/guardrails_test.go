@@ -13,7 +13,7 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-const backendModulePath = "github.com/radiation/coyote-ci/backend"
+const backendModulePath = "github.com/coyote-ci/coyote-ci/backend"
 
 func TestBackendArchitectureGuardrails(t *testing.T) {
 	t.Helper()

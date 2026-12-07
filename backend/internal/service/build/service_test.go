@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	steprunner "github.com/radiation/coyote-ci/backend/internal/runner"
-	versiontagsvc "github.com/radiation/coyote-ci/backend/internal/service/versiontag"
-	"github.com/radiation/coyote-ci/backend/internal/source"
-	"github.com/radiation/coyote-ci/backend/internal/workspace"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	steprunner "github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 type fakeBuildVersionTagger struct {

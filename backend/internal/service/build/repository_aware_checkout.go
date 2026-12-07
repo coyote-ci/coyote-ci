@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformgithubapp "github.com/radiation/coyote-ci/backend/internal/platform/githubapp"
-	"github.com/radiation/coyote-ci/backend/internal/source"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 )
 
 var ErrRepositoryCheckoutIdentityIncomplete = errors.New("repository checkout identity is incomplete")

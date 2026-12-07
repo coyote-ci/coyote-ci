@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
-	"github.com/radiation/coyote-ci/backend/internal/service/execution"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
 )
 
 func TestStepExecutionContextBuilder_BindsPersistedJobAsAuthoritativePlan(t *testing.T) {

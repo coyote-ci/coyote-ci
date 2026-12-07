@@ -3,8 +3,8 @@ package build
 import (
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/pipeline"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 )
 
 func TestPipelineStepsToDomainPreservesImageBuildInputs(t *testing.T) {

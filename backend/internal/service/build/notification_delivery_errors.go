@@ -5,9 +5,9 @@ import (
 	"errors"
 	"net"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	platformemail "github.com/radiation/coyote-ci/backend/internal/platform/email"
-	platformslack "github.com/radiation/coyote-ci/backend/internal/platform/slack"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
 )
 
 type notificationFailureDecision struct {

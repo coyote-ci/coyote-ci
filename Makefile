@@ -3,7 +3,7 @@
 CLI_VERSION ?= dev
 CLI_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 CLI_BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-CLI_LDFLAGS := -X github.com/radiation/coyote-ci/backend/internal/versioninfo.Version=$(CLI_VERSION) -X github.com/radiation/coyote-ci/backend/internal/versioninfo.Commit=$(CLI_COMMIT) -X github.com/radiation/coyote-ci/backend/internal/versioninfo.BuildDate=$(CLI_BUILD_DATE)
+CLI_LDFLAGS := -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Version=$(CLI_VERSION) -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Commit=$(CLI_COMMIT) -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.BuildDate=$(CLI_BUILD_DATE)
 
 GOOSE := go run github.com/pressly/goose/v3/cmd/goose@v3.24.1
 MIGRATIONS_DIR := backend/db/migrations

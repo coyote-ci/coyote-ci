@@ -10,8 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 const workspaceRevisionColumns = `id, producing_execution_job_id, build_id, node_id, attempt_number, parent_revision_id, status, content_digest, storage_key, storage_provider, size_bytes, created_at, published_at, deleted_at`

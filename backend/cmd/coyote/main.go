@@ -6,7 +6,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/radiation/coyote-ci/backend/internal/cli"
+	"github.com/coyote-ci/coyote-ci/backend/internal/cli"
 )
 
 func main() {

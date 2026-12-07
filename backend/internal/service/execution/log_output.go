@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radiation/coyote-ci/backend/internal/logs"
-	"github.com/radiation/coyote-ci/backend/internal/runner"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
 
 func WriteExecutionSystemLogLine(ctx context.Context, sink logs.LogSink, request runner.RunStepRequest, appender logs.StepLogChunkAppender, line string) error {

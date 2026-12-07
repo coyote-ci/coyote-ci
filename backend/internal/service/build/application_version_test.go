@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	memoryrepo "github.com/radiation/coyote-ci/backend/internal/repository/memory"
-	releasesvc "github.com/radiation/coyote-ci/backend/internal/service/release"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	releasesvc "github.com/coyote-ci/coyote-ci/backend/internal/service/release"
 )
 
 type legacyReleaseRepository struct{ createCalls int }

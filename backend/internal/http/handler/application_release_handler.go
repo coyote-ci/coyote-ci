@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	releasesvc "github.com/coyote-ci/coyote-ci/backend/internal/service/release"
 	"github.com/go-chi/chi/v5"
-	"github.com/radiation/coyote-ci/backend/internal/api"
-	"github.com/radiation/coyote-ci/backend/internal/auth"
-	"github.com/radiation/coyote-ci/backend/internal/domain"
-	"github.com/radiation/coyote-ci/backend/internal/repository"
-	releasesvc "github.com/radiation/coyote-ci/backend/internal/service/release"
 )
 
 type ApplicationReleaseHandler struct {

@@ -19,6 +19,7 @@ import {
   runJob,
   updateJob,
 } from "../api";
+import type { Job } from "../types/job";
 
 function HistoryControls() {
   const navigate = useNavigate();
@@ -297,6 +298,9 @@ describe("JobDetailPage", () => {
     fireEvent.change(screen.getByLabelText("Name"), {
       target: { value: "backend-ci-updated" },
     });
+    fireEvent.change(screen.getByLabelText("Repository URL"), {
+      target: { value: " https://github.com/example/new-backend.git " },
+    });
     fireEvent.change(screen.getByLabelText("Managed Image Name"), {
       target: { value: "go-1-24" },
     });
@@ -307,7 +311,7 @@ describe("JobDetailPage", () => {
       expect(mockedUpdateJob).toHaveBeenCalledWith("job-1", {
         name: "backend-ci-updated",
         priority: 5,
-        repository_url: "https://github.com/example/backend.git",
+        repository_url: "https://github.com/example/new-backend.git",
         default_ref: "main",
         push_enabled: true,
         pull_request_enabled: true,
@@ -328,6 +332,80 @@ describe("JobDetailPage", () => {
       });
       expect(screen.getByText("Job saved.")).toBeTruthy();
     });
+  });
+
+  it("saves push trigger settings without changing the registered repository", async () => {
+    const registeredJob = {
+      id: "job-1",
+      project_id: "project-1",
+      name: "registered-ci",
+      priority: 5,
+      repository_id: "repo-1",
+      repository_url: "https://github.com/example/backend.git",
+      repository: {
+        id: "repo-1",
+        connection_id: "connection-1",
+        owner: "example",
+        name: "backend",
+        full_name: "example/backend",
+        web_url: "https://github.com/example/backend",
+        default_branch: "main",
+        archived: false,
+        disabled: false,
+      },
+      default_ref: "main",
+      push_enabled: false,
+      pull_request_enabled: false,
+      pipeline_yaml:
+        "version: 1\nsteps:\n  - name: test\n    run: go test ./...",
+      enabled: true,
+      created_at: "2026-03-30T00:00:00Z",
+      updated_at: "2026-03-30T00:00:00Z",
+    };
+    mockedGetJob.mockResolvedValueOnce(registeredJob);
+    mockedUpdateJob.mockImplementationOnce(async (_jobID, input) => {
+      if ("repository_url" in input || "repository_id" in input) {
+        throw new Error("Registered repository assignment must be unchanged");
+      }
+      return {
+        ...registeredJob,
+        push_enabled: input.push_enabled ?? registeredJob.push_enabled,
+        push_branch: input.push_branch,
+      } satisfies Job;
+    });
+    let queryClient: QueryClient | undefined;
+    renderPage(
+      (client) => (queryClient = client),
+      "/jobs/job-1?view=configuration",
+    );
+
+    fireEvent.click(await screen.findByLabelText("Enable push trigger"));
+    fireEvent.change(screen.getByLabelText("Push Branch"), {
+      target: { value: " release/main " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Job" }));
+
+    await waitFor(() => {
+      expect(mockedUpdateJob).toHaveBeenCalledOnce();
+      const request = mockedUpdateJob.mock.calls[0];
+      expect(request).toEqual([
+        "job-1",
+        expect.objectContaining({
+          push_enabled: true,
+          push_branch: "release/main",
+        }),
+      ]);
+      expect(request?.[1]).not.toHaveProperty("repository_url");
+      expect(request?.[1]).not.toHaveProperty("repository_id");
+    });
+    expect(await screen.findByText("Job saved.")).toBeInTheDocument();
+    expect(queryClient?.getQueryData(["job", "job-1"])).toMatchObject({
+      repository_id: "repo-1",
+      repository: registeredJob.repository,
+    });
+    expect(screen.getByText("Registered repository")).toBeInTheDocument();
+    expect(screen.getByText("example/backend")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Repository URL")).not.toBeInTheDocument();
   });
 
   it("shows the job loading state", () => {

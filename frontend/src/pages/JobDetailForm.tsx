@@ -28,7 +28,7 @@ function formValues(job: Job) {
   return {
     name: job.name,
     priority: String(job.priority),
-    repositoryURL: job.repository_url,
+    repositoryURL: job.repository_id ? "" : job.repository_url,
     defaultRef: job.default_ref,
     pushEnabled: job.push_enabled,
     pullRequestEnabled: job.pull_request_enabled,
@@ -61,7 +61,7 @@ export function JobConfiguration({
     >
       <h3>Job Configuration</h3>
       <JobDetailForm
-        jobID={job.id}
+        job={job}
         values={values}
         change={(patch) =>
           setDraft((current) => ({ ...(current ?? values), ...patch }))
@@ -73,17 +73,18 @@ export function JobConfiguration({
 }
 
 function JobDetailForm({
-  jobID,
+  job,
   values,
   change,
   onSaved,
 }: {
-  jobID: string;
+  job: Job;
   values: ReturnType<typeof formValues>;
   change: (patch: Partial<ReturnType<typeof formValues>>) => void;
   onSaved: () => void;
 }) {
   const queryClient = useQueryClient();
+  const registeredRepositoryID = job.repository_id;
   const {
     name,
     priority,
@@ -123,7 +124,9 @@ function JobDetailForm({
       const base = {
         name: name.trim(),
         priority: Number.parseInt(priority, 10),
-        repository_url: repositoryURL.trim(),
+        ...(!registeredRepositoryID && {
+          repository_url: repositoryURL.trim(),
+        }),
         default_ref: defaultRef.trim(),
         push_enabled: pushEnabled,
         pull_request_enabled: pullRequestEnabled,
@@ -166,8 +169,16 @@ function JobDetailForm({
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
-    if (!name.trim() || !repositoryURL.trim() || !defaultRef.trim()) {
-      setErrorMessage("Name, repository URL, and default ref are required.");
+    if (
+      !name.trim() ||
+      !defaultRef.trim() ||
+      (!registeredRepositoryID && !repositoryURL.trim())
+    ) {
+      setErrorMessage(
+        registeredRepositoryID
+          ? "Name and default ref are required."
+          : "Name, repository URL, and default ref are required.",
+      );
       return;
     }
 
@@ -203,7 +214,7 @@ function JobDetailForm({
       return;
     }
 
-    saveMutation.mutate(jobID);
+    saveMutation.mutate(job.id);
   };
 
   const isSubmitting = saveMutation.isPending;
@@ -230,13 +241,28 @@ function JobDetailForm({
           disabled={isSubmitting}
         />
 
-        <label htmlFor="job-repository-url">Repository URL</label>
-        <input
-          id="job-repository-url"
-          value={repositoryURL}
-          onChange={(event) => change({ repositoryURL: event.target.value })}
-          disabled={isSubmitting}
-        />
+        {registeredRepositoryID ? (
+          <div>
+            <strong>Registered repository</strong>
+            <div>
+              {job.repository?.full_name ||
+                job.repository_url ||
+                registeredRepositoryID}
+            </div>
+          </div>
+        ) : (
+          <>
+            <label htmlFor="job-repository-url">Repository URL</label>
+            <input
+              id="job-repository-url"
+              value={repositoryURL}
+              onChange={(event) =>
+                change({ repositoryURL: event.target.value })
+              }
+              disabled={isSubmitting}
+            />
+          </>
+        )}
 
         <label htmlFor="job-default-ref">Default Ref</label>
         <input

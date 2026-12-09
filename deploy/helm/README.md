@@ -447,6 +447,8 @@ use a forward fix or a separately planned database-and-artifact restore.
 
 ### GKE operations
 
+For the hosted 0.0.44 two-phase cutover, use the [production hostname migration runbook](../docs/production-hostname-migration.md). It starts from verified live values and a digest-pinned chart rather than applying the final overlay directly.
+
 Use the maintained environment values and the resolved immutable image overlay:
 
 ```sh

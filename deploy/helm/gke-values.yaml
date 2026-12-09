@@ -38,8 +38,8 @@ auth:
   oidc:
     issuerURL: https://accounts.google.com
     clientID: 103285386186-l6i66iivpnhsa9a7036k8lleodogkncb.apps.googleusercontent.com
-    redirectURL: https://coyote-ci.bryanchoate.com/auth/callback
-  publicURL: https://coyote-ci.bryanchoate.com
+    redirectURL: https://ci.coyote-ci.com/auth/callback
+  publicURL: https://ci.coyote-ci.com
 
 worker:
   enabled: true
@@ -63,6 +63,8 @@ mcp:
     omitEmptyAllowedOrigins: true
 gateway:
   enabled: true
-  hostname: coyote-ci.bryanchoate.com
+  hostnames:
+    - coyote-ci.bryanchoate.com
+    - ci.coyote-ci.com
   addressName: coyote-staging-gateway-ip
   certificateMap: coyote-staging-gateway-map

@@ -172,6 +172,7 @@ gateway:
   enabled: false
   name: coyote-temporary-public
   hostname: ""
+  hostnames: []
   addressName: ""
   certificateMap: ""
   className: gke-l7-global-external-managed

@@ -210,6 +210,53 @@ migration = resource(control, "Job", "coyote-migrate-portable-1")
 abort "migration must precede ordinary resources" unless migration.dig("metadata", "annotations", "helm.sh/hook") == "pre-install,pre-upgrade"
 abort "MCP must be disabled by default" if control.any? { |doc| doc["kind"] == "Deployment" && doc.dig("metadata", "name") == "coyote-mcp" }
 gke = render(root, gke: true)
+gateway_name = "coyote-temporary-public"
+legacy_hostname = "staging.example.invalid"
+hostnames = ["coyote-ci.bryanchoate.com", "ci.coyote-ci.com"]
+legacy_gateway = resource(gke, "Gateway", gateway_name)
+listeners = legacy_gateway.dig("spec", "listeners")
+expected_listeners = [["http", "HTTP", 80], ["https", "HTTPS", 443]].map do |name, protocol, port|
+  {"name" => name, "protocol" => protocol, "port" => port, "hostname" => legacy_hostname,
+   "allowedRoutes" => {"namespaces" => {"from" => "Same"}}}
+end
+abort "legacy Gateway listener restrictions changed" unless listeners == expected_listeners
+route_names = ["coyote-temporary-http-redirect", gateway_name]
+legacy_routes = route_names.zip(%w[http https]).map do |name, listener|
+  route = resource(gke, "HTTPRoute", name)
+  abort "legacy route hostname or parent binding changed" unless route.dig("spec", "hostnames") == [legacy_hostname] &&
+    route.dig("spec", "parentRefs") == [{"name" => gateway_name, "sectionName" => listener}]
+  route
+end
+expected_redirect = [{"filters" => [{"type" => "RequestRedirect", "requestRedirect" => {"scheme" => "https", "statusCode" => 301}}]}]
+abort "same-host HTTP redirect changed" unless legacy_routes.first.dig("spec", "rules") == expected_redirect
+expected_backends = [["PathPrefix", "/api"], ["PathPrefix", "/auth"], ["Exact", "/healthz"], ["Exact", "/readyz"], ["PathPrefix", "/swagger"], ["PathPrefix", "/"]].map do |type, path|
+  [type, path, [{"name" => path == "/" ? "coyote-frontend" : "coyote-server", "port" => path == "/" ? 3000 : 8080}]]
+end
+backends = legacy_routes.last.dig("spec", "rules").flat_map do |rule|
+  rule.fetch("matches").map { |match| [match.dig("path", "type"), match.dig("path", "value"), rule.fetch("backendRefs")] }
+end
+abort "HTTPS backend routing changed" unless backends == expected_backends
+
+expected_gateway = legacy_gateway.merge("spec" => legacy_gateway.fetch("spec").merge(
+  "listeners" => listeners.map { |listener| listener.reject { |key, _| key == "hostname" } }))
+["", legacy_hostname].each do |legacy|
+  documents = render(root, gke: true, overrides: {"gateway" => {"hostname" => legacy, "hostnames" => hostnames}})
+  abort "list mode must only remove Gateway listener hostnames" unless resource(documents, "Gateway", gateway_name) == expected_gateway
+  legacy_routes.each do |route|
+    expected = route.merge("spec" => route.fetch("spec").merge("hostnames" => hostnames))
+    abort "list mode must replace route hostnames and preserve routing" unless resource(documents, "HTTPRoute", route.dig("metadata", "name")) == expected
+  end
+  %w[coyote-server-public coyote-frontend-public].each do |name|
+    abort "list mode changed #{name} health checks" unless resource(documents, "HealthCheckPolicy", name) == resource(gke, "HealthCheckPolicy", name)
+  end
+end
+
+["", "https://ci.coyote-ci.com", "ci.coyote-ci.com/path", "*.coyote-ci.com", "-ci.coyote-ci.com", "136.82.20.177", "#{'a' * 64}.example.invalid"].each do |invalid|
+  render(root, gke: true, overrides: {"gateway" => {"hostnames" => [invalid]}}, failure: "hostnames")
+end
+render(root, gke: true, overrides: {"gateway" => {"hostnames" => [hostnames.first, hostnames.first]}}, failure: "hostnames")
+render(root, gke: true, overrides: {"gateway" => {"hostname" => "", "hostnames" => []}}, failure: "gateway")
+
 gke_migration = resource(gke, "Job", "coyote-migrate-portable-1")
 upgrade_migration = resource(render(root, gke: true, upgrade: true), "Job", "coyote-migrate-portable-1")
 abort "install and upgrade migration specifications differ" unless gke_migration["spec"] == upgrade_migration["spec"]

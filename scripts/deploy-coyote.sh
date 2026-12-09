@@ -28,7 +28,7 @@ approval mode; neither option performs compatibility review or workload drain.
 
 Environment overrides:
   COYOTE_CLI           CLI path (default: ./backend/tmp/coyote)
-  COYOTE_SERVER        API URL (default: https://coyote-ci.bryanchoate.com)
+  COYOTE_SERVER        API URL (default: https://ci.coyote-ci.com)
   COYOTE_RELEASE_STORE Release store (default: gs://bryanchoate-coyote-ci-releases)
   COYOTE_CHART_REPO    Publication-only Helm OCI repository (default: oci://us-central1-docker.pkg.dev/bryanchoate/coyote-ci/charts/coyote-ci)
   COYOTE_HELM_RELEASE  Helm release name (default: coyote-ci)
@@ -70,7 +70,7 @@ done
 [[ "$ONLINE_UPGRADE_APPROVED" == true && "$MAINTENANCE_ACKNOWLEDGED" == true ]] && fail 'choose either online upgrade approval or maintenance acknowledgement, not both'
 
 COYOTE_CLI="${COYOTE_CLI:-./backend/tmp/coyote}"
-COYOTE_SERVER="${COYOTE_SERVER:-https://coyote-ci.bryanchoate.com}"
+COYOTE_SERVER="${COYOTE_SERVER:-https://ci.coyote-ci.com}"
 COYOTE_RELEASE_STORE="${COYOTE_RELEASE_STORE:-gs://bryanchoate-coyote-ci-releases}"
 COYOTE_CHART_REPO="${COYOTE_CHART_REPO:-oci://us-central1-docker.pkg.dev/bryanchoate/coyote-ci/charts/coyote-ci}"
 COYOTE_HELM_RELEASE="${COYOTE_HELM_RELEASE:-coyote-ci}"

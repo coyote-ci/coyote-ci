@@ -52,7 +52,7 @@ services:
 ```
 
 ```sh
-curl -i -X POST https://coyote-ci.bryanchoate.com/api/internal/workspace-helper/capabilities
+curl -i -X POST https://ci.coyote-ci.com/api/internal/workspace-helper/capabilities
 ```
 
 After enablement, the endpoint must no longer return `404`; `400`, `401`, or `403`

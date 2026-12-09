@@ -180,7 +180,12 @@ require_command kubectl
 require_command shasum
 
 [[ -n "$hostname" && "$hostname" != *"://"* && "$hostname" != */* ]] || { echo "GKE_TEMPORARY_HOSTNAME must be a hostname" >&2; exit 1; }
-[[ "$hostname" != "coyote-ci.bryanchoate.com" ]] || { echo "GKE_TEMPORARY_HOSTNAME must not be the production hostname" >&2; exit 1; }
+case "$(printf '%s' "${hostname%.}" | tr '[:upper:]' '[:lower:]')" in
+  coyote-ci.bryanchoate.com|ci.coyote-ci.com)
+    echo "GKE_TEMPORARY_HOSTNAME must not be a production hostname" >&2
+    exit 1
+    ;;
+esac
 [[ -n "$api_token" ]] || { echo "COYOTE_STAGING_SMOKE_API_TOKEN must be a staging token with build:read, build:logs, and build:run" >&2; exit 1; }
 [[ "$source_repository_url" == https://* || "$source_repository_url" == http://* ]] || { echo "GKE_STAGING_SMOKE_REPOSITORY_URL must be an HTTP(S) Git repository URL" >&2; exit 1; }
 [[ -n "$source_ref" ]] || { echo "GKE_STAGING_SMOKE_SOURCE_REF must not be empty" >&2; exit 1; }

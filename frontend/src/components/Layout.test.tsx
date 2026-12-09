@@ -151,6 +151,7 @@ describe("Layout", () => {
         screen.getByRole("link", { name: "My notifications" }),
       ).toBeTruthy();
       expect(screen.queryByRole("link", { name: "Notifications" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "Source Control" })).toBeNull();
       expect(screen.queryByRole("link", { name: "Users" })).toBeNull();
       expect(screen.getByRole("link", { name: "My API Tokens" })).toBeTruthy();
     });
@@ -166,6 +167,12 @@ describe("Layout", () => {
     ["/jobs/new", "Projects", "All jobs", "location"],
     ["/jobs/j1", "Projects", "All jobs", "location"],
     ["/settings/users", "Settings", "Users", "page"],
+    [
+      "/settings/source-control/repositories",
+      "Settings",
+      "Source Control",
+      "location",
+    ],
   ])(
     "resolves navigation on direct entry to %s",
     async (url, section, view, marker) => {
@@ -199,6 +206,7 @@ describe("Layout", () => {
                 "Profile",
                 "My notifications",
                 "Credentials",
+                "Source Control",
                 "Notifications",
                 "Users",
               ];

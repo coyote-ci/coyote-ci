@@ -51,15 +51,15 @@ func (p *ServerSourceArchivePreparer) OpenSourceArchive(ctx context.Context, bui
 	var resolvedCommit string
 	if build.RegisteredRepositoryID != nil && build.SCMConnectionID != nil && build.ProviderRepositoryID != nil {
 		if p.checkout == nil {
-			return WorkspacePreparePayload{}, buildsvc.ErrRepositoryCheckoutConnectionInvalid
+			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, buildsvc.ErrRepositoryCheckoutConnectionInvalid)
 		}
 		checkout, checkoutErr := p.checkout.Resolve(ctx, domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: *build.RegisteredRepositoryID, SCMConnectionID: *build.SCMConnectionID, ProviderRepositoryID: *build.ProviderRepositoryID})
 		if checkoutErr != nil {
-			return WorkspacePreparePayload{}, checkoutErr
+			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, checkoutErr)
 		}
 		authenticatedResolver, ok := p.resolver.(source.AuthenticatedWorkspaceSourceResolver)
 		if !ok {
-			return WorkspacePreparePayload{}, buildsvc.ErrRepositoryCheckoutConnectionInvalid
+			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, buildsvc.ErrRepositoryCheckoutConnectionInvalid)
 		}
 		credentialErr := checkout.RunWithCredentialRetry(ctx, func(credential source.HTTPSCredential) error {
 			cloneErr := authenticatedResolver.CloneIntoWorkspaceWithHTTPSCredential(ctx, workspacePath, checkout.RepositoryURL, credential)
@@ -71,19 +71,19 @@ func (p *ServerSourceArchivePreparer) OpenSourceArchive(ctx context.Context, bui
 			return checkoutErr
 		})
 		if credentialErr != nil {
-			return WorkspacePreparePayload{}, credentialErr
+			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, credentialErr)
 		}
 	} else if cloneErr := p.resolver.CloneIntoWorkspace(ctx, workspacePath, repositoryURL); cloneErr != nil {
-		return WorkspacePreparePayload{}, cloneErr
+		return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, cloneErr)
 	} else {
 		checkoutCommit, checkoutErr := p.resolver.CheckoutWorkspaceSource(ctx, workspacePath, workspaceSpec)
 		if checkoutErr != nil {
-			return WorkspacePreparePayload{}, checkoutErr
+			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, checkoutErr)
 		}
 		resolvedCommit = checkoutCommit
 	}
 	if expected := optionalSourceCommit(spec.Source, job.Source); expected != "" && strings.TrimSpace(resolvedCommit) != expected {
-		return WorkspacePreparePayload{}, fmt.Errorf("%w: pinned commit mismatch", ErrWorkspacePrepareInvalidInput)
+		return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, fmt.Errorf("%w: pinned commit mismatch", ErrWorkspacePrepareInvalidInput))
 	}
 	archive, publication, archiveErr := workspace.ArchiveDirectory(ctx, workspacePath)
 	if archiveErr != nil {

@@ -494,11 +494,18 @@ func TestControllerRenewsPendingJobLease(t *testing.T) {
 	client.jobs[jobName(step.JobID)] = buildJob("default", step)
 	controller := NewController(client, service, nil, "default")
 
-	if err := controller.Reconcile(context.Background()); err != nil {
-		t.Fatalf("first reconcile: %v", err)
+	client.pods = []corev1.Pod{{Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable"},
+	}}}}
+	if reconcileErr := controller.Reconcile(t.Context()); reconcileErr != nil {
+		t.Fatalf("unschedulable reconcile: %v", reconcileErr)
 	}
-	if err := controller.Reconcile(context.Background()); err != nil {
-		t.Fatalf("second reconcile: %v", err)
+	client.pods[0].Status.Conditions = nil
+	client.pods[0].Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "workspace-prepare", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}},
+	}
+	if reconcileErr := controller.Reconcile(t.Context()); reconcileErr != nil {
+		t.Fatalf("image pull reconcile: %v", reconcileErr)
 	}
 	if service.renewCalls != 2 || service.completeCalls != 0 {
 		t.Fatalf("renewals=%d completions=%d", service.renewCalls, service.completeCalls)
@@ -971,20 +978,88 @@ func TestPodResultKeepsSuccessfulBuildWhenCacheSaveFails(t *testing.T) {
 
 func TestControllerCompletesWorkspacePrepareFailureWithoutBuildLogs(t *testing.T) {
 	step := testStep()
+	step.TimeoutSeconds = 30
 	service := &fakeExecutionService{step: step, found: true}
 	client := newFakeClient()
-	client.jobs[jobName(step.JobID)] = completedJob(step, 0, "Completed", "")
-	client.pods = []corev1.Pod{{Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "workspace-prepare", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}}}}
-	controller := NewController(client, service, &recordingLogSink{}, "default")
+	client.jobs[jobName(step.JobID)] = completedJob(step, 1, "", "")
+	client.logs = "Bearer private-\ncapability-token\n"
+	client.pods = []corev1.Pod{failedWorkspacePreparePod(124, "workspace_capability_connect_timeout")}
+	sink := &recordingPrepareDiagnosticSink{beforeAppend: func() {
+		if service.completeCalls != 0 {
+			t.Error("diagnostic must be written before completion")
+		}
+	}}
+	controller := NewController(client, service, sink, "default").WithWorkspaceHelper(WorkspaceHelperConfig{Image: "coyote-worker:test", InternalAPIURL: "http://coyote.internal", ServiceAccountName: "coyote-workspace-helper"})
 
 	if reconcileErr := controller.Reconcile(context.Background()); reconcileErr != nil {
 		t.Fatalf("reconcile: %v", reconcileErr)
 	}
-	if service.completeCalls != 1 || !strings.Contains(service.result.Stderr, "workspace revision prepare") {
+	if service.completeCalls != 1 || !service.result.WorkspacePrepareFailed || service.result.TimedOut || service.result.ExitCode != 124 || service.result.Stderr != "workspace revision prepare: connection to the internal Coyote server timed out while acquiring a workspace capability; pipeline command did not start (helper exit code 124)" {
 		t.Fatalf("completion=%d result=%#v", service.completeCalls, service.result)
+	}
+	if sink.jobID != step.JobID || sink.claim != step.ClaimToken || sink.summary != service.result.Stderr {
+		t.Fatalf("diagnostic did not match claimed failure: %+v", sink)
 	}
 	if client.logContainer != "" {
 		t.Fatalf("unexpected build log request for helper failure: %q", client.logContainer)
+	}
+}
+
+func failedWorkspacePreparePod(exitCode int32, message string) corev1.Pod {
+	return corev1.Pod{Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "workspace-prepare", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exitCode, Reason: "Error", Message: message}}}}}}
+}
+
+type recordingPrepareDiagnosticSink struct {
+	recordingLogSink
+	beforeAppend          func()
+	jobID, claim, summary string
+}
+
+func (s *recordingPrepareDiagnosticSink) AppendWorkspacePrepareDiagnostic(_ context.Context, jobID, claim, summary string, _ time.Time) error {
+	if s.beforeAppend != nil {
+		s.beforeAppend()
+	}
+	s.jobID, s.claim, s.summary = jobID, claim, summary
+	return s.err
+}
+
+func TestWorkspacePrepareTerminalDiagnosticFallback(t *testing.T) {
+	for _, message := range []string{"", "workspace_capability_connect_timeout\nsecret", strings.Repeat("signed-url-secret\x00\n", 500)} {
+		result := podResult(failedWorkspacePreparePod(17, message), time.Now())
+		if !result.WorkspacePrepareFailed || result.ExitCode != 17 || result.Stderr != "workspace revision prepare: workspace helper terminated unexpectedly; pipeline command did not start (helper exit code 17)" {
+			t.Fatalf("unsafe or missing fallback: %+v", result)
+		}
+	}
+}
+
+func TestWorkspacePrepareDiagnosticWriteFailureDoesNotDeferCompletion(t *testing.T) {
+	step := testStep()
+	service := &fakeExecutionService{step: step, found: true}
+	client := newFakeClient()
+	client.jobs[jobName(step.JobID)] = completedJob(step, 1, "", "")
+	client.pods = []corev1.Pod{failedWorkspacePreparePod(1, "")}
+	sink := &recordingPrepareDiagnosticSink{recordingLogSink: recordingLogSink{err: errors.New("log unavailable")}}
+	controller := NewController(client, service, sink, "default")
+	if reconcileErr := controller.Reconcile(t.Context()); reconcileErr != nil || sink.jobID != step.JobID || service.completeCalls != 1 {
+		t.Fatalf("reconcile=%v job=%s completed=%d", reconcileErr, sink.jobID, service.completeCalls)
+	}
+}
+
+func TestWorkspacePrepareJobDeadlineAndCancellation(t *testing.T) {
+	step := testStep()
+	service := &fakeExecutionService{step: step, found: true, durableStatus: domain.ExecutionJobStatusCanceled}
+	client := newFakeClient()
+	job := completedJob(step, 1, "", "")
+	job.Status.Conditions[0].Reason = "DeadlineExceeded"
+	client.jobs[job.Name] = job
+	client.pods = []corev1.Pod{failedWorkspacePreparePod(1, "")}
+	sink := &recordingPrepareDiagnosticSink{}
+	controller := NewController(client, service, sink, "default")
+	if terminal, result := controller.terminalResult(t.Context(), job, step, nil); !terminal || !result.TimedOut || !result.WorkspacePrepareFailed {
+		t.Fatalf("deadline result: %+v", result)
+	}
+	if reconcileErr := controller.Reconcile(t.Context()); reconcileErr != nil || sink.jobID != "" || service.completeCalls != 0 || client.deleteCalls == 0 {
+		t.Fatalf("canceled reconcile=%v diagnostic=%q completed=%d deleted=%d", reconcileErr, sink.jobID, service.completeCalls, client.deleteCalls)
 	}
 }
 

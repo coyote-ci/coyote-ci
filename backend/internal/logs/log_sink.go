@@ -30,6 +30,10 @@ type StepLogChunkAppender interface {
 	AppendStepLogChunk(ctx context.Context, chunk StepLogChunk) (StepLogChunk, error)
 }
 
+type WorkspacePrepareDiagnosticAppender interface {
+	AppendWorkspacePrepareDiagnostic(ctx context.Context, jobID, claimToken, summary string, createdAt time.Time) error
+}
+
 // StepLogChunkReader lists persisted chunks by sequence for replay/resume.
 type StepLogChunkReader interface {
 	ListStepLogChunks(ctx context.Context, buildID string, stepIndex int, afterSequence int64, limit int) ([]StepLogChunk, error)

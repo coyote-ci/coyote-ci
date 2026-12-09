@@ -230,7 +230,7 @@ func runWorkspaceHelperCommand(ctx context.Context, args []string) (bool, error)
 	}
 	switch args[0] + " " + args[1] {
 	case "workspace prepare":
-		return true, retryHelperOperation(ctx, runWorkspacePrepare)
+		return true, runWorkspacePrepareCommand(ctx, workspacepkg.PrepareTerminationMessagePath)
 	case "workspace publish":
 		return true, retryHelperOperation(ctx, runWorkspacePublish)
 	case "workspace publish-after-build":

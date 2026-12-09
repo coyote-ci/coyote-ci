@@ -15,6 +15,7 @@ import (
 var (
 	ErrWorkspacePrepareInvalidInput       = errors.New("invalid workspace prepare input")
 	ErrWorkspacePrepareRevisionIncomplete = errors.New("published workspace revision metadata is incomplete")
+	ErrWorkspacePrepareSourceCheckout     = errors.New("workspace source checkout failed")
 )
 
 type WorkspacePrepareCapabilityAuthorizer interface {

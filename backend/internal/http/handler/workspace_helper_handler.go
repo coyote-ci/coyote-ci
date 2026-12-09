@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -124,11 +126,19 @@ func (h *WorkspaceHelperHandler) ExchangeCapability(w http.ResponseWriter, r *ht
 			return
 		}
 		if errors.Is(err, service.ErrWorkspaceHelperUnauthorized) || errors.Is(err, service.ErrWorkspaceHelperCapabilityMalformed) {
-			log.Printf("WARN workspace helper capability denied execution_job_id=%s pod_uid=%s role=%s", capability.ExecutionJobID, capability.PodUID, capability.Role)
+			if capability.Role == domain.WorkspaceHelperRolePrepare {
+				logWorkspacePrepareFailure(capability.ExecutionJobID, capability.PodUID, "capability_denied")
+			} else {
+				log.Printf("WARN workspace helper capability denied execution_job_id=%s pod_uid=%s role=%s", capability.ExecutionJobID, capability.PodUID, capability.Role)
+			}
 			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "workspace helper authorization failed")
 			return
 		}
-		log.Printf("ERROR workspace helper capability exchange failed execution_job_id=%s pod_uid=%s role=%s err=%v", capability.ExecutionJobID, capability.PodUID, capability.Role, err)
+		if capability.Role == domain.WorkspaceHelperRolePrepare {
+			logWorkspacePrepareFailure(capability.ExecutionJobID, capability.PodUID, "capability_exchange")
+		} else {
+			log.Printf("ERROR workspace helper capability exchange failed execution_job_id=%s pod_uid=%s role=%s err=%v", capability.ExecutionJobID, capability.PodUID, capability.Role, err)
+		}
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
@@ -151,43 +161,68 @@ func (h *WorkspaceHelperHandler) PrepareWorkspace(w http.ResponseWriter, r *http
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	prepared, openErr := h.prepare.Open(r.Context(), capability, strings.TrimSpace(request.ExecutionJobID), strings.TrimSpace(request.PodUID))
+	jobID, podUID := strings.TrimSpace(request.ExecutionJobID), strings.TrimSpace(request.PodUID)
+	respondFailure := func(operation string, diagnostic workspace.PrepareDiagnostic) {
+		logWorkspacePrepareFailure(jobID, podUID, operation)
+		code := "internal_error"
+		if diagnostic != "" {
+			code = string(diagnostic)
+		}
+		writeErrorJSON(w, http.StatusInternalServerError, code, "workspace prepare failed")
+	}
+	prepared, openErr := h.prepare.Open(r.Context(), capability, jobID, podUID)
 	if openErr != nil {
 		if writeLeaseTransition(w, openErr) {
 			return
 		}
 		if errors.Is(openErr, service.ErrWorkspaceHelperUnauthorized) {
+			logWorkspacePrepareFailure(jobID, podUID, "prepare_denied")
 			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "workspace helper authorization failed")
 			return
 		}
-		log.Printf("ERROR workspace prepare failed execution_job_id=%s pod_uid=%s err=%v", strings.TrimSpace(request.ExecutionJobID), strings.TrimSpace(request.PodUID), openErr)
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace prepare failed")
+		switch {
+		case errors.Is(openErr, repository.ErrWorkspaceRevisionNotFound), errors.Is(openErr, workspace.ErrWorkspaceRevisionNotFound), errors.Is(openErr, service.ErrWorkspacePrepareRevisionIncomplete):
+			respondFailure("revision_unavailable", workspace.PrepareRevisionUnavailable)
+		case errors.Is(openErr, service.ErrWorkspacePrepareSourceCheckout):
+			respondFailure("source_checkout", workspace.PrepareSourceCheckoutFailed)
+		default:
+			respondFailure("open_archive", "")
+		}
 		return
 	}
-	if prepared.Archive == nil || prepared.Publication.Validate() != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace prepare failed")
+	if prepared.Archive == nil {
+		respondFailure("missing_archive", "")
 		return
 	}
 	defer func() { _ = prepared.Archive.Close() }()
+	if prepared.Publication.Validate() != nil {
+		respondFailure("invalid_publication", "")
+		return
+	}
 	temporary, createErr := os.CreateTemp("", "coyote-workspace-prepare-*")
 	if createErr != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace prepare failed")
+		respondFailure("spool_create", "")
 		return
 	}
 	temporaryPath := temporary.Name()
 	defer func() { _ = os.Remove(temporaryPath) }()
 	size, copyErr := io.Copy(temporary, prepared.Archive)
-	if closeErr := temporary.Close(); copyErr != nil || closeErr != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace prepare failed")
+	closeErr := temporary.Close()
+	if copyErr != nil {
+		respondFailure("spool_copy", "")
+		return
+	}
+	if closeErr != nil {
+		respondFailure("spool_close", "")
 		return
 	}
 	if prepared.Publication.SizeBytes == nil || size != *prepared.Publication.SizeBytes {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace prepare failed")
+		respondFailure("spool_size_mismatch", "")
 		return
 	}
 	payload, openErr := os.Open(temporaryPath)
 	if openErr != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace prepare failed")
+		respondFailure("spool_open", "")
 		return
 	}
 	defer func() { _ = payload.Close() }()
@@ -195,7 +230,20 @@ func (h *WorkspaceHelperHandler) PrepareWorkspace(w http.ResponseWriter, r *http
 	w.Header().Set("Content-Digest", prepared.Publication.ContentDigest)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", *prepared.Publication.SizeBytes))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, payload)
+	if written, transportErr := io.Copy(w, payload); transportErr != nil || written != size {
+		logWorkspacePrepareFailure(jobID, podUID, "archive_transport")
+	}
+}
+
+func logWorkspacePrepareFailure(jobID, podUID, operation string) {
+	log.Printf("WARN workspace prepare failed execution_job_id=%s pod_uid=%s operation=%s", workspaceDiagnosticID(jobID), workspaceDiagnosticID(podUID), operation)
+}
+
+func workspaceDiagnosticID(value string) string {
+	if id, err := uuid.Parse(value); err == nil {
+		return id.String()
+	}
+	return "unknown"
 }
 
 func (h *WorkspaceHelperHandler) PublishWorkspace(w http.ResponseWriter, r *http.Request) {

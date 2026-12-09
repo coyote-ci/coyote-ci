@@ -69,14 +69,15 @@ const (
 
 // RunStepResult is the outcome returned by a runner after executing a step.
 type RunStepResult struct {
-	CleanupTarget *domain.WorkloadCleanupTarget `json:"-"`
-	Status        RunStepStatus
-	ExitCode      int
-	TimedOut      bool
-	Stdout        string
-	Stderr        string
-	StartedAt     time.Time
-	FinishedAt    time.Time
+	WorkspacePrepareFailed bool                          `json:"-"`
+	CleanupTarget          *domain.WorkloadCleanupTarget `json:"-"`
+	Status                 RunStepStatus
+	ExitCode               int
+	TimedOut               bool
+	Stdout                 string
+	Stderr                 string
+	StartedAt              time.Time
+	FinishedAt             time.Time
 }
 
 const (

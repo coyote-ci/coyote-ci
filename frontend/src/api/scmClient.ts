@@ -50,6 +50,7 @@ export interface CreateGitHubConnectionInput {
   account_login: string;
   account_type: string;
   target_id: string;
+  enabled: boolean;
 }
 
 export type RegisterGitHubRepositoryInput = { connection_id: string } & (

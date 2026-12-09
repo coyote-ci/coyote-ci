@@ -152,6 +152,13 @@ describe("Source Control administration", () => {
           return response({ connections });
         if (method === "GET" && path === `${api}/repositories`)
           return response({ repositories });
+        if (
+          method === "POST" &&
+          path === `${api}/connections/github-app-installations` &&
+          typeof (body as { enabled?: unknown } | null | undefined)?.enabled !==
+            "boolean"
+        )
+          return response("enabled is required", 400);
         if (method === "PATCH") {
           const connection = connections.find((item) =>
             path.endsWith(`/${item.id}`),
@@ -385,6 +392,7 @@ describe("Source Control administration", () => {
           account_login: "other-team",
           account_type: "Organization",
           target_id: "5",
+          enabled: true,
         },
       },
       {

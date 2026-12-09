@@ -143,6 +143,7 @@ export function GitHubConnectionForm({
         account_login: text(data, "account_login"),
         account_type: text(data, "account_type"),
         target_id: text(data, "target_id"),
+        enabled: true,
       })
     )
       form.reset();

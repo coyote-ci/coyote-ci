@@ -36,6 +36,24 @@ func TestVersionTagRepository_CreateForTargets_AllowsSharedVersionAcrossTargets(
 	}
 }
 
+func TestVersionTagRepository_GetManagedImageVersionProjectID(t *testing.T) {
+	repo := NewVersionTagRepository()
+	repo.SeedManagedImages(domain.ManagedImage{ID: "image-1", ProjectID: "project-1"})
+	repo.SeedManagedImageVersions(
+		domain.ManagedImageVersion{ID: "version-1", ManagedImageID: "image-1"},
+		domain.ManagedImageVersion{ID: "orphan", ManagedImageID: "missing-image"},
+	)
+	projectID, lookupErr := repo.GetManagedImageVersionProjectID(context.Background(), " version-1 ")
+	if lookupErr != nil || projectID != "project-1" {
+		t.Fatalf("expected parent project, got %q: %v", projectID, lookupErr)
+	}
+	for _, versionID := range []string{"missing-version", "orphan"} {
+		if _, lookupErr := repo.GetManagedImageVersionProjectID(context.Background(), versionID); !errors.Is(lookupErr, repository.ErrVersionTagTargetNotFound) {
+			t.Errorf("expected target not found for %s, got %v", versionID, lookupErr)
+		}
+	}
+}
+
 func TestVersionTagRepository_CreateForTargets_RejectsDuplicateOnSameTarget(t *testing.T) {
 	repo := NewVersionTagRepository()
 	jobID := "job-1"

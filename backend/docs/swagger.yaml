@@ -2375,7 +2375,9 @@ paths:
       - artifacts
   /artifacts/{artifactID}/version-tags:
     get:
-      description: Returns immutable version tags attached to one artifact.
+      description: Returns immutable versions and current channel bindings for one
+        artifact. Requires project viewer access or higher, or global admin; API tokens
+        also require artifact:read.
       parameters:
       - description: Artifact ID
         in: path
@@ -2391,6 +2393,18 @@ paths:
             $ref: '#/definitions/api.DataResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
           schema:
             $ref: '#/definitions/api.ErrorResponse'
         "500":
@@ -3419,7 +3433,9 @@ paths:
       - jobs
   /jobs/{jobID}/version-tags:
     get:
-      description: Returns all targets in a job carrying the requested immutable version.
+      description: Returns artifact versions, artifact channels, and managed image
+        version tags matching the label. Requires project viewer access or higher,
+        or global admin; API tokens also require artifact:read and build:read.
       parameters:
       - description: Job ID
         in: path
@@ -3442,18 +3458,31 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
             $ref: '#/definitions/api.ErrorResponse'
-      summary: Query job version tags by version
+      summary: Query job version tags by label
       tags:
       - version-tags
     post:
       consumes:
       - application/json
-      description: Creates immutable version tags for one or more artifacts and managed
-        image versions scoped to a job.
+      description: Assigns immutable versions to artifacts or managed image versions,
+        or assigns or moves artifact channels. Requires project maintainer, owner,
+        or global admin; API tokens also require build:run.
       parameters:
       - description: Job ID
         in: path
@@ -3477,6 +3506,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
         "404":
           description: Not Found
           schema:
@@ -3489,7 +3526,7 @@ paths:
           description: Internal Server Error
           schema:
             $ref: '#/definitions/api.ErrorResponse'
-      summary: Create immutable version tags for job targets
+      summary: Assign versions or artifact channels for job targets
       tags:
       - version-tags
   /jobs/resolve:
@@ -3534,7 +3571,9 @@ paths:
       - jobs
   /managed-image-versions/{managedImageVersionID}/version-tags:
     get:
-      description: Returns immutable version tags attached to one managed image version.
+      description: Returns immutable version tags for one managed image version. Requires
+        project viewer access or higher, or global admin; API tokens also require
+        build:read.
       parameters:
       - description: Managed image version ID
         in: path
@@ -3550,6 +3589,18 @@ paths:
             $ref: '#/definitions/api.DataResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
           schema:
             $ref: '#/definitions/api.ErrorResponse'
         "500":

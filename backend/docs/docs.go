@@ -393,7 +393,7 @@ const docTemplate = `{
         },
         "/artifacts/{artifactID}/version-tags": {
             "get": {
-                "description": "Returns immutable version tags attached to one artifact.",
+                "description": "Returns immutable versions and current channel bindings for one artifact. Requires project viewer access or higher, or global admin; API tokens also require artifact:read.",
                 "produces": [
                     "application/json"
                 ],
@@ -419,6 +419,24 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -1941,14 +1959,14 @@ const docTemplate = `{
         },
         "/jobs/{jobID}/version-tags": {
             "get": {
-                "description": "Returns all targets in a job carrying the requested immutable version.",
+                "description": "Returns artifact versions, artifact channels, and managed image version tags matching the label. Requires project viewer access or higher, or global admin; API tokens also require artifact:read and build:read.",
                 "produces": [
                     "application/json"
                 ],
                 "tags": [
                     "version-tags"
                 ],
-                "summary": "Query job version tags by version",
+                "summary": "Query job version tags by label",
                 "parameters": [
                     {
                         "type": "string",
@@ -1978,6 +1996,24 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
@@ -1987,7 +2023,7 @@ const docTemplate = `{
                 }
             },
             "post": {
-                "description": "Creates immutable version tags for one or more artifacts and managed image versions scoped to a job.",
+                "description": "Assigns immutable versions to artifacts or managed image versions, or assigns or moves artifact channels. Requires project maintainer, owner, or global admin; API tokens also require build:run.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1997,7 +2033,7 @@ const docTemplate = `{
                 "tags": [
                     "version-tags"
                 ],
-                "summary": "Create immutable version tags for job targets",
+                "summary": "Assign versions or artifact channels for job targets",
                 "parameters": [
                     {
                         "type": "string",
@@ -2029,6 +2065,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -2052,7 +2100,7 @@ const docTemplate = `{
         },
         "/managed-image-versions/{managedImageVersionID}/version-tags": {
             "get": {
-                "description": "Returns immutable version tags attached to one managed image version.",
+                "description": "Returns immutable version tags for one managed image version. Requires project viewer access or higher, or global admin; API tokens also require build:read.",
                 "produces": [
                     "application/json"
                 ],
@@ -2078,6 +2126,24 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }

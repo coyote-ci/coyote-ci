@@ -21,6 +21,18 @@ export interface JobLatestBuild {
   error_message?: string | null;
 }
 
+export interface JobRegisteredRepositorySummary {
+  id: string;
+  connection_id: string;
+  owner: string;
+  name: string;
+  full_name: string;
+  web_url: string;
+  default_branch?: string | null;
+  archived: boolean;
+  disabled: boolean;
+}
+
 export interface Job {
   id: string;
   project_id: string;
@@ -28,7 +40,9 @@ export interface Job {
   slug?: string | null;
   description?: string | null;
   priority: number;
+  repository_id?: string | null;
   repository_url: string;
+  repository?: JobRegisteredRepositorySummary | null;
   default_ref: string;
   push_enabled: boolean;
   pull_request_enabled: boolean;

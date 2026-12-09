@@ -61,6 +61,11 @@ export function Layout() {
     { to: "/settings/my-notifications", label: "My notifications" },
     { to: "/settings/credentials", label: "Credentials" },
     {
+      to: "/settings/source-control",
+      label: "Source Control",
+      visible: isGlobalAdmin,
+    },
+    {
       to: "/settings/notifications",
       label: "Notifications",
       visible: showUsersLink,

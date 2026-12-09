@@ -1626,6 +1626,88 @@ fieldset {
   margin-bottom: 6px;
 }
 
+.scm-page {
+  min-width: 0;
+}
+
+.scm-tabs,
+.scm-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+}
+
+.scm-tabs {
+  margin-block: 1rem;
+}
+
+.scm-tabs [aria-current="page"] {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.35em;
+}
+
+.scm-records {
+  list-style: none;
+  padding: 0;
+}
+
+.scm-records > li {
+  border-top: 1px solid var(--color-border);
+  padding-block: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.scm-records h4 {
+  margin-block: 0 0.5rem;
+}
+
+.scm-metadata {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 0.5rem 1rem;
+  margin-block: 0.5rem;
+}
+
+.scm-metadata dt {
+  font-size: 0.85em;
+}
+
+.scm-metadata dd {
+  margin: 0;
+}
+
+.scm-health {
+  text-transform: capitalize;
+}
+
+.scm-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 0.75rem 1rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.scm-fields label {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.scm-fields :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+
+.scm-fields :is(p, .job-form-actions) {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
 .profile-details-list {
   display: grid;
   grid-template-columns: minmax(180px, 240px) 1fr;

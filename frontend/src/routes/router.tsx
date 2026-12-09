@@ -90,6 +90,10 @@ const NotificationsPage = lazyPage(
   () => import("../pages/NotificationsPage"),
   "NotificationsPage",
 );
+const SourceControlPage = lazyPage(
+  () => import("../pages/SourceControlPage"),
+  "SourceControlPage",
+);
 
 export const appRoutes: RouteObject[] = [
   {
@@ -127,6 +131,10 @@ export const appRoutes: RouteObject[] = [
       { path: "/settings/users", element: <UsersPage /> },
       { path: "/settings/credentials", element: <CredentialsPage /> },
       { path: "/settings/notifications", element: <NotificationsPage /> },
+      {
+        path: "/settings/source-control/:view?",
+        element: <SourceControlPage />,
+      },
     ],
   },
 ];

@@ -81,3 +81,21 @@ export {
   updateNotificationSubscription,
   deleteNotificationSubscription,
 } from "./client";
+export {
+  buildGitHubAppWebhookURL,
+  createGitHubApp,
+  createGitHubConnection,
+  listGitHubApps,
+  listRegisteredRepositories,
+  listSCMConnections,
+  refreshRegisteredRepository,
+  registerGitHubRepository,
+  setSCMConnectionEnabled,
+  testSCMConnection,
+  type CreateGitHubAppInput,
+  type CreateGitHubConnectionInput,
+  type GitHubAppRegistration,
+  type RegisteredRepository,
+  type RegisterGitHubRepositoryInput,
+  type SCMConnection,
+} from "./scmClient";

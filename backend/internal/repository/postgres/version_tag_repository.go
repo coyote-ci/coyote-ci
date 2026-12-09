@@ -58,6 +58,21 @@ func (r *VersionTagRepository) ListByManagedImageVersionID(ctx context.Context, 
 	return scanVersionTagRows(r.db.QueryContext(ctx, query, strings.TrimSpace(managedImageVersionID)))
 }
 
+func (r *VersionTagRepository) GetManagedImageVersionProjectID(ctx context.Context, managedImageVersionID string) (string, error) {
+	const query = `
+		SELECT managed_images.project_id
+		FROM managed_image_versions
+		JOIN managed_images ON managed_images.id = managed_image_versions.managed_image_id
+		WHERE managed_image_versions.id = $1
+	`
+	var projectID string
+	err := r.db.QueryRowContext(ctx, query, strings.TrimSpace(managedImageVersionID)).Scan(&projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", repository.ErrVersionTagTargetNotFound
+	}
+	return projectID, err
+}
+
 func (r *VersionTagRepository) ListByJobID(ctx context.Context, jobID string) ([]domain.VersionTag, error) {
 	const query = `
 		SELECT ` + versionTagColumns + `

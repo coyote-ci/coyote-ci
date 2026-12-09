@@ -41,6 +41,19 @@ Recommended defaults:
 - Artifact-inspection token: add `artifact:read`
 - Build-triggering token: add `build:run` only when needed
 
+## Version tags and channels
+
+These routes independently check the token owner's role on the resource's project and the token's scopes. A global `admin` can bypass project membership, but not required token scopes.
+
+| Route | Minimum project role | Required PAT scopes |
+| --- | --- | --- |
+| `GET /api/artifacts/{artifactID}/version-tags` | `viewer` | `artifact:read` |
+| `GET /api/jobs/{jobID}/version-tags` | `viewer` | `artifact:read` and `build:read` |
+| `GET /api/managed-image-versions/{managedImageVersionID}/version-tags` | `viewer` | `build:read` |
+| `POST /api/jobs/{jobID}/version-tags` | `maintainer` | `build:run` |
+
+The POST requirements apply to immutable artifact and managed-image version assignments and to explicit or inferred artifact channel assignments and moves. Neither read scope permits these writes. For read-only publication automation, give the token owner `viewer` access only to the intended projects and grant `build:read` for producer build metadata and `artifact:read` for artifact metadata and downloads.
+
 ## Calling the API
 
 Send the raw token in the `Authorization` header:

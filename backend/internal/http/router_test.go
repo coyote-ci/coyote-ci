@@ -11,10 +11,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
@@ -78,10 +83,15 @@ func (r *routeArtifactRepo) ListCatalog(_ context.Context, _ repository.Artifact
 
 func (r *routeArtifactRepo) GetCatalogByID(_ context.Context, artifactID string) (domain.ArtifactRecord, error) {
 	r.lookedUpIDs = append(r.lookedUpIDs, artifactID)
-	if r.record.Artifact.ID == "" {
-		return domain.ArtifactRecord{}, repository.ErrArtifactNotFound
+	if r.record.Artifact.ID == artifactID && artifactID != "" {
+		return r.record, nil
 	}
-	return r.record, nil
+	for _, record := range r.records {
+		if record.Artifact.ID == artifactID {
+			return record, nil
+		}
+	}
+	return domain.ArtifactRecord{}, repository.ErrArtifactNotFound
 }
 
 func TestNewRouter_HealthAndNotFound(t *testing.T) {
@@ -184,7 +194,7 @@ func TestNewRouter_ArtifactRoutesPreferCatalogAndVersionTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed version tags failed: %v", err)
 	}
-	versionTagHandler := handler.NewVersionTagHandler(versiontagsvc.NewService(versionTagRepo))
+	versionTagHandler := handler.NewVersionTagHandler(versiontagsvc.NewService(versionTagRepo), jobSvc, nil, versionTagRepo)
 
 	r := NewRouter(buildHandler, artifactHandler, jobHandler, nil, versionTagHandler, nil, eventHandler, "")
 
@@ -1146,14 +1156,44 @@ func newProjectMembershipTestRouter(t *testing.T, mode auth.Mode) http.Handler {
 }
 
 type rbacRouterFixture struct {
-	router    http.Handler
-	projectID string
-	buildID   string
-	tokens    map[string]string
-	tokenIDs  map[string]string
+	router      http.Handler
+	projectID   string
+	buildID     string
+	tokens      map[string]string
+	tokenIDs    map[string]string
+	versionTags versionTagRouterFixture
 }
 
-func newRBACTestRouter(t *testing.T) rbacRouterFixture {
+type versionTagRouterFixture struct {
+	job, otherJob                       domain.Job
+	first, second, foreign              domain.BuildArtifact
+	imageVersionID, otherImageVersionID string
+	labels                              *repositorymemory.ArtifactLabelRepository
+	imageTags                           *repositorymemory.VersionTagRepository
+}
+
+type routeArtifactStore map[string]string
+
+func (store routeArtifactStore) Save(_ context.Context, key string, reader io.Reader) (int64, error) {
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return 0, err
+	}
+	store[key] = string(body)
+	return int64(len(body)), nil
+}
+
+func (store routeArtifactStore) Open(_ context.Context, key string) (io.ReadCloser, error) {
+	contents, ok := store[key]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return io.NopCloser(strings.NewReader(contents)), nil
+}
+
+const versionTagFixtureBytes = "fixture artifact bytes\x00\n"
+
+func newRBACTestRouter(t *testing.T, withVersionTags ...bool) rbacRouterFixture {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -1179,6 +1219,7 @@ func newRBACTestRouter(t *testing.T) rbacRouterFixture {
 		{ID: "maintainer-rbac", Email: "maintainer@example.com", GlobalRole: domain.GlobalRoleUser, CreatedAt: now, UpdatedAt: now},
 		{ID: "viewer-rbac", Email: "viewer@example.com", GlobalRole: domain.GlobalRoleUser, CreatedAt: now, UpdatedAt: now},
 		{ID: "outsider-rbac", Email: "outsider@example.com", GlobalRole: domain.GlobalRoleUser, CreatedAt: now, UpdatedAt: now},
+		{ID: "admin-rbac", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin, CreatedAt: now, UpdatedAt: now},
 	}
 	for _, user := range users {
 		if _, createErr := userRepo.Create(ctx, user); createErr != nil {
@@ -1218,6 +1259,33 @@ func newRBACTestRouter(t *testing.T) rbacRouterFixture {
 	buildHandler := handler.NewBuildHandler(buildSvc)
 	buildHandler.SetProjectService(projectService)
 	buildHandler.SetAuthorization(auth.ModeHeader, membershipService)
+	var versionFixture versionTagRouterFixture
+	var artifactHandler *handler.ArtifactHandler
+	var versionTagHandler *handler.VersionTagHandler
+	if len(withVersionTags) > 0 && withVersionTags[0] {
+		for _, token := range []struct {
+			name, owner string
+			scopes      []string
+		}{
+			{"artifact-read", "viewer-rbac", []string{"artifact:read"}},
+			{"both-reads", "viewer-rbac", []string{"build:read", "artifact:read"}},
+			{"maintainer-reads", "maintainer-rbac", []string{"build:read", "artifact:read"}},
+			{"admin-reads", "admin-rbac", []string{"build:read", "artifact:read"}},
+			{"viewer-write", "viewer-rbac", []string{"build:run"}},
+			{"outsider-all", "outsider-rbac", []string{"build:read", "artifact:read", "build:run"}},
+		} {
+			created, tokenErr := apiTokenService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: token.owner, Name: token.name, Scopes: token.scopes})
+			if tokenErr != nil {
+				t.Fatalf("create fixture token %s: %v", token.name, tokenErr)
+			}
+			tokens[token.name] = created.PlaintextToken
+		}
+		otherProject, projectErr := projectRepo.Create(ctx, domain.Project{ID: uuid.NewString(), Name: "Other", Slug: "other-rbac", CreatedAt: now, UpdatedAt: now})
+		if projectErr != nil {
+			t.Fatal(projectErr)
+		}
+		versionFixture, artifactHandler, versionTagHandler = seedVersionTagRouter(t, project.ID, otherProject.ID, jobRepo, jobSvc, buildSvc, buildHandler, membershipService)
+	}
 	jobHandler := handler.NewJobHandler(jobSvc)
 	jobHandler.SetAuthorization(auth.ModeHeader, membershipService)
 	projectHandler := handler.NewProjectHandler(projectService, jobSvc)
@@ -1227,10 +1295,10 @@ func newRBACTestRouter(t *testing.T) rbacRouterFixture {
 
 	router := NewRouter(
 		buildHandler,
-		nil,
+		artifactHandler,
 		jobHandler,
 		projectHandler,
-		nil,
+		versionTagHandler,
 		nil,
 		eventHandler,
 		"",
@@ -1238,7 +1306,240 @@ func newRBACTestRouter(t *testing.T) rbacRouterFixture {
 		WithUserHandler(handler.NewUserHandler(userService, auth.ModeHeader)),
 		WithAPITokenHandler(handler.NewAPITokenHandler(apiTokenService)),
 	)
-	return rbacRouterFixture{router: router, projectID: project.ID, buildID: build.ID, tokens: tokens, tokenIDs: tokenIDs}
+	return rbacRouterFixture{router: router, projectID: project.ID, buildID: build.ID, tokens: tokens, tokenIDs: tokenIDs, versionTags: versionFixture}
+}
+
+func seedVersionTagRouter(t *testing.T, projectID, otherProjectID string, jobRepo *repositorymemory.JobRepository, jobs *service.JobService, builds *buildsvc.BuildService, buildHandler *handler.BuildHandler, roles auth.ProjectRoleLookup) (versionTagRouterFixture, *handler.ArtifactHandler, *handler.VersionTagHandler) {
+	t.Helper()
+	ctx := context.Background()
+	labels := repositorymemory.NewArtifactLabelRepository()
+	imageTags := repositorymemory.NewVersionTagRepository()
+	artifactRepo := repositorymemory.NewArtifactRepository()
+	catalog := &routeArtifactRepo{}
+	store := routeArtifactStore{}
+	builds.SetArtifactPersistence(artifactRepo, artifact.NewStoreResolver(domain.StorageProviderFilesystem, map[domain.StorageProvider]artifact.Store{domain.StorageProviderFilesystem: store}), "")
+	createJob := func(projectID string) domain.Job {
+		job, createErr := jobRepo.Create(ctx, domain.Job{ID: uuid.NewString(), ProjectID: projectID, Name: "release-job"})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		return job
+	}
+	createArtifact := func(job domain.Job) domain.BuildArtifact {
+		build, buildErr := builds.CreateBuild(ctx, buildsvc.CreateBuildInput{ProjectID: job.ProjectID, JobID: &job.ID})
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		item := domain.BuildArtifact{ID: uuid.NewString(), BuildID: build.ID, PackageID: job.ID, LogicalPath: "dist/release", SizeBytes: int64(len(versionTagFixtureBytes)), StorageProvider: domain.StorageProviderFilesystem, CreatedAt: build.CreatedAt}
+		item.StorageKey = build.ID + "/" + item.LogicalPath
+		item, createErr := artifactRepo.Create(ctx, item)
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		store[item.StorageKey] = versionTagFixtureBytes
+		catalog.records = append(catalog.records, domain.ArtifactRecord{Artifact: item, Build: build})
+		labels.SeedBuilds(build)
+		labels.SeedArtifacts(item)
+		imageTags.SeedBuilds(build)
+		return item
+	}
+	createImageVersion := func(projectID string) string {
+		image := domain.ManagedImage{ID: uuid.NewString(), ProjectID: projectID}
+		version := domain.ManagedImageVersion{ID: uuid.NewString(), ManagedImageID: image.ID}
+		imageTags.SeedManagedImages(image)
+		imageTags.SeedManagedImageVersions(version)
+		return version.ID
+	}
+	job, otherJob := createJob(projectID), createJob(otherProjectID)
+	first, second, foreign := createArtifact(job), createArtifact(job), createArtifact(otherJob)
+	imageVersionID, otherImageVersionID := createImageVersion(projectID), createImageVersion(otherProjectID)
+	versionService := versiontagsvc.NewService(imageTags).WithArtifactLabels(labels)
+	for _, seed := range []struct {
+		jobID string
+		input versiontagsvc.CreateVersionTagsInput
+	}{
+		{job.ID, versiontagsvc.CreateVersionTagsInput{Kind: "channel", Version: "stable", ArtifactIDs: []string{first.ID}}},
+		{job.ID, versiontagsvc.CreateVersionTagsInput{Kind: "version", Version: "v1", ArtifactIDs: []string{first.ID}, ManagedImageVersionIDs: []string{imageVersionID}}},
+		{otherJob.ID, versiontagsvc.CreateVersionTagsInput{Kind: "version", Version: "v1", ArtifactIDs: []string{foreign.ID}, ManagedImageVersionIDs: []string{otherImageVersionID}}},
+	} {
+		if _, seedErr := versionService.CreateVersionTags(ctx, seed.jobID, seed.input); seedErr != nil {
+			t.Fatal(seedErr)
+		}
+	}
+	buildHandler.SetVersionTagService(versionService)
+	artifactService := artifactsvc.NewService(catalog)
+	artifactHandler := handler.NewArtifactHandler(artifactService)
+	artifactHandler.SetVersionTagService(versionService)
+	artifactHandler.SetAuthorization(auth.ModeHeader, roles)
+	versionTagHandler := handler.NewVersionTagHandler(versionService, jobs, artifactService, imageTags)
+	versionTagHandler.SetAuthorization(auth.ModeHeader, roles)
+	return versionTagRouterFixture{job: job, otherJob: otherJob, first: first, second: second, foreign: foreign, imageVersionID: imageVersionID, otherImageVersionID: otherImageVersionID, labels: labels, imageTags: imageTags}, artifactHandler, versionTagHandler
+}
+
+func (fixture rbacRouterFixture) checkVersionTagRequest(t *testing.T, actor, method, path, body string, status int, code string) string {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if strings.Contains(actor, "@") {
+		req.Header.Set("X-Coyote-User-Email", actor)
+	} else if actor != "" {
+		token := fixture.tokens[actor]
+		if token == "" {
+			t.Fatalf("missing fixture token %s", actor)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res := httptest.NewRecorder()
+	fixture.router.ServeHTTP(res, req)
+	if res.Code != status {
+		t.Fatalf("%s %s: got %d, want %d: %s", method, path, res.Code, status, res.Body.String())
+	}
+	if code != "" {
+		var payload api.ErrorResponse
+		if decodeErr := json.Unmarshal(res.Body.Bytes(), &payload); decodeErr != nil || payload.Error.Code != code {
+			t.Fatalf("want error %s, got %s (decode: %v)", code, res.Body.String(), decodeErr)
+		}
+	}
+	return res.Body.String()
+}
+
+func TestNewRouter_VersionTagReadAuthorization(t *testing.T) {
+	fixture := newRBACTestRouter(t, true)
+	target := fixture.versionTags
+	artifactTags := "/api/artifacts/" + target.first.ID + "/version-tags"
+	jobTags := "/api/jobs/" + target.job.ID + "/version-tags?version=v1"
+	imageTags := "/api/managed-image-versions/" + target.imageVersionID + "/version-tags"
+	buildPath := "/api/builds/" + target.first.BuildID
+	download := buildPath + "/artifacts/" + target.first.ID + "/download"
+	for _, test := range []struct {
+		name, actor, path string
+		status            int
+		code, contains    string
+	}{
+		{"artifact anonymous", "", artifactTags, 401, "unauthorized", ""},
+		{"job anonymous", "", jobTags, 401, "unauthorized", ""},
+		{"image anonymous", "", imageTags, 401, "unauthorized", ""},
+		{"artifact build scope only", "viewer-rbac", artifactTags, 403, "missing_token_scope", ""},
+		{"job build scope only", "viewer-rbac", jobTags, 403, "missing_token_scope", ""},
+		{"job artifact scope only", "artifact-read", jobTags, 403, "missing_token_scope", ""},
+		{"image artifact scope only", "artifact-read", imageTags, 403, "missing_token_scope", ""},
+		{"artifact write scope only", "maintainer-rbac", artifactTags, 403, "missing_token_scope", ""},
+		{"job write scope only", "maintainer-rbac", jobTags, 403, "missing_token_scope", ""},
+		{"image write scope only", "maintainer-rbac", imageTags, 403, "missing_token_scope", ""},
+		{"artifact outsider with scopes", "outsider-all", artifactTags, 403, "forbidden", ""},
+		{"job outsider with scopes", "outsider-all", jobTags, 403, "forbidden", ""},
+		{"image outsider with scopes", "outsider-all", imageTags, 403, "forbidden", ""},
+		{"foreign job", "both-reads", "/api/jobs/" + target.otherJob.ID + "/version-tags?version=v1", 403, "forbidden", ""},
+		{"foreign artifact", "both-reads", "/api/artifacts/" + target.foreign.ID + "/version-tags", 403, "forbidden", ""},
+		{"foreign image", "both-reads", "/api/managed-image-versions/" + target.otherImageVersionID + "/version-tags", 403, "forbidden", ""},
+		{"unknown job", "both-reads", "/api/jobs/" + uuid.NewString() + "/version-tags?version=v1", 404, "not_found", ""},
+		{"unknown artifact", "both-reads", "/api/artifacts/" + uuid.NewString() + "/version-tags", 404, "not_found", ""},
+		{"unknown image", "both-reads", "/api/managed-image-versions/" + uuid.NewString() + "/version-tags", 404, "not_found", ""},
+		{"invalid job ID", "both-reads", "/api/jobs/invalid/version-tags?version=v1", 404, "not_found", ""},
+		{"invalid artifact ID", "both-reads", "/api/artifacts/invalid/version-tags", 404, "not_found", ""},
+		{"invalid image ID", "both-reads", "/api/managed-image-versions/invalid/version-tags", 404, "not_found", ""},
+		{"own artifact bindings", "artifact-read", artifactTags, 200, "", `"version":"stable"`},
+		{"own mixed bindings", "both-reads", jobTags, 200, "", target.imageVersionID},
+		{"own image bindings", "viewer-rbac", imageTags, 200, "", `"version":"v1"`},
+		{"interactive admin across projects", "admin@example.com", "/api/artifacts/" + target.foreign.ID + "/version-tags", 200, "", `"version":"v1"`},
+		{"artifact metadata", "both-reads", "/api/artifacts/" + target.first.ID, 200, "", target.first.ID},
+		{"artifact list", "artifact-read", buildPath + "/artifacts", 200, "", target.first.ID},
+		{"producer build metadata", "both-reads", buildPath, 200, "", target.first.BuildID},
+		{"artifact scope not build scope", "artifact-read", buildPath, 403, "missing_token_scope", ""},
+		{"build scope not artifact scope", "viewer-rbac", download, 403, "missing_token_scope", ""},
+		{"download mismatched build and artifact", "both-reads", buildPath + "/artifacts/" + target.foreign.ID + "/download", 404, "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := fixture.checkVersionTagRequest(t, test.actor, http.MethodGet, test.path, "", test.status, test.code)
+			if !strings.Contains(body, test.contains) {
+				t.Fatalf("expected %q in %s", test.contains, body)
+			}
+		})
+	}
+	if got := fixture.checkVersionTagRequest(t, "both-reads", http.MethodGet, download, "", 200, ""); got != versionTagFixtureBytes {
+		t.Fatalf("wrong download bytes: %q", got)
+	}
+}
+
+func TestNewRouter_VersionTagWriteAuthorization(t *testing.T) {
+	fixture := newRBACTestRouter(t, true)
+	target := fixture.versionTags
+	path := "/api/jobs/" + target.job.ID + "/version-tags"
+	foreignPath := "/api/jobs/" + target.otherJob.ID + "/version-tags"
+	request := func(kind, version string, artifacts, images []string) string {
+		body, marshalErr := json.Marshal(api.VersionTagCreateRequest{Kind: kind, Version: version, ArtifactIDs: artifacts, ManagedImageVersionIDs: images})
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return string(body)
+	}
+	snapshot := func() []domain.VersionTag {
+		var result []domain.VersionTag
+		for _, jobID := range []string{target.job.ID, target.otherJob.ID} {
+			artifactTags, labelErr := target.labels.ListByJobID(context.Background(), jobID)
+			imageTags, imageErr := target.imageTags.ListByJobID(context.Background(), jobID)
+			if labelErr != nil || imageErr != nil {
+				t.Fatalf("read persisted state: %v; %v", labelErr, imageErr)
+			}
+			result = append(result, artifactTags...)
+			result = append(result, imageTags...)
+		}
+		return result
+	}
+	newVersion := request("version", "v2", []string{target.second.ID}, nil)
+	moveChannel := request("channel", "stable", []string{target.second.ID}, nil)
+	inferredChannel := request("", "latest", []string{target.second.ID}, nil)
+	imageVersion := request("version", "v2", nil, []string{target.imageVersionID})
+	before := snapshot()
+	for _, test := range []struct {
+		name, actor, path, body string
+		status                  int
+		code                    string
+	}{
+		{"anonymous", "", path, newVersion, 401, "unauthorized"},
+		{"interactive nonmember", "outsider@example.com", path, newVersion, 403, "forbidden"},
+		{"nonmember with write scope", "outsider-all", path, newVersion, 403, "forbidden"},
+		{"viewer version", "viewer@example.com", path, newVersion, 403, "forbidden"},
+		{"viewer channel move", "viewer@example.com", path, moveChannel, 403, "forbidden"},
+		{"viewer with write scope", "viewer-write", path, newVersion, 403, "forbidden"},
+		{"read scopes version", "both-reads", path, newVersion, 403, "missing_token_scope"},
+		{"read scopes channel move", "both-reads", path, moveChannel, 403, "missing_token_scope"},
+		{"read scopes inferred channel", "both-reads", path, inferredChannel, 403, "missing_token_scope"},
+		{"read scopes image tag", "both-reads", path, imageVersion, 403, "missing_token_scope"},
+		{"under-scoped admin", "admin-reads", path, newVersion, 403, "missing_token_scope"},
+		{"foreign job", "maintainer-rbac", foreignPath, request("version", "v2", []string{target.foreign.ID}, nil), 403, "forbidden"},
+		{"foreign artifact alongside valid target", "maintainer-rbac", path, request("", "stable", []string{target.second.ID, target.foreign.ID}, nil), 404, "not_found"},
+		{"foreign image alongside valid targets", "maintainer-rbac", path, request("version", "v2", []string{target.second.ID}, []string{target.imageVersionID, target.otherImageVersionID}), 404, "not_found"},
+		{"missing image alongside valid artifact", "maintainer-rbac", path, request("version", "v2", []string{target.second.ID}, []string{uuid.NewString()}), 404, "not_found"},
+		{"immutable conflict", "maintainer-rbac", path, request("version", "v1", []string{target.second.ID}, nil), 409, "conflict"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture.checkVersionTagRequest(t, test.actor, http.MethodPost, test.path, test.body, test.status, test.code)
+			if after := snapshot(); !reflect.DeepEqual(before, after) {
+				t.Fatalf("rejected write changed bindings: before=%+v after=%+v", before, after)
+			}
+		})
+	}
+	fixture.checkVersionTagRequest(t, "maintainer-reads", http.MethodPost, "/api/builds/"+target.first.BuildID+"/complete", "", 403, "missing_token_scope")
+	fixture.checkVersionTagRequest(t, "maintainer-rbac", http.MethodPost, path, newVersion, 201, "")
+	saved := snapshot()
+	fixture.checkVersionTagRequest(t, "maintainer@example.com", http.MethodPost, path, newVersion, 201, "")
+	if !reflect.DeepEqual(saved, snapshot()) {
+		t.Fatal("immutable same-target retry changed persisted bindings")
+	}
+	fixture.checkVersionTagRequest(t, "owner@example.com", http.MethodPost, path, moveChannel, 201, "")
+	fixture.checkVersionTagRequest(t, "owner@example.com", http.MethodPost, path, inferredChannel, 201, "")
+	fixture.checkVersionTagRequest(t, "maintainer-rbac", http.MethodPost, path, imageVersion, 201, "")
+	fixture.checkVersionTagRequest(t, "admin@example.com", http.MethodPost, foreignPath, request("version", "v2", []string{target.foreign.ID}, nil), 201, "")
+	for _, label := range []string{"stable", "latest"} {
+		tags, lookupErr := target.labels.ListByJobIDAndValue(context.Background(), target.job.ID, label)
+		if lookupErr != nil || len(tags) != 1 || tags[0].ArtifactID == nil || *tags[0].ArtifactID != target.second.ID {
+			t.Fatalf("expected %s channel to point to the second artifact, got %+v: %v", label, tags, lookupErr)
+		}
+	}
+	imageTags, lookupErr := target.imageTags.ListByJobIDAndVersion(context.Background(), target.job.ID, "v2")
+	if lookupErr != nil || len(imageTags) != 1 || imageTags[0].ManagedImageVersionID == nil || *imageTags[0].ManagedImageVersionID != target.imageVersionID {
+		t.Fatalf("expected persisted managed-image tag, got %+v: %v", imageTags, lookupErr)
+	}
 }
 
 func TestNewRouter_APITokenCannotManageAPITokens(t *testing.T) {

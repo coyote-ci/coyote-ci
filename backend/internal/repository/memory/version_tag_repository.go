@@ -99,6 +99,17 @@ func (r *VersionTagRepository) ListByManagedImageVersionID(_ context.Context, ma
 	}), nil
 }
 
+func (r *VersionTagRepository) GetManagedImageVersionProjectID(_ context.Context, managedImageVersionID string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	version, versionFound := r.managedImageVersionsByID[strings.TrimSpace(managedImageVersionID)]
+	image, imageFound := r.managedImagesByID[version.ManagedImageID]
+	if !versionFound || !imageFound {
+		return "", repository.ErrVersionTagTargetNotFound
+	}
+	return image.ProjectID, nil
+}
+
 func (r *VersionTagRepository) ListByJobID(_ context.Context, jobID string) ([]domain.VersionTag, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

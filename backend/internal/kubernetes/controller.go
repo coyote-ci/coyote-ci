@@ -889,7 +889,9 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 			result.WorkspacePrepareFailed = true
 			result.ExitCode = int(status.State.Terminated.ExitCode)
 			message := workspace.PrepareDiagnostic(status.State.Terminated.Message).Message()
-			if message == "" {
+			if status.State.Terminated.Reason == "OOMKilled" {
+				message = "workspace helper was killed due to an out-of-memory condition (OOMKilled)"
+			} else if message == "" {
 				message = workspace.PrepareUnexpectedFailure.Message()
 			}
 			result.Stderr = fmt.Sprintf("workspace revision prepare: %s; pipeline command did not start (helper exit code %d)", message, result.ExitCode)

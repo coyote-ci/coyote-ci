@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
@@ -33,8 +32,6 @@ const (
 	cacheHelperComponents        = "COYOTE_CACHE_COMPONENTS"
 	cacheHelperBuildImage        = "COYOTE_CACHE_BUILD_IMAGE"
 )
-
-const maxCacheHelperErrorResponseBytes = 4 * 1024
 
 var archiveCacheDirectory = workspacepkg.ArchiveDirectory
 
@@ -70,14 +67,7 @@ func runCacheRestore(ctx context.Context) error {
 	if !canRestore {
 		return nil
 	}
-	projectedToken, readErr := os.ReadFile(config.tokenPath)
-	if readErr != nil {
-		return reportCacheSideEffectError("restore", fmt.Errorf("read cache helper token: %w", readErr))
-	}
-	capability, exchangeErr := exchangeWorkspaceCapability(ctx, config.apiURL, strings.TrimSpace(string(projectedToken)), config.executionJobID, config.podUID, domain.WorkspaceHelperRoleCacheRestore)
-	if exchangeErr != nil {
-		return reportCacheSideEffectError("restore", exchangeErr)
-	}
+	session := &helperSession{apiURL: config.apiURL, tokenPath: config.tokenPath, executionJobID: config.executionJobID, podUID: config.podUID, role: domain.WorkspaceHelperRoleCacheRestore}
 	split := splitCacheComponentsEnabled()
 	for index, component := range components {
 		if !cachePolicyAllowsRestore(config.componentPolicy(component.Name)) {
@@ -87,29 +77,24 @@ func runCacheRestore(ctx context.Context) error {
 		if split {
 			destination = filepath.Join(config.root, "paths", fmt.Sprintf("%03d", index))
 		}
-		if restoreErr := restoreCacheComponent(ctx, config.apiURL, capability, config.executionJobID, config.podUID, destination, component, keys[component.Name]); restoreErr != nil {
+		if restoreErr := restoreCacheComponent(ctx, session, destination, component, keys[component.Name]); restoreErr != nil {
 			return reportCacheSideEffectError("restore", restoreErr)
 		}
 	}
 	return nil
 }
 
-func restoreCacheComponent(ctx context.Context, apiURL, capability, executionJobID, podUID, destination string, component cachepkg.Component, key string) error {
+func restoreCacheComponent(ctx context.Context, session *helperSession, destination string, component cachepkg.Component, key string) error {
 	started := time.Now()
-	body, marshalErr := json.Marshal(api.WorkspaceHelperCacheRequest{ExecutionJobID: executionJobID, PodUID: podUID, Preset: component.Name, CacheKey: key})
+	body, marshalErr := json.Marshal(api.WorkspaceHelperCacheRequest{ExecutionJobID: session.executionJobID, PodUID: session.podUID, Preset: component.Name, CacheKey: key})
 	if marshalErr != nil {
 		log.Printf("INFO cache_transfer operation=restore_client outcome=request_error preset=%s cache_key=%s total_ms=%d", component.Name, key, time.Since(started).Milliseconds())
 		return marshalErr
 	}
-	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/cache/restore", bytes.NewReader(body))
-	if requestErr != nil {
-		log.Printf("INFO cache_transfer operation=restore_client outcome=request_error preset=%s cache_key=%s total_ms=%d", component.Name, key, time.Since(started).Milliseconds())
-		return requestErr
-	}
-	request.Header.Set("Authorization", "Bearer "+capability)
-	request.Header.Set("Content-Type", "application/json")
 	requestStarted := time.Now()
-	response, doErr := http.DefaultClient.Do(request)
+	response, doErr := withHelperCapability(ctx, session, "cache restore", func(capability helperCapability) (*http.Response, error) {
+		return requestHelperArchive(ctx, "cache restore", session.apiURL+"/api/internal/workspace-helper/cache/restore", capability, body, true)
+	})
 	if doErr != nil {
 		log.Printf("INFO cache_transfer operation=restore_client outcome=error preset=%s cache_key=%s http_request_ms=%d total_ms=%d", component.Name, key, time.Since(requestStarted).Milliseconds(), time.Since(started).Milliseconds())
 		return doErr
@@ -118,11 +103,6 @@ func restoreCacheComponent(ctx context.Context, apiURL, capability, executionJob
 	if response.StatusCode == http.StatusNoContent {
 		log.Printf("INFO cache_transfer operation=restore_client outcome=miss preset=%s cache_key=%s http_request_ms=%d total_ms=%d", component.Name, key, time.Since(requestStarted).Milliseconds(), time.Since(started).Milliseconds())
 		return nil
-	}
-	if response.StatusCode != http.StatusOK {
-		restoreErr := cacheHelperHTTPError("restore", response)
-		log.Printf("INFO cache_transfer operation=restore_client outcome=restore_error preset=%s cache_key=%s http_request_ms=%d total_ms=%d error=%v", component.Name, key, time.Since(requestStarted).Milliseconds(), time.Since(started).Milliseconds(), restoreErr)
-		return restoreErr
 	}
 	size := response.ContentLength
 	publication := domain.WorkspaceRevisionPublication{StorageKey: "cache/transport.tar.gz", ContentDigest: strings.TrimSpace(response.Header.Get("Content-Digest")), StorageProvider: domain.StorageProviderFilesystem, SizeBytes: &size}
@@ -237,14 +217,7 @@ func runCacheSave(ctx context.Context) error {
 	if keyErr != nil {
 		return reportCacheSideEffectError("save", keyErr)
 	}
-	projectedToken, readErr := os.ReadFile(config.tokenPath)
-	if readErr != nil {
-		return reportCacheSideEffectError("save", fmt.Errorf("read cache helper token: %w", readErr))
-	}
-	capability, exchangeErr := exchangeWorkspaceCapability(ctx, config.apiURL, strings.TrimSpace(string(projectedToken)), config.executionJobID, config.podUID, domain.WorkspaceHelperRoleCacheSave)
-	if exchangeErr != nil {
-		return reportCacheSideEffectError("save", exchangeErr)
-	}
+	session := &helperSession{apiURL: config.apiURL, tokenPath: config.tokenPath, executionJobID: config.executionJobID, podUID: config.podUID, role: domain.WorkspaceHelperRoleCacheSave}
 	split := splitCacheComponentsEnabled()
 	for index, component := range components {
 		if !cachePolicyAllowsSave(config.componentPolicy(component.Name)) {
@@ -254,7 +227,12 @@ func runCacheSave(ctx context.Context) error {
 		if split {
 			source = filepath.Join(config.root, "paths", fmt.Sprintf("%03d", index))
 		}
-		if saveErr := saveCacheComponent(ctx, config.apiURL, capability, config.executionJobID, config.podUID, source, component.Name, keys[component.Name]); saveErr != nil {
+		saveErr := runWithHelperCapability(ctx, session, "cache save", func(capability helperCapability) error {
+			attemptCtx, cancel := capability.limit.context(ctx)
+			defer cancel()
+			return saveCacheComponent(attemptCtx, config.apiURL, capability.token, config.executionJobID, config.podUID, source, component.Name, keys[component.Name])
+		})
+		if saveErr != nil {
 			return reportCacheSideEffectError("save", saveErr)
 		}
 	}
@@ -279,7 +257,14 @@ func saveCacheComponent(ctx context.Context, apiURL, capability, executionJobID,
 		if completed {
 			return
 		}
-		if releaseErr := releaseCachePublishClaim(context.Background(), apiURL, capability, executionJobID, podUID, preset, key, claimToken); releaseErr != nil {
+		const cleanupTimeout = 2 * time.Second
+		cleanupDeadline := time.Now().Add(cleanupTimeout)
+		if deadline, ok := ctx.Deadline(); ok && deadline.Before(cleanupDeadline) {
+			cleanupDeadline = deadline
+		}
+		cleanupCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), cleanupDeadline)
+		defer cancel()
+		if releaseErr := releaseCachePublishClaim(cleanupCtx, apiURL, capability, executionJobID, podUID, preset, key, claimToken); releaseErr != nil {
 			log.Printf("WARN cache_transfer operation=save_client outcome=claim_release_error preset=%s cache_key=%s claim_lifecycle=release_failed error=%v", preset, key, releaseErr)
 		}
 	}()
@@ -294,7 +279,7 @@ func saveCacheComponent(ctx context.Context, apiURL, capability, executionJobID,
 	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/cache/save", archive)
 	if requestErr != nil {
 		log.Printf("INFO cache_transfer operation=save_client outcome=request_error preclaim_outcome=acquired preset=%s cache_key=%s compressed_bytes=%d preclaim_ms=%d archive_skipped=false claim_lifecycle=expires_after_request_error gzip_tar_create_and_fs_ms=%d total_ms=%d", preset, key, *publication.SizeBytes, preclaimDuration.Milliseconds(), archiveCreationDuration.Milliseconds(), time.Since(started).Milliseconds())
-		return requestErr
+		return errors.New("invalid cache save request")
 	}
 	request.ContentLength = *publication.SizeBytes
 	request.Header.Set("Authorization", "Bearer "+capability)
@@ -307,7 +292,7 @@ func saveCacheComponent(ctx context.Context, apiURL, capability, executionJobID,
 	request.Header.Set("Coyote-Cache-Key", key)
 	request.Header.Set("Coyote-Cache-Claim-Token", claimToken)
 	uploadStarted := time.Now()
-	response, doErr := http.DefaultClient.Do(request)
+	response, doErr := doHelperRequest(request)
 	if doErr != nil {
 		log.Printf("INFO cache_transfer operation=save_client outcome=upload_error preclaim_outcome=acquired preset=%s cache_key=%s compressed_bytes=%d preclaim_ms=%d archive_skipped=false claim_lifecycle=unknown_after_transport_error gzip_tar_create_and_fs_ms=%d http_upload_and_finalize_ms=%d total_ms=%d", preset, key, *publication.SizeBytes, preclaimDuration.Milliseconds(), archiveCreationDuration.Milliseconds(), time.Since(uploadStarted).Milliseconds(), time.Since(started).Milliseconds())
 		return doErr
@@ -329,11 +314,11 @@ func claimCachePublish(ctx context.Context, apiURL, capability, executionJobID, 
 	}
 	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/cache/publish-claim", bytes.NewReader(body))
 	if requestErr != nil {
-		return false, "", requestErr
+		return false, "", errors.New("invalid cache claim request")
 	}
 	request.Header.Set("Authorization", "Bearer "+capability)
 	request.Header.Set("Content-Type", "application/json")
-	response, doErr := http.DefaultClient.Do(request)
+	response, doErr := doHelperRequest(request)
 	if doErr != nil {
 		return false, "", doErr
 	}
@@ -345,7 +330,7 @@ func claimCachePublish(ctx context.Context, apiURL, capability, executionJobID, 
 		Data api.WorkspaceHelperCachePublishClaimResponse `json:"data"`
 	}
 	if decodeErr := json.NewDecoder(response.Body).Decode(&payload); decodeErr != nil {
-		return false, "", decodeErr
+		return false, "", errors.New("invalid cache claim response")
 	}
 	switch payload.Data.Outcome {
 	case "acquired":
@@ -356,7 +341,7 @@ func claimCachePublish(ctx context.Context, apiURL, capability, executionJobID, 
 	case "not_acquired":
 		return false, "", nil
 	default:
-		return false, "", fmt.Errorf("cache publish claim returned unknown outcome %q", payload.Data.Outcome)
+		return false, "", errors.New("cache publish claim returned an unknown outcome")
 	}
 }
 
@@ -367,11 +352,11 @@ func releaseCachePublishClaim(ctx context.Context, apiURL, capability, execution
 	}
 	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/cache/publish-claim/release", bytes.NewReader(body))
 	if requestErr != nil {
-		return requestErr
+		return errors.New("invalid cache claim release request")
 	}
 	request.Header.Set("Authorization", "Bearer "+capability)
 	request.Header.Set("Content-Type", "application/json")
-	response, doErr := http.DefaultClient.Do(request)
+	response, doErr := doHelperRequest(request)
 	if doErr != nil {
 		return doErr
 	}
@@ -386,47 +371,14 @@ func cacheHelperHTTPError(operation string, response *http.Response) error {
 	if response == nil {
 		return fmt.Errorf("cache %s received no HTTP response", operation)
 	}
-	message := fmt.Sprintf("cache %s returned HTTP %d", operation, response.StatusCode)
-	if response.StatusCode == http.StatusTooEarly {
-		return errLeaseTransition
-	}
-	contentType := strings.ToLower(response.Header.Get("Content-Type"))
-	if response.Body == nil || (!strings.HasPrefix(contentType, "application/json") && !strings.HasPrefix(contentType, "text/")) {
-		return errors.New(message)
-	}
-	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxCacheHelperErrorResponseBytes+1))
-	if readErr != nil || !utf8.Valid(body) {
-		return errors.New(message)
-	}
-	truncated := len(body) > maxCacheHelperErrorResponseBytes
-	if truncated {
-		body = body[:maxCacheHelperErrorResponseBytes]
-	}
-	if detail := strings.TrimSpace(string(body)); detail != "" {
-		if truncated {
-			detail += "... (truncated)"
-		}
-		return fmt.Errorf("%s: %s", message, detail)
-	}
-	return errors.New(message)
+	return fmt.Errorf("cache %s returned %w", operation, helperResponseFailure(response))
 }
 
 func reportCacheSideEffectError(operation string, err error) error {
-	if errors.Is(err, errLeaseTransition) {
-		return err
-	}
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "cache %s failed: %v\n", operation, err)
 	}
 	return nil
-}
-
-func retryCacheOperation(ctx context.Context, name string, operation func(context.Context) error) error {
-	err := retryHelperOperation(ctx, operation)
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return reportCacheSideEffectError(name, err)
-	}
-	return err
 }
 
 type cacheHelperConfiguration struct {

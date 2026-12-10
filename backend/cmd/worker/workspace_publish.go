@@ -14,6 +14,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	workspacepkg "github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -33,13 +34,72 @@ type workspacePublishPodClient interface {
 var newWorkspacePublishPodClient = func() (workspacePublishPodClient, error) {
 	config, configErr := rest.InClusterConfig()
 	if configErr != nil {
-		return nil, configErr
+		return nil, errors.New("in-cluster Kubernetes configuration is unavailable")
 	}
+	return newHelperPodClient(config, strings.TrimSpace(os.Getenv(workspaceHelperNamespace)))
+}
+
+func newHelperPodClient(config *rest.Config, namespace string) (workspacePublishPodClient, error) {
+	config = rest.CopyConfig(config)
+	config.Wrap(func(transport http.RoundTripper) http.RoundTripper { return helperPodTransport{transport} })
 	client, clientErr := kubernetes.NewForConfig(config)
 	if clientErr != nil {
-		return nil, clientErr
+		return nil, errors.New("invalid Kubernetes Pod client configuration")
 	}
-	return client.CoreV1().Pods(strings.TrimSpace(os.Getenv(workspaceHelperNamespace))), nil
+	return helperPodClient{client.CoreV1().RESTClient(), namespace}, nil
+}
+
+type helperPodClient struct {
+	client    rest.Interface
+	namespace string
+}
+
+type helperPodRetryAfterKey struct{}
+
+type helperPodTransport struct{ http.RoundTripper }
+
+func (transport helperPodTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := transport.RoundTripper.RoundTrip(request)
+	if response != nil {
+		if retryAfter, ok := request.Context().Value(helperPodRetryAfterKey{}).(*time.Time); ok {
+			*retryAfter = helperRetryAfter(response.Header.Get("Retry-After"), time.Now())
+		}
+	}
+	return response, err
+}
+
+func (client helperPodClient) Get(ctx context.Context, name string, options metav1.GetOptions) (*corev1.Pod, error) {
+	pod := &corev1.Pod{}
+	var retryAfter time.Time
+	requestCtx := context.WithValue(ctx, helperPodRetryAfterKey{}, &retryAfter)
+	err := client.client.Get().Namespace(client.namespace).Resource("pods").Name(name).
+		VersionedParams(&options, metav1.ParameterCodec).MaxRetries(0).Do(requestCtx).Into(pod)
+	if err != nil {
+		failure := helperPodFailure(err)
+		if retryAfter.After(failure.retryAfter) {
+			failure.retryAfter = retryAfter
+		}
+		return nil, failure
+	}
+	return pod, nil
+}
+
+func helperPodFailure(err error) *helperRequestError {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) || status.Status().Code == 0 {
+		return helperTransportFailure(err)
+	}
+	failure := &helperRequestError{status: int(status.Status().Code), cause: err}
+	switch failure.status {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		failure.transient = true
+	case http.StatusInternalServerError:
+		failure.transient = apierrors.IsServerTimeout(err)
+	}
+	if seconds, suggested := apierrors.SuggestsClientDelay(err); suggested {
+		failure.retryAfter = time.Now().Add(time.Duration(seconds) * time.Second)
+	}
+	return failure
 }
 
 func runWorkspacePublish(ctx context.Context) error {
@@ -51,45 +111,46 @@ func runWorkspacePublish(ctx context.Context) error {
 	if apiURL == "" || tokenPath == "" || executionJobID == "" || podUID == "" || workspacePath == "" {
 		return errors.New("workspace publish requires internal API URL, token path, execution job ID, pod UID, and workspace path")
 	}
-	projectedTokenBytes, readErr := os.ReadFile(tokenPath)
-	if readErr != nil {
-		return fmt.Errorf("read workspace helper token: %w", readErr)
-	}
-	capability, exchangeErr := exchangeWorkspaceCapability(ctx, apiURL, strings.TrimSpace(string(projectedTokenBytes)), executionJobID, podUID, domain.WorkspaceHelperRolePublish)
-	if exchangeErr != nil {
-		return exchangeErr
-	}
+	session := &helperSession{apiURL: apiURL, tokenPath: tokenPath, executionJobID: executionJobID, podUID: podUID, role: domain.WorkspaceHelperRolePublish}
+	return runWithHelperCapability(ctx, session, "workspace publish", func(capability helperCapability) error {
+		attemptCtx, cancel := capability.limit.context(ctx)
+		defer cancel()
+		return publishWorkspaceArchive(attemptCtx, session, capability.token, workspacePath)
+	})
+}
+
+func publishWorkspaceArchive(ctx context.Context, session *helperSession, capability, workspacePath string) error {
 	archive, publication, archiveErr := workspacepkg.ArchiveDirectory(ctx, workspacePath)
 	if archiveErr != nil {
 		return archiveErr
 	}
 	defer func() { _ = archive.Close() }()
-	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/publish", archive)
+	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, session.apiURL+"/api/internal/workspace-helper/publish", archive)
 	if requestErr != nil {
-		return requestErr
+		return errors.New("invalid workspace publish request")
 	}
 	request.Header.Set("Authorization", "Bearer "+capability)
 	request.Header.Set("Content-Type", "application/gzip")
-	request.Header.Set("Coyote-Execution-Job-ID", executionJobID)
-	request.Header.Set("Coyote-Pod-UID", podUID)
-	response, doErr := http.DefaultClient.Do(request)
+	request.Header.Set("Coyote-Execution-Job-ID", session.executionJobID)
+	request.Header.Set("Coyote-Pod-UID", session.podUID)
+	response, doErr := doHelperRequest(request)
 	if doErr != nil {
 		return doErr
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return helperHTTPError("workspace publish", response.StatusCode)
+		return fmt.Errorf("workspace publish: %w", helperResponseFailure(response))
 	}
 	var payload struct {
 		Data api.WorkspaceHelperPublishResponse `json:"data"`
 	}
 	if decodeErr := json.NewDecoder(response.Body).Decode(&payload); decodeErr != nil {
-		return decodeErr
+		return errors.New("invalid workspace publish response")
 	}
 	if strings.TrimSpace(payload.Data.RevisionID) == "" || strings.TrimSpace(payload.Data.ContentDigest) == "" || payload.Data.SizeBytes < 0 {
 		return errors.New("workspace publish returned an invalid publication result")
 	}
-	if payload.Data.RevisionID != domain.WorkspaceRevisionIDForExecutionJob(executionJobID) {
+	if payload.Data.RevisionID != domain.WorkspaceRevisionIDForExecutionJob(session.executionJobID) {
 		return errors.New("workspace publish response has an unexpected revision ID")
 	}
 	if payload.Data.ContentDigest != publication.ContentDigest || publication.SizeBytes == nil || payload.Data.SizeBytes != *publication.SizeBytes {
@@ -126,7 +187,17 @@ func waitForSuccessfulBuild(ctx context.Context, client workspacePublishPodClien
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		pod, getErr := client.Get(ctx, strings.TrimSpace(podName), metav1.GetOptions{})
+		pod, getErr := retrySmallHelperRequest(ctx, "get workspace Pod status", helperRequestLimit{}, func(attemptCtx context.Context) (*corev1.Pod, error) {
+			pod, err := client.Get(attemptCtx, strings.TrimSpace(podName), metav1.GetOptions{})
+			if err != nil {
+				var classified *helperRequestError
+				if errors.As(err, &classified) {
+					return nil, classified
+				}
+				return nil, helperPodFailure(err)
+			}
+			return pod, nil
+		})
 		if getErr != nil {
 			return false, fmt.Errorf("get workspace Pod status: %w", getErr)
 		}

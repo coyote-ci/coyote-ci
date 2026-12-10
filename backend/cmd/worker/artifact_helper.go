@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,54 +41,51 @@ func collectPodArtifacts(ctx context.Context, buildSucceeded bool) error {
 	if apiURL == "" || tokenPath == "" || executionJobID == "" || podUID == "" || workspacePath == "" {
 		return errors.New("artifact collection requires internal API URL, token path, execution job ID, pod UID, and workspace path")
 	}
-	projectedToken, readErr := os.ReadFile(tokenPath)
-	if readErr != nil {
-		return fmt.Errorf("read artifact helper token: %w", readErr)
-	}
-	capability, exchangeErr := exchangeWorkspaceCapability(ctx, apiURL, strings.TrimSpace(string(projectedToken)), executionJobID, podUID, domain.WorkspaceHelperRoleArtifactCollect)
-	if exchangeErr != nil {
-		return exchangeErr
-	}
+	session := &helperSession{apiURL: apiURL, tokenPath: tokenPath, executionJobID: executionJobID, podUID: podUID, role: domain.WorkspaceHelperRoleArtifactCollect}
 	planRequest := fmt.Sprintf(`{"execution_job_id":%q,"pod_uid":%q,"build_succeeded":%t}`, executionJobID, podUID, buildSucceeded)
-	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/artifacts/plan", strings.NewReader(planRequest))
-	if requestErr != nil {
-		return requestErr
+	plan, err := withHelperCapability(ctx, session, "artifact plan", func(capability helperCapability) (artifactHelperPlan, error) {
+		return retrySmallHelperRequest(ctx, "artifact plan", capability.limit, func(attemptCtx context.Context) (artifactHelperPlan, error) {
+			return requestArtifactPlan(attemptCtx, apiURL, capability.token, planRequest)
+		})
+	})
+	if err != nil || !plan.Collect {
+		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+capability)
-	request.Header.Set("Content-Type", "application/json")
-	response, doErr := http.DefaultClient.Do(request)
-	if doErr != nil {
-		return doErr
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		return helperHTTPError("artifact plan", response.StatusCode)
-	}
-	var payload struct {
-		Data struct {
-			Collect bool `json:"collect"`
-			Scopes  []struct {
-				StepID   string   `json:"step_id"`
-				Patterns []string `json:"patterns"`
-			} `json:"scopes"`
-		} `json:"data"`
-	}
-	if decodeErr := json.NewDecoder(response.Body).Decode(&payload); decodeErr != nil {
-		return decodeErr
-	}
-	if !payload.Data.Collect {
-		return nil
-	}
-	for _, scope := range payload.Data.Scopes {
-		uploadErr := uploadArtifactScope(ctx, apiURL, capability, executionJobID, podUID, workspacePath, buildSucceeded, scope.StepID, scope.Patterns)
-		if uploadErr != nil {
+	for _, scope := range plan.Scopes {
+		if uploadErr := uploadArtifactScope(ctx, session, workspacePath, buildSucceeded, scope.StepID, scope.Patterns); uploadErr != nil {
 			return uploadErr
 		}
 	}
 	return nil
 }
 
-func uploadArtifactScope(ctx context.Context, apiURL, capability, executionJobID, podUID, workspacePath string, buildSucceeded bool, stepID string, patterns []string) error {
+type artifactHelperPlan struct {
+	Collect bool `json:"collect"`
+	Scopes  []struct {
+		StepID   string   `json:"step_id"`
+		Patterns []string `json:"patterns"`
+	} `json:"scopes"`
+}
+
+func requestArtifactPlan(ctx context.Context, apiURL, capability, body string) (artifactHelperPlan, error) {
+	response, doErr := postHelperJSON(ctx, apiURL+"/api/internal/workspace-helper/artifacts/plan", capability, strings.NewReader(body))
+	if doErr != nil {
+		return artifactHelperPlan{}, doErr
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return artifactHelperPlan{}, helperResponseFailure(response)
+	}
+	var payload struct {
+		Data artifactHelperPlan `json:"data"`
+	}
+	if decodeErr := json.NewDecoder(response.Body).Decode(&payload); decodeErr != nil {
+		return artifactHelperPlan{}, helperJSONDecodeFailure("artifact plan", decodeErr)
+	}
+	return payload.Data, nil
+}
+
+func uploadArtifactScope(ctx context.Context, session *helperSession, workspacePath string, buildSucceeded bool, stepID string, patterns []string) error {
 	return filepath.WalkDir(workspacePath, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -116,32 +112,33 @@ func uploadArtifactScope(ctx context.Context, apiURL, capability, executionJobID
 		if !matched {
 			return nil
 		}
-		return func() error {
+		return runWithHelperCapability(ctx, session, "artifact upload", func(capability helperCapability) error {
+			attemptCtx, cancel := capability.limit.context(ctx)
+			defer cancel()
 			file, openErr := os.Open(path)
 			if openErr != nil {
-				return openErr
+				return errors.New("could not open artifact for upload")
 			}
 			defer func() { _ = file.Close() }()
-			upload, newRequestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/artifacts/upload", file)
+			upload, newRequestErr := http.NewRequestWithContext(attemptCtx, http.MethodPost, session.apiURL+"/api/internal/workspace-helper/artifacts/upload", file)
 			if newRequestErr != nil {
-				return newRequestErr
+				return errors.New("invalid artifact upload request")
 			}
-			upload.Header.Set("Authorization", "Bearer "+capability)
-			upload.Header.Set("Coyote-Execution-Job-ID", executionJobID)
-			upload.Header.Set("Coyote-Pod-UID", podUID)
+			upload.Header.Set("Authorization", "Bearer "+capability.token)
+			upload.Header.Set("Coyote-Execution-Job-ID", session.executionJobID)
+			upload.Header.Set("Coyote-Pod-UID", session.podUID)
 			upload.Header.Set("Coyote-Step-ID", stepID)
 			upload.Header.Set("Coyote-Artifact-Path", logicalPath)
 			upload.Header.Set("Coyote-Build-Succeeded", fmt.Sprintf("%t", buildSucceeded))
-			uploadResponse, uploadDoErr := http.DefaultClient.Do(upload)
+			uploadResponse, uploadDoErr := doHelperRequest(upload)
 			if uploadDoErr != nil {
-				return uploadDoErr
+				return fmt.Errorf("artifact upload: %w", uploadDoErr)
 			}
-			_, _ = io.Copy(io.Discard, uploadResponse.Body)
-			_ = uploadResponse.Body.Close()
+			defer func() { _ = uploadResponse.Body.Close() }()
 			if uploadResponse.StatusCode != http.StatusNoContent {
-				return helperHTTPError("artifact upload", uploadResponse.StatusCode)
+				return fmt.Errorf("artifact upload: %w", helperResponseFailure(uploadResponse))
 			}
 			return nil
-		}()
+		})
 	})
 }

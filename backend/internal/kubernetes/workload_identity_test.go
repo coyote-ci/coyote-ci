@@ -9,8 +9,10 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 
@@ -45,13 +47,21 @@ func TestWorkloadIdentityVerifierRejectsUntrustedBindings(t *testing.T) {
 		{name: "wrong pod uid", mutate: func(c *fakeWorkloadIdentityClient) { c.pod.UID = types.UID("other") }},
 		{name: "wrong execution label", mutate: func(c *fakeWorkloadIdentityClient) { c.pod.Labels["coyote-ci.io/execution-job-id"] = "job-2" }},
 		{name: "missing claim digest", mutate: func(c *fakeWorkloadIdentityClient) { delete(c.pod.Annotations, executionClaimDigestAnnotation) }},
-		{name: "token review error", retryable: true, mutate: func(c *fakeWorkloadIdentityClient) { c.reviewErr = errors.New("unavailable") }},
+		{name: "token review throttled", retryable: true, mutate: func(c *fakeWorkloadIdentityClient) { c.reviewErr = apierrors.NewTooManyRequests("retry", 1) }},
+		{name: "token review forbidden", mutate: func(c *fakeWorkloadIdentityClient) {
+			c.reviewErr = apierrors.NewForbidden(schema.GroupResource{Resource: "tokenreviews"}, "review", errors.New("denied"))
+		}},
+		{name: "token review backend unavailable", retryable: true, mutate: func(c *fakeWorkloadIdentityClient) { c.review.Status.Error = "backend error" }},
 		{name: "unauthenticated review", mutate: func(c *fakeWorkloadIdentityClient) { c.review.Status.Authenticated = false }},
 		{name: "malformed service account username", mutate: func(c *fakeWorkloadIdentityClient) {
 			c.review.Status.User.Username = "system:serviceaccount:coyote-workspace-helper"
 		}},
 		{name: "wrong service account", mutate: func(c *fakeWorkloadIdentityClient) { c.review.Status.User.Username = "system:serviceaccount:ci:other" }},
-		{name: "pod lookup error", retryable: true, mutate: func(c *fakeWorkloadIdentityClient) { c.podErr = errors.New("missing pod") }},
+		{name: "pod lookup timeout", retryable: true, mutate: func(c *fakeWorkloadIdentityClient) { c.podErr = apierrors.NewTimeoutError("timeout", 0) }},
+		{name: "pod connection deadline", retryable: true, mutate: func(c *fakeWorkloadIdentityClient) { c.podErr = context.DeadlineExceeded }},
+		{name: "missing pod", mutate: func(c *fakeWorkloadIdentityClient) {
+			c.podErr = apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "helper-pod")
+		}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			client := &fakeWorkloadIdentityClient{review: validTokenReview(), pod: validHelperPod()}
@@ -184,7 +194,7 @@ func TestHelperRefetchesAdmittedPod(t *testing.T) {
 	check(service.ErrResourceMismatch)
 	client.pod.UID = "replacement"
 	check(ErrWorkloadIdentityUnauthorized)
-	client.podErr = errors.New("unavailable")
+	client.podErr = apierrors.NewServiceUnavailable("unavailable")
 	check(service.ErrResourceEvidenceUnavailable)
 }
 

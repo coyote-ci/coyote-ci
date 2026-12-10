@@ -17,35 +17,6 @@ import (
 	workspacepkg "github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
-func TestBoundedHelperRetry(t *testing.T) {
-	calls := 0
-	err := retryHelperOperation(t.Context(), func(context.Context) error {
-		calls++
-		if calls == 1 {
-			return helperHTTPError("publish", 425)
-		}
-		return nil
-	})
-	if err != nil || calls != 2 {
-		t.Fatal(calls, err)
-	}
-	calls = 0
-	err = retryHelperOperation(t.Context(), func(context.Context) error { calls++; return helperHTTPError("publish", 401) })
-	if err == nil || calls != 1 {
-		t.Fatal(calls, err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := retryHelperOperation(ctx, func(context.Context) error { return errLeaseTransition }); err != context.Canceled {
-		t.Fatal(err)
-	}
-	deadline, stop := context.WithTimeout(t.Context(), 1)
-	defer stop()
-	if err := retryHelperOperation(deadline, func(context.Context) error { return errLeaseTransition }); err != context.DeadlineExceeded {
-		t.Fatal(err)
-	}
-}
-
 func TestDownloadAndRestoreWorkspace(t *testing.T) {
 	sourceRoot := t.TempDir()
 	if writeErr := os.WriteFile(filepath.Join(sourceRoot, "input.txt"), []byte("prepared"), 0o644); writeErr != nil {
@@ -73,7 +44,7 @@ func TestDownloadAndRestoreWorkspace(t *testing.T) {
 	}))
 	defer server.Close()
 	destination := filepath.Join(t.TempDir(), "workspace")
-	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "execution-job", "pod", destination); restoreErr != nil {
+	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, helperCapability{token: "capability"}, "execution-job", "pod", destination); restoreErr != nil {
 		t.Fatalf("download and restore: %v", restoreErr)
 	}
 	contents, readErr := os.ReadFile(filepath.Join(destination, "input.txt"))
@@ -179,7 +150,7 @@ func TestWorkspacePrepareDownloadAllowsOnlyControlledErrorCodes(t *testing.T) {
 				_, _ = io.WriteString(w, test.body)
 			}))
 			defer server.Close()
-			if restoreErr := downloadAndRestoreWorkspace(t.Context(), server.URL, "capability", "job", "pod", t.TempDir()); restoreErr == nil || restoreErr.Error() != test.want.Message() {
+			if restoreErr := downloadAndRestoreWorkspace(t.Context(), server.URL, helperCapability{token: "capability"}, "job", "pod", t.TempDir()); restoreErr == nil || restoreErr.Error() != test.want.Message() {
 				t.Fatalf("got %v, want %q", restoreErr, test.want.Message())
 			}
 		})
@@ -274,7 +245,7 @@ func TestDownloadAndRestoreWorkspaceRejectsMissingIntegrityMetadata(t *testing.T
 		_, _ = w.Write([]byte("archive"))
 	}))
 	defer server.Close()
-	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "job", "pod", filepath.Join(t.TempDir(), "workspace")); restoreErr == nil {
+	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, helperCapability{token: "capability"}, "job", "pod", filepath.Join(t.TempDir(), "workspace")); restoreErr == nil {
 		t.Fatal("expected missing metadata error")
 	}
 }
@@ -284,7 +255,7 @@ func TestDownloadAndRestoreWorkspaceRejectsHTTPFailure(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer server.Close()
-	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "job", "pod", filepath.Join(t.TempDir(), "workspace")); restoreErr == nil {
+	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, helperCapability{token: "capability"}, "job", "pod", filepath.Join(t.TempDir(), "workspace")); restoreErr == nil {
 		t.Fatal("expected HTTP failure")
 	}
 }
@@ -298,7 +269,7 @@ func TestDownloadAndRestoreWorkspaceRejectsAuthoritativeDigestMismatch(t *testin
 	server := workspacePrepareServerForTest(t, archiveB, publicationA.ContentDigest, int64(len(archiveB)))
 	defer server.Close()
 	destination := filepath.Join(t.TempDir(), "workspace")
-	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "execution-job", "pod", destination); restoreErr == nil || restoreErr.Error() != workspacepkg.PrepareRestoreFailed.Message() {
+	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, helperCapability{token: "capability"}, "execution-job", "pod", destination); restoreErr == nil || restoreErr.Error() != workspacepkg.PrepareRestoreFailed.Message() {
 		t.Fatal("expected digest mismatch")
 	}
 	if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
@@ -311,7 +282,7 @@ func TestDownloadAndRestoreWorkspaceRejectsAuthoritativeSizeMismatch(t *testing.
 	server := workspacePrepareServerForTest(t, archive, publication.ContentDigest, int64(len(archive))+1)
 	defer server.Close()
 	destination := filepath.Join(t.TempDir(), "workspace")
-	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "execution-job", "pod", destination); restoreErr == nil || restoreErr.Error() != workspacepkg.PrepareDownloadFailed.Message() {
+	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, helperCapability{token: "capability"}, "execution-job", "pod", destination); restoreErr == nil || restoreErr.Error() != workspacepkg.PrepareDownloadFailed.Message() {
 		t.Fatal("expected size mismatch")
 	}
 	if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {

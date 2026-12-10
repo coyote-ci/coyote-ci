@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,14 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/apiclient"
 	"github.com/coyote-ci/coyote-ci/backend/internal/cli/output"
 	releases "github.com/coyote-ci/coyote-ci/backend/internal/release"
 )
 
 const releaseFetchNotFoundExitCode = 3
+const publicationArtifactTimeout = 5 * time.Minute
 
 func (a *app) newReleaseCommand() *cobra.Command {
 	command := &cobra.Command{Use: "release", Short: "Resolve and publish Coyote software releases"}
@@ -183,10 +187,10 @@ func (a *app) newReleasePublishCoyoteCommand() *cobra.Command {
 						if createErr != nil {
 							return createErr
 						}
-						downloadErr := client.DownloadBuildArtifact(cmd.Context(), buildID, artifact.ID, file)
+						downloadErr := client.DownloadBuildArtifactWithTimeout(cmd.Context(), buildID, artifact.ID, file, publicationArtifactTimeout)
 						closeErr := file.Close()
-						if downloadErr != nil || closeErr != nil {
-							return errors.Join(downloadErr, closeErr)
+						if transferErr := errors.Join(downloadErr, closeErr); transferErr != nil {
+							return &publicationArtifactDownloadError{key: output.Key, id: artifact.ID, size: artifact.SizeBytes, cause: transferErr}
 						}
 						location, locationErr := url.JoinPath(target.ServerURL, "api", "builds", buildID, "artifacts", artifact.ID, "download")
 						if locationErr != nil {
@@ -260,6 +264,32 @@ func (a *app) newReleasePublishCoyoteCommand() *cobra.Command {
 	command.Flags().StringVar(&channel, "channel", "", "Optional product channel to promote: latest or stable")
 	return command
 }
+
+type publicationArtifactDownloadError struct {
+	key, id string
+	size    int64
+	cause   error
+}
+
+func (err *publicationArtifactDownloadError) Error() string {
+	artifact := fmt.Sprintf("%q (id=%q)", err.key, err.id)
+	if err.size > 0 {
+		artifact = fmt.Sprintf("%q (id=%q, expected %d bytes)", err.key, err.id, err.size)
+	}
+	reason := "transfer failed"
+	var apiErr *apiclient.Error
+	switch {
+	case errors.Is(err.cause, context.Canceled):
+		reason = "context canceled"
+	case errors.Is(err.cause, context.DeadlineExceeded):
+		reason = "deadline exceeded"
+	case errors.As(err.cause, &apiErr) && apiErr.StatusCode > 0:
+		reason = fmt.Sprintf("HTTP %d", apiErr.StatusCode)
+	}
+	return fmt.Sprintf("release publication: download artifact %s: %s", artifact, reason)
+}
+
+func (err *publicationArtifactDownloadError) Unwrap() error { return err.cause }
 
 func (a *app) newApplicationReleaseShowCommand() *cobra.Command {
 	return &cobra.Command{Use: "show <release-id>", Short: "Show a generic application release", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {

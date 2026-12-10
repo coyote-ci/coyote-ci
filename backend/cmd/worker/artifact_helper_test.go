@@ -121,7 +121,8 @@ func TestCollectPodArtifactsDefersAndRejectsUploadFailures(t *testing.T) {
 	if writeErr := os.WriteFile(filepath.Join(workspacePath, "report.txt"), []byte("report"), 0o644); writeErr != nil {
 		t.Fatalf("write artifact: %v", writeErr)
 	}
-	if uploadErr := uploadArtifactScope(context.Background(), uploadServer.URL, "capability", "execution-job", "pod-uid", workspacePath, false, "step-1", []string{"*.txt"}); uploadErr == nil || !strings.Contains(uploadErr.Error(), "HTTP 500") {
+	session := &helperSession{apiURL: uploadServer.URL, executionJobID: "execution-job", podUID: "pod-uid", capability: helperCapability{token: "capability"}}
+	if uploadErr := uploadArtifactScope(context.Background(), session, workspacePath, false, "step-1", []string{"*.txt"}); uploadErr == nil || !strings.Contains(uploadErr.Error(), "HTTP 500") {
 		t.Fatalf("upload error=%v", uploadErr)
 	}
 }

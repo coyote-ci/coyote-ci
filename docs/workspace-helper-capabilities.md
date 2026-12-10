@@ -2,7 +2,7 @@
 
 Kubernetes workspace helpers exchange a projected ServiceAccount token for a short-lived capability bound to the execution attempt, Pod UID and operation. TokenReview verifies the role-specific audience; the server checks the namespace, helper ServiceAccount, bound Pod, execution label and controlling Job. Initial registration requires the live launch claim. A name or label alone never establishes trust.
 
-The capability is HMAC-signed, not an execution claim token or controller credential. Prepare and publish use different roles and audiences. Only trusted helpers receive their projected identities; the build container receives neither the token nor the capability. After lease expiry and controller adoption, only the registered workload can exchange again. HTTP `425` means ownership is changing: retry with a fresh exchange. A `401` is not that signal.
+The capability is HMAC-signed, not an execution claim token or controller credential. Prepare and publish use different roles and audiences. Only trusted helpers receive their projected identities; the build container receives neither the token nor the capability. After lease expiry and controller adoption, only the registered workload can exchange again. HTTP `425` with `execution_claim_transition` calls for a fresh exchange for that workload; `425` with `resource_evidence_unavailable` permits retrying a read-like request without rotating credentials. A `401` is not a refresh signal.
 
 The server enables this exchange only when `COYOTE_WORKSPACE_HELPER_ENABLED=true`, and then requires `COYOTE_WORKSPACE_HELPER_CAPABILITY_SECRET` (at least 32 bytes). `COYOTE_WORKSPACE_HELPER_KUBECONFIG` is the optional server-side Kubernetes identity-verification configuration; in-cluster configuration remains supported. This is independent of `WORKER_EXECUTION_BACKEND` because server and worker processes may be deployed separately.
 
@@ -11,6 +11,14 @@ Configure the server's authoritative revision store for predecessor reads and pu
 Current Kubernetes workload identity verification assumes the Coyote server can verify identities against the relevant Kubernetes cluster. Multi-cluster identity routing is a future concern and is not part of this slice.
 
 For a server outside the execution cluster, see the [external verifier guide](gke-autopilot-smoke.md). Verifier credentials belong to the server, not the build container.
+
+## Retry and Failure Boundaries
+
+Capability exchange, Pod status lookup, and artifact planning allow up to five attempts, with five seconds per attempt and a 30-second elapsed budget. Workspace prepare and cache restore allow up to five attempts to obtain a response, with up to one minute per attempt and three minutes total. Once the server accepts a download, the header timer stops and the body can stream for up to 15 minutes from that attempt's start, subject to execution cancellation and any earlier parent deadline. Restore and extraction run once; an interrupted or invalid archive does not trigger a replay.
+
+The first attempt is immediate. Later delays use full jitter over an exponentially increasing window from 250 milliseconds to four seconds. Transient connection failures, HTTP `429`, and temporary gateway/service statuses `502`, `503`, and `504` can trigger retries; a known configuration failure, generic `500`, or permanent identity/authorization error does not. A valid `Retry-After` is a minimum delay; the helper stops when it cannot honor it within the budget. Each helper session has one 90-second ownership recovery window, starting at its first explicit ownership transition. Fresh exchanges do not reset that window. Retrying a request does not extend the capability lifetime or execution lease.
+
+An ambiguous workspace publish, artifact upload, cache claim, or cache save failure is not replayed. A typed ownership transition can recover only the affected operation; it does not rerun build commands, earlier artifact uploads, or earlier cache components. Cache restore and save remain best effort, and release of a failed cache claim has a short independent cleanup timeout. Helper error logs report the operation, attempts, elapsed time, stop reason, and last sanitized status or transport failure; the workspace prepare termination message keeps its existing diagnostic code. Inspect helper logs and verify control-plane connectivity, workload identity, and Kubernetes RBAC before retrying a build manually.
 
 ## Prepare Transport
 

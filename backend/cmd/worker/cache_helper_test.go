@@ -40,18 +40,6 @@ func TestEnsureCacheMountPathsRejectsUnsupportedPreset(t *testing.T) {
 	}
 }
 
-func TestRetryCacheOperationSuppressesRetryDeadlineButNotSetupErrors(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 0)
-	defer cancel()
-	if err := retryCacheOperation(ctx, "restore", func(context.Context) error { return errLeaseTransition }); err != nil {
-		t.Fatalf("optional cache failure after retry deadline: %v", err)
-	}
-	setupErr := errors.New("invalid cache configuration")
-	if err := retryCacheOperation(t.Context(), "restore", func(context.Context) error { return setupErr }); !errors.Is(err, setupErr) {
-		t.Fatalf("setup error = %v, want %v", err, setupErr)
-	}
-}
-
 func TestRunCacheSaveAfterBuildTreatsObservationFailuresAsSideEffects(t *testing.T) {
 	t.Setenv(workspaceHelperPodName, "pod")
 	t.Setenv(workspaceHelperNamespace, "ci")
@@ -86,6 +74,7 @@ func TestRunCacheSaveAfterBuildSavesAfterSuccessfulBuild(t *testing.T) {
 			claims++
 			if claims == 1 {
 				w.WriteHeader(http.StatusTooEarly)
+				_, _ = io.WriteString(w, `{"error":{"code":"execution_claim_transition"}}`)
 				return
 			}
 			writeAcquiredCacheClaim(w)
@@ -220,6 +209,7 @@ func TestRunCacheRestoreExchangesCapabilityAndRestoresCache(t *testing.T) {
 			exchanges++
 			if exchanges == 1 {
 				w.WriteHeader(http.StatusTooEarly)
+				_, _ = io.WriteString(w, `{"error":{"code":"execution_claim_transition"}}`)
 				return
 			}
 			_, _ = w.Write([]byte(`{"data":{"capability":"restore-capability"}}`))
@@ -785,14 +775,14 @@ func TestRunCacheSaveTreatsTransportFailuresAsSideEffects(t *testing.T) {
 	}
 }
 
-func TestCacheHelperHTTPErrorIncludesBoundedSafeResponseBody(t *testing.T) {
+func TestCacheHelperHTTPErrorOmitsResponseBody(t *testing.T) {
 	response := &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"invalid cache request"}}`))}
-	if err := cacheHelperHTTPError("save", response); err == nil || err.Error() != `cache save returned HTTP 400: {"error":{"message":"invalid cache request"}}` {
+	if err := cacheHelperHTTPError("save", response); err == nil || err.Error() != "cache save returned HTTP 400" {
 		t.Fatalf("error=%v", err)
 	}
-	longBody := strings.Repeat("x", maxCacheHelperErrorResponseBytes+1)
+	longBody := strings.Repeat("x", 4096)
 	response = &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{"Content-Type": []string{"text/plain"}}, Body: io.NopCloser(strings.NewReader(longBody))}
-	if err := cacheHelperHTTPError("restore", response); err == nil || !strings.Contains(err.Error(), "... (truncated)") || len(err.Error()) > len("cache restore returned HTTP 500: ")+maxCacheHelperErrorResponseBytes+len("... (truncated)") {
+	if err := cacheHelperHTTPError("restore", response); err == nil || err.Error() != "cache restore returned HTTP 500" {
 		t.Fatalf("bounded error=%v", err)
 	}
 }

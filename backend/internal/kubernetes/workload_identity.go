@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"strings"
+	"syscall"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -62,7 +67,13 @@ func (v *WorkloadIdentityVerifier) VerifyWorkspaceHelper(ctx context.Context, to
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
 	review, err := v.client.CreateTokenReview(ctx, &authenticationv1.TokenReview{Spec: authenticationv1.TokenReviewSpec{Token: token, Audiences: []string{audience}}})
-	if err != nil || review == nil || review.Status.Error != "" {
+	if err != nil {
+		return service.VerifiedWorkloadIdentity{}, classifyHelperEvidenceError(err)
+	}
+	if review == nil {
+		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
+	}
+	if review.Status.Error != "" {
 		return service.VerifiedWorkloadIdentity{}, service.ErrResourceEvidenceUnavailable
 	}
 	if !review.Status.Authenticated || !containsString(review.Status.Audiences, audience) {
@@ -75,10 +86,10 @@ func (v *WorkloadIdentityVerifier) VerifyWorkspaceHelper(ctx context.Context, to
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
 	pod, err := v.client.GetPod(ctx, namespace, podName)
-	if err != nil || pod == nil {
-		return service.VerifiedWorkloadIdentity{}, service.ErrResourceEvidenceUnavailable
+	if err != nil {
+		return service.VerifiedWorkloadIdentity{}, classifyHelperEvidenceError(err)
 	}
-	if string(pod.UID) != tokenPodUID || pod.Labels["coyote-ci.io/execution-job-id"] != strings.TrimSpace(executionJobID) {
+	if pod == nil || string(pod.UID) != tokenPodUID || pod.Labels["coyote-ci.io/execution-job-id"] != strings.TrimSpace(executionJobID) {
 		return service.VerifiedWorkloadIdentity{}, ErrWorkloadIdentityUnauthorized
 	}
 	claimDigest := strings.TrimSpace(pod.Annotations[executionClaimDigestAnnotation])
@@ -94,17 +105,42 @@ func (v *WorkloadIdentityVerifier) VerifyWorkspaceHelper(ctx context.Context, to
 
 func (v *WorkloadIdentityVerifier) VerifyPodResources(ctx context.Context, capability domain.WorkspaceHelperCapability, resources domain.ExecutionResources) error {
 	pod, err := v.client.GetPod(ctx, v.expectedNamespace, capability.PodName)
-	if err != nil || pod == nil {
-		return service.ErrResourceEvidenceUnavailable
+	if err != nil {
+		return classifyHelperEvidenceError(err)
+	}
+	if pod == nil {
+		return errors.Join(ErrWorkloadIdentityUnauthorized, service.ErrWorkspaceHelperUnauthorized)
 	}
 	owner := metav1.GetControllerOf(pod)
 	if pod.Namespace != v.expectedNamespace || string(pod.UID) != capability.PodUID || pod.Labels["coyote-ci.io/execution-job-id"] != capability.ExecutionJobID || owner == nil || owner.APIVersion != "batch/v1" || owner.Kind != "Job" || owner.Name != jobName(capability.ExecutionJobID) || string(owner.UID) != capability.JobUID {
-		return ErrWorkloadIdentityUnauthorized
+		return errors.Join(ErrWorkloadIdentityUnauthorized, service.ErrWorkspaceHelperUnauthorized)
 	}
 	if evidenceErr := verifyPodResources(pod, &resources); evidenceErr != nil {
 		return fmt.Errorf("%w: %v", service.ErrResourceMismatch, evidenceErr)
 	}
 	return nil
+}
+
+func classifyHelperEvidenceError(err error) error {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		switch status.Status().Code {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return service.ErrResourceEvidenceUnavailable
+		}
+		if apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err) {
+			return service.ErrResourceEvidenceUnavailable
+		}
+	} else {
+		var networkError net.Error
+		var dnsError *net.DNSError
+		if errors.As(err, &networkError) && networkError.Timeout() || errors.As(err, &dnsError) && dnsError.IsTemporary ||
+			errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+			errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return service.ErrResourceEvidenceUnavailable
+		}
+	}
+	return errors.Join(ErrWorkloadIdentityUnauthorized, service.ErrWorkspaceHelperUnauthorized)
 }
 
 func workspaceHelperAudience(role domain.WorkspaceHelperRole) (string, error) {

@@ -232,15 +232,15 @@ func runWorkspaceHelperCommand(ctx context.Context, args []string) (bool, error)
 	case "workspace prepare":
 		return true, runWorkspacePrepareCommand(ctx, workspacepkg.PrepareTerminationMessagePath)
 	case "workspace publish":
-		return true, retryHelperOperation(ctx, runWorkspacePublish)
+		return true, runWorkspacePublish(ctx)
 	case "workspace publish-after-build":
-		return true, retryHelperOperation(ctx, runWorkspacePublishAfterBuild)
+		return true, runWorkspacePublishAfterBuild(ctx)
 	case "cache restore":
-		return true, retryCacheOperation(ctx, "restore", runCacheRestore)
+		return true, runCacheRestore(ctx)
 	case "cache save-after-build":
-		return true, retryCacheOperation(ctx, "save", runCacheSaveAfterBuild)
+		return true, runCacheSaveAfterBuild(ctx)
 	case "artifact collect-after-build":
-		return true, retryHelperOperation(ctx, runArtifactCollectAfterBuild)
+		return true, runArtifactCollectAfterBuild(ctx)
 	default:
 		return false, nil
 	}

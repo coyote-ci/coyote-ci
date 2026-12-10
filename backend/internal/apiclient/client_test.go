@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -683,6 +684,155 @@ func TestClient_DownloadBuildArtifactTransportAndCancellation(t *testing.T) {
 	}
 	if apiErr.Kind != ErrorKindTransport || !strings.Contains(apiErr.Error(), "request failed") {
 		t.Fatalf("unexpected transport error: %+v", apiErr)
+	}
+}
+
+func TestClient_DownloadBuildArtifactWithTimeoutKeepsOrdinaryTimeout(t *testing.T) {
+	bodyStarted := make(chan struct{})
+	finishBody := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("X-Test-Transport") != "custom" || request.Header.Get("Authorization") != "Bearer token" || request.Header.Get("User-Agent") != "test-agent" {
+			t.Error("request lost custom transport or client headers")
+		}
+		switch request.URL.Path {
+		case "/api/builds/build-1/artifacts/artifact-1/download":
+			http.Redirect(w, request, "/archive", http.StatusFound)
+		case "/archive":
+			cookie, cookieErr := request.Cookie("test-cookie")
+			if request.Header.Get("X-Test-Redirect") != "custom" || cookieErr != nil || cookie.Value != "test-value" {
+				t.Error("download lost custom redirect policy or cookie jar")
+			}
+			_, _ = io.WriteString(w, "first")
+			if flushErr := http.NewResponseController(w).Flush(); flushErr != nil {
+				t.Errorf("flush artifact response: %v", flushErr)
+				return
+			}
+			close(bodyStarted)
+			select {
+			case <-finishBody:
+				_, _ = io.WriteString(w, " second")
+			case <-request.Context().Done():
+			}
+		case "/api/me":
+			_, _ = io.WriteString(w, `{"data":`)
+			if flushErr := http.NewResponseController(w).Flush(); flushErr != nil {
+				t.Errorf("flush metadata response: %v", flushErr)
+				return
+			}
+			<-request.Context().Done()
+		default:
+			t.Errorf("unexpected path: %s", request.URL.Path)
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar.SetCookies(serverURL, []*http.Cookie{{Name: "test-cookie", Value: "test-value"}})
+	transport := server.Client().Transport
+	const ordinaryTimeout = 50 * time.Millisecond
+	customClient := &http.Client{
+		Timeout: ordinaryTimeout,
+		Jar:     jar,
+		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			outgoing := request.Clone(request.Context())
+			outgoing.Header.Set("X-Test-Transport", "custom")
+			return transport.RoundTrip(outgoing)
+		}),
+		CheckRedirect: func(request *http.Request, _ []*http.Request) error {
+			request.Header.Set("X-Test-Redirect", "custom")
+			return nil
+		},
+	}
+	client, err := New(server.URL, "token", "test-agent", customClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var body bytes.Buffer
+	transferDone := make(chan error, 1)
+	go func() {
+		transferDone <- client.DownloadBuildArtifactWithTimeout(ctx, "build-1", "artifact-1", &body, 2*time.Second)
+	}()
+	select {
+	case <-bodyStarted:
+	case transferErr := <-transferDone:
+		t.Fatalf("download ended before body started: %v", transferErr)
+	}
+	_, apiErr := client.GetMe(ctx)
+	close(finishBody)
+	if !errors.Is(apiErr, context.DeadlineExceeded) {
+		t.Fatalf("ordinary request did not keep its timeout: %v", apiErr)
+	}
+	if transferErr := <-transferDone; transferErr != nil || body.String() != "first second" {
+		t.Fatalf("slow download: %v, body=%q", transferErr, body.String())
+	}
+	if customClient.Timeout != ordinaryTimeout {
+		t.Fatalf("shared HTTP client timeout changed: %v", customClient.Timeout)
+	}
+}
+
+type artifactBodyReadFunc func([]byte) (int, error)
+
+func (read artifactBodyReadFunc) Read(buffer []byte) (int, error) { return read(buffer) }
+
+func TestClient_DownloadBuildArtifactWithTimeoutStopsReadingBody(t *testing.T) {
+	const short = 40 * time.Millisecond
+	const long = time.Second
+	for _, test := range []struct {
+		name           string
+		transferLimit  time.Duration
+		callerLimit    time.Duration
+		cancelDuringIO bool
+		want           error
+	}{
+		{name: "transfer deadline", transferLimit: short, want: context.DeadlineExceeded},
+		{name: "earlier caller deadline", transferLimit: long, callerLimit: short, want: context.DeadlineExceeded},
+		{name: "caller cancellation", transferLimit: long, cancelDuringIO: true, want: context.Canceled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if test.callerLimit > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), test.callerLimit)
+			} else {
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+			var requestDeadline time.Time
+			client, err := New("https://example.com", "token", "agent", &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				requestDeadline, _ = request.Context().Deadline()
+				blockedBody := artifactBodyReadFunc(func([]byte) (int, error) {
+					if test.cancelDuringIO {
+						cancel()
+					}
+					<-request.Context().Done()
+					return 0, request.Context().Err()
+				})
+				body := io.MultiReader(strings.NewReader("partial"), blockedBody)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var downloaded bytes.Buffer
+			if transferErr := client.DownloadBuildArtifactWithTimeout(ctx, "build-1", "artifact-1", &downloaded, test.transferLimit); !errors.Is(transferErr, test.want) {
+				t.Fatalf("download error = %v, want %v", transferErr, test.want)
+			}
+			if downloaded.String() != "partial" {
+				t.Fatalf("downloaded = %q, want partial body", downloaded.String())
+			}
+			if deadline, hasDeadline := ctx.Deadline(); hasDeadline && !requestDeadline.Equal(deadline) {
+				t.Fatalf("request deadline = %v, want caller deadline %v", requestDeadline, deadline)
+			}
+		})
 	}
 }
 

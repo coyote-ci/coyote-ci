@@ -407,6 +407,14 @@ func (c *Client) RetryArtifactTriggerDelivery(ctx context.Context, deliveryID st
 	return envelope.Data, nil
 }
 
+func (c *Client) DownloadBuildArtifactWithTimeout(ctx context.Context, buildID, artifactID string, writer io.Writer, timeout time.Duration) error {
+	transferHTTPClient := *c.httpClient
+	transferHTTPClient.Timeout = timeout
+	transferClient := *c
+	transferClient.httpClient = &transferHTTPClient
+	return transferClient.DownloadBuildArtifact(ctx, buildID, artifactID, writer)
+}
+
 func (c *Client) DownloadBuildArtifact(ctx context.Context, buildID string, artifactID string, writer io.Writer) error {
 	requestURL, err := resolveRequestURL(c.baseURL, buildArtifactDownloadPath(buildID, artifactID))
 	if err != nil {

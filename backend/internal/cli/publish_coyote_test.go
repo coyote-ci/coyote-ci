@@ -26,6 +26,25 @@ import (
 	releases "github.com/coyote-ci/coyote-ci/backend/internal/release"
 )
 
+func TestPublicationArtifactDownloadError(t *testing.T) {
+	for _, test := range []struct {
+		cause  error
+		reason string
+	}{
+		{cause: context.Canceled, reason: "context canceled"},
+		{cause: context.DeadlineExceeded, reason: "deadline exceeded"},
+	} {
+		t.Run(test.reason, func(t *testing.T) {
+			cause := fmt.Errorf("GET https://example.com/?signature=secret: %w", test.cause)
+			transferErr := &publicationArtifactDownloadError{key: "artifact:helm-chart", id: "chart-1", cause: cause}
+			want := `release publication: download artifact "artifact:helm-chart" (id="chart-1"): ` + test.reason
+			if transferErr.Error() != want || !errors.Is(transferErr, cause) || !errors.Is(transferErr, test.cause) {
+				t.Fatalf("unexpected download error: %v", transferErr)
+			}
+		})
+	}
+}
+
 func TestReleasePublishCoyote(t *testing.T) {
 	version, releaseVersion, status, target, serverDigest := "0.0.41", "0.0.41", "complete", "coyote-server", "a"
 	buildStatus := "success"
@@ -89,6 +108,7 @@ func TestReleasePublishCoyote(t *testing.T) {
 		return images + `]}}`
 	}
 	downloadFails := false
+	var truncateDownload atomic.Bool
 	var apiRequests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		apiRequests.Add(1)
@@ -106,7 +126,16 @@ func TestReleasePublishCoyote(t *testing.T) {
 		default:
 			if strings.HasPrefix(r.URL.Path, "/api/builds/build-1/artifacts/") && !downloadFails {
 				name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/builds/build-1/artifacts/"), "/download")
+				if name == "cli-linux-arm64" && truncateDownload.Load() {
+					w.Header().Set("Content-Length", fmt.Sprint(len(artifactBytes[name])))
+					_, _ = w.Write(artifactBytes[name][:1])
+					return
+				}
 				_, _ = w.Write(artifactBytes[name])
+				return
+			}
+			if downloadFails {
+				http.Error(w, "private provider body: https://example.com/?signature=secret", http.StatusBadGateway)
 				return
 			}
 			http.NotFound(w, r)
@@ -383,8 +412,12 @@ func TestReleasePublishCoyote(t *testing.T) {
 				if failure == "incomplete" {
 					status = "pending"
 				}
-				if code, stderr := run(source); code == 0 {
+				code, stderr := run(source)
+				if code == 0 {
 					t.Fatalf("partial release accepted: %s", stderr)
+				}
+				if failure == "download" && (!strings.Contains(stderr, "HTTP 502") || strings.Contains(stderr, "signature=secret") || strings.Contains(stderr, "private provider body")) {
+					t.Fatalf("expected sanitized HTTP error: %s", stderr)
 				}
 				entries, readErr := os.ReadDir(source)
 				if readErr != nil || len(entries) != 0 {
@@ -394,6 +427,24 @@ func TestReleasePublishCoyote(t *testing.T) {
 				buildStatus, status = "success", "complete"
 				artifactBytes["cli-checksums"], artifactBytes["schema-target"] = originalChecksum, originalTarget
 			})
+		}
+	})
+
+	t.Run("removes partial artifact downloads", func(t *testing.T) {
+		stagingRoot, source := t.TempDir(), t.TempDir()
+		t.Setenv("TMPDIR", stagingRoot)
+		truncateDownload.Store(true)
+		defer truncateDownload.Store(false)
+		code, stderr := run(source)
+		want := fmt.Sprintf(`release publication: download artifact "artifact:cli-linux-arm64" (id="cli-linux-arm64", expected %d bytes): transfer failed`, len(artifactBytes["cli-linux-arm64"]))
+		if code != 1 || strings.TrimSpace(stderr) != want {
+			t.Fatalf("exit=%d stderr=%q, want %q", code, stderr, want)
+		}
+		for _, dir := range []string{stagingRoot, source} {
+			entries, readErr := os.ReadDir(dir)
+			if readErr != nil || len(entries) != 0 {
+				t.Fatalf("%s not empty after interrupted transfer: %v %v", dir, entries, readErr)
+			}
 		}
 	})
 

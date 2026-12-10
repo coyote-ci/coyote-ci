@@ -16,6 +16,7 @@ type PostgresSink struct {
 var _ LogSink = (*PostgresSink)(nil)
 var _ LogReader = (*PostgresSink)(nil)
 var _ StepLogChunkAppender = (*PostgresSink)(nil)
+var _ WorkspacePrepareDiagnosticAppender = (*PostgresSink)(nil)
 var _ StepLogChunkReader = (*PostgresSink)(nil)
 var _ StepLogChunkTailReader = (*PostgresSink)(nil)
 
@@ -84,6 +85,46 @@ func (s *PostgresSink) AppendStepLogChunk(ctx context.Context, chunk StepLogChun
 	}
 
 	return persisted, nil
+}
+
+func (s *PostgresSink) AppendWorkspacePrepareDiagnostic(ctx context.Context, jobID, claimToken, summary string, createdAt time.Time) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var buildID string
+	lockErr := tx.QueryRowContext(ctx, `
+		SELECT builds.id FROM builds JOIN build_jobs ON build_jobs.build_id = builds.id
+		WHERE build_jobs.id = $1 FOR NO KEY UPDATE OF builds`, jobID).Scan(&buildID)
+	if errors.Is(lockErr, sql.ErrNoRows) {
+		return nil
+	}
+	if lockErr != nil {
+		return lockErr
+	}
+	_, insertErr := tx.ExecContext(ctx, `
+		WITH target_job AS (
+			SELECT step_id, step_index,
+				'workspace-prepare [job=' || id::text || ' attempt=' || attempt_number::text || '] ' AS prefix
+			FROM build_jobs
+			WHERE id = $1 AND build_id = $2 AND status = 'running'
+			  AND claim_token = $3 AND claim_expires_at > clock_timestamp()
+			FOR NO KEY UPDATE
+		)
+		INSERT INTO build_step_logs (build_id, step_id, step_index, step_name, stream, chunk_text, created_at)
+		SELECT $2, build_steps.id, target_job.step_index, build_steps.name, 'system', target_job.prefix || $4, $5
+		FROM target_job JOIN build_steps ON build_steps.id = target_job.step_id
+		WHERE NOT EXISTS (
+			SELECT 1 FROM build_step_logs
+			WHERE build_id = $2 AND step_index = target_job.step_index AND step_id = target_job.step_id
+			  AND stream = 'system' AND starts_with(chunk_text, target_job.prefix)
+		)`, jobID, buildID, claimToken, summary, createdAt)
+	if insertErr != nil {
+		return insertErr
+	}
+	return tx.Commit()
 }
 
 func (s *PostgresSink) ListStepLogChunks(ctx context.Context, buildID string, stepIndex int, afterSequence int64, limit int) (chunks []StepLogChunk, err error) {

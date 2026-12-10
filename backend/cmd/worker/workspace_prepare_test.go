@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -108,13 +111,17 @@ func TestRunWorkspacePrepareExchangesCapabilityAndRestoresWorkspace(t *testing.T
 		t.Fatalf("write projected token: %v", writeErr)
 	}
 	destination := filepath.Join(t.TempDir(), "workspace")
+	terminationPath := filepath.Join(t.TempDir(), "termination-log")
 	t.Setenv(workspaceHelperAPIURL, server.URL)
 	t.Setenv(workspaceHelperTokenPath, tokenPath)
 	t.Setenv(workspaceHelperExecutionJobID, "execution-job")
 	t.Setenv(workspaceHelperPodUID, "pod")
 	t.Setenv(workspaceHelperDestination, destination)
-	if prepareErr := runWorkspacePrepare(context.Background()); prepareErr != nil {
+	if prepareErr := runWorkspacePrepareCommand(t.Context(), terminationPath); prepareErr != nil {
 		t.Fatalf("run workspace prepare: %v", prepareErr)
+	}
+	if _, statErr := os.Stat(terminationPath); !os.IsNotExist(statErr) {
+		t.Fatalf("successful prepare must not write a diagnostic: %v", statErr)
 	}
 	contents, readErr := os.ReadFile(filepath.Join(destination, "input.txt"))
 	if readErr != nil || string(contents) != "prepared" {
@@ -122,9 +129,91 @@ func TestRunWorkspacePrepareExchangesCapabilityAndRestoresWorkspace(t *testing.T
 	}
 }
 
+func TestWorkspacePrepareCapabilityConnectionTimeoutTerminationDiagnostic(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if writeErr := os.WriteFile(tokenPath, []byte("projected-secret"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	destination := filepath.Join(t.TempDir(), "workspace")
+	terminationPath := filepath.Join(t.TempDir(), "termination-log")
+	t.Setenv(workspaceHelperAPIURL, "http://internal-node.example:8080")
+	t.Setenv(workspaceHelperTokenPath, tokenPath)
+	t.Setenv(workspaceHelperExecutionJobID, "job")
+	t.Setenv(workspaceHelperPodUID, "pod")
+	t.Setenv(workspaceHelperDestination, destination)
+	dials := 0
+	transport := &http.Transport{DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+		dials++
+		if address != "internal-node.example:8080" {
+			t.Errorf("unexpected dial target: %q", address)
+		}
+		return nil, &net.OpError{Op: "dial", Net: network, Err: fmt.Errorf("%w: projected-secret\n", os.ErrDeadlineExceeded)}
+	}}
+	previous := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: transport}
+	t.Cleanup(func() { http.DefaultClient = previous })
+
+	prepareErr := runWorkspacePrepareCommand(t.Context(), terminationPath)
+	message, readErr := os.ReadFile(terminationPath)
+	if prepareErr == nil || prepareErr.Error() != workspacepkg.PrepareCapabilityConnectTimeout.Message() || readErr != nil || string(message) != string(workspacepkg.PrepareCapabilityConnectTimeout) || dials != 1 {
+		t.Fatalf("err=%v termination=%q readErr=%v dials=%d", prepareErr, message, readErr, dials)
+	}
+	if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
+		t.Fatalf("failed acquisition must not materialize workspace: %v", statErr)
+	}
+}
+
+func TestWorkspacePrepareDownloadAllowsOnlyControlledErrorCodes(t *testing.T) {
+	for _, test := range []struct {
+		name, body string
+		want       workspacepkg.PrepareDiagnostic
+	}{
+		{"revision", `{"error":{"code":"workspace_revision_unavailable","message":"signed-url-secret"}}`, workspacepkg.PrepareRevisionUnavailable},
+		{"checkout", `{"error":{"code":"workspace_source_checkout_failed","message":"provider-token"}}`, workspacepkg.PrepareSourceCheckoutFailed},
+		{"unknown", `{"error":{"code":"arbitrary-secret"}}`, workspacepkg.PrepareDownloadFailed},
+		{"oversized", strings.Repeat(" ", 1024) + `{"error":{"code":"workspace_revision_unavailable"}}`, workspacepkg.PrepareDownloadFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+			if restoreErr := downloadAndRestoreWorkspace(t.Context(), server.URL, "capability", "job", "pod", t.TempDir()); restoreErr == nil || restoreErr.Error() != test.want.Message() {
+				t.Fatalf("got %v, want %q", restoreErr, test.want.Message())
+			}
+		})
+	}
+}
+
 func TestRunWorkspacePrepareRejectsMissingConfiguration(t *testing.T) {
-	if prepareErr := runWorkspacePrepare(context.Background()); prepareErr == nil {
-		t.Fatal("expected configuration error")
+	t.Setenv(workspaceHelperAPIURL, "")
+	for _, test := range []struct {
+		name          string
+		missingParent bool
+	}{
+		{name: "writes fallback"},
+		{name: "unwritable path", missingParent: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			if test.missingParent {
+				root = filepath.Join(root, "missing")
+			}
+			terminationPath := filepath.Join(root, "termination-log")
+			want := workspacepkg.PrepareUnexpectedFailure
+			if prepareErr := runWorkspacePrepareCommand(t.Context(), terminationPath); prepareErr == nil || prepareErr.Error() != want.Message() {
+				t.Fatalf("expected safe configuration error, got %v", prepareErr)
+			}
+			message, readErr := os.ReadFile(terminationPath)
+			if test.missingParent {
+				if !os.IsNotExist(readErr) {
+					t.Fatalf("expected missing termination log, got %v", readErr)
+				}
+			} else if readErr != nil || string(message) != string(want) {
+				t.Fatalf("termination diagnostic=%q readErr=%v", message, readErr)
+			}
+		})
 	}
 }
 
@@ -209,7 +298,7 @@ func TestDownloadAndRestoreWorkspaceRejectsAuthoritativeDigestMismatch(t *testin
 	server := workspacePrepareServerForTest(t, archiveB, publicationA.ContentDigest, int64(len(archiveB)))
 	defer server.Close()
 	destination := filepath.Join(t.TempDir(), "workspace")
-	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "execution-job", "pod", destination); restoreErr == nil {
+	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "execution-job", "pod", destination); restoreErr == nil || restoreErr.Error() != workspacepkg.PrepareRestoreFailed.Message() {
 		t.Fatal("expected digest mismatch")
 	}
 	if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
@@ -222,7 +311,7 @@ func TestDownloadAndRestoreWorkspaceRejectsAuthoritativeSizeMismatch(t *testing.
 	server := workspacePrepareServerForTest(t, archive, publication.ContentDigest, int64(len(archive))+1)
 	defer server.Close()
 	destination := filepath.Join(t.TempDir(), "workspace")
-	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "execution-job", "pod", destination); restoreErr == nil {
+	if restoreErr := downloadAndRestoreWorkspace(context.Background(), server.URL, "capability", "execution-job", "pod", destination); restoreErr == nil || restoreErr.Error() != workspacepkg.PrepareDownloadFailed.Message() {
 		t.Fatal("expected size mismatch")
 	}
 	if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {

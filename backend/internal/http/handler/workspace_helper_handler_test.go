@@ -10,8 +10,10 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -173,6 +175,104 @@ func TestWorkspaceHelperHandlerPrepareMapsOpenErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkspaceHelperPrepareDiagnosticsDoNotExposeProviderErrors(t *testing.T) {
+	var output bytes.Buffer
+	original := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(original) })
+	const jobID = "491c9397-2541-4340-aab7-5779d346099f"
+	for _, test := range []struct {
+		name      string
+		cause     error
+		code      workspace.PrepareDiagnostic
+		operation string
+	}{
+		{"checkout", service.ErrWorkspacePrepareSourceCheckout, workspace.PrepareSourceCheckoutFailed, "source_checkout"},
+		{"revision", workspace.ErrWorkspaceRevisionNotFound, workspace.PrepareRevisionUnavailable, "revision_unavailable"},
+		{"other", nil, "internal_error", "open_archive"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			output.Reset()
+			handler := NewWorkspaceHelperHandler(nil)
+			handler.SetPrepareService(&workspacePrepareOpenerStub{err: errors.Join(test.cause, errors.New("signed-url-secret\nprovider-key"))})
+			request := httptest.NewRequest(http.MethodPost, "/api/internal/workspace-helper/prepare", strings.NewReader(`{"execution_job_id":"`+jobID+`","pod_uid":"injected\nprojected-token"}`))
+			request.Header.Set("Authorization", "Bearer capability-secret")
+			response := httptest.NewRecorder()
+			handler.PrepareWorkspace(response, request)
+			body := response.Body.String()
+			operatorLog := output.String()
+			if response.Code != http.StatusInternalServerError || !strings.Contains(body, `"code":"`+string(test.code)+`"`) || !strings.Contains(operatorLog, "execution_job_id="+jobID+" pod_uid=unknown operation="+test.operation) {
+				t.Fatalf("status=%d body=%s log=%s", response.Code, body, operatorLog)
+			}
+			for _, secret := range []string{"signed-url-secret", "provider-key", "projected-token", "capability-secret"} {
+				if strings.Contains(body+operatorLog, secret) {
+					t.Fatalf("leaked %q", secret)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkspaceHelperPrepareArchiveFailureDiagnostics(t *testing.T) {
+	var output bytes.Buffer
+	original := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(original) })
+	const privateValue = "private-storage-or-transport-detail"
+	size := int64(len(privateValue))
+	publication := domain.WorkspaceRevisionPublication{
+		ContentDigest: "sha256:" + strings.Repeat("a", 64), StorageKey: privateValue,
+		StorageProvider: domain.StorageProviderFilesystem, SizeBytes: &size,
+	}
+	for _, test := range []struct {
+		operation string
+		want      int
+	}{
+		{"invalid_publication", http.StatusInternalServerError},
+		{"spool_create", http.StatusInternalServerError},
+		{"spool_copy", http.StatusInternalServerError},
+		{"spool_size_mismatch", http.StatusInternalServerError},
+		{"archive_transport", http.StatusOK},
+	} {
+		t.Run(test.operation, func(t *testing.T) {
+			output.Reset()
+			payload := service.WorkspacePreparePayload{Publication: publication, Archive: io.NopCloser(strings.NewReader(privateValue))}
+			response := httptest.NewRecorder()
+			var writer http.ResponseWriter = response
+			switch test.operation {
+			case "invalid_publication":
+				payload.Publication.ContentDigest = ""
+			case "spool_create":
+				t.Setenv("TMPDIR", filepath.Join(t.TempDir(), privateValue))
+			case "spool_copy":
+				payload.Archive = io.NopCloser(iotest.ErrReader(errors.New(privateValue)))
+			case "spool_size_mismatch":
+				payload.Archive = io.NopCloser(strings.NewReader("short"))
+			case "archive_transport":
+				writer = &workspacePrepareFailingResponseWriter{ResponseWriter: response, err: errors.New(privateValue)}
+			}
+			request := httptest.NewRequest(http.MethodPost, "/api/internal/workspace-helper/prepare", strings.NewReader(`{"execution_job_id":"491c9397-2541-4340-aab7-5779d346099f","pod_uid":"8050cda1-aa08-441b-a1fd-05c27ff89c18"}`))
+			request.Header.Set("Authorization", "Bearer capability-secret")
+			workspacePrepareHandlerForTest(payload).PrepareWorkspace(writer, request)
+			if response.Code != test.want || !strings.Contains(output.String(), "operation="+test.operation) {
+				t.Fatalf("status=%d want=%d log=%q", response.Code, test.want, output.String())
+			}
+			if strings.Contains(output.String()+response.Body.String(), privateValue) {
+				t.Fatal("archive failure leaked private details")
+			}
+		})
+	}
+}
+
+type workspacePrepareFailingResponseWriter struct {
+	http.ResponseWriter
+	err error
+}
+
+func (writer *workspacePrepareFailingResponseWriter) Write([]byte) (int, error) {
+	return 0, writer.err
 }
 
 func TestWorkspaceHelperHandlerExposesPrepareCapabilityAuthorizer(t *testing.T) {

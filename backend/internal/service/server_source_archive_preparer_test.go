@@ -135,6 +135,7 @@ func TestServerSourceArchivePreparerAuthenticatedCheckoutRetriesAndPropagatesClo
 	providerRepositoryID := "provider"
 	build := domain.Build{RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}
 	job := domain.ExecutionJob{Source: domain.SourceSnapshotRef{RepositoryURL: "https://stale.example/repository.git", CommitSHA: "commit-1"}}
+	cloneFailure := errors.New("clone failed")
 	for _, testCase := range []struct {
 		name      string
 		cloneErrs []error
@@ -143,7 +144,7 @@ func TestServerSourceArchivePreparerAuthenticatedCheckoutRetriesAndPropagatesClo
 		wantToken string
 	}{
 		{name: "retries authentication failure", cloneErrs: []error{errors.New("fatal: Authentication failed for https://github.com/acme/repository.git")}, wantCalls: 2, wantToken: "fresh-installation-token"},
-		{name: "propagates clone failure", cloneErrs: []error{errors.New("clone failed")}, wantErr: errors.New("clone failed"), wantCalls: 1, wantToken: "installation-token"},
+		{name: "propagates clone failure", cloneErrs: []error{cloneFailure}, wantErr: cloneFailure, wantCalls: 1, wantToken: "installation-token"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			resolver := &authenticatedServerSourceResolverFake{credentialCloneErrs: testCase.cloneErrs}
@@ -153,7 +154,7 @@ func TestServerSourceArchivePreparerAuthenticatedCheckoutRetriesAndPropagatesClo
 			}
 			payload, prepareErr := preparer.OpenSourceArchive(context.Background(), build, job, domain.ExecutionJobSpec{})
 			if testCase.wantErr != nil {
-				if prepareErr == nil || prepareErr.Error() != testCase.wantErr.Error() {
+				if !errors.Is(prepareErr, testCase.wantErr) || !errors.Is(prepareErr, ErrWorkspacePrepareSourceCheckout) {
 					t.Fatalf("prepare archive: %v", prepareErr)
 				}
 			} else if prepareErr != nil {

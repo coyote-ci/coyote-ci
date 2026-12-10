@@ -41,9 +41,13 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 	}
 
 	exitCode := result.ExitCode
+	commandExitCode := &exitCode
+	if result.WorkspacePrepareFailed {
+		commandExitCode = nil
+	}
 	completionUpdate := repository.StepUpdate{
 		Status:       stepStatus,
-		ExitCode:     &exitCode,
+		ExitCode:     commandExitCode,
 		Stdout:       stdout,
 		Stderr:       stderr,
 		ErrorMessage: stepError,
@@ -148,6 +152,9 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 }
 
 func executionFailureKind(result runner.RunStepResult) domain.ExecutionFailureKind {
+	if result.WorkspacePrepareFailed && !result.TimedOut {
+		return domain.ExecutionFailureKindWorkspace
+	}
 	if strings.HasPrefix(result.Stderr, "workspace revision: ") {
 		return domain.ExecutionFailureKindWorkspace
 	}

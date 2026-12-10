@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -53,6 +56,37 @@ func helperHTTPError(operation string, status int) error {
 	return fmt.Errorf("%s returned HTTP %d", operation, status)
 }
 
+type workspacePrepareError struct {
+	diagnostic workspacepkg.PrepareDiagnostic
+	cause      error
+}
+
+func (err *workspacePrepareError) Error() string { return err.diagnostic.Message() }
+func (err *workspacePrepareError) Unwrap() error { return err.cause }
+
+func runWorkspacePrepareCommand(ctx context.Context, terminationPath string) error {
+	err := retryHelperOperation(ctx, runWorkspacePrepare)
+	if err == nil {
+		return nil
+	}
+	var prepareErr *workspacePrepareError
+	if !errors.As(err, &prepareErr) {
+		prepareErr = &workspacePrepareError{diagnostic: workspacepkg.PrepareUnexpectedFailure, cause: err}
+	}
+	if writeErr := os.WriteFile(terminationPath, []byte(prepareErr.diagnostic), 0o644); writeErr != nil {
+		log.Print("WARN could not write workspace prepare termination diagnostic")
+	}
+	return errors.New(prepareErr.Error())
+}
+
+func workspacePrepareTransportError(err error, failed, timeout workspacepkg.PrepareDiagnostic) error {
+	var networkErr *net.OpError
+	if errors.As(err, &networkErr) && networkErr.Op == "dial" && (networkErr.Timeout() || errors.Is(networkErr, os.ErrDeadlineExceeded) || errors.Is(networkErr, context.DeadlineExceeded)) {
+		failed = timeout
+	}
+	return &workspacePrepareError{diagnostic: failed, cause: err}
+}
+
 func runWorkspacePrepare(ctx context.Context) error {
 	apiURL := strings.TrimRight(strings.TrimSpace(os.Getenv(workspaceHelperAPIURL)), "/")
 	tokenPath := strings.TrimSpace(os.Getenv(workspaceHelperTokenPath))
@@ -64,15 +98,15 @@ func runWorkspacePrepare(ctx context.Context) error {
 	}
 	projectedTokenBytes, readErr := os.ReadFile(tokenPath)
 	if readErr != nil {
-		return fmt.Errorf("read workspace helper token: %w", readErr)
+		return &workspacePrepareError{diagnostic: workspacepkg.PrepareCapabilityFailed, cause: readErr}
 	}
 	projectedToken := strings.TrimSpace(string(projectedTokenBytes))
 	if projectedToken == "" {
-		return errors.New("workspace helper token is empty")
+		return &workspacePrepareError{diagnostic: workspacepkg.PrepareCapabilityFailed}
 	}
 	capability, exchangeErr := exchangeWorkspacePrepareCapability(ctx, apiURL, projectedToken, executionJobID, podUID)
 	if exchangeErr != nil {
-		return exchangeErr
+		return workspacePrepareTransportError(exchangeErr, workspacepkg.PrepareCapabilityFailed, workspacepkg.PrepareCapabilityConnectTimeout)
 	}
 	return downloadAndRestoreWorkspace(ctx, apiURL, capability, executionJobID, podUID, destination)
 }
@@ -115,27 +149,57 @@ func exchangeWorkspaceCapability(ctx context.Context, apiURL string, projectedTo
 func downloadAndRestoreWorkspace(ctx context.Context, apiURL string, capability string, executionJobID string, podUID string, destination string) error {
 	body, marshalErr := json.Marshal(api.WorkspaceHelperPrepareRequest{ExecutionJobID: executionJobID, PodUID: podUID})
 	if marshalErr != nil {
-		return marshalErr
+		return &workspacePrepareError{diagnostic: workspacepkg.PrepareDownloadFailed, cause: marshalErr}
 	}
 	request, requestErr := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/api/internal/workspace-helper/prepare", bytes.NewReader(body))
 	if requestErr != nil {
-		return requestErr
+		return &workspacePrepareError{diagnostic: workspacepkg.PrepareDownloadFailed, cause: requestErr}
 	}
 	request.Header.Set("Authorization", "Bearer "+capability)
 	request.Header.Set("Content-Type", "application/json")
 	response, doErr := http.DefaultClient.Do(request)
 	if doErr != nil {
-		return doErr
+		return workspacePrepareTransportError(doErr, workspacepkg.PrepareDownloadFailed, workspacepkg.PrepareDownloadConnectTimeout)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return helperHTTPError("workspace prepare", response.StatusCode)
+		diagnostic := workspacepkg.PrepareDownloadFailed
+		if response.StatusCode == http.StatusInternalServerError {
+			var payload api.ErrorResponse
+			if json.NewDecoder(io.LimitReader(response.Body, 1024)).Decode(&payload) == nil {
+				switch reported := workspacepkg.PrepareDiagnostic(payload.Error.Code); reported {
+				case workspacepkg.PrepareRevisionUnavailable, workspacepkg.PrepareSourceCheckoutFailed:
+					diagnostic = reported
+				}
+			}
+		}
+		return &workspacePrepareError{diagnostic: diagnostic, cause: helperHTTPError("workspace prepare", response.StatusCode)}
 	}
 	digest := strings.TrimSpace(response.Header.Get("Content-Digest"))
 	if response.ContentLength < 0 || digest == "" {
-		return errors.New("workspace prepare response lacks integrity metadata")
+		return &workspacePrepareError{diagnostic: workspacepkg.PrepareRestoreFailed}
 	}
 	size := response.ContentLength
 	publication := domain.WorkspaceRevisionPublication{StorageKey: "workspace-revisions/transport.tar.gz", ContentDigest: digest, StorageProvider: domain.StorageProviderFilesystem, SizeBytes: &size}
-	return workspacepkg.RestoreArchive(ctx, response.Body, publication, destination)
+	archive := &workspaceArchiveDownload{Reader: response.Body}
+	if restoreErr := workspacepkg.RestoreArchive(ctx, archive, publication, destination); restoreErr != nil {
+		if archive.failed {
+			return &workspacePrepareError{diagnostic: workspacepkg.PrepareDownloadFailed, cause: restoreErr}
+		}
+		return &workspacePrepareError{diagnostic: workspacepkg.PrepareRestoreFailed, cause: restoreErr}
+	}
+	return nil
+}
+
+type workspaceArchiveDownload struct {
+	io.Reader
+	failed bool
+}
+
+func (archive *workspaceArchiveDownload) Read(buffer []byte) (int, error) {
+	count, err := archive.Reader.Read(buffer)
+	if err != nil && !errors.Is(err, io.EOF) {
+		archive.failed = true
+	}
+	return count, err
 }

@@ -42,6 +42,16 @@ func TestExecutionFailureKind(t *testing.T) {
 			want: domain.ExecutionFailureKindWorkspace,
 		},
 		{
+			name:   "typed workspace prepare failure",
+			result: runner.RunStepResult{WorkspacePrepareFailed: true, ExitCode: 17},
+			want:   domain.ExecutionFailureKindWorkspace,
+		},
+		{
+			name:   "job deadline during workspace prepare",
+			result: runner.RunStepResult{WorkspacePrepareFailed: true, TimedOut: true, ExitCode: 17},
+			want:   domain.ExecutionFailureKindTimeout,
+		},
+		{
 			name: "timeout",
 			result: runner.RunStepResult{
 				ExitCode: -1,
@@ -73,6 +83,24 @@ func TestExecutionFailureKind(t *testing.T) {
 				t.Fatalf("executionFailureKind() = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestWorkspacePrepareCompletionPreservesHelperExitWithoutCommandExit(t *testing.T) {
+	service, builds, jobs, request := newAtomicSynchronousFixture(t, true, false)
+	now := time.Now().UTC()
+	result := runner.RunStepResult{Status: runner.RunStepStatusFailed, WorkspacePrepareFailed: true, ExitCode: 17, Stderr: "workspace prepare failed; helper exit code 17", StartedAt: now, FinishedAt: now}
+	report, completeErr := service.HandleStepResult(t.Context(), request, result)
+	if completeErr != nil || report.CompletionOutcome != repository.StepCompletionCompleted {
+		t.Fatalf("completion=%+v err=%v", report, completeErr)
+	}
+	steps, stepsErr := builds.GetStepsByBuildID(t.Context(), request.BuildID)
+	job, jobErr := jobs.GetJobByID(t.Context(), request.JobID)
+	if stepsErr != nil || jobErr != nil || len(steps) != 1 {
+		t.Fatalf("steps=%v jobs=%v", stepsErr, jobErr)
+	}
+	if steps[0].ExitCode != nil || steps[0].ErrorMessage == nil || *steps[0].ErrorMessage != result.Stderr || job.ExitCode == nil || *job.ExitCode != 17 || job.FailureKind == nil || *job.FailureKind != domain.ExecutionFailureKindWorkspace {
+		t.Fatalf("step=%+v job=%+v", steps[0], job)
 	}
 }
 

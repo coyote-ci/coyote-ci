@@ -323,8 +323,16 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 		c.recordTiming(ctx, step, durable, job)
 	}
 	if terminal, result := c.terminalResult(ctx, job, step, observed); terminal {
-		logErr := c.collectTerminalLogs(ctx, step, job.Name)
-		if logErr != nil {
+		if result.WorkspacePrepareFailed {
+			if sink, ok := c.logSink.(logs.WorkspacePrepareDiagnosticAppender); ok {
+				logContext, cancel := context.WithTimeout(ctx, 3*time.Second)
+				logErr := sink.AppendWorkspacePrepareDiagnostic(logContext, step.JobID, step.ClaimToken, result.Stderr, c.now())
+				cancel()
+				if logErr != nil {
+					stdlog.Printf("WARN Kubernetes workspace prepare diagnostic persistence failed execution_job_id=%s", step.JobID)
+				}
+			}
+		} else if logErr := c.collectTerminalLogs(ctx, step, job.Name); logErr != nil {
 			stdlog.Printf("WARN Kubernetes terminal log collection failed job=%s: %v", job.Name, logErr)
 		}
 		return c.complete(ctx, step, result)
@@ -441,7 +449,7 @@ func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step 
 				result = podResult(newestPod(pods), c.now())
 			}
 		}
-		if condition.Type == batchv1.JobComplete && observed == nil {
+		if condition.Type == batchv1.JobComplete && observed == nil && !result.WorkspacePrepareFailed {
 			result.Status = runner.RunStepStatusSuccess
 			result.ExitCode = 0
 		}
@@ -450,7 +458,7 @@ func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step 
 			if condition.Reason == "DeadlineExceeded" {
 				result.TimedOut = true
 			}
-			if result.ExitCode == commandTimeoutExitCode && step.TimeoutSeconds > 0 {
+			if !result.WorkspacePrepareFailed && result.ExitCode == commandTimeoutExitCode && step.TimeoutSeconds > 0 {
 				result.TimedOut = true
 				result.Stderr = fmt.Sprintf("step execution timed out after %ds", step.TimeoutSeconds)
 			}
@@ -748,7 +756,7 @@ func workspaceHelperEnvironment(config WorkspaceHelperConfig, step workersvc.Wor
 
 func workspacePrepareContainer(config WorkspaceHelperConfig, step workersvc.WorkerRunnableStep) corev1.Container {
 	env := append(workspaceHelperEnvironment(config, step), corev1.EnvVar{Name: "COYOTE_WORKSPACE_DESTINATION", Value: workspace.DefaultContainerRoot})
-	return corev1.Container{Name: "workspace-prepare", Image: config.Image, ImagePullPolicy: corev1.PullAlways, Command: []string{"/app/worker", "workspace", "prepare"}, Env: env, VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspace.DefaultContainerRoot}, {Name: "workspace-prepare-token", MountPath: "/var/run/secrets/coyote/workspace", ReadOnly: true}}, Resources: helperContainerResources()}
+	return corev1.Container{Name: "workspace-prepare", Image: config.Image, ImagePullPolicy: corev1.PullAlways, Command: []string{"/app/worker", "workspace", "prepare"}, Env: env, VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspace.DefaultContainerRoot}, {Name: "workspace-prepare-token", MountPath: "/var/run/secrets/coyote/workspace", ReadOnly: true}}, Resources: helperContainerResources(), TerminationMessagePath: workspace.PrepareTerminationMessagePath, TerminationMessagePolicy: corev1.TerminationMessageReadFile}
 }
 
 func commandTimeoutInstallContainer(config WorkspaceHelperConfig) corev1.Container {
@@ -878,7 +886,15 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 	}
 	for _, status := range pod.Status.InitContainerStatuses {
 		if status.Name == "workspace-prepare" && status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
-			result.Stderr = "workspace revision prepare: " + strings.TrimSpace(strings.Join([]string{status.State.Terminated.Reason, status.State.Terminated.Message}, ": "))
+			result.WorkspacePrepareFailed = true
+			result.ExitCode = int(status.State.Terminated.ExitCode)
+			message := workspace.PrepareDiagnostic(status.State.Terminated.Message).Message()
+			if status.State.Terminated.Reason == "OOMKilled" {
+				message = "workspace helper was killed due to an out-of-memory condition (OOMKilled)"
+			} else if message == "" {
+				message = workspace.PrepareUnexpectedFailure.Message()
+			}
+			result.Stderr = fmt.Sprintf("workspace revision prepare: %s; pipeline command did not start (helper exit code %d)", message, result.ExitCode)
 			return result
 		}
 		if status.Name == "cache-restore" && status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {

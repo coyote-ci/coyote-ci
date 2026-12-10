@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
@@ -22,6 +23,57 @@ import (
 type profilePodEvidence struct {
 	identity service.VerifiedWorkloadIdentity
 	err      error
+}
+
+func TestWorkspacePrepareDiagnosticReplayAndAttempts_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 1)
+	sink := logs.NewPostgresSink(fixture.db)
+	now := time.Now().UTC()
+	jobID, token := fixture.jobs[0], fixture.tokens[0]
+	const summary = "workspace revision prepare: helper terminated unexpectedly"
+	if appendErr := sink.AppendWorkspacePrepareDiagnostic(fixture.ctx, uuid.NewString(), token, summary, now); appendErr != nil {
+		t.Fatal(appendErr)
+	}
+	if appendErr := sink.AppendWorkspacePrepareDiagnostic(fixture.ctx, jobID, "stale-token", summary, now); appendErr != nil {
+		t.Fatal(appendErr)
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- sink.AppendWorkspacePrepareDiagnostic(fixture.ctx, jobID, token, summary, now) }()
+	}
+	for range 2 {
+		if appendErr := <-results; appendErr != nil {
+			t.Fatal(appendErr)
+		}
+	}
+	fixture.exec(t, `UPDATE build_jobs SET status='failed', claim_token=NULL WHERE id=$1`, jobID)
+	if appendErr := sink.AppendWorkspacePrepareDiagnostic(fixture.ctx, jobID, token, "late summary", now); appendErr != nil {
+		t.Fatal(appendErr)
+	}
+	retryID, retryToken := uuid.NewString(), uuid.NewString()
+	fixture.exec(t, `INSERT INTO build_jobs
+		(id, build_id, step_id, step_index, node_id, attempt_number, name, image, working_dir, command_json, source_commit_sha,
+		 resolved_spec_json, status, claim_token, claimed_by, claim_expires_at, created_at)
+		SELECT $1, build_id, step_id, step_index, node_id, 2, name, image, working_dir, command_json, source_commit_sha,
+		 resolved_spec_json, 'running', $2, 'worker', NOW() + INTERVAL '1 hour', NOW() FROM build_jobs WHERE id=$3`, retryID, retryToken, jobID)
+	if appendErr := sink.AppendWorkspacePrepareDiagnostic(fixture.ctx, retryID, retryToken, summary, now); appendErr != nil {
+		t.Fatal(appendErr)
+	}
+	chunks, readErr := sink.ListStepLogChunks(fixture.ctx, fixture.buildID, 0, 0, 10)
+	if readErr != nil || len(chunks) != 2 {
+		t.Fatalf("log history: %+v err=%v", chunks, readErr)
+	}
+	for index, expected := range []string{"[job=" + jobID + " attempt=1]", "[job=" + retryID + " attempt=2]"} {
+		chunk := chunks[index]
+		if chunk.Stream != logs.StepLogStreamSystem || chunk.StepID == "" || chunk.BuildID != fixture.buildID || chunk.ChunkText != "workspace-prepare "+expected+" "+summary {
+			t.Fatalf("attempt %d: %+v", index+1, chunk)
+		}
+	}
+	tail, _, tailErr := sink.ListStepLogChunksTail(fixture.ctx, fixture.buildID, nil, 10)
+	replay, replayErr := sink.ListStepLogChunks(fixture.ctx, fixture.buildID, 0, chunks[0].SequenceNo, 10)
+	if tailErr != nil || replayErr != nil || len(tail) != 2 || len(replay) != 1 || replay[0].SequenceNo != chunks[1].SequenceNo {
+		t.Fatalf("snapshot=%+v err=%v replay=%+v err=%v", tail, tailErr, replay, replayErr)
+	}
 }
 
 func (p *profilePodEvidence) VerifyWorkspaceHelper(context.Context, string, string, string, domain.WorkspaceHelperRole) (service.VerifiedWorkloadIdentity, error) {

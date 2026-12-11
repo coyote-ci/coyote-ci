@@ -33,8 +33,13 @@ type PushEventResult struct {
 }
 
 func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.WebhookTriggerInput) (webhooksvc.WebhookTriggerResult, error) {
+	var result webhooksvc.WebhookTriggerResult
+	finish := func(outcome webhooksvc.WebhookTriggerOutcome, err error) (webhooksvc.WebhookTriggerResult, error) {
+		result.Diagnostics.Outcome = outcome
+		return result, err
+	}
 	if s.buildService == nil {
-		return webhooksvc.WebhookTriggerResult{}, ErrJobBuildServiceNotConfigured
+		return finish(webhooksvc.TriggerBuildCreationFailed, ErrJobBuildServiceNotConfigured)
 	}
 
 	scmProvider := strings.ToLower(strings.TrimSpace(input.SCMProvider))
@@ -48,15 +53,16 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 		repoURL = "https://github.com/" + repositoryOwner + "/" + repositoryName + ".git"
 	}
 	if connectionID == "" && repoURL == "" {
-		return webhooksvc.WebhookTriggerResult{}, ErrPushEventRepositoryURLRequired
+		return finish(webhooksvc.TriggerInputInvalid, ErrPushEventRepositoryURLRequired)
 	}
 
 	normalizedRef := normalizeWebhookRefInput(input)
 	if normalizedRef.RefName == "" {
-		return webhooksvc.WebhookTriggerResult{}, ErrPushEventRefRequired
+		return finish(webhooksvc.TriggerInputInvalid, ErrPushEventRefRequired)
 	}
 
 	commitSHA := strings.TrimSpace(input.CommitSHA)
+	result = webhookNoMatchResult(scmProvider, eventType, repoURL, normalizedRef, commitSHA)
 
 	var (
 		jobs               []domain.Job
@@ -65,20 +71,21 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 	)
 	if connectionID != "" {
 		if providerRepositoryID == "" {
-			return webhooksvc.WebhookTriggerResult{}, ErrWebhookProviderRepositoryIDRequired
+			return finish(webhooksvc.TriggerInputInvalid, ErrWebhookProviderRepositoryIDRequired)
 		}
 		if s.registeredRepositories == nil {
-			return webhooksvc.WebhookTriggerResult{}, ErrJobRegisteredRepositoryStoreNotConfigured
+			return finish(webhooksvc.TriggerRepositoryResolutionFailed, ErrJobRegisteredRepositoryStoreNotConfigured)
 		}
 		registeredRepository, lookupErr := s.registeredRepositories.GetByConnectionIDAndProviderRepositoryID(ctx, connectionID, providerRepositoryID)
 		if lookupErr != nil {
 			if errors.Is(lookupErr, repository.ErrSCMRepositoryRegistrationNotFound) {
-				return webhookNoMatchResult(scmProvider, eventType, repoURL, normalizedRef, commitSHA), nil
+				return finish(webhooksvc.TriggerRepositoryNotFound, nil)
 			}
-			return webhooksvc.WebhookTriggerResult{}, lookupErr
+			return finish(webhooksvc.TriggerRepositoryResolutionFailed, lookupErr)
 		}
 		if registeredRepository.Disabled {
-			return webhookNoMatchResult(scmProvider, eventType, repoURL, normalizedRef, commitSHA), nil
+			result.Diagnostics.RegisteredRepositoryID = registeredRepository.ID
+			return finish(webhooksvc.TriggerRepositoryDisabled, nil)
 		}
 		repositoryIdentity = &domain.RepositoryIdentitySnapshot{
 			RegisteredRepositoryID: registeredRepository.ID,
@@ -86,8 +93,9 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 			ProviderRepositoryID:   registeredRepository.ProviderRepositoryID,
 		}
 		if identityErr := repositoryIdentity.Validate(); identityErr != nil {
-			return webhooksvc.WebhookTriggerResult{}, identityErr
+			return finish(webhooksvc.TriggerRepositoryResolutionFailed, identityErr)
 		}
+		result.Diagnostics.RegisteredRepositoryID = registeredRepository.ID
 		if eventType == "pull_request" {
 			jobs, err = s.jobRepo.ListPullRequestEnabledByRepositoryID(ctx, registeredRepository.ID)
 		} else {
@@ -97,21 +105,13 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 		jobs, err = s.jobRepo.ListPushEnabledByRepository(ctx, repoURL)
 	}
 	if err != nil {
-		return webhooksvc.WebhookTriggerResult{}, err
+		return finish(webhooksvc.TriggerJobLookupFailed, err)
 	}
 
-	result := webhooksvc.WebhookTriggerResult{
-		SCMProvider:   scmProvider,
-		EventType:     eventType,
-		RepositoryURL: repoURL,
-		RawRef:        normalizedRef.RawRef,
-		Ref:           normalizedRef.RefName,
-		RefType:       string(normalizedRef.RefType),
-		RefName:       normalizedRef.RefName,
-		Deleted:       normalizedRef.Deleted,
-		CommitSHA:     commitSHA,
-		Builds:        make([]webhooksvc.WebhookMatchedBuild, 0),
-	}
+	eligibleJobs := len(jobs)
+	result.Diagnostics.EligibleJobs = &eligibleJobs
+	result.Diagnostics.FilterCounts = make(map[webhooksvc.WebhookFilterDecisionReason]int)
+	logJobs := webhooksvc.WebhookLogContextFromContext(ctx).Provider != "github"
 	webhookFields := webhooksvc.WebhookLogFields(ctx)
 	var firstNoMatchReason *string
 	if eventType != "pull_request" && !webhooksvc.WebhookFilterShouldTriggerBuild(normalizedRef, webhooksvc.WebhookFilterConfig{}).Matched {
@@ -127,6 +127,7 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 		if eventType != "pull_request" {
 			decision := webhooksvc.WebhookFilterShouldTriggerBuild(normalizedRef, toWebhookJobTriggerConfig(job))
 			if !decision.Matched {
+				result.Diagnostics.FilterCounts[decision.Reason]++
 				if firstNoMatchReason == nil {
 					reason := string(decision.Reason)
 					firstNoMatchReason = &reason
@@ -135,10 +136,12 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 			}
 		}
 		if commitSHA == "" {
-			return webhooksvc.WebhookTriggerResult{}, ErrPushEventCommitSHARequired
+			return finish(webhooksvc.TriggerInputInvalid, ErrPushEventCommitSHARequired)
 		}
 		result.MatchedJobs++
-		log.Printf("INFO webhook job matched %s owner=%s repository=%s job_id=%s ref=%s ref_type=%s", webhookFields, repositoryOwner, repositoryName, job.ID, normalizedRef.RefName, normalizedRef.RefType)
+		if logJobs {
+			log.Printf("INFO webhook job matched %s owner=%s repository=%s job_id=%s ref=%s ref_type=%s", webhookFields, repositoryOwner, repositoryName, job.ID, normalizedRef.RefName, normalizedRef.RefType)
+		}
 
 		var (
 			build    domain.Build
@@ -187,16 +190,26 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 			})
 		}
 		if buildErr != nil {
-			return webhooksvc.WebhookTriggerResult{}, fmt.Errorf("creating build from webhook event for job %s: %w", job.ID, buildErr)
+			return finish(webhooksvc.TriggerBuildCreationFailed, fmt.Errorf("creating build from webhook event for job %s: %w", job.ID, buildErr))
 		}
-		log.Printf("INFO webhook build queued %s job_id=%s build_id=%s", webhookFields, job.ID, build.ID)
+		if logJobs {
+			log.Printf("INFO webhook build queued %s job_id=%s build_id=%s", webhookFields, job.ID, build.ID)
+		}
 
 		result.Builds = append(result.Builds, webhooksvc.WebhookMatchedBuild{Job: job, Build: build})
 	}
 	result.NoMatchReason = firstNoMatchReason
 
 	if result.MatchedJobs == 0 {
-		log.Printf("INFO webhook job not matched %s owner=%s repository=%s ref=%s ref_type=%s reason=%s", webhookFields, repositoryOwner, repositoryName, normalizedRef.RefName, normalizedRef.RefType, readStringPtr(firstNoMatchReason))
+		if logJobs {
+			log.Printf("INFO webhook job not matched %s owner=%s repository=%s ref=%s ref_type=%s reason=%s", webhookFields, repositoryOwner, repositoryName, normalizedRef.RefName, normalizedRef.RefType, readStringPtr(firstNoMatchReason))
+		}
+		if eligibleJobs == 0 {
+			return finish(webhooksvc.TriggerNoEligibleJobs, nil)
+		}
+		if connectionID != "" && len(result.Diagnostics.FilterCounts) > 0 {
+			return finish(webhooksvc.TriggerRefFiltered, nil)
+		}
 	}
 
 	return result, nil

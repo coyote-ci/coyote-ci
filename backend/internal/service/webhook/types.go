@@ -40,4 +40,25 @@ type WebhookTriggerResult struct {
 	MatchedJobs   int
 	NoMatchReason *string
 	Builds        []WebhookMatchedBuild
+	Diagnostics   WebhookTriggerDiagnostics
+}
+
+type WebhookTriggerOutcome string
+
+const (
+	TriggerRepositoryNotFound         WebhookTriggerOutcome = "repository_association_not_found"
+	TriggerRepositoryDisabled         WebhookTriggerOutcome = "repository_disabled"
+	TriggerNoEligibleJobs             WebhookTriggerOutcome = "no_eligible_jobs"
+	TriggerRefFiltered                WebhookTriggerOutcome = "ref_filtered"
+	TriggerRepositoryResolutionFailed WebhookTriggerOutcome = "repository_resolution_failed"
+	TriggerJobLookupFailed            WebhookTriggerOutcome = "job_lookup_failed"
+	TriggerInputInvalid               WebhookTriggerOutcome = "trigger_input_invalid"
+	TriggerBuildCreationFailed        WebhookTriggerOutcome = "build_creation_failed"
+)
+
+type WebhookTriggerDiagnostics struct {
+	Outcome                WebhookTriggerOutcome
+	RegisteredRepositoryID string
+	EligibleJobs           *int
+	FilterCounts           map[WebhookFilterDecisionReason]int
 }

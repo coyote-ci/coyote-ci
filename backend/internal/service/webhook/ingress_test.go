@@ -14,24 +14,26 @@ func TestDeliveryIngressService_RegisterReceived_NormalizesAndMarksDuplicate(t *
 	deliveryRepo := memoryrepo.NewWebhookDeliveryRepository()
 	service := NewDeliveryIngressService(deliveryRepo, &recordingWebhookTriggerer{})
 
-	delivery, duplicate, registerErr := service.RegisterReceived(ctx, " GitHub ", " delivery-1 ", " Push ")
+	claim, registerErr := service.RegisterReceived(ctx, " GitHub ", " delivery-1 ", " Push ")
 	if registerErr != nil {
 		t.Fatalf("register delivery: %v", registerErr)
 	}
-	if duplicate {
+	if claim.Duplicate {
 		t.Fatal("first delivery should not be duplicate")
 	}
+	delivery := claim.Delivery
 	if delivery.Provider != "github" || delivery.DeliveryID != "delivery-1" || readOptionalDeliveryString(delivery.EventType) != "push" {
 		t.Fatalf("expected normalized delivery, got %+v", delivery)
 	}
 
-	duplicateDelivery, duplicate, duplicateErr := service.RegisterReceived(ctx, "github", "delivery-1", "push")
+	duplicateClaim, duplicateErr := service.RegisterReceived(ctx, "github", "delivery-1", "push")
 	if duplicateErr != nil {
 		t.Fatalf("register duplicate delivery: %v", duplicateErr)
 	}
-	if !duplicate {
+	if !duplicateClaim.Duplicate {
 		t.Fatal("second delivery should be duplicate")
 	}
+	duplicateDelivery := duplicateClaim.Delivery
 	if duplicateDelivery.ID != delivery.ID {
 		t.Fatalf("expected duplicate to return existing delivery ID %q, got %q", delivery.ID, duplicateDelivery.ID)
 	}

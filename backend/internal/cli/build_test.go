@@ -153,7 +153,7 @@ func TestBuildHelperFormattingAndFallbacks(t *testing.T) {
 		t.Fatalf("writeBuildStatusHuman failed: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"Project: Project X", "Job:     coyote-ci", "Commit:  abcdef1", "Pull request", "Number:        #42", "Action:        synchronize", "Tested source: head", "Base:          main (base123)", "Head:          feature/pr-42 (head987)", "URL:           https://github.com/octo/repo/pull/42", "Failed:  step 1 test exited 1", "SCM status", "Provider:       github", "Repository:     octo/repo", "Context:        coyote/project-1/job-1", "Desired state:  failure", "Delivery state: retry_waiting", "Attempts:       2", "Next retry:     2026-07-17T14:30:00Z", "Last error:     GitHub rate limit exceeded", "Running:", "[0] lint", "[2] test"} {
+	for _, want := range []string{"Project: Project X", "Job:     coyote-ci", "Commit:  abcdef1", "Pull request", "Number:        #42", "Action:        synchronize", "Tested source: head", "Base:          main (base123)", "Head:          feature/pr-42 (head987)", "URL:           https://github.com/octo/repo/pull/42", "Failed:  step 1 test: Execution failed. Command outcome could not be confirmed.", "Logs:    coyote build logs build-1 --step 1", "SCM status", "Provider:       github", "Repository:     octo/repo", "Context:        coyote/project-1/job-1", "Desired state:  failure", "Delivery state: retry_waiting", "Attempts:       2", "Next retry:     2026-07-17T14:30:00Z", "Last error:     GitHub rate limit exceeded", "Running:", "[0] lint", "[2] test"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in output, got %s", want, out)
 		}
@@ -586,7 +586,8 @@ func TestBuildWatchEmitterOutputs(t *testing.T) {
 		"==> step 2: test started",
 		"[step 2 test][stderr] boom",
 		"Live logs unavailable for this token; continuing with status-only watch.",
-		"<== step 2: test failed (exit code 1)",
+		"<== step 2: test failed: Execution failed. Command outcome could not be confirmed.",
+		"coyote build logs build-1 --step 2",
 		"Build build-1 completed with status failed (exit 1)",
 	} {
 		if !strings.Contains(out, want) {

@@ -79,6 +79,7 @@ type CompleteSuccessfulStepAndJobRequest struct {
 	ClaimToken  string
 	FinishedAt  time.Time
 	ExitCode    int
+	Diagnostic  *domain.ExecutionDiagnostic
 	StepRequest CompleteStepRequest
 }
 
@@ -92,5 +93,6 @@ type CompleteFailedStepAndJobRequest struct {
 	ErrorMessage  string
 	FailureKind   domain.ExecutionFailureKind
 	ExitCode      *int
+	Diagnostic    *domain.ExecutionDiagnostic
 	StepRequest   CompleteStepRequest
 }

@@ -154,11 +154,7 @@ func writeBuildStatusHuman(w io.Writer, payload buildStatusPayload) error {
 		}
 	}
 	if payload.FailedStep != nil {
-		failedSummary := fmt.Sprintf("step %d %s (%s)", payload.FailedStep.Index, payload.FailedStep.Name, payload.FailedStep.Status)
-		if payload.FailedStep.ExitCode != nil {
-			failedSummary = fmt.Sprintf("step %d %s exited %d", payload.FailedStep.Index, payload.FailedStep.Name, *payload.FailedStep.ExitCode)
-		}
-		if _, err := fmt.Fprintf(w, "Failed:  %s\n", failedSummary); err != nil {
+		if _, err := fmt.Fprintf(w, "Failed:  step %d %s: %s\nLogs:    coyote build logs %s --step %d\n", payload.FailedStep.Index, payload.FailedStep.Name, failedStepMessage(payload.FailedStep.Diagnostic), build.ID, payload.FailedStep.Index); err != nil {
 			return err
 		}
 	}

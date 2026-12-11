@@ -61,6 +61,9 @@ func withHelperCapability[Result any](ctx context.Context, session *helperSessio
 			result, last = run(capability)
 		}
 		if !errors.Is(last, errLeaseTransition) {
+			if last == nil {
+				recordHelperRecovery(ctx, attempts)
+			}
 			return result, last
 		}
 		session.capability = helperCapability{}

@@ -405,7 +405,7 @@ func (r *ExecutionJobRepository) CompleteJobSuccess(_ context.Context, jobID str
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	job, outcome, err := r.completeJobLocked(jobID, claimToken, finishedAt, domain.ExecutionJobStatusSuccess, nil, nil, &exitCode, outputRefs)
+	job, outcome, err := r.completeJobLocked(jobID, claimToken, finishedAt, domain.ExecutionJobStatusSuccess, nil, nil, &exitCode, outputRefs, nil)
 	return job, outcome, err
 }
 
@@ -435,7 +435,7 @@ func (r *ExecutionJobRepository) CompleteSuccessfulStepAndJob(_ context.Context,
 	if stepErr != nil || stepResult.Outcome != repository.StepCompletionCompleted {
 		return stepResult, domain.ExecutionJob{}, stepResult.Outcome, stepErr
 	}
-	jobResult, outcome, jobErr := r.completeJobLocked(request.JobID, request.ClaimToken, request.FinishedAt, domain.ExecutionJobStatusSuccess, nil, nil, &request.ExitCode, nil)
+	jobResult, outcome, jobErr := r.completeJobLocked(request.JobID, request.ClaimToken, request.FinishedAt, domain.ExecutionJobStatusSuccess, nil, nil, &request.ExitCode, nil, request.Diagnostic)
 	return stepResult, jobResult, outcome, jobErr
 }
 
@@ -466,7 +466,7 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(_ context.Context, req
 		return stepResult, domain.ExecutionJob{}, stepResult.Outcome, stepErr
 	}
 	message := request.ErrorMessage
-	jobResult, outcome, jobErr := r.completeJobLocked(request.JobID, request.ClaimToken, request.FinishedAt, domain.ExecutionJobStatusFailed, &message, &request.FailureKind, request.ExitCode, nil)
+	jobResult, outcome, jobErr := r.completeJobLocked(request.JobID, request.ClaimToken, request.FinishedAt, domain.ExecutionJobStatusFailed, &message, &request.FailureKind, request.ExitCode, nil, request.Diagnostic)
 	if jobErr == nil && outcome == repository.StepCompletionCompleted && request.CleanupTarget != nil {
 		if jobResult.Timing == nil {
 			jobResult.Timing = &domain.ExecutionTiming{}
@@ -483,11 +483,11 @@ func (r *ExecutionJobRepository) CompleteJobFailure(_ context.Context, jobID str
 	defer r.mu.Unlock()
 
 	msg := errorMessage
-	job, outcome, err := r.completeJobLocked(jobID, claimToken, finishedAt, domain.ExecutionJobStatusFailed, &msg, &failureKind, exitCode, outputRefs)
+	job, outcome, err := r.completeJobLocked(jobID, claimToken, finishedAt, domain.ExecutionJobStatusFailed, &msg, &failureKind, exitCode, outputRefs, nil)
 	return job, outcome, err
 }
 
-func (r *ExecutionJobRepository) completeJobLocked(jobID string, claimToken string, finishedAt time.Time, status domain.ExecutionJobStatus, errorMessage *string, failureKind *domain.ExecutionFailureKind, exitCode *int, outputRefs []domain.ArtifactRef) (domain.ExecutionJob, repository.StepCompletionOutcome, error) {
+func (r *ExecutionJobRepository) completeJobLocked(jobID string, claimToken string, finishedAt time.Time, status domain.ExecutionJobStatus, errorMessage *string, failureKind *domain.ExecutionFailureKind, exitCode *int, outputRefs []domain.ArtifactRef, diagnostic *domain.ExecutionDiagnostic) (domain.ExecutionJob, repository.StepCompletionOutcome, error) {
 	job, ok := r.jobsByID[jobID]
 	if !ok {
 		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, repository.ErrExecutionJobNotFound
@@ -507,6 +507,7 @@ func (r *ExecutionJobRepository) completeJobLocked(jobID string, claimToken stri
 	job.ErrorMessage = errorMessage
 	job.FailureKind = failureKind
 	job.ExitCode = exitCode
+	job.Diagnostic = cloneExecutionDiagnostic(diagnostic)
 	job.OutputRefs = cloneArtifactRefs(outputRefs)
 	job.ClaimToken = nil
 	job.ClaimedBy = nil
@@ -568,8 +569,22 @@ func cloneExecutionJob(job domain.ExecutionJob) domain.ExecutionJob {
 		job.FailureKind = &value
 	}
 	job.OutputRefs = cloneArtifactRefs(job.OutputRefs)
+	job.Diagnostic = cloneExecutionDiagnostic(job.Diagnostic)
 	job.Timing = cloneExecutionTiming(job.Timing)
 	return job
+}
+
+func cloneExecutionDiagnostic(diagnostic *domain.ExecutionDiagnostic) *domain.ExecutionDiagnostic {
+	if diagnostic == nil {
+		return nil
+	}
+	cloned := *diagnostic
+	cloned.Notices = append([]domain.ExecutionDiagnosticCode(nil), diagnostic.Notices...)
+	if diagnostic.ExitCode != nil {
+		value := *diagnostic.ExitCode
+		cloned.ExitCode = &value
+	}
+	return &cloned
 }
 
 func cloneExecutionTiming(timing *domain.ExecutionTiming) *domain.ExecutionTiming {

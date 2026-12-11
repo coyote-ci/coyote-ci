@@ -87,6 +87,77 @@ func TestToExecutionJobResponseResourceVisibility(t *testing.T) {
 	}
 }
 
+func TestExecutionDiagnosticHistoricalFallback(t *testing.T) {
+	legacyError, legacyExit := "token=secret http://internal.example", 124
+	legacyKind := domain.ExecutionFailureKindTimeout
+	for _, test := range []struct {
+		status domain.ExecutionJobStatus
+		code   string
+	}{
+		{domain.ExecutionJobStatusFailed, "execution_failed"},
+		{domain.ExecutionJobStatusCanceled, "execution_canceled"},
+		{domain.ExecutionJobStatusSuccess, ""},
+	} {
+		job := domain.ExecutionJob{Status: test.status, ErrorMessage: &legacyError, ExitCode: &legacyExit, FailureKind: &legacyKind}
+		response := toExecutionJobResponse(&job, nil)
+		if response.ErrorMessage != &legacyError {
+			t.Fatal("legacy error contract changed")
+		}
+		diagnostic := response.Diagnostic
+		if test.code == "" {
+			if diagnostic != nil {
+				t.Fatalf("unexpected diagnostic: %+v", diagnostic)
+			}
+			continue
+		}
+		if diagnostic == nil || diagnostic.Code != test.code || diagnostic.CommandState != "unknown" || diagnostic.CommandExitCode != nil || diagnostic.HelperExitCode != nil || diagnostic.TimeoutScope != "" || diagnostic.Message == legacyError {
+			t.Fatalf("unexpected legacy attribution: %+v", diagnostic)
+		}
+	}
+}
+
+func TestExecutionDiagnosticAttribution(t *testing.T) {
+	legacyExit := 124
+	for _, test := range []struct {
+		code                     domain.ExecutionDiagnosticCode
+		category, state, timeout string
+		commandExit, helperExit  bool
+	}{
+		{domain.DiagnosticWorkspacePrepare, "infrastructure", "not_started", "", false, true},
+		{domain.DiagnosticWorkspacePrepareRetry, "infrastructure", "not_started", "", false, true},
+		{domain.DiagnosticWorkspaceHelperTimeout, "timeout", "not_started", "helper_request", false, true},
+		{domain.DiagnosticWorkspaceOOM, "infrastructure", "not_started", "", false, true},
+		{domain.DiagnosticWorkspaceSource, "infrastructure", "not_started", "", false, true},
+		{domain.DiagnosticWorkspaceRevision, "infrastructure", "not_started", "", false, true},
+		{domain.DiagnosticWorkspacePublish, "infrastructure", "unknown", "", false, true},
+		{domain.DiagnosticWorkspacePublishRetry, "infrastructure", "unknown", "", false, true},
+		{domain.DiagnosticArtifactCollect, "infrastructure", "unknown", "", false, true},
+		{domain.DiagnosticArtifactCollectRetry, "infrastructure", "unknown", "", false, true},
+		{domain.DiagnosticCacheRestore, "infrastructure", "not_started", "", false, true},
+		{domain.DiagnosticCommandFailed, "command", "started", "", true, false},
+		{domain.DiagnosticCommandTimeout, "timeout", "started", "command", false, false},
+		{domain.DiagnosticExecutionDeadline, "timeout", "unknown", "execution", false, false},
+		{domain.DiagnosticExecutionEvicted, "infrastructure", "unknown", "", false, false},
+		{domain.DiagnosticExecutionOOM, "infrastructure", "unknown", "", false, false},
+		{domain.DiagnosticExecutionConfiguration, "configuration", "not_started", "", false, false},
+		{domain.DiagnosticTimeoutTool, "infrastructure", "not_started", "", false, true},
+		{"token=secret", "unknown", "unknown", "", false, false},
+	} {
+		t.Run(string(test.code), func(t *testing.T) {
+			evidence := &domain.ExecutionDiagnostic{Code: test.code, ExitCode: &legacyExit, Notices: []domain.ExecutionDiagnosticCode{domain.DiagnosticCacheSaveWarning, "secret", domain.DiagnosticCacheRestoreWarning}}
+			job := domain.ExecutionJob{Status: domain.ExecutionJobStatusFailed, Diagnostic: evidence}
+			response := toExecutionJobResponse(&job, nil)
+			diagnostic := response.Diagnostic
+			if diagnostic.Category != test.category || diagnostic.CommandState != test.state || diagnostic.TimeoutScope != test.timeout || (diagnostic.CommandExitCode != nil) != test.commandExit || (diagnostic.HelperExitCode != nil) != test.helperExit || strings.Contains(diagnostic.Code, "secret") || strings.Contains(diagnostic.Message, "secret") {
+				t.Fatalf("unexpected diagnostic: %+v", diagnostic)
+			}
+			if len(response.Notices) != 2 || response.Notices[0].Code != "cache_save_warning" || response.Notices[1].Code != "cache_restore_warning" {
+				t.Fatalf("unexpected notices: %+v", response.Notices)
+			}
+		})
+	}
+}
+
 func TestToExecutionJobResponse_MapsOptionalTiming(t *testing.T) {
 	startedAt := time.Date(2026, time.September, 14, 10, 0, 0, 0, time.UTC)
 	finishedAt := startedAt.Add(5 * time.Minute)

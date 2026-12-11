@@ -57,6 +57,7 @@ export function StepList({
 
 export function StepDetails({ step }: { step: BuildStep }) {
   const resources = step.job?.resources;
+  const diagnostic = step.job?.diagnostic;
   return (
     <>
       <pre className="investigation-command">{step.command}</pre>
@@ -67,8 +68,18 @@ export function StepDetails({ step }: { step: BuildStep }) {
         </dd>
         <dt>Worker</dt>
         <dd>{step.worker_id ?? "—"}</dd>
-        <dt>Exit code</dt>
-        <dd>{step.exit_code ?? "—"}</dd>
+        {diagnostic?.command_exit_code != null && (
+          <>
+            <dt>Command exit code</dt>
+            <dd>{diagnostic.command_exit_code}</dd>
+          </>
+        )}
+        {diagnostic?.helper_exit_code != null && (
+          <>
+            <dt>Helper exit code</dt>
+            <dd>{diagnostic.helper_exit_code}</dd>
+          </>
+        )}
         <dt>Started</dt>
         <dd>{formatTime(step.started_at)}</dd>
         <dt>Finished</dt>
@@ -106,7 +117,19 @@ export function StepDetails({ step }: { step: BuildStep }) {
           </div>
         ))}
       </dl>
-      {step.error_message && <p className="error-text">{step.error_message}</p>}
+      {diagnostic ? (
+        <p>{diagnostic.message}</p>
+      ) : (
+        step.error_message &&
+        step.status !== "canceled" && (
+          <p className="error-text">{step.error_message}</p>
+        )
+      )}
+      {step.job?.notices?.map((notice) => (
+        <p className="subtle-text" key={notice.code}>
+          Warning: {notice.message}
+        </p>
+      ))}
     </>
   );
 }

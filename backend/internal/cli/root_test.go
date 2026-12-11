@@ -354,7 +354,7 @@ func TestBuildWatchCommandHuman(t *testing.T) {
 		"Build build-1: running",
 		"==> step 0: test started",
 		"[step 0 test] ok",
-		"<== step 0: test success (exit code 0)",
+		"<== step 0: test success",
 		"Build build-1 completed with status success (exit 0)",
 	} {
 		if !strings.Contains(stdout.String(), want) {
@@ -394,7 +394,7 @@ func TestBuildWatchCommandJSONLogsUnavailable(t *testing.T) {
 				_, _ = w.Write([]byte(`{"data":{"build_id":"build-1","steps":[{"id":"step-1","build_id":"build-1","step_index":0,"name":"test","command":"go test ./...","status":"running","image":{"source_kind":"external"},"job":null,"worker_id":null,"started_at":"2026-07-07T00:00:01Z","finished_at":null,"exit_code":null,"stdout":null,"stderr":null,"error_message":null}]}}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"data":{"build_id":"build-1","steps":[{"id":"step-1","build_id":"build-1","step_index":0,"name":"test","command":"go test ./...","status":"failed","image":{"source_kind":"external"},"job":null,"worker_id":null,"started_at":"2026-07-07T00:00:01Z","finished_at":"2026-07-07T00:00:03Z","exit_code":1,"stdout":null,"stderr":null,"error_message":"boom"}]}}`))
+			_, _ = w.Write([]byte(`{"data":{"build_id":"build-1","steps":[{"id":"step-1","build_id":"build-1","step_index":0,"name":"test","command":"go test ./...","status":"failed","image":{"source_kind":"external"},"job":{"diagnostic":{"code":"workspace_prepare_failed","category":"infrastructure","command_state":"not_started","message":"Workspace preparation failed. Command did not start.","helper_exit_code":124}},"worker_id":null,"started_at":"2026-07-07T00:00:01Z","finished_at":"2026-07-07T00:00:03Z","exit_code":1,"stdout":null,"stderr":null,"error_message":"boom"}]}}`))
 		case "/api/builds/build-1/steps/0/logs/stream":
 			atomic.AddInt32(&streamAttempts, 1)
 			w.Header().Set("Content-Type", "application/json")
@@ -461,6 +461,10 @@ func TestBuildWatchCommandJSONLogsUnavailable(t *testing.T) {
 	}
 	if seenTypes["logs_unavailable"].StepIndex != nil {
 		t.Fatalf("logs_unavailable should not be step scoped: %+v", seenTypes["logs_unavailable"])
+	}
+	finished := seenTypes["step_finished"]
+	if finished.ExitCode == nil || *finished.ExitCode != 1 || finished.Diagnostic == nil || finished.Diagnostic.HelperExitCode == nil || *finished.Diagnostic.HelperExitCode != 124 || finished.Diagnostic.CommandExitCode != nil {
+		t.Fatalf("expected legacy exit and separate helper diagnostic, got %+v", finished)
 	}
 	stepStarted := seenTypes["step_started"]
 	if stepStarted.StepIndex == nil || *stepStarted.StepIndex != 0 || stepStarted.StepName == nil || *stepStarted.StepName != "test" || stepStarted.StepID == nil || *stepStarted.StepID != "step-1" {

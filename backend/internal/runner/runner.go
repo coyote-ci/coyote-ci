@@ -69,6 +69,8 @@ const (
 
 // RunStepResult is the outcome returned by a runner after executing a step.
 type RunStepResult struct {
+	HelperRecoveries       []string                      `json:"-"`
+	Diagnostic             *domain.ExecutionDiagnostic   `json:"-"`
 	WorkspacePrepareFailed bool                          `json:"-"`
 	CleanupTarget          *domain.WorkloadCleanupTarget `json:"-"`
 	Status                 RunStepStatus

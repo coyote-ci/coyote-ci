@@ -727,6 +727,44 @@ describe("BuildDetailPage", () => {
     expect(mockedGetStepLogs).toHaveBeenCalledWith("build-1", 2, 0, 500);
   });
 
+  it("opens affected logs from the sanitized failure summary", async () => {
+    mockedGetBuildSteps.mockResolvedValueOnce([
+      makeStep({ id: "earlier", step_index: 0, status: "success" }),
+      makeStep({
+        id: "failure",
+        step_index: 1,
+        status: "failed",
+        exit_code: 124,
+        stderr: "do not duplicate stderr",
+        job: {
+          diagnostic: {
+            code: "workspace_prepare_failed",
+            category: "infrastructure",
+            phase: "workspace_prepare",
+            command_state: "not_started",
+            message: "Workspace preparation failed. Command did not start.",
+            helper_exit_code: 1,
+          },
+        },
+      }),
+    ]);
+    renderPage("/builds/build-1?step=0");
+    await screen.findByText(
+      "Workspace preparation failed. Command did not start.",
+    );
+    expect(screen.getByText("Infrastructure failure")).toBeInTheDocument();
+    expect(screen.getByText("Helper exit code 1")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/do not duplicate stderr/),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "View step logs" }));
+    expect(
+      screen.getByRole("tab", { name: "Logs", selected: true }),
+    ).toBeVisible();
+    expect(mockedGetStepLogs).toHaveBeenLastCalledWith("build-1", 1, 0, 500);
+  });
+
   it.each(["", "2junk", "1.5", "-1", "99", "999999999999999999"])(
     "recovers from unavailable explicit step %p",
     async (value) => {

@@ -24,6 +24,29 @@ import (
 	"k8s.io/client-go/rest"
 )
 
+func TestHelperRetryDiagnosticDistinguishesTerminalOutcomes(t *testing.T) {
+	transient := &helperRequestError{transient: true}
+	permanent := &helperRequestError{}
+	for _, test := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "recovered"},
+		{name: "permanent rejection", err: permanent},
+		{name: "canceled", err: &helperRetryError{stop: "context ended", cause: context.Canceled, last: transient}},
+		{name: "exhausted", err: &helperRetryError{stop: "attempt limit", last: transient}, want: true},
+		{name: "retry after recovery budget", err: &helperRetryError{stop: "Retry-After exceeds ownership recovery budget", last: errLeaseTransition}, want: true},
+		{name: "deadline before any retryable failure", err: &helperRetryError{stop: "operation deadline", cause: context.DeadlineExceeded}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := helperRetryExhausted(test.err); got != test.want {
+				t.Fatalf("helperRetryExhausted = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 type helperTestTransport func(*http.Request) (*http.Response, error)
 
 func (transport helperTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {

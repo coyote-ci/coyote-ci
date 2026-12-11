@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
@@ -111,8 +112,9 @@ func (r *Runner) RunStepStream(ctx context.Context, request runner.RunStepReques
 	execCtx := ctx
 	cancel := func() {}
 	timeout := time.Duration(request.TimeoutSeconds) * time.Second
+	commandDeadline := errors.New("command deadline exceeded")
 	if timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, timeout)
+		execCtx, cancel = context.WithTimeoutCause(ctx, timeout, commandDeadline)
 	}
 	defer cancel()
 
@@ -210,8 +212,16 @@ func (r *Runner) RunStepStream(ctx context.Context, request runner.RunStepReques
 		}, nil
 	}
 
-	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		reason := timeoutFailureReason(timeout)
+	var exitErr *exec.ExitError
+	hasExitError := errors.As(err, &exitErr)
+	if errors.Is(execCtx.Err(), context.DeadlineExceeded) && (!hasExitError || exitErr.ExitCode() < 0) {
+		code := domain.DiagnosticExecutionDeadline
+		appliedTimeout := time.Duration(0)
+		if errors.Is(context.Cause(execCtx), commandDeadline) {
+			code = domain.DiagnosticCommandTimeout
+			appliedTimeout = timeout
+		}
+		reason := timeoutFailureReason(appliedTimeout)
 		if strings.TrimSpace(stderrStr) == "" {
 			stderrStr = reason
 		} else {
@@ -226,6 +236,7 @@ func (r *Runner) RunStepStream(ctx context.Context, request runner.RunStepReques
 			Status:     runner.RunStepStatusFailed,
 			ExitCode:   -1,
 			TimedOut:   true,
+			Diagnostic: &domain.ExecutionDiagnostic{Code: code},
 			Stdout:     stdoutStr,
 			Stderr:     stderrStr,
 			StartedAt:  startedAt,
@@ -233,11 +244,12 @@ func (r *Runner) RunStepStream(ctx context.Context, request runner.RunStepReques
 		}, nil
 	}
 
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if hasExitError {
+		exitCode := exitErr.ExitCode()
 		return runner.RunStepResult{
 			Status:     runner.RunStepStatusFailed,
-			ExitCode:   exitErr.ExitCode(),
+			ExitCode:   exitCode,
+			Diagnostic: &domain.ExecutionDiagnostic{Code: domain.DiagnosticCommandFailed, ExitCode: &exitCode},
 			Stdout:     stdoutStr,
 			Stderr:     stderrStr,
 			StartedAt:  startedAt,

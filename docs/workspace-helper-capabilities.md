@@ -22,6 +22,8 @@ An ambiguous workspace publish, artifact upload, cache claim, or cache save fail
 
 ## Prepare Transport
 
+Terminal diagnostic facts and cache notices are stored with the attempt's claim-fenced completion. Successful helper recovery is recorded as a sanitized system log, not a failure or warning. Retry exhaustion means a retryable failure reached a retry bound; it does not mean permanent rejection, cancellation, or eventual success. Detailed attempts and stop reasons remain in helper logs. Older attempts may only have legacy failure classifications, which cannot establish command start or exit attribution.
+
 `coyote-worker workspace prepare` exchanges its projected identity for the `prepare` capability, then calls the internal prepare endpoint with only its execution-job ID and Pod UID. The server resolves the workspace input from the durable execution-job plan: it prepares an exact pinned source checkout with server-owned SCM credentials, or opens the authoritative predecessor revision archive. The helper never receives repository URLs, SCM credentials, storage keys, database configuration, or Kubernetes client configuration.
 
 The endpoint returns a gzip archive with its SHA-256 `Content-Digest` and byte length. The helper verifies both values and safely extracts into a staging directory before atomically promoting the requested local workspace destination. Unsafe archive entries, corrupt streams, integrity failures, and existing destinations fail without promoting a workspace.

@@ -37,8 +37,12 @@ func (err *workspacePrepareError) Error() string { return err.diagnostic.Message
 func (err *workspacePrepareError) Unwrap() error { return err.cause }
 
 func runWorkspacePrepareCommand(ctx context.Context, terminationPath string) error {
-	err := runWorkspacePrepare(ctx)
+	observation := &helperObservation{}
+	err := runWorkspacePrepare(context.WithValue(ctx, helperDiagnosticKey{}, observation))
 	if err == nil {
+		if observation.recovered {
+			writeHelperDiagnostic(terminationPath, workspacepkg.HelperRecovered)
+		}
 		return nil
 	}
 	var prepareErr *workspacePrepareError
@@ -49,9 +53,11 @@ func runWorkspacePrepareCommand(ctx context.Context, terminationPath string) err
 	if errors.As(err, &retryErr) {
 		log.Printf("WARN %v", retryErr)
 	}
-	if writeErr := os.WriteFile(terminationPath, []byte(prepareErr.diagnostic), 0o644); writeErr != nil {
-		log.Print("WARN could not write workspace prepare termination diagnostic")
+	marker := string(prepareErr.diagnostic)
+	if helperRetryExhausted(err) {
+		marker += "\n" + workspacepkg.HelperRetryExhausted
 	}
+	writeHelperDiagnostic(terminationPath, marker)
 	return errors.New(prepareErr.Error())
 }
 

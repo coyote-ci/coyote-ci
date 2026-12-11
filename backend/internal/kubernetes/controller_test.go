@@ -22,6 +22,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
+	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 )
 
 func TestControllerCreatesDeterministicSecureJob(t *testing.T) {
@@ -911,36 +912,37 @@ func TestControllerIgnoresNonTrueTerminalCondition(t *testing.T) {
 
 func TestControllerUsesJobDeadlineExceededForTimeout(t *testing.T) {
 	step := testStep()
+	step.TimeoutSeconds = 30
 	service := &fakeExecutionService{step: step, found: true}
 	client := newFakeClient()
-	job := completedJob(step, 1, "Error", "message")
+	job := completedJob(step, 124, "Error", "message")
 	job.Status.Conditions[0].Reason = "DeadlineExceeded"
 	client.jobs[jobName(step.JobID)] = job
-	client.pods = []corev1.Pod{terminatedBuildPod(1, "Error", "message")}
-	controller := NewController(client, service, nil, "default")
+	client.pods = []corev1.Pod{terminatedBuildPod(124, "Error", "step execution timed out after 30s")}
+	controller := NewController(client, service, nil, "default").WithWorkspaceHelper(WorkspaceHelperConfig{Image: "coyote-worker:test", InternalAPIURL: "http://coyote.internal", ServiceAccountName: "coyote-workspace-helper"})
 
 	if err := controller.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if !service.result.TimedOut || service.result.Status != runner.RunStepStatusFailed {
+	if !service.result.TimedOut || service.result.Status != runner.RunStepStatusFailed || service.result.Diagnostic == nil || service.result.Diagnostic.Code != domain.DiagnosticExecutionDeadline {
 		t.Fatalf("result=%#v", service.result)
 	}
 }
 
-func TestControllerUsesCommandTimeoutExitCodeForTimeout(t *testing.T) {
+func TestControllerDoesNotInferTimeoutFromExit124(t *testing.T) {
 	step := testStep()
 	step.TimeoutSeconds = 30
 	service := &fakeExecutionService{step: step, found: true}
 	client := newFakeClient()
-	job := completedJob(step, commandTimeoutExitCode, "Error", "command failed")
+	job := completedJob(step, 124, "Error", "command failed")
 	client.jobs[jobName(step.JobID)] = job
-	client.pods = []corev1.Pod{terminatedBuildPod(commandTimeoutExitCode, "Error", "command failed")}
+	client.pods = []corev1.Pod{terminatedBuildPod(124, "Error", "step execution timed out after 30s")}
 	controller := NewController(client, service, nil, "default").WithWorkspaceHelper(WorkspaceHelperConfig{Image: "coyote-worker:test", InternalAPIURL: "http://coyote.internal", ServiceAccountName: "coyote-workspace-helper"})
 
 	if reconcileErr := controller.Reconcile(context.Background()); reconcileErr != nil {
 		t.Fatalf("reconcile: %v", reconcileErr)
 	}
-	if !service.result.TimedOut || service.result.Stderr != "step execution timed out after 30s" {
+	if service.result.TimedOut || service.result.ExitCode != 124 || service.result.Diagnostic != nil {
 		t.Fatalf("result=%#v", service.result)
 	}
 }
@@ -960,6 +962,13 @@ func TestPodResultClassifiesWorkspaceHelperFailures(t *testing.T) {
 			if result.Status != runner.RunStepStatusFailed || !strings.Contains(result.Stderr, testCase.want) {
 				t.Fatalf("result=%#v", result)
 			}
+			wantCode := domain.DiagnosticWorkspacePrepare
+			if testCase.name == "publish" {
+				wantCode = domain.DiagnosticWorkspacePublish
+			}
+			if result.Diagnostic == nil || result.Diagnostic.Code != wantCode || result.Diagnostic.ExitCode == nil || *result.Diagnostic.ExitCode != 1 {
+				t.Fatalf("expected attributed helper failure, got %+v", result.Diagnostic)
+			}
 		})
 	}
 }
@@ -973,6 +982,76 @@ func TestPodResultKeepsSuccessfulBuildWhenCacheSaveFails(t *testing.T) {
 	result := podResult(pod, time.Now().UTC())
 	if result.Status != runner.RunStepStatusSuccess || result.ExitCode != 0 {
 		t.Fatalf("result=%#v", result)
+	}
+	if result.Diagnostic == nil || result.Diagnostic.Code != "" || len(result.Diagnostic.Notices) != 1 || result.Diagnostic.Notices[0] != domain.DiagnosticCacheSaveWarning {
+		t.Fatalf("unexpected cache notices: %+v", result.Diagnostic)
+	}
+}
+
+func TestPodResultDiagnosticUsesOnlyAuthoritativeEvidence(t *testing.T) {
+	terminated := func(name string, exit int32, reason, message string) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: name, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Reason: reason, Message: message}}}
+	}
+	buildComplete := terminated("build", 0, "Completed", "")
+	for _, test := range []struct {
+		name, reason          string
+		init, containers      []corev1.ContainerStatus
+		code, notice          domain.ExecutionDiagnosticCode
+		helperExit, recovered bool
+	}{
+		{name: "missing pod evidence"},
+		{name: "eviction", reason: "Evicted", containers: []corev1.ContainerStatus{terminated("build", 137, "Error", "")}, code: domain.DiagnosticExecutionEvicted},
+		{name: "build OOM", containers: []corev1.ContainerStatus{terminated("build", 137, "OOMKilled", "")}, code: domain.DiagnosticExecutionOOM},
+		{name: "helper OOM", init: []corev1.ContainerStatus{terminated("workspace-prepare", 137, "OOMKilled", "")}, code: domain.DiagnosticWorkspaceOOM, helperExit: true},
+		{name: "source checkout", init: []corev1.ContainerStatus{terminated("workspace-prepare", 1, "Error", string(workspace.PrepareSourceCheckoutFailed))}, code: domain.DiagnosticWorkspaceSource, helperExit: true},
+		{name: "revision missing", init: []corev1.ContainerStatus{terminated("workspace-prepare", 1, "Error", string(workspace.PrepareRevisionUnavailable))}, code: domain.DiagnosticWorkspaceRevision, helperExit: true},
+		{name: "prepare retry exhausted", init: []corev1.ContainerStatus{terminated("workspace-prepare", 1, "Error", string(workspace.PrepareUnexpectedFailure)+"\n"+workspace.HelperRetryExhausted)}, code: domain.DiagnosticWorkspacePrepareRetry, helperExit: true},
+		{name: "restore failure", init: []corev1.ContainerStatus{terminated("cache-restore", 1, "Error", "")}, code: domain.DiagnosticCacheRestore, helperExit: true},
+		{name: "timeout setup failure", init: []corev1.ContainerStatus{terminated("command-timeout-install", 1, "Error", "")}, code: domain.DiagnosticTimeoutTool, helperExit: true},
+		{name: "restore warning", init: []corev1.ContainerStatus{terminated("cache-restore", 0, "Completed", workspace.HelperCacheWarning)}, containers: []corev1.ContainerStatus{buildComplete}, notice: domain.DiagnosticCacheRestoreWarning},
+		{name: "publication retry exhausted", containers: []corev1.ContainerStatus{terminated("workspace-publish", 1, "Error", workspace.HelperRetryExhausted), buildComplete}, code: domain.DiagnosticWorkspacePublishRetry, helperExit: true},
+		{name: "artifact helper failure", containers: []corev1.ContainerStatus{buildComplete, terminated("artifact-collect", 1, "Error", "")}, code: domain.DiagnosticArtifactCollect, helperExit: true},
+		{name: "artifact retry exhausted", containers: []corev1.ContainerStatus{buildComplete, terminated("artifact-collect", 1, "Error", workspace.HelperRetryExhausted)}, code: domain.DiagnosticArtifactCollectRetry, helperExit: true},
+		{name: "trusted recovery", init: []corev1.ContainerStatus{terminated("workspace-prepare", 0, "Completed", workspace.HelperRecovered)}, recovered: true},
+		{name: "untrusted recovery marker", containers: []corev1.ContainerStatus{terminated("build", 1, "Error", workspace.HelperRecovered)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := podResult(corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: test.reason, InitContainerStatuses: test.init, ContainerStatuses: test.containers}}, time.Now())
+			if result.TimedOut || (len(result.HelperRecoveries) > 0) != test.recovered {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if test.code == "" && test.notice == "" {
+				if result.Diagnostic != nil {
+					t.Fatalf("unexpected terminal evidence: %+v", result.Diagnostic)
+				}
+				return
+			}
+			diagnostic := result.Diagnostic
+			if diagnostic == nil || diagnostic.Code != test.code || (diagnostic.ExitCode != nil) != test.helperExit {
+				t.Fatalf("unexpected terminal evidence: %+v", diagnostic)
+			}
+			if test.notice != "" && (len(diagnostic.Notices) != 1 || diagnostic.Notices[0] != test.notice || result.Status != runner.RunStepStatusSuccess) {
+				t.Fatalf("unexpected warning: %+v", result)
+			}
+		})
+	}
+}
+
+func TestPersistHelperDiagnosticLogIsAttemptScoped(t *testing.T) {
+	step := testStep()
+	sink := &recordingPrepareDiagnosticSink{}
+	controller := NewController(newFakeClient(), nil, sink, "default")
+	controller.persistHelperDiagnosticLog(t.Context(), step, runner.RunStepResult{})
+	if sink.summary != "" {
+		t.Fatalf("unexpected diagnostic log: %q", sink.summary)
+	}
+	controller.persistHelperDiagnosticLog(t.Context(), step, runner.RunStepResult{HelperRecoveries: []string{"workspace-prepare"}, Diagnostic: &domain.ExecutionDiagnostic{Code: domain.DiagnosticArtifactCollectRetry}})
+	if sink.jobID != step.JobID || sink.claim != step.ClaimToken || sink.summary != "Helpers recovered after transient failures: workspace-prepare. Artifact collection helper exhausted retries." {
+		t.Fatalf("unexpected diagnostic log: %+v", sink)
+	}
+	controller.persistHelperDiagnosticLog(t.Context(), step, runner.RunStepResult{Diagnostic: &domain.ExecutionDiagnostic{Code: domain.DiagnosticWorkspacePublishRetry}})
+	if sink.summary != "Workspace publication helper exhausted retries." {
+		t.Fatalf("unexpected diagnostic log: %q", sink.summary)
 	}
 }
 
@@ -1000,6 +1079,9 @@ func TestControllerCompletesWorkspacePrepareFailureWithoutBuildLogs(t *testing.T
 	if sink.jobID != step.JobID || sink.claim != step.ClaimToken || sink.summary != service.result.Stderr {
 		t.Fatalf("diagnostic did not match claimed failure: %+v", sink)
 	}
+	if service.result.Diagnostic == nil || service.result.Diagnostic.Code != domain.DiagnosticWorkspaceHelperTimeout {
+		t.Fatalf("expected helper request timeout, got %+v", service.result.Diagnostic)
+	}
 	if client.logContainer != "" {
 		t.Fatalf("unexpected build log request for helper failure: %q", client.logContainer)
 	}
@@ -1013,6 +1095,10 @@ type recordingPrepareDiagnosticSink struct {
 	recordingLogSink
 	beforeAppend          func()
 	jobID, claim, summary string
+}
+
+func (s *recordingPrepareDiagnosticSink) AppendExecutionDiagnostic(ctx context.Context, jobID, claim, summary string, createdAt time.Time) error {
+	return s.AppendWorkspacePrepareDiagnostic(ctx, jobID, claim, summary, createdAt)
 }
 
 func (s *recordingPrepareDiagnosticSink) AppendWorkspacePrepareDiagnostic(_ context.Context, jobID, claim, summary string, _ time.Time) error {

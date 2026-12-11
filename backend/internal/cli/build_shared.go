@@ -48,10 +48,11 @@ type buildCurrentStepView struct {
 }
 
 type buildFailedStepView struct {
-	Index    int    `json:"index"`
-	Name     string `json:"name"`
-	Status   string `json:"status"`
-	ExitCode *int   `json:"exit_code,omitempty"`
+	Index      int                              `json:"index"`
+	Name       string                           `json:"name"`
+	Status     string                           `json:"status"`
+	ExitCode   *int                             `json:"exit_code,omitempty"`
+	Diagnostic *api.ExecutionDiagnosticResponse `json:"diagnostic,omitempty"`
 }
 
 type buildRetryPayload struct {
@@ -166,10 +167,24 @@ func firstFailedStep(steps []api.BuildStepResponse) *buildFailedStepView {
 	})
 	for _, step := range ordered {
 		if step.Status == "failed" {
-			return &buildFailedStepView{Index: step.StepIndex, Name: step.Name, Status: step.Status, ExitCode: step.ExitCode}
+			return &buildFailedStepView{Index: step.StepIndex, Name: step.Name, Status: step.Status, ExitCode: step.ExitCode, Diagnostic: stepDiagnostic(step)}
 		}
 	}
 	return nil
+}
+
+func stepDiagnostic(step api.BuildStepResponse) *api.ExecutionDiagnosticResponse {
+	if step.Job == nil {
+		return nil
+	}
+	return step.Job.Diagnostic
+}
+
+func failedStepMessage(diagnostic *api.ExecutionDiagnosticResponse) string {
+	if diagnostic != nil && diagnostic.Message != "" {
+		return diagnostic.Message
+	}
+	return "Execution failed. Command outcome could not be confirmed."
 }
 
 func makeBuildCurrentStepViews(steps []api.BuildCurrentStepResponse) []buildCurrentStepView {

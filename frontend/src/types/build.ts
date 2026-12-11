@@ -132,7 +132,32 @@ export interface ExecutionTimingPhase {
   finished_at?: string | null;
 }
 
+export interface ExecutionDiagnostic {
+  code: string;
+  category:
+    | "command"
+    | "infrastructure"
+    | "configuration"
+    | "timeout"
+    | "canceled"
+    | "unknown";
+  phase?: string;
+  command_state: "started" | "not_started" | "unknown";
+  message: string;
+  command_exit_code?: number;
+  helper_exit_code?: number;
+  timeout_scope?: "helper_request" | "command" | "execution";
+}
+
+export interface ExecutionNotice {
+  code: string;
+  phase: string;
+  message: string;
+}
+
 export interface ExecutionJob {
+  diagnostic?: ExecutionDiagnostic;
+  notices?: ExecutionNotice[];
   resources?: {
     profile: string;
     requested_cpu_millis: number;

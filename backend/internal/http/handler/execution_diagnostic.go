@@ -44,6 +44,10 @@ func toExecutionDiagnosticResponse(job *domain.ExecutionJob) *api.ExecutionDiagn
 					Code: string(evidence.Code), Category: definition.category, Phase: definition.phase,
 					CommandState: definition.commandState, Message: definition.message, TimeoutScope: definition.timeoutScope,
 				}
+				if evidence.Code == domain.DiagnosticExecutionDeadline && evidence.CommandStarted {
+					response.CommandState = "started"
+					response.Message = "Execution deadline exceeded after the command started."
+				}
 				if code := evidence.ExitCode; code != nil && *code >= 0 && *code <= 255 {
 					if definition.helperExit {
 						response.HelperExitCode = code

@@ -73,7 +73,7 @@ Use a preset to reuse dependencies or tool caches. A cache miss must still produ
 ```yaml
 version: 1
 pipeline:
-  image: golang:1.27.4
+  image: golang:1.27.5
   cache: {preset: go, policy: pull-push}
 steps:
   - name: test

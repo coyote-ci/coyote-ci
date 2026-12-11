@@ -32,7 +32,7 @@ func helperRetryExhausted(err error) bool {
 		return false
 	}
 	switch retryErr.stop {
-	case "elapsed budget", "operation deadline", "capability expiry", "attempt limit", "Retry-After exceeds budget", "ownership recovery budget", "Retry-After exceeds ownership recovery budget", "Retry-After exceeds operation deadline":
+	case "elapsed budget", "operation deadline", "capability expiration", "attempt limit", "Retry-After exceeds budget", "ownership recovery budget", "Retry-After exceeds ownership recovery budget", "Retry-After exceeds operation deadline":
 		return true
 	default:
 		return false

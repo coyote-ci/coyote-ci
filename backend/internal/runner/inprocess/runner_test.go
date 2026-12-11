@@ -104,8 +104,8 @@ func TestRunner_RunStep_ContextDeadlineExceeded(t *testing.T) {
 	if !res.TimedOut {
 		t.Fatal("expected typed timeout result")
 	}
-	if res.Diagnostic == nil || res.Diagnostic.Code != domain.DiagnosticExecutionDeadline || !strings.Contains(res.Stderr, "step execution timed out") {
-		t.Fatalf("expected timeout reason in stderr, got %q", res.Stderr)
+	if res.Diagnostic == nil || res.Diagnostic.Code != domain.DiagnosticExecutionDeadline || !res.Diagnostic.CommandStarted || !strings.Contains(res.Stderr, "step execution timed out") {
+		t.Fatalf("expected execution deadline with confirmed command start, got %+v (diagnostic %+v)", res, res.Diagnostic)
 	}
 }
 

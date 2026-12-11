@@ -929,6 +929,34 @@ func TestControllerUsesJobDeadlineExceededForTimeout(t *testing.T) {
 	}
 }
 
+func TestControllerJobDeadlineTakesPrecedenceOverInitHelperFailures(t *testing.T) {
+	for _, helper := range []string{"workspace-prepare", "cache-restore"} {
+		t.Run(helper, func(t *testing.T) {
+			step := testStep()
+			service := &fakeExecutionService{step: step, found: true}
+			client := newFakeClient()
+			job := completedJob(step, 137, "Error", "")
+			job.Status.Conditions[0].Reason = "DeadlineExceeded"
+			client.jobs[job.Name] = job
+			pod := failedWorkspacePreparePod(137, "")
+			pod.Status.InitContainerStatuses[0].Name = helper
+			client.pods = []corev1.Pod{pod}
+			controller := NewController(client, service, nil, "default")
+
+			if reconcileErr := controller.Reconcile(t.Context()); reconcileErr != nil {
+				t.Fatalf("reconcile: %v", reconcileErr)
+			}
+			result := service.result
+			if service.completeCalls != 1 || result.Status != runner.RunStepStatusFailed || !result.TimedOut || result.ExitCode != 137 {
+				t.Fatalf("expected completed timeout with legacy exit status, got %+v", result)
+			}
+			if result.Diagnostic == nil || result.Diagnostic.Code != domain.DiagnosticExecutionDeadline || result.Diagnostic.ExitCode != nil {
+				t.Fatalf("expected an execution deadline without an attributed exit code, got %+v", result.Diagnostic)
+			}
+		})
+	}
+}
+
 func TestControllerDoesNotInferTimeoutFromExit124(t *testing.T) {
 	step := testStep()
 	step.TimeoutSeconds = 30

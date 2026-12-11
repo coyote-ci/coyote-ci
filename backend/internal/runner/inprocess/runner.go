@@ -236,7 +236,7 @@ func (r *Runner) RunStepStream(ctx context.Context, request runner.RunStepReques
 			Status:     runner.RunStepStatusFailed,
 			ExitCode:   -1,
 			TimedOut:   true,
-			Diagnostic: &domain.ExecutionDiagnostic{Code: code},
+			Diagnostic: &domain.ExecutionDiagnostic{Code: code, CommandStarted: true},
 			Stdout:     stdoutStr,
 			Stderr:     stderrStr,
 			StartedAt:  startedAt,

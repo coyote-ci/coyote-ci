@@ -158,6 +158,28 @@ func TestExecutionDiagnosticAttribution(t *testing.T) {
 	}
 }
 
+func TestExecutionDeadlineCommandStartEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		started        bool
+		state, message string
+	}{
+		{"confirmed start", true, "started", "Execution deadline exceeded after the command started."},
+		{"unconfirmed start", false, "unknown", "Execution deadline exceeded. Command start could not be confirmed."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			job := domain.ExecutionJob{
+				Status:     domain.ExecutionJobStatusFailed,
+				Diagnostic: &domain.ExecutionDiagnostic{Code: domain.DiagnosticExecutionDeadline, CommandStarted: test.started},
+			}
+			diagnostic := toExecutionJobResponse(&job, nil).Diagnostic
+			if diagnostic == nil || diagnostic.Code != string(domain.DiagnosticExecutionDeadline) || diagnostic.Category != "timeout" || diagnostic.TimeoutScope != "execution" || diagnostic.CommandState != test.state || diagnostic.Message != test.message || diagnostic.CommandExitCode != nil || diagnostic.HelperExitCode != nil {
+				t.Fatalf("unexpected deadline diagnostic: %+v", diagnostic)
+			}
+		})
+	}
+}
+
 func TestToExecutionJobResponse_MapsOptionalTiming(t *testing.T) {
 	startedAt := time.Date(2026, time.September, 14, 10, 0, 0, 0, time.UTC)
 	finishedAt := startedAt.Add(5 * time.Minute)

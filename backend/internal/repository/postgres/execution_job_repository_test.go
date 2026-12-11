@@ -531,8 +531,8 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_CommitsStepAndJobFailur
 	claimToken := "claim-1"
 	exitCode := 1
 	request := repository.CompleteFailedStepAndJobRequest{JobID: "job-1", ClaimToken: claimToken, FinishedAt: finishedAt, ErrorMessage: "step timed out", FailureKind: domain.ExecutionFailureKindTimeout, ExitCode: &exitCode, StepRequest: repository.CompleteStepRequest{BuildID: "build-1", StepIndex: 0, ClaimToken: claimToken, RequireClaim: true, Update: repository.StepUpdate{Status: domain.BuildStepStatusFailed, ExitCode: &exitCode, StartedAt: &now, FinishedAt: &finishedAt}}}
-	request.Diagnostic = &domain.ExecutionDiagnostic{Code: domain.DiagnosticExecutionDeadline}
-	const diagnosticJSON = `{"code":"execution_deadline_exceeded"}`
+	request.Diagnostic = &domain.ExecutionDiagnostic{Code: domain.DiagnosticExecutionDeadline, CommandStarted: true}
+	const diagnosticJSON = `{"code":"execution_deadline_exceeded","command_started":true}`
 
 	mock.ExpectBegin()
 	expectBuildCompletionLock(mock)
@@ -548,7 +548,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_CommitsStepAndJobFailur
 	if completeErr != nil || outcome != repository.StepCompletionCompleted || result.Step.Status != domain.BuildStepStatusFailed || job.Status != domain.ExecutionJobStatusFailed {
 		t.Fatalf("expected committed step/job failure, result=%#v job=%#v outcome=%q err=%v", result, job, outcome, completeErr)
 	}
-	if job.Diagnostic == nil || job.Diagnostic.Code != domain.DiagnosticExecutionDeadline {
+	if job.Diagnostic == nil || job.Diagnostic.Code != domain.DiagnosticExecutionDeadline || !job.Diagnostic.CommandStarted {
 		t.Fatalf("unexpected persisted diagnostic: %+v", job.Diagnostic)
 	}
 	if expectationsErr := mock.ExpectationsWereMet(); expectationsErr != nil {

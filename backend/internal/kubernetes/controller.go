@@ -457,9 +457,7 @@ func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step 
 			result.Status = runner.RunStepStatusFailed
 			if condition.Reason == "DeadlineExceeded" {
 				result.TimedOut = true
-				if result.Diagnostic == nil || result.Diagnostic.Code == "" {
-					setExecutionDiagnostic(&result, domain.DiagnosticExecutionDeadline, nil)
-				}
+				setExecutionDiagnostic(&result, domain.DiagnosticExecutionDeadline, nil)
 			}
 			if strings.TrimSpace(result.Stderr) == "" {
 				result.Stderr = terminalJobFailureMessage(condition)

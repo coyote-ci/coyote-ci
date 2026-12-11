@@ -292,7 +292,26 @@ type ExecutionJobResponse struct {
 	FinishedAt       *string                      `json:"finished_at"`
 	ErrorMessage     *string                      `json:"error_message,omitempty"`
 	Timing           *ExecutionTimingResponse     `json:"timing,omitempty"`
+	Diagnostic       *ExecutionDiagnosticResponse `json:"diagnostic,omitempty"`
+	Notices          []ExecutionNoticeResponse    `json:"notices,omitempty"`
 	Outputs          []ExecutionJobOutputResponse `json:"outputs"`
+}
+
+type ExecutionDiagnosticResponse struct {
+	Code            string `json:"code"`
+	Category        string `json:"category" enums:"command,infrastructure,configuration,timeout,canceled,unknown"`
+	Phase           string `json:"phase,omitempty"`
+	CommandState    string `json:"command_state" enums:"started,not_started,unknown"`
+	Message         string `json:"message"`
+	CommandExitCode *int   `json:"command_exit_code,omitempty"`
+	HelperExitCode  *int   `json:"helper_exit_code,omitempty"`
+	TimeoutScope    string `json:"timeout_scope,omitempty" enums:"helper_request,command,execution"`
+}
+
+type ExecutionNoticeResponse struct {
+	Code    string `json:"code"`
+	Phase   string `json:"phase"`
+	Message string `json:"message"`
 }
 
 type ExecutionResourceSummary struct {

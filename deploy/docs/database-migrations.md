@@ -12,6 +12,8 @@ This repository uses Goose for PostgreSQL schema migrations.
 
 ## Core commands
 
+For migration 64, apply the schema update before rolling out the new server and worker. The new binaries query `build_jobs.diagnostic_json`; the previous binaries use explicit column lists and can continue running against schema 64, ignoring the nullable column. Attempts completed by an old worker during the rollout can lack typed diagnostics, and that worker still uses its previous timeout classification. When rolling back application binaries, leave migration 64 applied; its down migration drops stored diagnostics. Use the migration image that includes version 64 against the upgraded database.
+
 From repository root:
 
 ```bash

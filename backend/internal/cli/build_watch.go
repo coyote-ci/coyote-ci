@@ -21,16 +21,18 @@ import (
 var buildWatchPollInterval = 3 * time.Second
 
 type buildWatchEvent struct {
-	Type      string  `json:"type"`
-	BuildID   string  `json:"build_id"`
-	Timestamp string  `json:"timestamp"`
-	Status    string  `json:"status,omitempty"`
-	ExitCode  *int    `json:"exit_code,omitempty"`
-	StepIndex *int    `json:"step_index,omitempty"`
-	StepName  *string `json:"step_name,omitempty"`
-	StepID    *string `json:"step_id,omitempty"`
-	Stream    string  `json:"stream,omitempty"`
-	Text      string  `json:"text,omitempty"`
+	Type       string                           `json:"type"`
+	BuildID    string                           `json:"build_id"`
+	Timestamp  string                           `json:"timestamp"`
+	Status     string                           `json:"status,omitempty"`
+	ExitCode   *int                             `json:"exit_code,omitempty"`
+	StepIndex  *int                             `json:"step_index,omitempty"`
+	StepName   *string                          `json:"step_name,omitempty"`
+	StepID     *string                          `json:"step_id,omitempty"`
+	Stream     string                           `json:"stream,omitempty"`
+	Text       string                           `json:"text,omitempty"`
+	Diagnostic *api.ExecutionDiagnosticResponse `json:"diagnostic,omitempty"`
+	Notices    []api.ExecutionNoticeResponse    `json:"notices,omitempty"`
 }
 
 type buildWatchEmitter struct {
@@ -277,8 +279,12 @@ func (e *buildWatchEmitter) writeHuman(event buildWatchEvent) error {
 		return err
 	case "step_finished":
 		line := fmt.Sprintf("<== step %d: %s %s", valueOrZero(event.StepIndex), valueOrUnknownPtr(event.StepName), event.Status)
-		if event.ExitCode != nil {
-			line += fmt.Sprintf(" (exit code %d)", *event.ExitCode)
+		if event.Status == "failed" {
+			line += ": " + failedStepMessage(event.Diagnostic)
+			line += fmt.Sprintf("\n    coyote build logs %s --step %d", event.BuildID, valueOrZero(event.StepIndex))
+		}
+		for _, notice := range event.Notices {
+			line += "\n    Warning: " + notice.Message
 		}
 		_, err := fmt.Fprintln(e.writer, line)
 		return err
@@ -328,18 +334,26 @@ func buildWatchStepEvent(eventType string, buildID string, step api.BuildStepRes
 	stepName := trimStringPtr(&step.Name)
 	stepID := trimStringPtr(&step.ID)
 	timestampSource := step.StartedAt
+	var diagnostic *api.ExecutionDiagnosticResponse
+	var notices []api.ExecutionNoticeResponse
 	if eventType == "step_finished" {
 		timestampSource = step.FinishedAt
+		diagnostic = stepDiagnostic(step)
+		if step.Job != nil {
+			notices = step.Job.Notices
+		}
 	}
 	return buildWatchEvent{
-		Type:      eventType,
-		BuildID:   buildID,
-		Timestamp: watchTimestamp(timestampSource),
-		Status:    strings.TrimSpace(step.Status),
-		ExitCode:  exitCode,
-		StepIndex: &stepIndex,
-		StepName:  stepName,
-		StepID:    stepID,
+		Type:       eventType,
+		BuildID:    buildID,
+		Timestamp:  watchTimestamp(timestampSource),
+		Status:     strings.TrimSpace(step.Status),
+		ExitCode:   exitCode,
+		StepIndex:  &stepIndex,
+		StepName:   stepName,
+		StepID:     stepID,
+		Diagnostic: diagnostic,
+		Notices:    notices,
 	}
 }
 

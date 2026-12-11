@@ -45,7 +45,6 @@ const (
 	buildMemoryLimit              = "4Gi"
 	helperEphemeralStorageRequest = "1Gi"
 	helperEphemeralStorageLimit   = "4Gi"
-	commandTimeoutExitCode        = 124
 	jobLifecycleAllowanceSeconds  = 15 * 60
 	commandTimeoutToolsVolume     = "command-timeout-tools"
 	commandTimeoutToolsPath       = "/coyote-tools/worker"
@@ -323,6 +322,7 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 		c.recordTiming(ctx, step, durable, job)
 	}
 	if terminal, result := c.terminalResult(ctx, job, step, observed); terminal {
+		c.persistHelperDiagnosticLog(ctx, step, result)
 		if result.WorkspacePrepareFailed {
 			if sink, ok := c.logSink.(logs.WorkspacePrepareDiagnosticAppender); ok {
 				logContext, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -457,10 +457,7 @@ func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step 
 			result.Status = runner.RunStepStatusFailed
 			if condition.Reason == "DeadlineExceeded" {
 				result.TimedOut = true
-			}
-			if !result.WorkspacePrepareFailed && result.ExitCode == commandTimeoutExitCode && step.TimeoutSeconds > 0 {
-				result.TimedOut = true
-				result.Stderr = fmt.Sprintf("step execution timed out after %ds", step.TimeoutSeconds)
+				setExecutionDiagnostic(&result, domain.DiagnosticExecutionDeadline, nil)
 			}
 			if strings.TrimSpace(result.Stderr) == "" {
 				result.Stderr = terminalJobFailureMessage(condition)
@@ -872,6 +869,7 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 		result.StartedAt = now
 	}
 	if strings.EqualFold(strings.TrimSpace(pod.Status.Reason), "Evicted") {
+		setExecutionDiagnostic(&result, domain.DiagnosticExecutionEvicted, nil)
 		for _, status := range pod.Status.ContainerStatuses {
 			if status.Name == "build" && status.State.Terminated != nil {
 				result.ExitCode = int(status.State.Terminated.ExitCode)
@@ -884,23 +882,48 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 		result.Stderr = "execution pod evicted: " + message
 		return result
 	}
+	collectHelperObservations(&result, pod.Status.InitContainerStatuses)
+	collectHelperObservations(&result, pod.Status.ContainerStatuses)
 	for _, status := range pod.Status.InitContainerStatuses {
 		if status.Name == "workspace-prepare" && status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
 			result.WorkspacePrepareFailed = true
 			result.ExitCode = int(status.State.Terminated.ExitCode)
-			message := workspace.PrepareDiagnostic(status.State.Terminated.Message).Message()
+			diagnostic, exhausted := strings.CutSuffix(status.State.Terminated.Message, "\n"+workspace.HelperRetryExhausted)
+			message := workspace.PrepareDiagnostic(diagnostic).Message()
+			code := domain.DiagnosticWorkspacePrepare
+			switch workspace.PrepareDiagnostic(diagnostic) {
+			case workspace.PrepareCapabilityConnectTimeout, workspace.PrepareDownloadConnectTimeout:
+				code = domain.DiagnosticWorkspaceHelperTimeout
+			case workspace.PrepareSourceCheckoutFailed:
+				code = domain.DiagnosticWorkspaceSource
+			case workspace.PrepareRevisionUnavailable:
+				code = domain.DiagnosticWorkspaceRevision
+			}
+			if exhausted && message != "" {
+				if code != domain.DiagnosticWorkspaceHelperTimeout {
+					code = domain.DiagnosticWorkspacePrepareRetry
+				}
+				message += " (retry budget exhausted)"
+			}
 			if status.State.Terminated.Reason == "OOMKilled" {
+				code = domain.DiagnosticWorkspaceOOM
 				message = "workspace helper was killed due to an out-of-memory condition (OOMKilled)"
 			} else if message == "" {
 				message = workspace.PrepareUnexpectedFailure.Message()
 			}
+			setExecutionDiagnostic(&result, code, &result.ExitCode)
 			result.Stderr = fmt.Sprintf("workspace revision prepare: %s; pipeline command did not start (helper exit code %d)", message, result.ExitCode)
 			return result
 		}
 		if status.Name == "cache-restore" && status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
 			result.ExitCode = int(status.State.Terminated.ExitCode)
+			setExecutionDiagnostic(&result, domain.DiagnosticCacheRestore, &result.ExitCode)
 			result.Stderr = "cache restore: " + strings.TrimSpace(strings.Join([]string{status.State.Terminated.Reason, status.State.Terminated.Message}, ": "))
 			return result
+		}
+		if status.Name == "command-timeout-install" && status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
+			exitCode := int(status.State.Terminated.ExitCode)
+			setExecutionDiagnostic(&result, domain.DiagnosticTimeoutTool, &exitCode)
 		}
 	}
 	cacheSaveFailure := ""
@@ -911,7 +934,13 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 		}
 		if status.Name == "workspace-publish" && status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
 			result.ExitCode = int(status.State.Terminated.ExitCode)
-			result.Stderr = "workspace revision publish: " + strings.TrimSpace(strings.Join([]string{status.State.Terminated.Reason, status.State.Terminated.Message}, ": "))
+			code := domain.DiagnosticWorkspacePublish
+			result.Stderr = "workspace revision publish: workspace publication helper failed"
+			if status.State.Terminated.Message == workspace.HelperRetryExhausted {
+				code = domain.DiagnosticWorkspacePublishRetry
+				result.Stderr += " (retry budget exhausted)"
+			}
+			setExecutionDiagnostic(&result, code, &result.ExitCode)
 			return result
 		}
 		if status.Name != "build" || status.State.Terminated == nil {
@@ -919,6 +948,9 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 		}
 		terminated := status.State.Terminated
 		result.ExitCode = int(terminated.ExitCode)
+		if terminated.Reason == "OOMKilled" {
+			setExecutionDiagnostic(&result, domain.DiagnosticExecutionOOM, nil)
+		}
 		result.Stderr = strings.TrimSpace(strings.Join([]string{terminated.Reason, terminated.Message}, ": "))
 		if !terminated.StartedAt.IsZero() {
 			result.StartedAt = terminated.StartedAt.Time
@@ -933,7 +965,84 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 	if cacheSaveFailure != "" {
 		stdlog.Printf("WARN Kubernetes cache save side effect failed pod=%s: %s", pod.Name, cacheSaveFailure)
 	}
+	if pod.Status.Phase == corev1.PodFailed && result.Status == runner.RunStepStatusSuccess {
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name == "artifact-collect" && status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
+				exitCode := int(status.State.Terminated.ExitCode)
+				code := domain.DiagnosticArtifactCollect
+				if status.State.Terminated.Message == workspace.HelperRetryExhausted {
+					code = domain.DiagnosticArtifactCollectRetry
+				}
+				setExecutionDiagnostic(&result, code, &exitCode)
+			}
+		}
+	}
 	return result
+}
+
+func collectHelperObservations(result *runner.RunStepResult, statuses []corev1.ContainerStatus) {
+	for _, status := range statuses {
+		terminated := status.State.Terminated
+		if terminated == nil {
+			continue
+		}
+		switch status.Name {
+		case "workspace-prepare", "workspace-publish", "artifact-collect", "cache-restore", "cache-save":
+		default:
+			continue
+		}
+		if terminated.ExitCode == 0 && terminated.Message == workspace.HelperRecovered {
+			result.HelperRecoveries = append(result.HelperRecoveries, status.Name)
+		}
+		if status.Name == "cache-restore" && terminated.ExitCode == 0 && terminated.Message == workspace.HelperCacheWarning {
+			addExecutionNotice(result, domain.DiagnosticCacheRestoreWarning)
+		}
+		if status.Name == "cache-save" && (terminated.ExitCode != 0 || terminated.Message == workspace.HelperCacheWarning) {
+			addExecutionNotice(result, domain.DiagnosticCacheSaveWarning)
+		}
+	}
+}
+
+func (c *Controller) persistHelperDiagnosticLog(ctx context.Context, step workersvc.WorkerRunnableStep, result runner.RunStepResult) {
+	sink, ok := c.logSink.(logs.ExecutionDiagnosticAppender)
+	if !ok {
+		return
+	}
+	var messages []string
+	if len(result.HelperRecoveries) > 0 {
+		messages = append(messages, "Helpers recovered after transient failures: "+strings.Join(result.HelperRecoveries, ", ")+".")
+	}
+	if result.Diagnostic != nil {
+		switch result.Diagnostic.Code {
+		case domain.DiagnosticWorkspacePublishRetry:
+			messages = append(messages, "Workspace publication helper exhausted retries.")
+		case domain.DiagnosticArtifactCollectRetry:
+			messages = append(messages, "Artifact collection helper exhausted retries.")
+		}
+	}
+	if len(messages) == 0 {
+		return
+	}
+	logContext, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if logErr := sink.AppendExecutionDiagnostic(logContext, step.JobID, step.ClaimToken, strings.Join(messages, " "), c.now()); logErr != nil {
+		stdlog.Printf("WARN Kubernetes diagnostic persistence failed execution_job_id=%s", step.JobID)
+	}
+}
+
+func setExecutionDiagnostic(result *runner.RunStepResult, code domain.ExecutionDiagnosticCode, exitCode *int) {
+	if result.Diagnostic == nil {
+		result.Diagnostic = &domain.ExecutionDiagnostic{}
+	}
+	result.Diagnostic.Code = code
+	result.Diagnostic.ExitCode = exitCode
+}
+
+func addExecutionNotice(result *runner.RunStepResult, code domain.ExecutionDiagnosticCode) {
+	if result.Diagnostic == nil {
+		result.Diagnostic = &domain.ExecutionDiagnostic{}
+	}
+	result.Diagnostic.Notices = append(result.Diagnostic.Notices, code)
 }
 
 func buildContainerTerminated(pod corev1.Pod) bool {

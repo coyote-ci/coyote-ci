@@ -1,5 +1,6 @@
 import { invalidateArtifactAssignment } from "../queries/artifactAssignments";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import {
   Link,
   useNavigate,
@@ -39,7 +40,9 @@ import {
   BuildDetailHeaderActions,
   BuildSummaryPanel,
   ExecutionSummaryPanel,
+  FailedStepCallout,
   InvestigationWorkspace,
+  type StepTab,
   ProvenancePanel,
 } from "./BuildDetailPage.sections";
 import {
@@ -55,7 +58,21 @@ export function BuildDetailPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [stepView, setStepView] = useState<{
+    buildID?: string;
+    tab: StepTab;
+  }>();
   const requestedOpenStepIndex = parseOpenStepIndex(searchParams.get("step"));
+
+  function handleStepTab(tab: StepTab) {
+    setStepView({ buildID: id, tab });
+  }
+
+  function handleOpenStepLogs(stepIndex: number) {
+    handleOpenStepChange(stepIndex);
+    handleStepTab("Logs");
+    document.getElementById("build-investigation")?.focus();
+  }
 
   function handleOpenStepChange(stepIndex: number) {
     const nextParams = new URLSearchParams(searchParams);
@@ -314,6 +331,11 @@ export function BuildDetailPage() {
         </p>
       ) : null}
 
+      <FailedStepCallout
+        build={currentBuild}
+        steps={ordered}
+        onOpenLogs={handleOpenStepLogs}
+      />
       <InvestigationWorkspace
         key={currentBuild.id}
         build={currentBuild}
@@ -321,6 +343,8 @@ export function BuildDetailPage() {
         selected={selected}
         explicit={explicit}
         onSelect={handleOpenStepChange}
+        tab={stepView?.buildID === id ? (stepView?.tab ?? "Logs") : "Logs"}
+        onTabChange={handleStepTab}
         loading={stepsLoading}
         error={stepsError}
         outputs={

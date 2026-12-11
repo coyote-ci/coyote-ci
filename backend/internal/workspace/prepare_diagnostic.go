@@ -2,6 +2,12 @@ package workspace
 
 const PrepareTerminationMessagePath = "/dev/termination-log"
 
+const (
+	HelperRetryExhausted = "coyote:retry_exhausted"
+	HelperRecovered      = "coyote:recovered"
+	HelperCacheWarning   = "coyote:cache_warning"
+)
+
 type PrepareDiagnostic string
 
 const (

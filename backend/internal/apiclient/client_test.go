@@ -714,12 +714,7 @@ func TestClient_DownloadBuildArtifactWithTimeoutKeepsOrdinaryTimeout(t *testing.
 			case <-request.Context().Done():
 			}
 		case "/api/me":
-			_, _ = io.WriteString(w, `{"data":`)
-			if flushErr := http.NewResponseController(w).Flush(); flushErr != nil {
-				t.Errorf("flush metadata response: %v", flushErr)
-				return
-			}
-			<-request.Context().Done()
+			<-finishBody
 		default:
 			t.Errorf("unexpected path: %s", request.URL.Path)
 			http.NotFound(w, request)
@@ -766,10 +761,12 @@ func TestClient_DownloadBuildArtifactWithTimeoutKeepsOrdinaryTimeout(t *testing.
 	case transferErr := <-transferDone:
 		t.Fatalf("download ended before body started: %v", transferErr)
 	}
-	_, apiErr := client.GetMe(ctx)
+	ordinaryCtx, cancelOrdinary := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelOrdinary()
+	_, apiErr := client.GetMe(ordinaryCtx)
 	close(finishBody)
-	if !errors.Is(apiErr, context.DeadlineExceeded) {
-		t.Fatalf("ordinary request did not keep its timeout: %v", apiErr)
+	if !errors.Is(apiErr, context.DeadlineExceeded) || ordinaryCtx.Err() != nil {
+		t.Fatalf("ordinary request did not keep its client timeout: %v (request context: %v)", apiErr, ordinaryCtx.Err())
 	}
 	if transferErr := <-transferDone; transferErr != nil || body.String() != "first second" {
 		t.Fatalf("slow download: %v, body=%q", transferErr, body.String())

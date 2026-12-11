@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
@@ -236,6 +237,7 @@ func (r *Runner) RunStepStream(ctx context.Context, request runner.RunStepReques
 			Status:     runner.RunStepStatusFailed,
 			ExitCode:   -1,
 			TimedOut:   true,
+			Diagnostic: &domain.ExecutionDiagnostic{Code: domain.DiagnosticExecutionDeadline},
 			Stdout:     stdout,
 			Stderr:     stderr,
 			StartedAt:  startedAt,

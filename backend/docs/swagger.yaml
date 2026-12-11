@@ -1015,6 +1015,40 @@ definitions:
       observed_at:
         type: string
     type: object
+  api.ExecutionDiagnosticResponse:
+    properties:
+      category:
+        enum:
+        - command
+        - infrastructure
+        - configuration
+        - timeout
+        - canceled
+        - unknown
+        type: string
+      code:
+        type: string
+      command_exit_code:
+        type: integer
+      command_state:
+        enum:
+        - started
+        - not_started
+        - unknown
+        type: string
+      helper_exit_code:
+        type: integer
+      message:
+        type: string
+      phase:
+        type: string
+      timeout_scope:
+        enum:
+        - helper_request
+        - command
+        - execution
+        type: string
+    type: object
   api.ExecutionJobOutputResponse:
     properties:
       build_id:
@@ -1058,6 +1092,8 @@ definitions:
         type: string
       created_at:
         type: string
+      diagnostic:
+        $ref: '#/definitions/api.ExecutionDiagnosticResponse'
       environment:
         additionalProperties:
           type: string
@@ -1074,6 +1110,10 @@ definitions:
         type: string
       name:
         type: string
+      notices:
+        items:
+          $ref: '#/definitions/api.ExecutionNoticeResponse'
+        type: array
       outputs:
         items:
           $ref: '#/definitions/api.ExecutionJobOutputResponse'
@@ -1107,6 +1147,15 @@ definitions:
       timing:
         $ref: '#/definitions/api.ExecutionTimingResponse'
       working_dir:
+        type: string
+    type: object
+  api.ExecutionNoticeResponse:
+    properties:
+      code:
+        type: string
+      message:
+        type: string
+      phase:
         type: string
     type: object
   api.ExecutionPhaseTimingResponse:

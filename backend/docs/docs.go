@@ -6137,6 +6137,53 @@ const docTemplate = `{
                 }
             }
         },
+        "api.ExecutionDiagnosticResponse": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "command",
+                        "infrastructure",
+                        "configuration",
+                        "timeout",
+                        "canceled",
+                        "unknown"
+                    ]
+                },
+                "code": {
+                    "type": "string"
+                },
+                "command_exit_code": {
+                    "type": "integer"
+                },
+                "command_state": {
+                    "type": "string",
+                    "enum": [
+                        "started",
+                        "not_started",
+                        "unknown"
+                    ]
+                },
+                "helper_exit_code": {
+                    "type": "integer"
+                },
+                "message": {
+                    "type": "string"
+                },
+                "phase": {
+                    "type": "string"
+                },
+                "timeout_scope": {
+                    "type": "string",
+                    "enum": [
+                        "helper_request",
+                        "command",
+                        "execution"
+                    ]
+                }
+            }
+        },
         "api.ExecutionJobOutputResponse": {
             "type": "object",
             "properties": {
@@ -6202,6 +6249,9 @@ const docTemplate = `{
                 "created_at": {
                     "type": "string"
                 },
+                "diagnostic": {
+                    "$ref": "#/definitions/api.ExecutionDiagnosticResponse"
+                },
                 "environment": {
                     "type": "object",
                     "additionalProperties": {
@@ -6225,6 +6275,12 @@ const docTemplate = `{
                 },
                 "name": {
                     "type": "string"
+                },
+                "notices": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.ExecutionNoticeResponse"
+                    }
                 },
                 "outputs": {
                     "type": "array",
@@ -6275,6 +6331,20 @@ const docTemplate = `{
                     "$ref": "#/definitions/api.ExecutionTimingResponse"
                 },
                 "working_dir": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.ExecutionNoticeResponse": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string"
+                },
+                "message": {
+                    "type": "string"
+                },
+                "phase": {
                     "type": "string"
                 }
             }

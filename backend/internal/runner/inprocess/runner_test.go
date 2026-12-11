@@ -2,12 +2,14 @@ package inprocess
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
 
@@ -40,7 +42,7 @@ func TestRunner_RunStep_NonZeroExit(t *testing.T) {
 
 	res, err := r.RunStep(context.Background(), runner.RunStepRequest{
 		Command: "sh",
-		Args:    []string{"-c", "echo boom 1>&2; exit 3"},
+		Args:    []string{"-c", "echo boom 1>&2; exit 124"},
 	})
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
@@ -48,8 +50,8 @@ func TestRunner_RunStep_NonZeroExit(t *testing.T) {
 	if res.Status != runner.RunStepStatusFailed {
 		t.Fatalf("expected failed status, got %q", res.Status)
 	}
-	if res.ExitCode != 3 {
-		t.Fatalf("expected exit code 3, got %d", res.ExitCode)
+	if res.ExitCode != 124 || res.TimedOut || res.Diagnostic == nil || res.Diagnostic.Code != domain.DiagnosticCommandFailed || res.Diagnostic.ExitCode == nil || *res.Diagnostic.ExitCode != 124 {
+		t.Fatalf("expected attributed command exit 124, got %+v", res)
 	}
 	if res.Stderr != "boom\n" {
 		t.Fatalf("expected stderr boom, got %q", res.Stderr)
@@ -76,7 +78,7 @@ func TestRunner_RunStep_Timeout(t *testing.T) {
 	if !res.TimedOut {
 		t.Fatal("expected typed timeout result")
 	}
-	if !strings.Contains(res.Stderr, "step execution timed out after") {
+	if res.Diagnostic == nil || res.Diagnostic.Code != domain.DiagnosticCommandTimeout || !strings.Contains(res.Stderr, "step execution timed out after") {
 		t.Fatalf("expected timeout reason in stderr, got %q", res.Stderr)
 	}
 }
@@ -102,8 +104,23 @@ func TestRunner_RunStep_ContextDeadlineExceeded(t *testing.T) {
 	if !res.TimedOut {
 		t.Fatal("expected typed timeout result")
 	}
-	if !strings.Contains(res.Stderr, "step execution timed out") {
-		t.Fatalf("expected timeout reason in stderr, got %q", res.Stderr)
+	if res.Diagnostic == nil || res.Diagnostic.Code != domain.DiagnosticExecutionDeadline || !res.Diagnostic.CommandStarted || !strings.Contains(res.Stderr, "step execution timed out") {
+		t.Fatalf("expected execution deadline with confirmed command start, got %+v (diagnostic %+v)", res, res.Diagnostic)
+	}
+}
+
+func TestRunner_RunStep_DeadlineBeforeProcessCreation(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	marker := filepath.Join(t.TempDir(), "started")
+	result, runErr := New().RunStep(ctx, runner.RunStepRequest{
+		Command: "sh", Args: []string{"-c", `printf started > "$1"`, "marker", marker}, TimeoutSeconds: 30,
+	})
+	if !errors.Is(runErr, context.DeadlineExceeded) || result.Diagnostic != nil || result.TimedOut || !result.StartedAt.IsZero() {
+		t.Fatalf("expected start error without command evidence, got %+v, %v", result, runErr)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("command start marker should not exist: %v", statErr)
 	}
 }
 

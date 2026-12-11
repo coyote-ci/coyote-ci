@@ -45,7 +45,7 @@ func runCacheRestore(ctx context.Context) error {
 	}
 	components, componentErr := cacheComponentsForHelper(config.preset, strings.TrimSpace(os.Getenv(cacheHelperWorkingDir)))
 	if componentErr != nil {
-		return reportCacheSideEffectError("restore", componentErr)
+		return reportCacheSideEffectError(ctx, "restore", componentErr)
 	}
 	canRestore := false
 	canSave := false
@@ -59,7 +59,7 @@ func runCacheRestore(ctx context.Context) error {
 	}
 	keys, keyErr := cacheKeysForHelper(components)
 	if keyErr != nil {
-		return reportCacheSideEffectError("restore", keyErr)
+		return reportCacheSideEffectError(ctx, "restore", keyErr)
 	}
 	if saveErr := savePreparedCacheKeys(config.stateRoot, keys); saveErr != nil {
 		return saveErr
@@ -78,7 +78,7 @@ func runCacheRestore(ctx context.Context) error {
 			destination = filepath.Join(config.root, "paths", fmt.Sprintf("%03d", index))
 		}
 		if restoreErr := restoreCacheComponent(ctx, session, destination, component, keys[component.Name]); restoreErr != nil {
-			return reportCacheSideEffectError("restore", restoreErr)
+			return reportCacheSideEffectError(ctx, "restore", restoreErr)
 		}
 	}
 	return nil
@@ -184,15 +184,15 @@ func runCacheSaveAfterBuild(ctx context.Context) error {
 	namespace := strings.TrimSpace(os.Getenv(workspaceHelperNamespace))
 	podUID := strings.TrimSpace(os.Getenv(workspaceHelperPodUID))
 	if podName == "" || namespace == "" || podUID == "" {
-		return reportCacheSideEffectError("save", errors.New("cache save after build requires pod name, namespace, and pod UID"))
+		return reportCacheSideEffectError(ctx, "save", errors.New("cache save after build requires pod name, namespace, and pod UID"))
 	}
 	client, clientErr := newWorkspacePublishPodClient()
 	if clientErr != nil {
-		return reportCacheSideEffectError("save", fmt.Errorf("create Kubernetes Pod client: %w", clientErr))
+		return reportCacheSideEffectError(ctx, "save", fmt.Errorf("create Kubernetes Pod client: %w", clientErr))
 	}
 	succeeded, waitErr := waitForSuccessfulBuild(ctx, client, podName, podUID)
 	if waitErr != nil || !succeeded {
-		return reportCacheSideEffectError("save", waitErr)
+		return reportCacheSideEffectError(ctx, "save", waitErr)
 	}
 	return runCacheSave(ctx)
 }
@@ -204,7 +204,7 @@ func runCacheSave(ctx context.Context) error {
 	}
 	components, componentErr := cacheComponentsForHelper(config.preset, strings.TrimSpace(os.Getenv(cacheHelperWorkingDir)))
 	if componentErr != nil {
-		return reportCacheSideEffectError("save", componentErr)
+		return reportCacheSideEffectError(ctx, "save", componentErr)
 	}
 	canSave := false
 	for _, component := range components {
@@ -215,7 +215,7 @@ func runCacheSave(ctx context.Context) error {
 	}
 	keys, keyErr := loadPreparedCacheKeys(config.stateRoot)
 	if keyErr != nil {
-		return reportCacheSideEffectError("save", keyErr)
+		return reportCacheSideEffectError(ctx, "save", keyErr)
 	}
 	session := &helperSession{apiURL: config.apiURL, tokenPath: config.tokenPath, executionJobID: config.executionJobID, podUID: config.podUID, role: domain.WorkspaceHelperRoleCacheSave}
 	split := splitCacheComponentsEnabled()
@@ -233,7 +233,7 @@ func runCacheSave(ctx context.Context) error {
 			return saveCacheComponent(attemptCtx, config.apiURL, capability.token, config.executionJobID, config.podUID, source, component.Name, keys[component.Name])
 		})
 		if saveErr != nil {
-			return reportCacheSideEffectError("save", saveErr)
+			return reportCacheSideEffectError(ctx, "save", saveErr)
 		}
 	}
 	return nil
@@ -374,8 +374,11 @@ func cacheHelperHTTPError(operation string, response *http.Response) error {
 	return fmt.Errorf("cache %s returned %w", operation, helperResponseFailure(response))
 }
 
-func reportCacheSideEffectError(operation string, err error) error {
+func reportCacheSideEffectError(ctx context.Context, operation string, err error) error {
 	if err != nil {
+		if observation, ok := ctx.Value(helperDiagnosticKey{}).(*helperObservation); ok && ctx.Err() == nil {
+			observation.warning = true
+		}
 		_, _ = fmt.Fprintf(os.Stderr, "cache %s failed: %v\n", operation, err)
 	}
 	return nil

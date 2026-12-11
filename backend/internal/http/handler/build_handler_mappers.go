@@ -270,6 +270,8 @@ func toExecutionJobResponse(job *domain.ExecutionJob, outputs []domain.Execution
 		CreatedAt:        job.CreatedAt.Format(time.RFC3339),
 		ErrorMessage:     job.ErrorMessage,
 		Timing:           toExecutionTimingResponse(job.Timing),
+		Diagnostic:       toExecutionDiagnosticResponse(job),
+		Notices:          toExecutionNotices(job.Diagnostic),
 		Outputs:          make([]api.ExecutionJobOutputResponse, 0, len(outputs)),
 	}
 	if request, snapshotErr := job.ResourceSnapshot(); snapshotErr == nil && request != nil {

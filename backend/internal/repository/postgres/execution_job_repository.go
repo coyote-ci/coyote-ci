@@ -516,12 +516,16 @@ func (r *ExecutionJobRepository) CompleteSuccessfulStepAndJob(ctx context.Contex
 		return repository.CompleteStepResult{Step: existing, Outcome: outcome}, job, outcome, nil
 	}
 
+	diagnostic, diagnosticErr := json.Marshal(request.Diagnostic)
+	if diagnosticErr != nil {
+		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, diagnosticErr
+	}
 	updatedJob, updateErr := scanExecutionJob(tx.QueryRowContext(ctx, `
 		UPDATE build_jobs
-		SET status = 'success', finished_at = $2, error_message = NULL, failure_kind = NULL,
+		SET status = 'success', finished_at = $2, error_message = NULL, failure_kind = NULL, diagnostic_json = NULLIF($4::jsonb, 'null'),
 			exit_code = $3, output_refs_json = '[]'::jsonb, claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL
 		WHERE id = $1
-		RETURNING `+executionJobColumns, request.JobID, request.FinishedAt, request.ExitCode))
+		RETURNING `+executionJobColumns, request.JobID, request.FinishedAt, request.ExitCode, string(diagnostic)))
 	if updateErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, updateErr
 	}
@@ -589,12 +593,16 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(ctx context.Context, r
 		return repository.CompleteStepResult{Step: existing, Outcome: outcome}, job, outcome, nil
 	}
 
+	diagnostic, diagnosticErr := json.Marshal(request.Diagnostic)
+	if diagnosticErr != nil {
+		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, diagnosticErr
+	}
 	updatedJob, updateErr := scanExecutionJob(tx.QueryRowContext(ctx, `
 		UPDATE build_jobs
-		SET status = 'failed', finished_at = $2, error_message = $3, failure_kind = $4,
+		SET status = 'failed', finished_at = $2, error_message = $3, failure_kind = $4, diagnostic_json = NULLIF($6::jsonb, 'null'),
 			exit_code = $5, output_refs_json = '[]'::jsonb, claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL
 		WHERE id = $1
-		RETURNING `+executionJobColumns, request.JobID, request.FinishedAt, request.ErrorMessage, request.FailureKind, request.ExitCode))
+		RETURNING `+executionJobColumns, request.JobID, request.FinishedAt, request.ErrorMessage, request.FailureKind, request.ExitCode, string(diagnostic)))
 	if updateErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, updateErr
 	}

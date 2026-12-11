@@ -98,7 +98,7 @@ func TestExecutionJobRepository_CreateAndLookup(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("INSERT INTO build_jobs").WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "queued", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, timeout, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, nil, nil, nil, now, nil, nil, nil, nil, nil, `[]`),
+			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "queued", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, timeout, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, nil, nil, nil, now, nil, nil, nil, nil, nil, `[]`, nil),
 	)
 	mock.ExpectCommit()
 
@@ -132,7 +132,7 @@ func TestExecutionJobRepository_CreateAndLookup(t *testing.T) {
 
 	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE step_id = \$1`).WithArgs("step-1").WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "queued", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, timeout, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, nil, nil, nil, now, nil, nil, nil, nil, nil, `[]`),
+			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "queued", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, timeout, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, nil, nil, nil, now, nil, nil, nil, nil, nil, `[]`, nil),
 	)
 
 	job, err := repo.GetJobByStepID(context.Background(), "step-1")
@@ -161,7 +161,7 @@ func TestExecutionJobRepository_RenewAndComplete(t *testing.T) {
 
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET claim_expires_at`).WithArgs("job-1", "claim-1", lease).WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`),
+			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`, nil),
 	)
 
 	_, outcome, err := repo.RenewJobLease(context.Background(), "job-1", "claim-1", lease)
@@ -174,7 +174,7 @@ func TestExecutionJobRepository_RenewAndComplete(t *testing.T) {
 
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = \$3`).WithArgs("job-1", "claim-1", "success", finished, nil, nil, 0, `[]`).WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "success", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, nil, nil, 0, `[]`),
+			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "success", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, nil, nil, 0, `[]`, nil),
 	)
 
 	_, outcome, err = repo.CompleteJobSuccess(context.Background(), "job-1", "claim-1", finished, 0, nil)
@@ -319,7 +319,7 @@ func TestExecutionJobRepository_CompleteJobFailurePersistsFailureKind(t *testing
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = \$3`).
 		WithArgs("job-timeout", "claim-timeout", "failed", finished, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode, `[]`).
 		WillReturnRows(sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-timeout", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "failed", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, "step timed out", "timeout", -1, `[]`))
+			AddRow("job-timeout", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "failed", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, "step timed out", "timeout", -1, `[]`, nil))
 	mock.ExpectClose()
 
 	job, outcome, completeErr := repo.CompleteJobFailure(context.Background(), "job-timeout", "claim-timeout", finished, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode, nil)
@@ -353,7 +353,7 @@ func TestExecutionJobRepository_ClaimNextRunnableJob(t *testing.T) {
 
 	mock.ExpectQuery(`WITH candidate AS \(\s*SELECT bj\.id\s*FROM build_jobs AS bj`).WithArgs(now, "worker-1", "claim-1", lease).WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, 30, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`),
+			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, 30, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`, nil),
 	)
 
 	job, claimed, err := repo.ClaimNextRunnableJob(context.Background(), repository.StepClaim{
@@ -390,7 +390,7 @@ func TestExecutionJobRepository_ClaimNextRunnableJob_UsesBuildPriorityOrdering(t
 	mock.ExpectQuery(`ORDER BY\s+b\.priority DESC,\s+COALESCE\(b\.queued_at, b\.created_at\) ASC,\s+bj\.created_at ASC,\s+bj\.step_index ASC,\s+bj\.attempt_number ASC,\s+bj\.id ASC`).
 		WithArgs(now, "worker-1", "claim-1", lease).
 		WillReturnRows(sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-priority", "build-priority", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, 30, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`))
+			AddRow("job-priority", "build-priority", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, 30, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`, nil))
 
 	job, claimed, err := repo.ClaimNextRunnableJob(context.Background(), repository.StepClaim{
 		WorkerID:       "worker-1",
@@ -460,7 +460,7 @@ func TestExecutionJobRepository_CompleteJobSuccess_CanceledJobIsDuplicateTermina
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1`).WithArgs("job-1").WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "canceled", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, "operator canceled", nil, nil, `[]`),
+			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "canceled", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, "operator canceled", nil, nil, `[]`, nil),
 	)
 
 	job, outcome, err := repo.CompleteJobSuccess(context.Background(), "job-1", "claim-1", finished, 0, nil)
@@ -496,7 +496,7 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_CommitsStepAndJobSu
 	expectBuildCompletionLock(mock)
 	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", claimToken))
 	mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "success", &exitCode))
-	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'success'`).WithArgs("job-1", finishedAt, exitCode).WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "success", ""))
+	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'success'`).WithArgs("job-1", finishedAt, exitCode, "null").WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "success", ""))
 	mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\)::int AS total_count").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).AddRow(2, 1, 0, 1, 0))
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
@@ -531,12 +531,14 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_CommitsStepAndJobFailur
 	claimToken := "claim-1"
 	exitCode := 1
 	request := repository.CompleteFailedStepAndJobRequest{JobID: "job-1", ClaimToken: claimToken, FinishedAt: finishedAt, ErrorMessage: "step timed out", FailureKind: domain.ExecutionFailureKindTimeout, ExitCode: &exitCode, StepRequest: repository.CompleteStepRequest{BuildID: "build-1", StepIndex: 0, ClaimToken: claimToken, RequireClaim: true, Update: repository.StepUpdate{Status: domain.BuildStepStatusFailed, ExitCode: &exitCode, StartedAt: &now, FinishedAt: &finishedAt}}}
+	request.Diagnostic = &domain.ExecutionDiagnostic{Code: domain.DiagnosticExecutionDeadline, CommandStarted: true}
+	const diagnosticJSON = `{"code":"execution_deadline_exceeded","command_started":true}`
 
 	mock.ExpectBegin()
 	expectBuildCompletionLock(mock)
 	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", claimToken))
 	mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "failed", &exitCode))
-	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", finishedAt, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode).WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", ""))
+	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", finishedAt, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode, diagnosticJSON).WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", "", diagnosticJSON))
 	mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\)::int AS total_count").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).AddRow(2, 0, 1, 1, 0))
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -545,6 +547,9 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_CommitsStepAndJobFailur
 	result, job, outcome, completeErr := repo.CompleteFailedStepAndJob(context.Background(), request)
 	if completeErr != nil || outcome != repository.StepCompletionCompleted || result.Step.Status != domain.BuildStepStatusFailed || job.Status != domain.ExecutionJobStatusFailed {
 		t.Fatalf("expected committed step/job failure, result=%#v job=%#v outcome=%q err=%v", result, job, outcome, completeErr)
+	}
+	if job.Diagnostic == nil || job.Diagnostic.Code != domain.DiagnosticExecutionDeadline || !job.Diagnostic.CommandStarted {
+		t.Fatalf("unexpected persisted diagnostic: %+v", job.Diagnostic)
 	}
 	if expectationsErr := mock.ExpectationsWereMet(); expectationsErr != nil {
 		t.Fatalf("unmet sql expectations: %v", expectationsErr)
@@ -674,7 +679,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_DuplicateTerminalAndCom
 		expectBuildCompletionLock(mock)
 		mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
 		mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "failed", &exitCode))
-		mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", now.Add(2*time.Minute), "step failed", domain.ExecutionFailureKindExecution, &exitCode).WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", ""))
+		mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", now.Add(2*time.Minute), "step failed", domain.ExecutionFailureKindExecution, &exitCode, "null").WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", ""))
 		mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\)::int AS total_count").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).AddRow(1, 0, 1, 0, 0))
 		mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -919,7 +924,7 @@ func atomicCompletionRequest(claimToken string, finishedAt time.Time, exitCode i
 	}
 }
 
-func atomicCompletionJobRows(now time.Time, claimExpiresAt time.Time, status string, claimToken string) *sqlmock.Rows {
+func atomicCompletionJobRows(now time.Time, claimExpiresAt time.Time, status string, claimToken string, diagnostic ...string) *sqlmock.Rows {
 	var claimTokenValue any
 	var claimedBy any
 	var leaseExpiresAt any
@@ -928,7 +933,11 @@ func atomicCompletionJobRows(now time.Time, claimExpiresAt time.Time, status str
 		claimedBy = "worker-1"
 		leaseExpiresAt = claimExpiresAt
 	}
-	return sqlmock.NewRows(executionJobMockColumns).AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, status, nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, claimTokenValue, claimedBy, leaseExpiresAt, now, now, nil, nil, nil, nil, `[]`)
+	var diagnosticValue any
+	if len(diagnostic) > 0 {
+		diagnosticValue = diagnostic[0]
+	}
+	return sqlmock.NewRows(executionJobMockColumns).AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, status, nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, claimTokenValue, claimedBy, leaseExpiresAt, now, now, nil, nil, nil, nil, `[]`, diagnosticValue)
 }
 
 func atomicCompletionStepRows(now time.Time, status string, exitCode *int) *sqlmock.Rows {

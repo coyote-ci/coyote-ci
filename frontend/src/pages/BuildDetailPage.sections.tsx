@@ -33,40 +33,6 @@ function metadataItem(label: string, value: ReactNode) {
   return { label, value };
 }
 
-function nonEmptyValue(value: string | null | undefined): string | null {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : null;
-}
-
-function normalizeSnippet(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
-}
-
-function failureSnippet(step: BuildStep): string | null {
-  const sources = [step.stderr, step.stdout];
-
-  for (const source of sources) {
-    const content = nonEmptyValue(source);
-    if (!content) {
-      continue;
-    }
-
-    const lines = content
-      .split(/\r?\n/)
-      .map((line) => normalizeSnippet(line))
-      .filter(Boolean);
-    const lastLine = lines.at(-1);
-
-    if (!lastLine) {
-      continue;
-    }
-
-    return lastLine.length > 180 ? `${lastLine.slice(0, 177)}...` : lastLine;
-  }
-
-  return null;
-}
-
 function textValue(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   return trimmed ? trimmed : null;
@@ -338,6 +304,51 @@ export function BuildSummaryPanel({
   );
 }
 
+export function FailedStepCallout({
+  build,
+  steps,
+  onOpenLogs,
+}: {
+  build: Build;
+  steps: BuildStep[];
+  onOpenLogs: (stepIndex: number) => void;
+}) {
+  const step =
+    build.status === "canceled"
+      ? undefined
+      : steps.find((item) => item.status === "failed");
+  if (!step) return null;
+  const diagnostic = step.job?.diagnostic;
+  const label =
+    diagnostic?.category === "infrastructure"
+      ? "Infrastructure failure"
+      : diagnostic?.category === "command"
+        ? "Command failure"
+        : "Failed step";
+  return (
+    <article className="build-callout build-callout-failed">
+      <strong>{label}</strong>
+      <span className="build-callout-primary">
+        Step {step.step_index + 1} · {step.name}
+      </span>
+      <p className="error-text">
+        {diagnostic?.message ??
+          "Execution failed. Command outcome could not be confirmed."}
+      </p>
+      {diagnostic?.helper_exit_code != null && (
+        <span className="subtle-text">
+          Helper exit code {diagnostic.helper_exit_code}
+        </span>
+      )}
+      <div>
+        <button type="button" onClick={() => onOpenLogs(step.step_index)}>
+          View step logs
+        </button>
+      </div>
+    </article>
+  );
+}
+
 export function ExecutionSummaryPanel({
   build,
   steps,
@@ -350,20 +361,9 @@ export function ExecutionSummaryPanel({
   stepsError: unknown;
 }) {
   const stepCounts = buildStepCounts(steps);
-  const failedStep = (steps ?? []).find((step) => step.status === "failed");
-  const failedStepPosition =
-    failedStep && stepCounts.total > 0
-      ? `Step ${failedStep.step_index + 1} of ${stepCounts.total}`
-      : failedStep
-        ? `Step ${failedStep.step_index + 1}`
-        : null;
-  const failedStepMessage = failedStep
-    ? (nonEmptyValue(failedStep.error_message) ??
-      nonEmptyValue(build.error_message))
-    : null;
-  const failedStepSnippet = failedStep ? failureSnippet(failedStep) : null;
-  const showFailedStepSnippet =
-    failedStepSnippet && failedStepSnippet !== failedStepMessage;
+  const hasFailedStep =
+    build.status !== "canceled" &&
+    steps?.some((step) => step.status === "failed");
   const runningStep =
     (steps ?? []).find((step) => step.status === "running") ??
     (isActiveBuild(build.status)
@@ -398,37 +398,7 @@ export function ExecutionSummaryPanel({
       ) : null}
       {!stepsLoading && !stepsError && (steps ?? []).length > 0 ? (
         <div className="build-callout-list">
-          {failedStep ? (
-            <article className="build-callout build-callout-failed">
-              <strong>Failed step</strong>
-              <span className="build-callout-primary">{failedStep.name}</span>
-              <div className="build-callout-meta-grid">
-                {failedStepPosition ? (
-                  <span className="subtle-text">{failedStepPosition}</span>
-                ) : null}
-                {failedStep.exit_code !== null ? (
-                  <span className="subtle-text">
-                    Exit code {failedStep.exit_code}
-                  </span>
-                ) : null}
-              </div>
-              {failedStepMessage ? (
-                <p className="error-text">{failedStepMessage}</p>
-              ) : null}
-              {showFailedStepSnippet ? (
-                <p className="build-callout-snippet">
-                  <span className="build-callout-snippet-label">
-                    Last error output
-                  </span>
-                  <span>{failedStepSnippet}</span>
-                </p>
-              ) : null}
-              <p className="subtle-text">
-                Build stopped after this step failed.
-              </p>
-            </article>
-          ) : null}
-          {!failedStep && runningStep ? (
+          {!hasFailedStep && runningStep ? (
             <article className="build-callout build-callout-running">
               <strong>Currently running</strong>
               <span>
@@ -443,7 +413,7 @@ export function ExecutionSummaryPanel({
               ) : null}
             </article>
           ) : null}
-          {!failedStep && !runningStep && build.status === "success" ? (
+          {!hasFailedStep && !runningStep && build.status === "success" ? (
             <article className="build-callout build-callout-success">
               <strong>Completed successfully</strong>
               <span>All recorded steps finished successfully.</span>
@@ -456,6 +426,7 @@ export function ExecutionSummaryPanel({
 }
 
 const stepTabs = ["Logs", "Details", "Outputs"] as const;
+export type StepTab = (typeof stepTabs)[number];
 
 export function InvestigationWorkspace({
   build,
@@ -463,6 +434,8 @@ export function InvestigationWorkspace({
   selected,
   explicit,
   onSelect,
+  tab,
+  onTabChange,
   loading,
   error,
   outputs,
@@ -472,11 +445,12 @@ export function InvestigationWorkspace({
   selected?: BuildStep;
   explicit: boolean;
   onSelect: (index: number) => void;
+  tab: StepTab;
+  onTabChange: (tab: StepTab) => void;
   loading: boolean;
   error: unknown;
   outputs: ReactNode;
 }) {
-  const [tab, setTab] = useState<(typeof stepTabs)[number]>("Logs");
   const [expanded, setExpanded] = useState(false);
   const expandControl = useRef<HTMLButtonElement>(null);
   const tabs = useRef<HTMLDivElement>(null);
@@ -486,6 +460,8 @@ export function InvestigationWorkspace({
   }
   return (
     <section
+      id="build-investigation"
+      tabIndex={-1}
       aria-label="Build investigation"
       className={`investigation${expanded ? " is-expanded" : ""}`}
       onKeyDown={(event) => {
@@ -527,7 +503,7 @@ export function InvestigationWorkspace({
                       aria-controls={`step-panel-${name}`}
                       aria-selected={tab === name}
                       tabIndex={tab === name ? 0 : -1}
-                      onClick={() => setTab(name)}
+                      onClick={() => onTabChange(name)}
                       onKeyDown={(event) => {
                         const next = {
                           ArrowLeft: (index + 2) % 3,
@@ -537,7 +513,7 @@ export function InvestigationWorkspace({
                         }[event.key];
                         if (next === undefined) return;
                         event.preventDefault();
-                        setTab(stepTabs[next]);
+                        onTabChange(stepTabs[next]);
                         tabs.current?.querySelectorAll("button")[next]?.focus();
                       }}
                     >

@@ -313,6 +313,17 @@ func TestBuildCompletionCancellationRace_Postgres(t *testing.T) {
 							t.Fatalf("completion=%s err=%v cancellation=%v", result.outcome, result.err, cancelErr)
 						}
 						fixture.assertStates(t, wantBuild, wantSteps)
+						job, getErr := NewExecutionJobRepository(fixture.db).GetJobByID(fixture.ctx, fixture.jobs[0])
+						if getErr != nil {
+							t.Fatal(getErr)
+						}
+						if atomic && !cancelFirst && status == domain.BuildStepStatusFailed {
+							if job.Diagnostic == nil || job.Diagnostic.Code != domain.DiagnosticCommandFailed || job.Diagnostic.ExitCode == nil || *job.Diagnostic.ExitCode != 1 {
+								t.Fatalf("unexpected persisted diagnostic: %+v", job.Diagnostic)
+							}
+						} else if job.Diagnostic != nil {
+							t.Fatalf("unexpected diagnostic without completed failed attempt: %+v", job.Diagnostic)
+						}
 					})
 				}
 			}
@@ -637,7 +648,8 @@ func (fixture *buildCompletionFixture) complete(index int, status domain.BuildSt
 	} else {
 		result.step, _, result.outcome, result.err = NewExecutionJobRepository(fixture.db).CompleteFailedStepAndJob(fixture.ctx,
 			repository.CompleteFailedStepAndJobRequest{JobID: fixture.jobs[index], ClaimToken: token, FinishedAt: now, ExitCode: &exitCode,
-				ErrorMessage: "step failed", FailureKind: domain.ExecutionFailureKindExecution, StepRequest: request})
+				ErrorMessage: "step failed", FailureKind: domain.ExecutionFailureKindExecution, StepRequest: request,
+				Diagnostic: &domain.ExecutionDiagnostic{Code: domain.DiagnosticCommandFailed, ExitCode: &exitCode}})
 	}
 	return result
 }

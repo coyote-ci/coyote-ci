@@ -28,6 +28,10 @@ When exactly one step failed, `coyote build logs "$build" --failed` selects it. 
 
 ## REST and read-only MCP
 
+`coyote build status` and `coyote build watch` report the failed step's diagnostic when available and show the applicable `coyote build logs <build-id> --step <index>` command. Log access still requires `build:logs`. Status JSON can include `failed_step.diagnostic`; watch NDJSON can include `diagnostic` and `notices` on `step_finished`. Existing exit codes and step indexes are unchanged. The legacy `exit_code` does not identify which process exited.
+
+On the authenticated build-steps API, `step.job.diagnostic` is optional and available with project access and `build:read`. Consumers can use `code`, `category`, optional `phase`, and `command_state` for decisions. `message` is sanitized display text. `command_exit_code`, `helper_exit_code`, and `timeout_scope` are present only when known. `step.job.notices` contains separate nonfatal observations. Log contents and streams still require `build:logs`; anonymous responses are unchanged.
+
 Using the job ID from the saved job URL and the scoped token described above, the equivalent authenticated REST flow is:
 
 ```sh

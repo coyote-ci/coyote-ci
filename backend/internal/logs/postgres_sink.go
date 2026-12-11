@@ -88,6 +88,14 @@ func (s *PostgresSink) AppendStepLogChunk(ctx context.Context, chunk StepLogChun
 }
 
 func (s *PostgresSink) AppendWorkspacePrepareDiagnostic(ctx context.Context, jobID, claimToken, summary string, createdAt time.Time) error {
+	return s.appendExecutionDiagnostic(ctx, jobID, claimToken, "workspace-prepare", summary, createdAt)
+}
+
+func (s *PostgresSink) AppendExecutionDiagnostic(ctx context.Context, jobID, claimToken, summary string, createdAt time.Time) error {
+	return s.appendExecutionDiagnostic(ctx, jobID, claimToken, "execution-diagnostic", summary, createdAt)
+}
+
+func (s *PostgresSink) appendExecutionDiagnostic(ctx context.Context, jobID, claimToken, label, summary string, createdAt time.Time) error {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
@@ -107,7 +115,7 @@ func (s *PostgresSink) AppendWorkspacePrepareDiagnostic(ctx context.Context, job
 	_, insertErr := tx.ExecContext(ctx, `
 		WITH target_job AS (
 			SELECT step_id, step_index,
-				'workspace-prepare [job=' || id::text || ' attempt=' || attempt_number::text || '] ' AS prefix
+				$6::text || ' [job=' || id::text || ' attempt=' || attempt_number::text || '] ' AS prefix
 			FROM build_jobs
 			WHERE id = $1 AND build_id = $2 AND status = 'running'
 			  AND claim_token = $3 AND claim_expires_at > clock_timestamp()
@@ -120,7 +128,7 @@ func (s *PostgresSink) AppendWorkspacePrepareDiagnostic(ctx context.Context, job
 			SELECT 1 FROM build_step_logs
 			WHERE build_id = $2 AND step_index = target_job.step_index AND step_id = target_job.step_id
 			  AND stream = 'system' AND starts_with(chunk_text, target_job.prefix)
-		)`, jobID, buildID, claimToken, summary, createdAt)
+			)`, jobID, buildID, claimToken, summary, createdAt, label)
 	if insertErr != nil {
 		return insertErr
 	}

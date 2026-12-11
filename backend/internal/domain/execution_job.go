@@ -131,6 +131,7 @@ type ExecutionJob struct {
 	ExitCode         *int
 	OutputRefs       []ArtifactRef
 	Timing           *ExecutionTiming
+	Diagnostic       *ExecutionDiagnostic
 }
 
 func BuildSpecDigest(specJSON string) *string {

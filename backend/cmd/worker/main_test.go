@@ -71,6 +71,19 @@ func TestRunCommandTimeoutValidatesAndEnforcesDeadline(t *testing.T) {
 	}
 }
 
+func TestRunCommandTimeoutDistinguishesChildExit124FromDeadline(t *testing.T) {
+	commandErr := runCommandTimeout(t.Context(), []string{"timeout", "10", "sh", "-c", "exit 124"})
+	var exitErr *exec.ExitError
+	var timeoutErr commandTimeoutExitError
+	if !errors.As(commandErr, &exitErr) || exitErr.ExitCode() != 124 || errors.As(commandErr, &timeoutErr) {
+		t.Fatalf("child exit = %v, want ordinary exit 124", commandErr)
+	}
+	commandErr = runCommandTimeout(t.Context(), []string{"timeout", "1", "sh", "-c", "exec sleep 30"})
+	if !errors.As(commandErr, &timeoutErr) {
+		t.Fatalf("wrapper deadline = %v, want commandTimeoutExitError", commandErr)
+	}
+}
+
 func TestMainFailsForInvalidDatabaseURLFile(t *testing.T) {
 	if os.Getenv("COYOTE_TEST_INVALID_DATABASE_CONFIG") == "1" {
 		main()

@@ -182,6 +182,7 @@ func retryHelperRequest[Result any](ctx context.Context, policy helperRetryPolic
 		attempts++
 		value, err := attempt(min(policy.attempt, remaining))
 		if err == nil {
+			recordHelperRecovery(ctx, attempts)
 			return value, nil
 		}
 		last = err

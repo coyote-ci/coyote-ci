@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
@@ -73,6 +74,7 @@ func (s *BuildService) RetryJob(ctx context.Context, jobID string) (RetryJobResu
 		if createErr != nil {
 			return RetryJobResult{}, createErr
 		}
+		logRetryQueued(created, job)
 		return RetryJobResult{Build: created, Job: job}, nil
 	}
 	createdBuild, err := s.buildRepo.CreateQueuedBuild(ctx, newBuild, []domain.BuildStep{newStep})
@@ -88,6 +90,7 @@ func (s *BuildService) RetryJob(ctx context.Context, jobID string) (RetryJobResu
 	if len(createdJobs) == 0 {
 		return RetryJobResult{}, repository.ErrExecutionJobNotFound
 	}
+	logRetryQueued(createdBuild, createdJobs[0])
 
 	if cloneErr := s.cloneDeclaredOutputsForAttempts(ctx, map[string]string{failedJob.ID: createdJobs[0].ID}, createdBuild.ID); cloneErr != nil {
 		return RetryJobResult{}, cloneErr
@@ -95,6 +98,27 @@ func (s *BuildService) RetryJob(ctx context.Context, jobID string) (RetryJobResu
 	s.notifySCMBuildStatus(ctx, createdBuild)
 
 	return RetryJobResult{Build: createdBuild, Job: createdJobs[0]}, nil
+}
+
+func logRetryQueued(build domain.Build, job domain.ExecutionJob) {
+	identity := observability.ExecutionIdentity{
+		BuildID: build.ID, StepID: job.StepID, JobID: job.ID, StepIndex: job.StepIndex,
+		AttemptNumber: job.AttemptNumber,
+	}
+	observability.LogExecutionLifecycle("INFO", "execution_retry_queued", "control_plane", append(identity.Fields(),
+		observability.LifecycleValue("trigger_kind", "retry"),
+		observability.LifecycleValue("rerun_of_build_id", optionalStringValue(build.RerunOfBuildID)),
+		observability.LifecycleValue("retry_of_job_id", optionalStringValue(job.RetryOfJobID)),
+		observability.LifecycleValue("lineage_root_job_id", optionalStringValue(job.LineageRootJobID)),
+	)...)
+}
+
+func logRerunQueued(build domain.Build) {
+	observability.LogExecutionLifecycle("INFO", "build_queued", "control_plane",
+		observability.LifecycleValue("build_id", build.ID),
+		observability.LifecycleValue("trigger_kind", "rerun"),
+		observability.LifecycleValue("rerun_of_build_id", optionalStringValue(build.RerunOfBuildID)),
+	)
 }
 
 func (s *BuildService) RerunBuildFromStep(ctx context.Context, buildID string, stepIndex int) (domain.Build, error) {
@@ -168,7 +192,11 @@ func (s *BuildService) RerunBuildFromStep(ctx context.Context, buildID string, s
 		if outputErr != nil {
 			return domain.Build{}, outputErr
 		}
-		return s.admitReplay(ctx, newBuild, newSteps, jobsToCreate, outputs)
+		created, admitErr := s.admitReplay(ctx, newBuild, newSteps, jobsToCreate, outputs)
+		if admitErr == nil {
+			logRerunQueued(created)
+		}
+		return created, admitErr
 	}
 	createdBuild, err := s.buildRepo.CreateQueuedBuild(ctx, newBuild, newSteps)
 	if err != nil {
@@ -178,6 +206,7 @@ func (s *BuildService) RerunBuildFromStep(ctx context.Context, buildID string, s
 	if createJobsErr != nil {
 		return domain.Build{}, createJobsErr
 	}
+	logRerunQueued(createdBuild)
 
 	if cloneErr := s.cloneDeclaredOutputsForAttempts(ctx, sourceToCreatedJobID, createdBuild.ID); cloneErr != nil {
 		return domain.Build{}, cloneErr
@@ -240,7 +269,11 @@ func (s *BuildService) RerunBuild(ctx context.Context, buildID string) (domain.B
 		if outputErr != nil {
 			return domain.Build{}, outputErr
 		}
-		return s.admitReplay(ctx, newBuild, newSteps, jobs, outputs)
+		created, admitErr := s.admitReplay(ctx, newBuild, newSteps, jobs, outputs)
+		if admitErr == nil {
+			logRerunQueued(created)
+		}
+		return created, admitErr
 	}
 
 	createdBuild, err := s.buildRepo.CreateQueuedBuild(ctx, newBuild, newSteps)
@@ -251,6 +284,7 @@ func (s *BuildService) RerunBuild(ctx context.Context, buildID string) (domain.B
 	if createJobsErr != nil {
 		return domain.Build{}, createJobsErr
 	}
+	logRerunQueued(createdBuild)
 	s.notifySCMBuildStatus(ctx, createdBuild)
 
 	return createdBuild, nil

@@ -3,7 +3,6 @@ package build
 import (
 	"context"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
@@ -110,8 +110,9 @@ func (s *BuildService) CreateBuild(ctx context.Context, input CreateBuildInput) 
 		if createErr != nil {
 			return domain.Build{}, createErr
 		}
+		logManualBuild("build_created", queuedBuild)
 		if durableJobsErr := s.createDurableJobsForBuild(ctx, queuedBuild, steps); durableJobsErr != nil {
-			log.Printf("WARNING: durable job creation failed for build_id=%s (build already persisted): %v", queuedBuild.ID, durableJobsErr)
+			logBuildPlanningFailure(queuedBuild.ID)
 			return domain.Build{}, fmt.Errorf("create execution jobs for build %s: %w", queuedBuild.ID, durableJobsErr)
 		}
 		s.notifySCMBuildStatus(ctx, queuedBuild)
@@ -122,8 +123,28 @@ func (s *BuildService) CreateBuild(ctx context.Context, input CreateBuildInput) 
 	if err != nil {
 		return domain.Build{}, err
 	}
+	logManualBuild("build_created", createdBuild)
 	s.notifySCMBuildStatus(ctx, createdBuild)
 	return createdBuild, nil
+}
+
+func logManualBuild(event string, build domain.Build, extra ...observability.LifecycleField) {
+	if build.Trigger.Kind != domain.BuildTriggerKindManual {
+		return
+	}
+	fields := []observability.LifecycleField{
+		observability.LifecycleValue("build_id", build.ID),
+		observability.LifecycleValue("trigger_kind", "manual"),
+		observability.LifecycleValue("outcome", string(build.Status)),
+	}
+	observability.LogExecutionLifecycle("INFO", event, "control_plane", append(fields, extra...)...)
+}
+
+func logBuildPlanningFailure(buildID string) {
+	observability.LogExecutionLifecycle("ERROR", "execution_plan_failed", "control_plane",
+		observability.LifecycleValue("build_id", buildID),
+		observability.LifecycleValue("reason", "durable_jobs_persist_failed"),
+	)
 }
 
 // CreatePipelineBuildInput is the service-level input for creating a build from pipeline YAML.
@@ -250,6 +271,7 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 			created, err = writer.CreateQueuedPlan(ctx, build, steps, jobs, outputs)
 		}
 		if err == nil && created.ID == build.ID {
+			logManualBuild("build_queued", created, observability.LifecycleNumber("execution_job_count", int64(len(jobs))))
 			s.notifySCMBuildStatus(ctx, created)
 		}
 		return created, err
@@ -261,8 +283,9 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 	if err != nil {
 		return domain.Build{}, err
 	}
+	logManualBuild("build_created", queuedBuild)
 	if err := s.createDurableJobsForBuild(ctx, queuedBuild, steps); err != nil {
-		log.Printf("WARNING: durable job creation failed for build_id=%s (build already persisted): %v", queuedBuild.ID, err)
+		logBuildPlanningFailure(queuedBuild.ID)
 		return domain.Build{}, fmt.Errorf("create execution jobs for build %s: %w", queuedBuild.ID, err)
 	}
 	s.notifySCMBuildStatus(ctx, queuedBuild)

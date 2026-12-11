@@ -1,8 +1,10 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"testing"
 	"time"
@@ -153,10 +155,16 @@ func TestStepRunner_StreamingPersistsNonEmptyChunks(t *testing.T) {
 }
 
 func TestStepRunner_NonStreamingBackfillsOutputAndConvertsRunError(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	ctx := context.Background()
 	now := time.Now().UTC()
 	logSink := &recordingLogSink{}
 	executionContext := testExecutionContext(logSink)
+	executionContext.Step = &domain.BuildStep{ID: "step-1", ExecutionKind: domain.ExecutionKindShell}
+	executionContext.PersistedJob = &domain.ExecutionJob{ID: "job-1", AttemptNumber: 2}
 	logManager := NewExecutionLogManager(logSink, executionContext)
 	stepRunner := NewStepRunner(&recordingRunner{result: runner.RunStepResult{
 		Status:     runner.RunStepStatusSuccess,
@@ -189,6 +197,12 @@ func TestStepRunner_NonStreamingBackfillsOutputAndConvertsRunError(t *testing.T)
 	}
 	if failureOutcome.Result.Stderr != runErr.Error() {
 		t.Fatalf("expected run error in stderr, got %q", failureOutcome.Result.Stderr)
+	}
+	if logged := output.String(); strings.Count(logged, "event=execution_result_observed") != 1 ||
+		strings.Count(logged, "event=execution_runner_failed") != 1 || !strings.Contains(logged, "execution_job_id=job-1") ||
+		!strings.Contains(logged, "outcome=success exit_code=0 duration_ms=1000") ||
+		strings.Contains(logged, runErr.Error()) || strings.Contains(logged, "line one") || strings.Contains(logged, "event=execution_completed") {
+		t.Fatalf("unexpected runner records: %s", logged)
 	}
 }
 

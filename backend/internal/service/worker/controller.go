@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"log"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
 )
@@ -25,22 +24,10 @@ func NewSynchronousController(service synchronousExecutionService) *SynchronousC
 }
 
 func (c *SynchronousController) Reconcile(ctx context.Context) error {
-	log.Printf("polling for runnable work")
-
 	step, found, err := c.service.ClaimRunnableStep(ctx)
-	if err != nil {
+	if err != nil || !found {
 		return err
 	}
-	if !found {
-		log.Printf("no runnable work found")
-		return nil
-	}
-
 	_, executeErr := c.service.ExecuteRunnableStep(ctx, step)
-	if executeErr != nil {
-		return executeErr
-	}
-	log.Printf("worker iteration completed for claimed work: build_id=%s step=%s", step.BuildID, step.StepName)
-
-	return nil
+	return executeErr
 }

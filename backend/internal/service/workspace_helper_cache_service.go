@@ -277,7 +277,7 @@ func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build d
 	}
 	defer func() {
 		if releaseErr := s.entries.ReleasePublishClaim(ctx, claim); releaseErr != nil {
-			log.Printf("WARN cache publish claim release failed job_id=%s preset=%s key=%s err=%v", jobID, preset, cacheKey, releaseErr)
+			log.Printf("WARN cache publish claim release failed execution_job_id=%s", jobID)
 		}
 	}()
 	lookupStarted := time.Now()
@@ -324,7 +324,7 @@ func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build d
 	if saveErr != nil {
 		metrics.outcome = "publish_error"
 		metrics.claimLifecycle = "released_after_failure"
-		log.Printf("WARN cache publish failed job_id=%s preset=%s key=%s err=%v", jobID, preset, cacheKey, saveErr)
+		log.Printf("WARN cache publish failed execution_job_id=%s", jobID)
 		return saveErr
 	}
 	finalizationStarted := time.Now()
@@ -354,7 +354,7 @@ func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build d
 	if hadPrevious && strings.TrimSpace(previous.ObjectKey) != "" && previous.StorageProvider == entry.StorageProvider && previous.ObjectKey != entry.ObjectKey {
 		if archiveStore, ok := s.store.(cachepkg.ArchiveStore); ok {
 			if deleteErr := archiveStore.DeleteArchive(ctx, previous.ObjectKey); deleteErr != nil {
-				log.Printf("WARN cache archive replacement cleanup failed key=%s err=%v", previous.ObjectKey, deleteErr)
+				log.Printf("WARN cache archive replacement cleanup failed execution_job_id=%s", jobID)
 			}
 		}
 	}
@@ -388,7 +388,7 @@ func (s *WorkspaceHelperCacheService) saveArchive(ctx context.Context, objectKey
 	defer func() {
 		if !promoted {
 			if deleteErr := archiveStore.DeleteArchive(context.Background(), stagingKey); deleteErr != nil {
-				log.Printf("WARN cache archive staging cleanup failed key=%s err=%v", stagingKey, deleteErr)
+				log.Print("WARN cache archive staging cleanup failed")
 			}
 		}
 	}()

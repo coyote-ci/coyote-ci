@@ -48,6 +48,9 @@ func withHelperCapability[Result any](ctx context.Context, session *helperSessio
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
+		if observation, ok := ctx.Value(helperDiagnosticKey{}).(*helperObservation); ok && attempts > 0 {
+			observation.ownershipRetries++
+		}
 		if session.capability.token == "" {
 			session.capability, last = session.exchange(ctx, limit)
 		}

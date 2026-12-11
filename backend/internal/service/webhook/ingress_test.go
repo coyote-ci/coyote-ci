@@ -1,13 +1,72 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"strings"
 	"testing"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
+
+func TestDeliveryIngressLogsCommittedBuildsBeforeFinalization(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		triggerErr error
+		failStatus domain.WebhookDeliveryStatus
+	}{
+		{name: "fanout"},
+		{name: "partial_fanout", triggerErr: errors.New("sensitive creation failure")},
+		{name: "finalization_failure", failStatus: domain.WebhookDeliveryStatusQueued},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(previous) })
+			ctx := context.Background()
+			repo := memoryrepo.NewWebhookDeliveryRepository()
+			delivery := seedReceivedDelivery(t, ctx, repo)
+			triggerer := &recordingWebhookTriggerer{err: scenario.triggerErr, result: WebhookTriggerResult{
+				MatchedJobs: 2,
+				Builds: []WebhookMatchedBuild{
+					{Build: domain.Build{ID: "build-1"}},
+					{Build: domain.Build{ID: "build-2"}},
+				},
+			}}
+			ingress := NewDeliveryIngressService(failingLifecycleDeliveryRepo{repo, scenario.failStatus}, triggerer)
+			_, processErr := ingress.ProcessVerifiedEvent(ctx, delivery, sampleWebhookTrigger())
+			if (processErr != nil) != (scenario.triggerErr != nil || scenario.failStatus != "") {
+				t.Fatalf("unexpected processing error: %v", processErr)
+			}
+			duplicate, duplicateErr := ingress.RegisterReceived(ctx, "github", delivery.DeliveryID, "push")
+			if duplicateErr != nil || !duplicate.Duplicate || triggerer.calls != 1 {
+				t.Fatalf("expected duplicate without triggering builds: %+v %v, calls=%d", duplicate, duplicateErr, triggerer.calls)
+			}
+			output := logs.String()
+			if strings.Count(output, "event=build_queued") != 2 || strings.Count(output, "delivery_id=delivery-1") != 2 ||
+				!strings.Contains(output, "build_id=build-1") || !strings.Contains(output, "build_id=build-2") || strings.Contains(output, "sensitive") {
+				t.Fatalf("unexpected lifecycle logs: %s", output)
+			}
+		})
+	}
+}
+
+type failingLifecycleDeliveryRepo struct {
+	repository.WebhookDeliveryRepository
+	failStatus domain.WebhookDeliveryStatus
+}
+
+func (repo failingLifecycleDeliveryRepo) Update(ctx context.Context, delivery domain.WebhookDelivery) (domain.WebhookDelivery, error) {
+	if delivery.Status == repo.failStatus {
+		return domain.WebhookDelivery{}, errors.New("sensitive ledger failure")
+	}
+	return repo.WebhookDeliveryRepository.Update(ctx, delivery)
+}
 
 func TestDeliveryIngressService_RegisterReceived_NormalizesAndMarksDuplicate(t *testing.T) {
 	ctx := context.Background()
@@ -172,8 +231,5 @@ type recordingWebhookTriggerer struct {
 
 func (t *recordingWebhookTriggerer) TriggerWebhookEvent(context.Context, WebhookTriggerInput) (WebhookTriggerResult, error) {
 	t.calls++
-	if t.err != nil {
-		return WebhookTriggerResult{}, t.err
-	}
-	return t.result, nil
+	return t.result, t.err
 }

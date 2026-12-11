@@ -84,7 +84,7 @@ func main() {
 			if errors.As(commandErr, &exitErr) && exitErr.ExitCode() >= 0 {
 				os.Exit(exitErr.ExitCode())
 			}
-			log.Fatalf("workspace helper command failed: %v", commandErr)
+			log.Fatal("workspace helper command failed")
 		}
 		return
 	}
@@ -232,15 +232,16 @@ func runWorkspaceHelperCommand(ctx context.Context, args []string) (bool, error)
 	case "workspace prepare":
 		return true, runWorkspacePrepareCommand(ctx, workspacepkg.PrepareTerminationMessagePath)
 	case "workspace publish":
-		return true, runWorkspacePublish(ctx)
+		_, err := observeHelperCommand(ctx, domain.WorkspaceHelperRolePublish, "workspace_publish", runWorkspacePublish)
+		return true, err
 	case "workspace publish-after-build":
-		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, runWorkspacePublishAfterBuild)
+		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, domain.WorkspaceHelperRolePublish, "workspace_publish", runWorkspacePublishAfterBuild)
 	case "cache restore":
-		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, runCacheRestore)
+		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, domain.WorkspaceHelperRoleCacheRestore, "cache_restore", runCacheRestore)
 	case "cache save-after-build":
-		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, runCacheSaveAfterBuild)
+		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, domain.WorkspaceHelperRoleCacheSave, "cache_save", runCacheSaveAfterBuild)
 	case "artifact collect-after-build":
-		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, runArtifactCollectAfterBuild)
+		return true, runObservedHelper(ctx, workspacepkg.PrepareTerminationMessagePath, domain.WorkspaceHelperRoleArtifactCollect, "artifact_collect", runArtifactCollectAfterBuild)
 	default:
 		return false, nil
 	}
@@ -510,8 +511,8 @@ func runWorkerLoop(ctx context.Context, controller executionsvc.Controller, poll
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			if err := controller.Reconcile(ctx); err != nil {
-				log.Printf("worker polling/claiming error: %v", err)
+			if err := controller.Reconcile(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Print("ERROR event=worker_reconcile_failed component=worker reason=reconcile_failed")
 			}
 		}
 	}

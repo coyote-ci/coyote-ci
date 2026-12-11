@@ -10,6 +10,7 @@ import (
 
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
@@ -154,12 +155,14 @@ func (w *ExecutionWorkerService) GetBuildSteps(ctx context.Context, buildID stri
 func (w *ExecutionWorkerService) CompleteKubernetesRunnableStep(ctx context.Context, step WorkerRunnableStep, result runner.RunStepResult) (repository.StepCompletionOutcome, error) {
 	boundary, ok := w.builds.(kubernetesExecutionBoundary)
 	if !ok {
+		step.logLifecycle("ERROR", "execution_failed", observability.LifecycleValue("reason", "completion_unavailable"))
 		return repository.StepCompletionInvalidTransition, errKubernetesExecutionCapabilityUnavailable
 	}
 	report, err := boundary.HandleStepResult(ctx, runner.RunStepRequest{
 		BuildID: step.BuildID, JobID: step.JobID, StepID: step.StepID, StepIndex: step.StepIndex,
 		StepName: step.StepName, WorkerID: step.WorkerID, ClaimToken: step.ClaimToken, RequireAtomicExecutionCompletion: true,
 	}, result)
+	step.logCompletion(result, report, err)
 	if err == nil && report.SideEffectErr != nil {
 		err = report.SideEffectErr
 	}

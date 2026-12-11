@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -37,8 +36,7 @@ func (err *workspacePrepareError) Error() string { return err.diagnostic.Message
 func (err *workspacePrepareError) Unwrap() error { return err.cause }
 
 func runWorkspacePrepareCommand(ctx context.Context, terminationPath string) error {
-	observation := &helperObservation{}
-	err := runWorkspacePrepare(context.WithValue(ctx, helperDiagnosticKey{}, observation))
+	observation, err := observeHelperCommand(ctx, domain.WorkspaceHelperRolePrepare, "workspace_prepare", runWorkspacePrepare)
 	if err == nil {
 		if observation.recovered {
 			writeHelperDiagnostic(terminationPath, workspacepkg.HelperRecovered)
@@ -48,10 +46,6 @@ func runWorkspacePrepareCommand(ctx context.Context, terminationPath string) err
 	var prepareErr *workspacePrepareError
 	if !errors.As(err, &prepareErr) {
 		prepareErr = &workspacePrepareError{diagnostic: workspacepkg.PrepareUnexpectedFailure, cause: err}
-	}
-	var retryErr *helperRetryError
-	if errors.As(err, &retryErr) {
-		log.Printf("WARN %v", retryErr)
 	}
 	marker := string(prepareErr.diagnostic)
 	if helperRetryExhausted(err) {
@@ -99,9 +93,20 @@ func exchangeHelperCapability(ctx context.Context, apiURL, projectedToken, execu
 	if marshalErr != nil {
 		return helperCapability{}, marshalErr
 	}
-	return retrySmallHelperRequest(ctx, "workspace capability exchange", limit, func(attemptCtx context.Context) (helperCapability, error) {
+	started := time.Now()
+	observation, observed := ctx.Value(helperDiagnosticKey{}).(*helperObservation)
+	var retriesBefore int
+	if observed {
+		retriesBefore = observation.httpRetries
+	}
+	capability, err := retrySmallHelperRequest(ctx, "workspace capability exchange", limit, func(attemptCtx context.Context) (helperCapability, error) {
 		return requestWorkspaceCapability(attemptCtx, apiURL, projectedToken, body)
 	})
+	if observed {
+		retries := observation.httpRetries - retriesBefore
+		logHelperOperation(role, "capability_exchange", executionJobID, podUID, started, helperObservation{httpRetries: retries, recovered: retries > 0 && err == nil}, err)
+	}
+	return capability, err
 }
 
 func requestWorkspaceCapability(ctx context.Context, apiURL, projectedToken string, body []byte) (helperCapability, error) {

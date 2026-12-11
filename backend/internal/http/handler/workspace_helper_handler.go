@@ -12,10 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
@@ -104,7 +105,47 @@ func (h *WorkspaceHelperHandler) PrepareCapabilityAuthorizer() service.Workspace
 	return authorizer
 }
 
+func observeHelperRequest(w http.ResponseWriter, r *http.Request, operation string) (http.ResponseWriter, *http.Request, *observability.WorkspaceHelperOperation, func()) {
+	ctx, observation := observability.ObserveWorkspaceHelper(r.Context())
+	wrapped := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+	started := time.Now()
+	return wrapped, r.WithContext(ctx), observation, func() {
+		status := wrapped.Status()
+		if status == 0 {
+			return
+		}
+		level, outcome, reason := "INFO", "success", ""
+		switch {
+		case status >= http.StatusInternalServerError:
+			level, outcome, reason = "ERROR", "failed", "operation_failed"
+		case status == http.StatusTooEarly:
+			level, outcome, reason = "DEBUG", "deferred", "retry_later"
+		case status == http.StatusUnprocessableEntity:
+			level, outcome, reason = "WARN", "rejected", "workload_mismatch"
+		case status == http.StatusUnauthorized:
+			level, outcome, reason = "WARN", "rejected", "authorization_failed"
+		case status >= http.StatusBadRequest:
+			level, outcome, reason = "WARN", "rejected", "request_rejected"
+		case observation.Reason != "":
+			level, outcome = "WARN", "failed"
+		}
+		if observation.Reason != "" {
+			reason = observation.Reason
+		}
+		if observation.Outcome != "" {
+			outcome = observation.Outcome
+		}
+		observability.LogExecutionLifecycle(level, "helper_operation_finished", "control_plane", append(observation.Fields,
+			observability.LifecycleValue("operation", operation), observability.LifecycleValue("outcome", outcome),
+			observability.LifecycleValue("reason", reason), observability.LifecycleNumber("http_status", int64(status)),
+			observability.LifecycleNumber("duration_ms", time.Since(started).Milliseconds()),
+		)...)
+	}
+}
+
 func (h *WorkspaceHelperHandler) ExchangeCapability(w http.ResponseWriter, r *http.Request) {
+	w, r, _, finish := observeHelperRequest(w, r, "capability_exchange")
+	defer finish()
 	if h == nil || h.capabilities == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "workspace helper exchange is not configured")
 		return
@@ -126,27 +167,18 @@ func (h *WorkspaceHelperHandler) ExchangeCapability(w http.ResponseWriter, r *ht
 			return
 		}
 		if errors.Is(err, service.ErrWorkspaceHelperUnauthorized) || errors.Is(err, service.ErrWorkspaceHelperCapabilityMalformed) {
-			if capability.Role == domain.WorkspaceHelperRolePrepare {
-				logWorkspacePrepareFailure(capability.ExecutionJobID, capability.PodUID, "capability_denied")
-			} else {
-				log.Printf("WARN workspace helper capability denied execution_job_id=%s pod_uid=%s role=%s", capability.ExecutionJobID, capability.PodUID, capability.Role)
-			}
 			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "workspace helper authorization failed")
 			return
-		}
-		if capability.Role == domain.WorkspaceHelperRolePrepare {
-			logWorkspacePrepareFailure(capability.ExecutionJobID, capability.PodUID, "capability_exchange")
-		} else {
-			log.Printf("ERROR workspace helper capability exchange failed execution_job_id=%s pod_uid=%s role=%s err=%v", capability.ExecutionJobID, capability.PodUID, capability.Role, err)
 		}
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
-	log.Printf("INFO workspace helper capability issued execution_job_id=%s pod_uid=%s role=%s", issued.ExecutionJobID, issued.PodUID, issued.Role)
 	writeDataJSON(w, http.StatusCreated, api.WorkspaceHelperCapabilityExchangeResponse{Capability: token, ExpiresAt: issued.ExpiresAt.UTC().Format(time.RFC3339)})
 }
 
 func (h *WorkspaceHelperHandler) PrepareWorkspace(w http.ResponseWriter, r *http.Request) {
+	w, r, observation, finish := observeHelperRequest(w, r, "workspace_prepare")
+	defer finish()
 	if h == nil || h.prepare == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "workspace prepare is not configured")
 		return
@@ -162,8 +194,8 @@ func (h *WorkspaceHelperHandler) PrepareWorkspace(w http.ResponseWriter, r *http
 		return
 	}
 	jobID, podUID := strings.TrimSpace(request.ExecutionJobID), strings.TrimSpace(request.PodUID)
-	respondFailure := func(operation string, diagnostic workspace.PrepareDiagnostic) {
-		logWorkspacePrepareFailure(jobID, podUID, operation)
+	respondFailure := func(reason string, diagnostic workspace.PrepareDiagnostic) {
+		observation.Reason = reason
 		code := "internal_error"
 		if diagnostic != "" {
 			code = string(diagnostic)
@@ -176,7 +208,6 @@ func (h *WorkspaceHelperHandler) PrepareWorkspace(w http.ResponseWriter, r *http
 			return
 		}
 		if errors.Is(openErr, service.ErrWorkspaceHelperUnauthorized) {
-			logWorkspacePrepareFailure(jobID, podUID, "prepare_denied")
 			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "workspace helper authorization failed")
 			return
 		}
@@ -231,22 +262,13 @@ func (h *WorkspaceHelperHandler) PrepareWorkspace(w http.ResponseWriter, r *http
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", *prepared.Publication.SizeBytes))
 	w.WriteHeader(http.StatusOK)
 	if written, transportErr := io.Copy(w, payload); transportErr != nil || written != size {
-		logWorkspacePrepareFailure(jobID, podUID, "archive_transport")
+		observation.Reason = "archive_transport"
 	}
-}
-
-func logWorkspacePrepareFailure(jobID, podUID, operation string) {
-	log.Printf("WARN workspace prepare failed execution_job_id=%s pod_uid=%s operation=%s", workspaceDiagnosticID(jobID), workspaceDiagnosticID(podUID), operation)
-}
-
-func workspaceDiagnosticID(value string) string {
-	if id, err := uuid.Parse(value); err == nil {
-		return id.String()
-	}
-	return "unknown"
 }
 
 func (h *WorkspaceHelperHandler) PublishWorkspace(w http.ResponseWriter, r *http.Request) {
+	w, r, observation, finish := observeHelperRequest(w, r, "workspace_publish")
+	defer finish()
 	if h == nil || h.publish == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "workspace publish is not configured")
 		return
@@ -265,7 +287,7 @@ func (h *WorkspaceHelperHandler) PublishWorkspace(w http.ResponseWriter, r *http
 		}
 		if errors.Is(publishErr, service.ErrWorkspaceHelperUnauthorized) || errors.Is(publishErr, repository.ErrWorkspaceRevisionStaleClaim) {
 			if errors.Is(publishErr, repository.ErrWorkspaceRevisionStaleClaim) {
-				log.Printf("WARN workspace publish rejected for stale claim execution_job_id=%s pod_uid=%s", executionJobID, podUID)
+				observation.Reason = "stale_claim"
 			}
 			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "workspace helper authorization failed")
 			return
@@ -282,7 +304,6 @@ func (h *WorkspaceHelperHandler) PublishWorkspace(w http.ResponseWriter, r *http
 			writeErrorJSON(w, http.StatusConflict, "conflict", "workspace publication conflicts with an existing revision")
 			return
 		}
-		log.Printf("ERROR workspace publish failed execution_job_id=%s pod_uid=%s err=%v", executionJobID, podUID, publishErr)
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace publication failed")
 		return
 	}
@@ -294,6 +315,8 @@ func (h *WorkspaceHelperHandler) PublishWorkspace(w http.ResponseWriter, r *http
 }
 
 func (h *WorkspaceHelperHandler) RestoreCache(w http.ResponseWriter, r *http.Request) {
+	w, r, observation, finish := observeHelperRequest(w, r, "cache_restore")
+	defer finish()
 	if h == nil || h.cache == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "workspace cache is not configured")
 		return
@@ -314,6 +337,7 @@ func (h *WorkspaceHelperHandler) RestoreCache(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if !found {
+		observation.Outcome = "miss"
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -327,11 +351,16 @@ func (h *WorkspaceHelperHandler) RestoreCache(w http.ResponseWriter, r *http.Req
 	outcome := "hit"
 	if copyErr != nil {
 		outcome = "delivery_error"
+		observation.Reason = "archive_transport"
+	} else {
+		observation.Outcome = "hit"
 	}
-	log.Printf("INFO cache_transfer operation=restore_delivery outcome=%s preset=%s cache_key=%s compressed_bytes=%d helper_response_stream_ms=%d error=%v", outcome, payload.Preset, payload.CacheKey, bytesWritten, time.Since(transferStarted).Milliseconds(), copyErr)
+	log.Printf("INFO cache_transfer operation=restore_delivery outcome=%s compressed_bytes=%d helper_response_stream_ms=%d", outcome, bytesWritten, time.Since(transferStarted).Milliseconds())
 }
 
 func (h *WorkspaceHelperHandler) ClaimCachePublish(w http.ResponseWriter, r *http.Request) {
+	w, r, observation, finish := observeHelperRequest(w, r, "cache_claim_publish")
+	defer finish()
 	if h == nil || h.cache == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "workspace cache is not configured")
 		return
@@ -355,10 +384,13 @@ func (h *WorkspaceHelperHandler) ClaimCachePublish(w http.ResponseWriter, r *htt
 	if claim.Acquired {
 		outcome = "acquired"
 	}
+	observation.Outcome = outcome
 	writeDataJSON(w, http.StatusOK, api.WorkspaceHelperCachePublishClaimResponse{Outcome: outcome, ClaimToken: claim.ClaimToken})
 }
 
 func (h *WorkspaceHelperHandler) ReleaseCachePublishClaim(w http.ResponseWriter, r *http.Request) {
+	w, r, _, finish := observeHelperRequest(w, r, "cache_release_publish")
+	defer finish()
 	if h == nil || h.cache == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "workspace cache is not configured")
 		return
@@ -382,6 +414,9 @@ func (h *WorkspaceHelperHandler) ReleaseCachePublishClaim(w http.ResponseWriter,
 }
 
 func (h *WorkspaceHelperHandler) SaveCache(w http.ResponseWriter, r *http.Request) {
+	uploadWriter := w
+	w, r, observation, finish := observeHelperRequest(w, r, "cache_save")
+	defer finish()
 	if h == nil || h.cache == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "workspace cache is not configured")
 		return
@@ -398,7 +433,7 @@ func (h *WorkspaceHelperHandler) SaveCache(w http.ResponseWriter, r *http.Reques
 	body := r.Body
 	var limitedBody *uploadLimitReader
 	if h.cacheMaxUploadBytes > 0 {
-		limitedBody = &uploadLimitReader{ReadCloser: http.MaxBytesReader(w, r.Body, h.cacheMaxUploadBytes)}
+		limitedBody = &uploadLimitReader{ReadCloser: http.MaxBytesReader(uploadWriter, r.Body, h.cacheMaxUploadBytes)}
 		body = limitedBody
 	}
 	size := r.ContentLength
@@ -419,30 +454,34 @@ func (h *WorkspaceHelperHandler) SaveCache(w http.ResponseWriter, r *http.Reques
 			writeErrorJSON(w, http.StatusRequestEntityTooLarge, "archive_too_large", "cache archive exceeds the configured size limit")
 			return
 		}
-		logWorkspaceCacheArchiveRejection(saveErr, executionJobID, preset, cacheKey)
+		recordCacheArchiveRejection(observation, saveErr)
 		handleWorkspaceCacheError(w, saveErr)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func logWorkspaceCacheArchiveRejection(err error, executionJobID string, preset string, cacheKey string) {
+func recordCacheArchiveRejection(observation *observability.WorkspaceHelperOperation, err error) {
 	var entryLimitErr *workspace.WorkspaceRevisionEntryLimitError
 	if errors.As(err, &entryLimitErr) {
-		log.Printf("WARN workspace cache archive rejected: execution_job_id=%q preset=%q cache_key=%q reason=entry_limit_exceeded observed_entries=%d configured_max_entries=%d", executionJobID, preset, cacheKey, entryLimitErr.ObservedEntries, entryLimitErr.MaxEntries)
+		observation.Reason = "entry_limit_exceeded"
+		observation.Fields = append(observation.Fields, observability.LifecycleNumber("observed_entries", int64(entryLimitErr.ObservedEntries)), observability.LifecycleNumber("configured_max_entries", int64(entryLimitErr.MaxEntries)))
 		return
 	}
 	var sizeLimitErr *workspace.WorkspaceRevisionSizeLimitError
 	if errors.As(err, &sizeLimitErr) {
-		log.Printf("WARN workspace cache archive rejected: execution_job_id=%q preset=%q cache_key=%q reason=expanded_size_limit_exceeded observed_bytes=%d configured_max_bytes=%d", executionJobID, preset, cacheKey, sizeLimitErr.ObservedBytes, sizeLimitErr.MaxBytes)
+		observation.Reason = "expanded_size_limit_exceeded"
+		observation.Fields = append(observation.Fields, observability.LifecycleNumber("observed_bytes", sizeLimitErr.ObservedBytes), observability.LifecycleNumber("configured_max_bytes", sizeLimitErr.MaxBytes))
 		return
 	}
 	if errors.Is(err, service.ErrWorkspaceHelperCacheInvalidInput) {
-		log.Printf("WARN workspace cache archive rejected: execution_job_id=%q preset=%q cache_key=%q reason=malformed_or_unsafe_archive error=%v", executionJobID, preset, cacheKey, err)
+		observation.Reason = "malformed_or_unsafe_archive"
 	}
 }
 
 func (h *WorkspaceHelperHandler) PlanArtifacts(w http.ResponseWriter, r *http.Request) {
+	w, r, _, finish := observeHelperRequest(w, r, "artifact_plan")
+	defer finish()
 	if h == nil || h.artifacts == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "artifact collection is not configured")
 		return
@@ -470,6 +509,9 @@ func (h *WorkspaceHelperHandler) PlanArtifacts(w http.ResponseWriter, r *http.Re
 }
 
 func (h *WorkspaceHelperHandler) UploadArtifact(w http.ResponseWriter, r *http.Request) {
+	uploadWriter := w
+	w, r, _, finish := observeHelperRequest(w, r, "artifact_upload")
+	defer finish()
 	if h == nil || h.artifacts == nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "artifact collection is not configured")
 		return
@@ -486,7 +528,7 @@ func (h *WorkspaceHelperHandler) UploadArtifact(w http.ResponseWriter, r *http.R
 	body := r.Body
 	var limitedBody *uploadLimitReader
 	if h.artifactMaxUploadBytes > 0 {
-		limitedBody = &uploadLimitReader{ReadCloser: http.MaxBytesReader(w, r.Body, h.artifactMaxUploadBytes)}
+		limitedBody = &uploadLimitReader{ReadCloser: http.MaxBytesReader(uploadWriter, r.Body, h.artifactMaxUploadBytes)}
 		body = limitedBody
 	}
 	buildSucceeded := strings.EqualFold(strings.TrimSpace(r.Header.Get("Coyote-Build-Succeeded")), "true")
@@ -514,7 +556,6 @@ func handleWorkspaceArtifactError(w http.ResponseWriter, err error) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid artifact request")
 		return
 	}
-	log.Printf("ERROR workspace artifact operation failed: %v", err)
 	writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace artifact operation failed")
 }
 
@@ -548,7 +589,6 @@ func handleWorkspaceCacheError(w http.ResponseWriter, err error) {
 		writeErrorJSON(w, http.StatusConflict, "invalid_publish_claim", "cache publish claim is invalid or expired")
 		return
 	}
-	log.Printf("ERROR workspace cache operation failed: %v", err)
 	writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "workspace cache operation failed")
 }
 

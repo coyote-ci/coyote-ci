@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
@@ -182,22 +183,26 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 	claim := w.newStepClaim()
 	job, claimed, err := w.builds.ClaimNextRunnableJob(ctx, claim)
 	if err != nil {
+		WorkerRunnableStep{WorkerID: claim.WorkerID}.logLifecycle("ERROR", "execution_claim_failed", observability.LifecycleValue("reason", "claim_persist_failed"))
 		return WorkerRunnableStep{}, false, err
 	}
 	if !claimed {
 		return WorkerRunnableStep{}, false, nil
 	}
 
+	identity := WorkerRunnableStep{BuildID: job.BuildID, StepID: job.StepID, JobID: job.ID, StepIndex: job.StepIndex, AttemptNumber: job.AttemptNumber, WorkerID: claim.WorkerID}
+	identity.logLifecycle("INFO", "execution_claimed")
 	claimedStep, stepErr := w.mirrorJobClaimToStep(ctx, job, claim)
 	if stepErr != nil {
+		identity.logLifecycle("ERROR", "execution_claim_failed", observability.LifecycleValue("reason", "step_claim_mirror_failed"))
 		return WorkerRunnableStep{}, false, stepErr
 	}
 
-	claimCount := atomic.AddInt64(&w.claimsWon, 1)
-	log.Printf("job claim succeeded: job_id=%s build_id=%s step_index=%d worker_id=%s claim_count=%d", job.ID, job.BuildID, job.StepIndex, claim.WorkerID, claimCount)
+	atomic.AddInt64(&w.claimsWon, 1)
 
 	reject := func(cause error) (WorkerRunnableStep, bool, error) {
-		step := WorkerRunnableStep{BuildID: job.BuildID, JobID: job.ID, StepID: claimedStep.ID, StepIndex: job.StepIndex, StepName: job.Name, WorkerID: claim.WorkerID, ClaimToken: claim.ClaimToken}
+		step := identity
+		step.StepID, step.StepName, step.ClaimToken = claimedStep.ID, job.Name, claim.ClaimToken
 		now := w.clock().UTC()
 		_, completeErr := w.CompleteKubernetesRunnableStep(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: cause.Error(), StartedAt: now, FinishedAt: now})
 		return WorkerRunnableStep{}, false, errors.Join(cause, completeErr)

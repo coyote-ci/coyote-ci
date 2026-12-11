@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
@@ -111,6 +112,7 @@ func (s *WorkspaceHelperCapabilityService) Exchange(ctx context.Context, project
 	if err != nil {
 		return "", domain.WorkspaceHelperCapability{}, err
 	}
+	recordVerifiedHelper(ctx, job, capability, identity.PodName, identity.JobUID, identity.Namespace)
 	return token, capability, nil
 }
 
@@ -130,9 +132,19 @@ func (s *WorkspaceHelperCapabilityService) Authorize(ctx context.Context, token 
 		return domain.WorkspaceHelperCapability{}, errors.Join(ErrWorkspaceHelperUnauthorized, repository.ErrWorkloadLeaseTransition)
 	}
 	if _, evidenceErr := s.verifyResources(ctx, job, capability); evidenceErr != nil {
+		if errors.Is(evidenceErr, ErrResourceMismatch) {
+			recordVerifiedHelper(ctx, job, capability, capability.PodName, capability.JobUID, "")
+		}
 		return domain.WorkspaceHelperCapability{}, evidenceErr
 	}
+	recordVerifiedHelper(ctx, job, capability, capability.PodName, capability.JobUID, "")
 	return capability, nil
+}
+
+func recordVerifiedHelper(ctx context.Context, job domain.ExecutionJob, capability domain.WorkspaceHelperCapability, podName, jobUID, namespace string) {
+	observability.RecordVerifiedHelper(ctx, observability.ExecutionIdentity{
+		BuildID: job.BuildID, StepID: job.StepID, JobID: job.ID, StepIndex: job.StepIndex, AttemptNumber: job.AttemptNumber,
+	}, string(capability.Role), capability.PodUID, podName, jobUID, namespace)
 }
 
 var ErrResourceEvidenceUnavailable = errors.New("resource evidence temporarily unavailable")

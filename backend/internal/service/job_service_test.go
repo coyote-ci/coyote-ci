@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -653,6 +655,10 @@ func TestArtifactRecoveryContinuesAfterScanFailure(t *testing.T) {
 }
 
 func TestJobService_RecoverArtifactTriggers_QueuesOncePerArtifactAndConsumer(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	ctx := context.Background()
 	jobRepo := memory.NewJobRepository()
 	buildRepo := memory.NewBuildRepository()
@@ -774,6 +780,10 @@ func TestJobService_RecoverArtifactTriggers_QueuesOncePerArtifactAndConsumer(t *
 	if delivery.QueuedBuildID == nil || *delivery.QueuedBuildID != builds[0].ID {
 		t.Fatalf("expected queued build id %q, got %#v", builds[0].ID, delivery.QueuedBuildID)
 	}
+	if logged := output.String(); strings.Count(logged, "trigger_kind=artifact") != 1 ||
+		!strings.Contains(logged, "build_id="+builds[0].ID+" trigger_kind=artifact artifact_trigger_delivery_id="+delivery.ID+" producer_build_id="+producerBuild.ID) {
+		t.Fatalf("unexpected artifact trigger records: %s", logged)
+	}
 	producerJob.ArtifactTriggers = []domain.JobArtifactTrigger{{ProducerJobID: producerJob.ID, Path: "another"}}
 	if _, updateErr := jobRepo.Update(ctx, producerJob); updateErr != nil {
 		t.Fatal(updateErr)
@@ -797,6 +807,24 @@ func TestJobService_RecoverArtifactTriggers_QueuesOncePerArtifactAndConsumer(t *
 	}
 	if _, lookupErr := deliveryRepo.GetByArtifactIDAndConsumerJobID(ctx, artifact.ID, producerJob.ID); !errors.Is(lookupErr, repository.ErrArtifactTriggerDeliveryNotFound) {
 		t.Fatalf("chained trigger: %v", lookupErr)
+	}
+}
+
+func TestManualBuildLifecycleUsesPersistedBuildID(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	service := buildsvc.NewBuildService(memory.NewBuildRepository(), nil, nil)
+	if _, invalidErr := service.CreateBuild(t.Context(), buildsvc.CreateBuildInput{}); invalidErr == nil || output.Len() != 0 {
+		t.Fatalf("unpersisted build produced a lifecycle record: %v %s", invalidErr, output.String())
+	}
+	created, createErr := service.CreateBuild(t.Context(), buildsvc.CreateBuildInput{ProjectID: "project-1"})
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	if logged := output.String(); strings.Count(logged, "event=build_created") != 1 || !strings.Contains(logged, "build_id="+created.ID+" trigger_kind=manual") {
+		t.Fatalf("unexpected manual build records: %s", logged)
 	}
 }
 

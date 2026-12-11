@@ -1,9 +1,12 @@
 package build
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +41,10 @@ func TestCloneStepForAttemptPreservesRemoteImageBuild(t *testing.T) {
 }
 
 func TestBuildService_RetryJob_CreatesNewAttemptAndPreservesHistory(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	buildRepo := memoryrepo.NewBuildRepository()
 	execRepo := memoryrepo.NewExecutionJobRepository()
 	outputRepo := memoryrepo.NewExecutionJobOutputRepository()
@@ -127,6 +134,11 @@ func TestBuildService_RetryJob_CreatesNewAttemptAndPreservesHistory(t *testing.T
 	assertIndependentPullRequestSnapshot(t, sourceBuild, retryResult.Build)
 
 	createdJob := retryResult.Job
+	if logged := output.String(); strings.Count(logged, "event=execution_retry_queued") != 1 || !strings.Contains(logged, "execution_job_id="+createdJob.ID) ||
+		!strings.Contains(logged, "attempt_number=2 trigger_kind=retry rerun_of_build_id="+sourceBuild.ID+" retry_of_job_id="+failedJob.ID+" lineage_root_job_id="+lineageRoot) ||
+		strings.Contains(logged, "trigger_kind=webhook") {
+		t.Fatalf("unexpected retry lifecycle records: %s", logged)
+	}
 	if createdJob.AttemptNumber != 2 {
 		t.Fatalf("expected retry attempt number 2, got %d", createdJob.AttemptNumber)
 	}

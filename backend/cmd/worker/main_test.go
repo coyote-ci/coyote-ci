@@ -245,8 +245,8 @@ func TestRunWorkerLoop_ProcessesTickerUntilCanceled(t *testing.T) {
 			t.Fatalf("expected context canceled, got %v", err)
 		}
 	})
-	if !strings.Contains(output, "worker polling/claiming error: claim failed") {
-		t.Fatalf("expected claim failure log, got %q", output)
+	if strings.Count(output, "ERROR event=worker_reconcile_failed component=worker reason=reconcile_failed") != 1 || strings.Contains(output, "claim failed") {
+		t.Fatalf("expected one bounded reconcile failure record, got %q", output)
 	}
 	if worker.executeCalls != 0 {
 		t.Fatalf("expected execute not to run, got %d", worker.executeCalls)

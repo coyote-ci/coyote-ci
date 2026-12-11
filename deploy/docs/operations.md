@@ -32,6 +32,32 @@ kubectl -n "$EXECUTION_NAMESPACE" get events --sort-by=.metadata.creationTimesta
 
 Compose operators can use `dc logs -f server worker frontend` as defined in the single-host guide. Where the private worker status listener is enabled, `/internal/status/worker` reports process-local lease/recovery counters; its `/healthz` is not a persisted heartbeat. Forward logs and monitor queue age, DB connections, disk/PVC usage and object-store failures with your own tooling. These checks are not a bundled monitoring stack.
 
+### GitHub App webhook troubleshooting
+
+An HTTP `200` in GitHub does not mean Coyote queued a build. Get the delivery UUID from the App's recent deliveries and search server logs for `github_webhook_outcome` and `delivery_id=<uuid>`. Each handled attempt has its own `correlation_id`. The delivery UUID is a lookup hint, not proof of authenticity; GitHub signs the body, not the delivery or event headers. Non-UUID delivery IDs are omitted from this log without changing request processing.
+
+```text
+WARN github_webhook_outcome provider=github event_type=push outcome=installation_connection_not_found stage=installation http_status=200 duration_ms=2 correlation_id=25a0598d-4fac-46d4-b875-accf003fdea5 delivery_id=3f339bc3-934c-4c89-97d9-168c45366d58 registration_id=reg-1 installation_id=1234
+INFO github_webhook_outcome provider=github event_type=push outcome=ref_filtered stage=job_matching http_status=200 duration_ms=4 correlation_id=3d90f78c-5537-4abf-b010-67960de2e903 delivery_id=41bdc5bb-b1f1-46c1-8c83-7dd4694dcbb0 registration_id=reg-1 installation_id=1234 connection_id=conn-1 provider_repository_id=5678 registered_repository_id=repo-1 eligible_jobs=1 matched_jobs=0 created_builds=0 filter_filtered_branch=1
+```
+
+| Outcome | Meaning / operator check |
+| --- | --- |
+| `registration_not_found`, `registration_lookup_failed`, `webhook_secret_unavailable`, `ingress_unconfigured` | Confirm the registration in the webhook endpoint. A valid route may still have an unavailable secret, dependency or data store. Check configuration and storage without exposing secret values. |
+| `missing_headers`, `body_read_failed`, `invalid_signature`, `invalid_installation_envelope`, `invalid_event_payload` | Check the sender, registration-specific secret configuration and delivery envelope in GitHub. An invalid installation envelope does not establish a missing connection. |
+| `installation_connection_not_found`, `installation_connection_disabled` | Check the exact registration/installation pair. No delivery was claimed. A scoped miss does not imply the installation is absent elsewhere. |
+| `installation_lookup_failed`, `installation_connection_incompatible` | Check SCM connection storage and the configured connection's provider, registration and installation identity. |
+| `duplicate_delivery` | The delivery was already claimed. This attempt did not trigger a build; find the earlier attempt to learn its outcome. |
+| `delivery_claim_failed`, `duplicate_lookup_failed`, `delivery_state_failed` | Check delivery storage and `stage` for the failed operation. A failed stage after triggering can leave builds persisted. |
+| `unsupported_event`, `unsupported_pr_action`, `unsupported_pr_head_repository` | Only pushes and same-repository PRs with `opened`, `reopened` or `synchronize` actions trigger builds. The PR head repository can be missing or different. |
+| `repository_association_not_found`, `repository_disabled` | Check the repository registration under the logged connection. A scoped miss does not imply that GitHub has no such repository. |
+| `no_eligible_jobs`, `ref_filtered`, `no_matching_job` | Check that jobs are bound to the registered repository and enabled for the event. An empty eligible set does not establish why jobs were excluded. `ref_filtered` means eligible jobs were evaluated and rejected; `filter_*` counts identify their rejection rules. `no_matching_job` is the fallback when no more specific reason is available. |
+| `builds_queued` | The request completed with queued builds; counts describe this attempt, not execution success. |
+| `repository_resolution_failed`, `job_lookup_failed`, `trigger_input_invalid`, `build_creation_failed`, `trigger_failed` | Inspect the indicated stage, configuration and build history before retrying. `trigger_failed` means no more specific cause was established. |
+| `processing_interrupted` | The handler did not reach a normal terminal decision. Correlate with server recovery and access logs. |
+
+IDs and counts appear only when known or measured. A missing count is not zero. With `partial=true`, counts describe only the jobs observed and builds confirmed before failure; a failing build attempt may have persisted additional state. `ledger_update_failed=true` with `ledger_update_stage` means a best-effort update failed without changing the primary outcome or HTTP response. The terminal record does not include raw errors, payloads, refs, URLs, credentials or job/build ID lists.
+
 ## Back up and restore
 
 **Controller recovery (published 0.0.35, schema 63).** Check the durable execution ID, old and new claim owners and lease times, then compare the Job UID, Pod UID, build-container ID, start time and restart count. A reused name is not proof of adoption. A registered helper can receive HTTP `425` during transfer of ownership; confirm subsequent capability issuance, published revision, terminal build status, persisted logs and artifact checksum. A `401` is not a request to retry. Before first registration, an unbound Pod cannot establish trust from an expired claim.

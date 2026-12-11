@@ -29,10 +29,31 @@ type DeliveryEventTriggerer interface {
 }
 
 type DeliveryIngressResult struct {
-	Duplicate bool
-	Delivery  domain.WebhookDelivery
-	Trigger   WebhookTriggerResult
+	Delivery               domain.WebhookDelivery
+	Trigger                WebhookTriggerResult
+	FailureStage           DeliveryStage
+	BestEffortFailureStage DeliveryStage
 }
+
+type DeliveryClaimResult struct {
+	Delivery               domain.WebhookDelivery
+	Duplicate              bool
+	FailureStage           DeliveryStage
+	BestEffortFailureStage DeliveryStage
+}
+
+type DeliveryStage string
+
+const (
+	DeliveryStageClaim           DeliveryStage = "delivery_claim"
+	DeliveryStageDuplicateLookup DeliveryStage = "duplicate_lookup"
+	DeliveryStageMarkDuplicate   DeliveryStage = "mark_duplicate"
+	DeliveryStageMarkVerified    DeliveryStage = "mark_verified"
+	DeliveryStageMarkFailed      DeliveryStage = "mark_failed"
+	DeliveryStageMarkIgnored     DeliveryStage = "mark_ignored"
+	DeliveryStageMarkMatched     DeliveryStage = "mark_matched"
+	DeliveryStageMarkQueued      DeliveryStage = "mark_queued"
+)
 
 func NewDeliveryIngressService(deliveryRepo repository.WebhookDeliveryRepository, jobService DeliveryEventTriggerer) *DeliveryIngressService {
 	return &DeliveryIngressService{deliveryRepo: deliveryRepo, jobService: jobService, metrics: observability.NewNoopWebhookIngressMetrics()}
@@ -46,17 +67,17 @@ func (s *DeliveryIngressService) SetMetrics(metrics observability.WebhookIngress
 	s.metrics = metrics
 }
 
-func (s *DeliveryIngressService) RegisterReceived(ctx context.Context, provider string, deliveryID string, eventType string) (domain.WebhookDelivery, bool, error) {
+func (s *DeliveryIngressService) RegisterReceived(ctx context.Context, provider string, deliveryID string, eventType string) (DeliveryClaimResult, error) {
 	if s.deliveryRepo == nil {
-		return domain.WebhookDelivery{}, false, ErrDeliveryRepoNotConfigured
+		return DeliveryClaimResult{FailureStage: DeliveryStageClaim}, ErrDeliveryRepoNotConfigured
 	}
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	deliveryID = strings.TrimSpace(deliveryID)
 	if provider == "" {
-		return domain.WebhookDelivery{}, false, ErrDeliveryProviderRequired
+		return DeliveryClaimResult{FailureStage: DeliveryStageClaim}, ErrDeliveryProviderRequired
 	}
 	if deliveryID == "" {
-		return domain.WebhookDelivery{}, false, ErrDeliveryIDRequired
+		return DeliveryClaimResult{FailureStage: DeliveryStageClaim}, ErrDeliveryIDRequired
 	}
 
 	now := time.Now().UTC()
@@ -75,22 +96,22 @@ func (s *DeliveryIngressService) RegisterReceived(ctx context.Context, provider 
 
 	created, err := s.deliveryRepo.Create(ctx, delivery)
 	if err == nil {
-		return created, false, nil
+		return DeliveryClaimResult{Delivery: created}, nil
 	}
 	if !errors.Is(err, repository.ErrWebhookDeliveryDuplicate) {
-		return domain.WebhookDelivery{}, false, err
+		return DeliveryClaimResult{FailureStage: DeliveryStageClaim}, err
 	}
 
 	existing, getErr := s.deliveryRepo.GetByProviderDeliveryID(ctx, provider, deliveryID)
 	if getErr != nil {
-		return domain.WebhookDelivery{}, false, getErr
+		return DeliveryClaimResult{FailureStage: DeliveryStageDuplicateLookup}, getErr
 	}
 
 	updated, updateErr := s.updateDelivery(ctx, existing, domain.WebhookDeliveryStatusDuplicate, existing.Reason)
 	if updateErr != nil {
-		return existing, true, nil
+		return DeliveryClaimResult{Delivery: existing, Duplicate: true, BestEffortFailureStage: DeliveryStageMarkDuplicate}, nil
 	}
-	return updated, true, nil
+	return DeliveryClaimResult{Delivery: updated, Duplicate: true}, nil
 }
 
 func (s *DeliveryIngressService) MarkFailed(ctx context.Context, delivery domain.WebhookDelivery, reason string) (domain.WebhookDelivery, error) {
@@ -106,26 +127,30 @@ func (s *DeliveryIngressService) MarkUnsupported(ctx context.Context, delivery d
 
 func (s *DeliveryIngressService) ProcessVerifiedEvent(ctx context.Context, delivery domain.WebhookDelivery, trigger WebhookTriggerInput) (DeliveryIngressResult, error) {
 	if s.deliveryRepo == nil {
-		return DeliveryIngressResult{}, ErrDeliveryRepoNotConfigured
+		return DeliveryIngressResult{FailureStage: DeliveryStageMarkVerified}, ErrDeliveryRepoNotConfigured
 	}
 
 	delivery = applyDeliveryTriggerMetadata(delivery, trigger)
 	verified, err := s.updateDelivery(ctx, delivery, domain.WebhookDeliveryStatusVerified, nil)
 	if err != nil {
-		return DeliveryIngressResult{}, err
+		return DeliveryIngressResult{FailureStage: DeliveryStageMarkVerified}, err
 	}
 	s.metrics.IncOutcome(verified.Provider, readOptionalDeliveryString(verified.EventType), observability.WebhookOutcomeDeliveriesVerified)
 
 	triggerResult, triggerErr := s.jobService.TriggerWebhookEvent(ctx, trigger)
 	if triggerErr != nil {
-		failed, _ := s.MarkFailed(ctx, verified, triggerErr.Error())
-		return DeliveryIngressResult{Delivery: failed}, triggerErr
+		failed, markErr := s.MarkFailed(ctx, verified, triggerErr.Error())
+		result := DeliveryIngressResult{Delivery: failed, Trigger: triggerResult}
+		if markErr != nil {
+			result.BestEffortFailureStage = DeliveryStageMarkFailed
+		}
+		return result, triggerErr
 	}
 
 	if triggerResult.MatchedJobs == 0 {
 		ignored, ignoredErr := s.updateDelivery(ctx, verified, domain.WebhookDeliveryStatusIgnoredNoMatch, triggerResult.NoMatchReason)
 		if ignoredErr != nil {
-			return DeliveryIngressResult{}, ignoredErr
+			return DeliveryIngressResult{Trigger: triggerResult, FailureStage: DeliveryStageMarkIgnored}, ignoredErr
 		}
 		return DeliveryIngressResult{Delivery: ignored, Trigger: triggerResult}, nil
 	}
@@ -136,12 +161,12 @@ func (s *DeliveryIngressService) ProcessVerifiedEvent(ctx context.Context, deliv
 	matched.QueuedBuildID = firstBuildID
 	matched, err = s.updateDelivery(ctx, matched, domain.WebhookDeliveryStatusMatched, nil)
 	if err != nil {
-		return DeliveryIngressResult{}, err
+		return DeliveryIngressResult{Trigger: triggerResult, FailureStage: DeliveryStageMarkMatched}, err
 	}
 
 	queued, err := s.updateDelivery(ctx, matched, domain.WebhookDeliveryStatusQueued, nil)
 	if err != nil {
-		return DeliveryIngressResult{}, err
+		return DeliveryIngressResult{Trigger: triggerResult, FailureStage: DeliveryStageMarkQueued}, err
 	}
 
 	return DeliveryIngressResult{Delivery: queued, Trigger: triggerResult}, nil

@@ -307,6 +307,8 @@ func main() {
 	jobHandler.SetAuthorization(authMode, projectMembershipService)
 	projectHandler.SetAuthorization(authMode, projectMembershipService)
 	userHandler := handler.NewUserHandler(userService, authMode)
+	serviceAccountService := service.NewServiceAccountService(repositorypostgres.NewServiceAccountRepository(db))
+	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, authMode, cfg.OIDCRedirectURL)
 	serverInfoHandler := handler.NewServerInfoHandler()
 	apiTokenHandler := handler.NewAPITokenHandler(apiTokenService)
 	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode)
@@ -415,6 +417,7 @@ func main() {
 		apphttp.WithSCMHandler(scmHandler),
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
+		apphttp.WithServiceAccountHandler(serviceAccountHandler),
 		apphttp.WithServerInfoHandler(serverInfoHandler),
 		apphttp.WithAPITokenHandler(apiTokenHandler),
 		apphttp.WithProjectMembershipHandler(projectMembershipHandler),

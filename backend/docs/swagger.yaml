@@ -958,6 +958,21 @@ definitions:
       repo_url:
         type: string
     type: object
+  api.CreateServiceAccountRequest:
+    properties:
+      description:
+        maxLength: 1000
+        type: string
+      display_name:
+        maxLength: 120
+        type: string
+      slug:
+        maxLength: 63
+        type: string
+    required:
+    - display_name
+    - slug
+    type: object
   api.CreateUserRequest:
     properties:
       display_name:
@@ -1245,6 +1260,15 @@ definitions:
         type: string
       webhook_configured:
         type: boolean
+    type: object
+  api.GrantServiceAccountProjectRequest:
+    properties:
+      role:
+        enum:
+        - viewer
+        type: string
+    required:
+    - role
     type: object
   api.ImageExecutionResponse:
     properties:
@@ -1940,6 +1964,96 @@ definitions:
       version:
         type: string
     type: object
+  api.ServiceAccountDetailEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.ServiceAccountDetailResponse'
+    type: object
+  api.ServiceAccountDetailResponse:
+    properties:
+      created_at:
+        type: string
+      created_by_principal_id:
+        type: string
+      description:
+        type: string
+        x-nullable: true
+      display_name:
+        type: string
+      id:
+        type: string
+      project_grants:
+        items:
+          $ref: '#/definitions/api.ServiceAccountGrantResponse'
+        type: array
+      slug:
+        type: string
+      status:
+        enum:
+        - active
+        - inactive
+        type: string
+      updated_at:
+        type: string
+    type: object
+  api.ServiceAccountEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.ServiceAccountResponse'
+    type: object
+  api.ServiceAccountGrantEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.ServiceAccountGrantResponse'
+    type: object
+  api.ServiceAccountGrantResponse:
+    properties:
+      created_at:
+        type: string
+      project_id:
+        type: string
+      role:
+        enum:
+        - viewer
+        type: string
+      updated_at:
+        type: string
+    type: object
+  api.ServiceAccountListEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.ServiceAccountListResponse'
+    type: object
+  api.ServiceAccountListResponse:
+    properties:
+      service_accounts:
+        items:
+          $ref: '#/definitions/api.ServiceAccountResponse'
+        type: array
+    type: object
+  api.ServiceAccountResponse:
+    properties:
+      created_at:
+        type: string
+      created_by_principal_id:
+        type: string
+      description:
+        type: string
+        x-nullable: true
+      display_name:
+        type: string
+      id:
+        type: string
+      slug:
+        type: string
+      status:
+        enum:
+        - active
+        - inactive
+        type: string
+      updated_at:
+        type: string
+    type: object
   api.SlackIdentityWorkspaceResponse:
     properties:
       id:
@@ -2109,6 +2223,16 @@ definitions:
       slug:
         type: string
     type: object
+  api.UpdateServiceAccountRequest:
+    properties:
+      description:
+        maxLength: 1000
+        type: string
+        x-nullable: true
+      display_name:
+        maxLength: 120
+        type: string
+    type: object
   api.UpdateUserRequest:
     properties:
       display_name:
@@ -2223,6 +2347,364 @@ info:
   title: Coyote CI API
   version: "0.1"
 paths:
+  /admin/service-accounts:
+    get:
+      description: Requires an active human OIDC administrator session.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ServiceAccountListEnvelope'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List service accounts
+      tags:
+      - service-accounts
+    post:
+      consumes:
+      - application/json
+      description: Requires an active human OIDC administrator session and a same-origin
+        request.
+      parameters:
+      - description: Service account
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/api.CreateServiceAccountRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/api.ServiceAccountEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Create a service account
+      tags:
+      - service-accounts
+  /admin/service-accounts/{id}:
+    get:
+      description: Requires an active human OIDC administrator session.
+      parameters:
+      - description: Service account principal UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ServiceAccountDetailEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Inspect a service account and its project grants
+      tags:
+      - service-accounts
+    patch:
+      consumes:
+      - application/json
+      description: Requires a same-origin OIDC administrator request. Only display_name
+        and description may change; null clears description.
+      parameters:
+      - description: Service account principal UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Metadata patch
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/api.UpdateServiceAccountRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ServiceAccountEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Update service account metadata
+      tags:
+      - service-accounts
+  /admin/service-accounts/{id}/disable:
+    post:
+      description: Requires a same-origin OIDC administrator request. Retains project
+        grants; repeating this request is a no-op.
+      parameters:
+      - description: Service account principal UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ServiceAccountEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Disable a service account
+      tags:
+      - service-accounts
+  /admin/service-accounts/{id}/projects/{projectID}:
+    delete:
+      description: Requires a same-origin OIDC administrator request. An absent grant
+        on an existing account is a no-op.
+      parameters:
+      - description: Service account principal UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Project UUID
+        in: path
+        name: projectID
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Remove a service account project grant
+      tags:
+      - service-accounts
+    put:
+      consumes:
+      - application/json
+      description: Requires a same-origin OIDC administrator request. An existing
+        viewer grant is unchanged.
+      parameters:
+      - description: Service account principal UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Project UUID
+        in: path
+        name: projectID
+        required: true
+        type: string
+      - description: Viewer grant
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/api.GrantServiceAccountProjectRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ServiceAccountGrantEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Grant viewer access to a service account
+      tags:
+      - service-accounts
+  /admin/service-accounts/{id}/reactivate:
+    post:
+      description: Requires a same-origin OIDC administrator request. Repeating this
+        request is a no-op.
+      parameters:
+      - description: Service account principal UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ServiceAccountEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Reactivate a service account
+      tags:
+      - service-accounts
   /application-releases/{releaseID}:
     get:
       description: Returns a generic application release and its expected output publication

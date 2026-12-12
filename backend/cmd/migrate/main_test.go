@@ -230,7 +230,7 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	db := migrationDatabase(t)
-	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "65", policy{guard: true, maintenance: true})
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 		t.Fatal("new identity query unexpectedly works before migration")
 	}
 	execSQL(`CREATE INDEX idx_project_memberships_principal_id ON project_memberships (user_id)`)
-	if upErr := migrate(ctx, provider, "up", io.Discard); upErr == nil || !strings.Contains(upErr.Error(), "idx_project_memberships_principal_id") {
+	if _, upErr := provider.UpTo(ctx, 65); upErr == nil || !strings.Contains(upErr.Error(), "idx_project_memberships_principal_id") {
 		t.Fatalf("expected late DDL failure, got %v", upErr)
 	}
 	if read(`SELECT (to_regclass('principals') IS NULL AND NOT EXISTS (SELECT FROM goose_db_version WHERE version_id=65))::text`) != "true" ||
@@ -329,7 +329,7 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 		t.Fatal("failed migration did not restore schema and data")
 	}
 	execSQL(`DROP INDEX idx_project_memberships_principal_id`)
-	if upErr := migrate(ctx, provider, "up", io.Discard); upErr != nil {
+	if _, upErr := provider.UpTo(ctx, 65); upErr != nil {
 		t.Fatal(upErr)
 	}
 	const migratedGrants = `SELECT jsonb_agg((to_jsonb(m) - 'principal_id') || jsonb_build_object('user_id', principal_id) ORDER BY principal_id)::text FROM project_memberships m`
@@ -350,6 +350,15 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 	}
 	if read(`SELECT count(*)::text FROM pg_constraint WHERE conname IN ('principals_human_profile_fkey','users_human_principal_fkey','project_memberships_principal_id_fkey') AND convalidated`) != "3" {
 		t.Fatal("principal foreign keys were not validated")
+	}
+	const principalRows = `SELECT jsonb_agg((to_jsonb(p) - 'service_account_profile_id') ORDER BY id)::text FROM principals p`
+	principalsBefore := read(principalRows)
+	if _, upErr := provider.UpTo(ctx, 66); upErr != nil {
+		t.Fatal(upErr)
+	}
+	if read(principalRows) != principalsBefore || read(pairedUsers) != usersBefore || read(migratedGrants) != grantsBefore ||
+		read(tokens) != tokensBefore || read(events) != eventsBefore || read(builds) != buildsBefore || read(humanLinks) != linksBefore {
+		t.Fatal("migration 66 changed human identity, credentials, grants, or attribution")
 	}
 	users := postgres.NewUserRepository(db)
 	middleware := auth.Middleware(auth.MiddlewareConfig{
@@ -398,6 +407,65 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 			AND NOT EXISTS (SELECT FROM user_notification_preferences)
 			AND NOT EXISTS (SELECT FROM user_slack_identities))::text`) != "true" {
 		t.Fatal("principal deletion did not preserve historical cascade and nulling behavior")
+	}
+}
+
+func TestPostgresServiceAccountMigration66(t *testing.T) {
+	for _, fresh := range []bool{true, false} {
+		name := "upgrade"
+		if fresh {
+			name = "fresh"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			db := migrationDatabase(t)
+			files := os.DirFS("../../db/migrations")
+			provider, err := newProvider(db, files, "", policy{guard: true, online: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !fresh {
+				if _, upErr := provider.UpTo(ctx, 65); upErr != nil {
+					t.Fatal(upErr)
+				}
+				if _, upErr := provider.UpTo(ctx, 66); upErr == nil || !strings.Contains(upErr.Error(), "66 requires an acknowledged maintenance window") {
+					t.Fatalf("expected maintenance refusal despite online approval: %v", upErr)
+				}
+				provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, createErr := db.ExecContext(ctx, `CREATE TABLE audit_events (id UUID)`); createErr != nil {
+					t.Fatal(createErr)
+				}
+				if _, upErr := provider.UpTo(ctx, 66); upErr == nil || !strings.Contains(upErr.Error(), "audit_events") {
+					t.Fatalf("expected migration rollback: %v", upErr)
+				}
+				var rolledBack bool
+				if queryErr := db.QueryRowContext(ctx, `SELECT to_regclass('service_accounts') IS NULL
+					AND NOT EXISTS (SELECT FROM goose_db_version WHERE version_id=66)
+					AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='principals'::regclass AND attname='service_account_profile_id')`).Scan(&rolledBack); queryErr != nil || !rolledBack {
+					t.Fatalf("migration was not atomic: %v", queryErr)
+				}
+				if _, dropErr := db.ExecContext(ctx, `DROP TABLE audit_events`); dropErr != nil {
+					t.Fatal(dropErr)
+				}
+			}
+			if _, upErr := provider.UpTo(ctx, 66); upErr != nil {
+				t.Fatal(upErr)
+			}
+			var ready bool
+			if queryErr := db.QueryRowContext(ctx, `SELECT to_regclass('service_accounts') IS NOT NULL
+				AND to_regclass('audit_events') IS NOT NULL AND EXISTS (SELECT FROM goose_db_version WHERE version_id=66 AND is_applied)
+				AND (SELECT count(*) FROM pg_constraint WHERE conname IN ('principals_service_account_profile_fkey',
+				'principals_service_account_role_check', 'service_accounts_id_fkey') AND convalidated)=3`).Scan(&ready); queryErr != nil || !ready {
+				t.Fatalf("schema 66 not installed: %v", queryErr)
+			}
+			if downErr := migrate(ctx, provider, "down", io.Discard); downErr == nil || !strings.Contains(downErr.Error(), "66 cannot be reversed automatically") {
+				t.Fatalf("expected forward-only migration: %v", downErr)
+			}
+		})
 	}
 }
 

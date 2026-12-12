@@ -82,6 +82,10 @@ const MyNotificationsPage = lazyPage(
   "MyNotificationsPage",
 );
 const UsersPage = lazyPage(() => import("../pages/UsersPage"), "UsersPage");
+const ServiceAccountsPage = lazyPage(
+  () => import("../pages/ServiceAccountsPage"),
+  "ServiceAccountsPage",
+);
 const CredentialsPage = lazyPage(
   () => import("../pages/CredentialsPage"),
   "CredentialsPage",
@@ -129,6 +133,11 @@ export const appRoutes: RouteObject[] = [
       { path: "/settings/profile", element: <ProfilePage /> },
       { path: "/settings/my-notifications", element: <MyNotificationsPage /> },
       { path: "/settings/users", element: <UsersPage /> },
+      { path: "/settings/service-accounts", element: <ServiceAccountsPage /> },
+      {
+        path: "/settings/service-accounts/:id",
+        element: <ServiceAccountsPage />,
+      },
       { path: "/settings/credentials", element: <CredentialsPage /> },
       { path: "/settings/notifications", element: <NotificationsPage /> },
       {

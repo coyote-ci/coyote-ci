@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import { Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { AppShell, type AppShellNavigationSection } from "./AppShell";
-import { useAuth } from "../auth-context";
+import { canManageServiceAccounts, useAuth } from "../auth-context";
 import { useTheme } from "../theme-context";
 
 const primaryNavigation: AppShellNavigationSection[] = [
@@ -40,6 +40,7 @@ function isPublicRoute(pathname: string): boolean {
 export function Layout() {
   const location = useLocation();
   const { theme, toggleTheme } = useTheme();
+  const auth = useAuth();
   const {
     currentUser,
     authMode,
@@ -50,7 +51,7 @@ export function Layout() {
     login,
     logout,
     refreshCurrentUser,
-  } = useAuth();
+  } = auth;
   const isAnonymous = authStatus === "unauthenticated";
   const showNavigation = authStatus === "authenticated";
   const showUsersLink = authMode === "disabled" || isGlobalAdmin;
@@ -76,6 +77,11 @@ export function Layout() {
       visible: showTokensLink,
     },
     { to: "/settings/users", label: "Users", visible: showUsersLink },
+    {
+      to: "/settings/service-accounts",
+      label: "Service Accounts",
+      visible: canManageServiceAccounts(auth),
+    },
   ];
 
   return (

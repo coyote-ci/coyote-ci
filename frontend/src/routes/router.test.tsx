@@ -12,9 +12,13 @@ import {
   getAuthConfig,
   getMe,
   getMyEmailNotificationTarget,
+  getServiceAccount,
   listBuilds,
   listProjects,
+  listPublicProjects,
   listQueue,
+  listServiceAccountCredentials,
+  listServiceAccounts,
   listWorkers,
 } from "../api";
 import { installMockLocalStorage } from "../test/browserMocks";
@@ -28,9 +32,13 @@ vi.mock("../api", async () => {
     getAuthConfig: vi.fn(),
     getMe: vi.fn(),
     getMyEmailNotificationTarget: vi.fn(),
+    getServiceAccount: vi.fn(),
     listProjects: vi.fn(),
+    listPublicProjects: vi.fn(),
     listQueue: vi.fn(),
     listBuilds: vi.fn(),
+    listServiceAccountCredentials: vi.fn(),
+    listServiceAccounts: vi.fn(),
     listWorkers: vi.fn(),
   };
 });
@@ -229,5 +237,106 @@ describe("router dashboard home", () => {
     expect(
       screen.getByRole("link", { name: "Settings", current: "location" }),
     ).toBeTruthy();
+  });
+});
+
+describe("service account routes", () => {
+  const accountID = "58d23cd2-18c0-4ccc-872d-0a68939c8e51";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    installMockLocalStorage();
+    installMatchMedia(false);
+    vi.mocked(getAuthConfig).mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/login",
+    });
+    vi.mocked(listProjects).mockResolvedValue([]);
+    vi.mocked(listPublicProjects).mockResolvedValue([]);
+    vi.mocked(listServiceAccountCredentials).mockResolvedValue([]);
+    vi.mocked(listServiceAccounts).mockResolvedValue([]);
+    vi.mocked(getServiceAccount).mockResolvedValue({
+      id: accountID,
+      slug: "publisher",
+      display_name: "Publisher",
+      description: null,
+      status: "active",
+      created_by_principal_id: "admin-id",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      project_grants: [],
+    });
+  });
+
+  it("opens both routes for a session-authenticated OIDC admin", async () => {
+    vi.mocked(getMe).mockResolvedValue({
+      auth_mode: "oidc",
+      auth_method: "oidc",
+      email_verified: true,
+      user: {
+        id: "admin-id",
+        email: "admin@example.com",
+        global_role: "admin",
+      },
+    });
+    const router = renderRouter([`/settings/service-accounts/${accountID}`]);
+    expect(
+      await screen.findByRole("heading", { name: "Publisher" }),
+    ).toBeTruthy();
+    expect(getServiceAccount).toHaveBeenCalledExactlyOnceWith(accountID);
+    expect(listServiceAccountCredentials).toHaveBeenCalledExactlyOnceWith(
+      accountID,
+    );
+    expect(
+      screen.getByRole("link", {
+        name: "Service Accounts",
+        current: "location",
+      }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("link", { name: "All service accounts" }));
+    expect(await screen.findByText("No service accounts yet.")).toBeTruthy();
+    expect(listServiceAccounts).toHaveBeenCalledTimes(1);
+    expect(router.state.location.pathname).toBe("/settings/service-accounts");
+  });
+
+  it.each([
+    ["oidc", "oidc", "user"],
+    ["oidc", "api_token", "admin"],
+    ["oidc", "header", "admin"],
+    ["oidc", undefined, "admin"],
+    ["header", "header", "admin"],
+    ["disabled", undefined, "admin"],
+  ] as const)(
+    "denies direct entry without fetching (%s, %s, %s)",
+    async (mode, method, role) => {
+      vi.mocked(getMe).mockResolvedValue({
+        auth_mode: mode,
+        auth_method: method,
+        email_verified: null,
+        user: { id: "user-id", email: "user@example.com", global_role: role },
+      });
+      renderRouter([`/settings/service-accounts/${accountID}`]);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "An active OIDC global administrator session is required.",
+      );
+      expect(
+        screen.queryByRole("link", { name: "Service Accounts" }),
+      ).toBeNull();
+      expect(getServiceAccount).not.toHaveBeenCalled();
+      expect(listServiceAccounts).not.toHaveBeenCalled();
+      expect(listServiceAccountCredentials).not.toHaveBeenCalled();
+      expect(listProjects).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses the public redirect for anonymous direct entry without fetching account data", async () => {
+    vi.mocked(getMe).mockRejectedValue(
+      new APIError(401, "authentication required"),
+    );
+    const router = renderRouter(["/settings/service-accounts"]);
+    await screen.findByRole("heading", { name: "Public Projects" });
+    expect(router.state.location.pathname).toBe("/projects");
+    expect(listServiceAccounts).not.toHaveBeenCalled();
+    expect(getServiceAccount).not.toHaveBeenCalled();
   });
 });

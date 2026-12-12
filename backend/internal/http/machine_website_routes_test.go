@@ -63,22 +63,37 @@ func (grants machineRouteGrants) GetProjectMembership(_ context.Context, project
 	return domain.ProjectMembership{ProjectID: projectID, PrincipalID: accountID, Role: role}, nil
 }
 
-type machineRouteTags struct {
-	repository.VersionTagRepository
-	tags []domain.VersionTag
+type machineRouteJobs struct {
+	*repositorymemory.JobRepository
 }
 
-func (repo machineRouteTags) ListByJobIDAndVersion(context.Context, string, string) ([]domain.VersionTag, error) {
+func (repo machineRouteJobs) GetByID(ctx context.Context, id string) (domain.Job, error) {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return domain.Job{}, repository.ErrJobNotFound
+	}
+	return repo.JobRepository.GetByID(ctx, parsed.String())
+}
+
+type machineRouteTags struct {
+	repository.VersionTagRepository
+	tags         []domain.VersionTag
+	queriedJobID string
+}
+
+func (repo *machineRouteTags) ListByJobIDAndVersion(_ context.Context, jobID string, _ string) ([]domain.VersionTag, error) {
+	repo.queriedJobID = jobID
 	return repo.tags, nil
 }
 
-func (repo machineRouteTags) ListByArtifactID(context.Context, string) ([]domain.VersionTag, error) {
+func (repo *machineRouteTags) ListByArtifactID(context.Context, string) ([]domain.VersionTag, error) {
 	return repo.tags, nil
 }
 
 func TestMachineOperationWebsiteRoutes(t *testing.T) {
 	ctx := context.Background()
-	projectID, foreignProjectID, jobID, buildID, artifactID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	jobID := "abcdef01-2345-4678-89ab-cdef01234567"
+	projectID, foreignProjectID, buildID, artifactID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	otherBuildID, foreignArtifactID, foreignJobID := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	const sensitive = "fixture-not-for-machine-output"
 	const content = "representative website artifact bytes\n"
@@ -132,10 +147,11 @@ func TestMachineOperationWebsiteRoutes(t *testing.T) {
 	foreignTag.JobID, foreignTag.ArtifactID = foreignJobID, &foreignArtifactID
 	channel.Kind, channel.ArtifactID = domain.VersionTagKindChannel, &wrongTarget
 	image.TargetType, image.ArtifactID, image.ManagedImageVersionID = domain.VersionTagTargetManagedImageVersion, nil, &wrongTarget
-	versionService := versiontagsvc.NewService(machineRouteTags{tags: []domain.VersionTag{version, foreignTag, channel, image}})
+	tagRepo := &machineRouteTags{tags: []domain.VersionTag{version, foreignTag, channel, image}}
+	versionService := versiontagsvc.NewService(tagRepo)
 	buildService := buildsvc.NewBuildService(buildRepo, nil, nil)
 	buildService.SetArtifactPersistence(artifactRepo, artifact.NewStoreResolver(domain.StorageProviderFilesystem, map[domain.StorageProvider]artifact.Store{domain.StorageProviderFilesystem: store}), "")
-	jobService := service.NewJobService(jobRepo, buildService).WithProjectRepository(projectRepo)
+	jobService := service.NewJobService(machineRouteJobs{jobRepo}, buildService).WithProjectRepository(projectRepo)
 	projectService := service.NewProjectService(projectRepo)
 	catalog := &routeArtifactRepo{records: []domain.ArtifactRecord{{Artifact: item, Build: build}, {Artifact: foreignItem, Build: foreignBuild}}}
 	artifactService := artifactsvc.NewService(catalog)
@@ -194,6 +210,12 @@ func TestMachineOperationWebsiteRoutes(t *testing.T) {
 		}
 		return resp.Body.String()
 	}
+	t.Run("uppercase job UUID", func(t *testing.T) {
+		body := request("/api/jobs/"+strings.ToUpper(jobID)+"/version-tags?version=v1", allowed, http.StatusOK)
+		if !strings.Contains(body, artifactID) || tagRepo.queriedJobID != jobID {
+			t.Fatalf("expected the artifact binding and canonical query job ID %q, got query %q and body %s", jobID, tagRepo.queriedJobID, body)
+		}
+	})
 	for _, test := range []struct{ path, missing, contains string }{
 		{project, artifactOnly, projectID}, {job, artifactOnly, repositoryURL}, {job + "/version-tags?version=v1", artifactOnly, artifactID},
 		{artifactPath, buildOnly, checksum}, {buildPath, artifactOnly, commit}, {download, buildOnly, content},

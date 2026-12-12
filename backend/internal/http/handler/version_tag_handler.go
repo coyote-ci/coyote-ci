@@ -186,20 +186,25 @@ func (h *VersionTagHandler) ListJobVersionTags(w http.ResponseWriter, r *http.Re
 	if !requireAPITokenScope(w, r, domain.APITokenScopeArtifactRead) || !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
 		return
 	}
+	isMachine := auth.IsMachine(r.Context())
+	lookupJobID := jobID
 	if normalizedAuthMode(h.authMode) != auth.ModeDisabled {
 		job, ok := h.loadJob(w, r, jobID)
 		if !ok || !authorizeProject(w, r, h.authMode, h.projectRoles, job.ProjectID, auth.CanReadProjectResources, "project membership is required") {
 			return
 		}
+		if isMachine {
+			lookupJobID = job.ID
+		}
 	}
 	version := r.URL.Query().Get("version")
-	tags, err := h.service.ListJobVersionTags(r.Context(), jobID, version)
+	tags, err := h.service.ListJobVersionTags(r.Context(), lookupJobID, version)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
-	if auth.IsMachine(r.Context()) {
-		tags = machineArtifactVersionTags(tags, jobID, "")
+	if isMachine {
+		tags = machineArtifactVersionTags(tags, lookupJobID, "")
 		auth.RecordMachineCredentialUse(r.Context())
 	}
 	writeDataJSON(w, http.StatusOK, api.JobVersionTagsResponse{JobID: jobID, Version: strings.TrimSpace(version), Tags: toVersionTagResponses(tags)})

@@ -127,6 +127,45 @@ changes, drain work and stop every database consumer before invoking Helm; zero
 replicas in the same upgrade take effect only after its pre-upgrade hook. V3
 `compatibility.maintenance` describes support lifecycle, not downtime permission.
 
+### Migration 65: shared principal maintenance cutover
+
+Migration 65 removes `users.global_role` and renames `project_memberships.user_id`.
+Old server, MCP, and worker binaries are incompatible with schema 65; new
+binaries must not serve against an earlier schema. Use a maintenance window,
+not `migration.onlineUpgradeApproved`.
+
+1. Block external ingress and new triggers. Stop new claims and drain in-flight
+   builds, execution workloads, workspace helpers, and background tasks. Keep
+   internal completion paths available until the drain is done.
+2. Stop every old server, MCP, worker, and external consumer of the database,
+   including workers in the Helm execution namespace. Pause autoscalers and
+   reconcilers that could restart them. Confirm consumers have exited before
+   migrating. Scaling down in the same Helm upgrade is too late: the blocking
+   pre-upgrade hook runs first.
+3. Check actual Goose migration history; do not assume version 64 is applied.
+   Secure a verified, restorable database backup and matching artifact/workspace
+   storage snapshot. Retain the session signing configuration and exact old
+   application images. Record the pre-cutover user IDs, roles, memberships,
+   timestamps, and attribution for comparison without exposing credentials.
+4. Apply the pinned migration image targeting 65. For Helm, set
+   `migration.maintenanceAcknowledged: true`. To inspect migrated data before
+   starting new consumers, keep their desired replicas at zero during this
+   upgrade, then use an already-current upgrade to restore replica counts. For
+   Compose, run the one-shot migrator while consumers are stopped.
+5. Verify Goose history, one active human principal per existing user with
+   unchanged ID, role and timestamps, complete membership parity, validated
+   foreign keys, and unchanged token and attribution rows. Keep ingress closed.
+6. Start only the new server, MCP, and compatible workers. Smoke-test existing
+   sessions and PATs, admin/viewer and cross-project authorization, artifact
+   reads, and an execution through completion. Reopen ingress, resume triggers,
+   and restore autoscaling and reconciliation once checks pass.
+
+Goose applies 65 transactionally; failure rolls back that migration, not
+earlier successful migrations in the same run. Verify actual schema history
+before choosing recovery. `Down` is intentionally unsupported. After commit,
+use a forward fix or restore the verified database and matching storage backup
+with compatible binaries. Helm rollback alone does not restore the schema.
+
 ### Failure and retry
 
 1. Inspect the failed release and retained Job before changing anything:

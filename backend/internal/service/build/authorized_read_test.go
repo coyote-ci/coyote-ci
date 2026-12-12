@@ -25,7 +25,7 @@ func TestAuthorizedReaderGetBuild(t *testing.T) {
 	reader := NewAuthorizedReader(
 		NewBuildService(buildRepo, nil, nil),
 		authorization.NewAuthorizer(false, buildMembershipLookup{memberships: map[string]domain.ProjectMembership{
-			"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
+			"project-1": {ProjectID: "project-1", PrincipalID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
 		}}),
 	)
 	viewer := authorization.NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
@@ -107,7 +107,7 @@ func TestAuthorizedReaderBuildFailuresAndStepLogs(t *testing.T) {
 	reader := NewAuthorizedReader(
 		NewBuildService(buildRepo, nil, logSink),
 		authorization.NewAuthorizer(false, buildMembershipLookup{memberships: map[string]domain.ProjectMembership{
-			"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
+			"project-1": {ProjectID: "project-1", PrincipalID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
 		}}),
 	)
 	readPrincipal := authorization.NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
@@ -229,9 +229,9 @@ type buildMembershipLookup struct {
 	memberships map[string]domain.ProjectMembership
 }
 
-func (s buildMembershipLookup) GetProjectMembership(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
+func (s buildMembershipLookup) GetProjectMembership(_ context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
 	membership, ok := s.memberships[projectID]
-	if !ok || membership.UserID != userID {
+	if !ok || membership.PrincipalID != principalID {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return membership, nil

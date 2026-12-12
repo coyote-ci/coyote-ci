@@ -200,7 +200,7 @@ func (s artifactStubProjectRoleLookup) GetProjectMembership(_ context.Context, p
 	if s.err != nil {
 		return domain.ProjectMembership{}, s.err
 	}
-	if s.membership.ProjectID != projectID || s.membership.UserID != userID {
+	if s.membership.ProjectID != projectID || s.membership.PrincipalID != userID {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return s.membership, nil
@@ -813,12 +813,12 @@ func TestArtifactHandlerFiltersArtifactsByProjectAccess(t *testing.T) {
 	handler := &ArtifactHandler{
 		authMode: auth.ModeHeader,
 		projectRoles: artifactStubProjectRoleLookup{membership: domain.ProjectMembership{
-			ProjectID: "project-1",
-			UserID:    "user-1",
-			Role:      domain.ProjectMemberRoleViewer,
+			ProjectID:   "project-1",
+			PrincipalID: "user-1",
+			Role:        domain.ProjectMemberRoleViewer,
 		}},
 	}
-	ctx := auth.WithUser(context.Background(), domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleUser})
+	ctx := withTestUser(context.Background(), domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleUser})
 	jobID := "job-1"
 	items, err := handler.filterArtifactsForRead(ctx, []domain.ArtifactBrowseItem{
 		{Key: "one", ProjectID: "project-1", Versions: []domain.ArtifactBrowseVersion{{Artifact: domain.BuildArtifact{ID: "artifact-1"}, Build: domain.Build{ID: "build-1", ProjectID: "project-1", JobID: &jobID}}}},

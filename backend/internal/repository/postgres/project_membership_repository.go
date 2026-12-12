@@ -21,35 +21,40 @@ func NewProjectMembershipRepository(db *sql.DB) *ProjectMembershipRepository {
 
 func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership domain.ProjectMembership) (domain.ProjectMembership, error) {
 	const query = `
-		INSERT INTO project_memberships (project_id, user_id, role, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (project_id, user_id) DO UPDATE
+		INSERT INTO project_memberships (project_id, principal_id, role, created_at, updated_at)
+		SELECT $1, u.id, $3, $4, $5 FROM users u
+		JOIN principals p ON p.human_profile_id = u.id
+		WHERE u.id = $2
+		ON CONFLICT (project_id, principal_id) DO UPDATE
 		SET role = EXCLUDED.role,
 			updated_at = EXCLUDED.updated_at
-		RETURNING project_id, user_id, role, created_at, updated_at
+		RETURNING project_id, principal_id, role, created_at, updated_at
 	`
 
 	upserted, err := scanProjectMembership(r.db.QueryRowContext(ctx, query,
 		membership.ProjectID,
-		membership.UserID,
+		membership.PrincipalID,
 		membership.Role,
 		membership.CreatedAt,
 		membership.UpdatedAt,
 	))
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ProjectMembership{}, repository.ErrUserNotFound
+		}
 		return domain.ProjectMembership{}, mapProjectMembershipWriteError(err)
 	}
 	return upserted, nil
 }
 
-func (r *ProjectMembershipRepository) Get(ctx context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
+func (r *ProjectMembershipRepository) Get(ctx context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
 	const query = `
-		SELECT project_id, user_id, role, created_at, updated_at
+		SELECT project_id, principal_id, role, created_at, updated_at
 		FROM project_memberships
-		WHERE project_id = $1 AND user_id = $2
+		WHERE project_id = $1 AND principal_id = $2
 	`
 
-	membership, err := scanProjectMembership(r.db.QueryRowContext(ctx, query, projectID, userID))
+	membership, err := scanProjectMembership(r.db.QueryRowContext(ctx, query, projectID, principalID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
@@ -59,15 +64,15 @@ func (r *ProjectMembershipRepository) Get(ctx context.Context, projectID string,
 	return membership, nil
 }
 
-func (r *ProjectMembershipRepository) ListByUserID(ctx context.Context, userID string) (memberships []domain.ProjectMembership, err error) {
+func (r *ProjectMembershipRepository) ListByPrincipalID(ctx context.Context, principalID string) (memberships []domain.ProjectMembership, err error) {
 	const query = `
-		SELECT project_id, user_id, role, created_at, updated_at
+		SELECT project_id, principal_id, role, created_at, updated_at
 		FROM project_memberships
-		WHERE user_id = $1
+		WHERE principal_id = $1
 		ORDER BY project_id ASC
 	`
 
-	rows, err := r.db.QueryContext(ctx, query, userID)
+	rows, err := r.db.QueryContext(ctx, query, principalID)
 	if err != nil {
 		return nil, err
 	}
@@ -93,11 +98,11 @@ func (r *ProjectMembershipRepository) ListByUserID(ctx context.Context, userID s
 
 func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, projectID string) (memberships []domain.ProjectMembershipWithUser, err error) {
 	const query = `
-		SELECT pm.project_id, pm.user_id, pm.role, pm.created_at, pm.updated_at, u.email, u.display_name
+		SELECT pm.project_id, pm.principal_id, pm.role, pm.created_at, pm.updated_at, u.email, u.display_name
 		FROM project_memberships pm
-		JOIN users u ON u.id = pm.user_id
+		JOIN users u ON u.id = pm.principal_id
 		WHERE pm.project_id = $1
-		ORDER BY u.email ASC, pm.user_id ASC
+		ORDER BY u.email ASC, pm.principal_id ASC
 	`
 
 	rows, err := r.db.QueryContext(ctx, query, projectID)
@@ -124,12 +129,13 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 	return memberships, nil
 }
 
-func (r *ProjectMembershipRepository) Delete(ctx context.Context, projectID string, userID string) error {
+func (r *ProjectMembershipRepository) Delete(ctx context.Context, projectID string, principalID string) error {
 	const query = `
 		DELETE FROM project_memberships
-		WHERE project_id = $1 AND user_id = $2
+		WHERE project_id = $1 AND principal_id = $2
+		AND EXISTS (SELECT 1 FROM users WHERE users.id = $2)
 	`
-	result, err := r.db.ExecContext(ctx, query, projectID, userID)
+	result, err := r.db.ExecContext(ctx, query, projectID, principalID)
 	if err != nil {
 		return err
 	}
@@ -148,7 +154,7 @@ func scanProjectMembership(scanner rowScanner) (domain.ProjectMembership, error)
 	var role string
 	err := scanner.Scan(
 		&membership.ProjectID,
-		&membership.UserID,
+		&membership.PrincipalID,
 		&role,
 		&membership.CreatedAt,
 		&membership.UpdatedAt,
@@ -166,7 +172,7 @@ func scanProjectMembershipWithUser(scanner rowScanner) (domain.ProjectMembership
 	var displayName sql.NullString
 	err := scanner.Scan(
 		&membership.ProjectID,
-		&membership.UserID,
+		&membership.PrincipalID,
 		&role,
 		&membership.CreatedAt,
 		&membership.UpdatedAt,
@@ -189,7 +195,7 @@ func mapProjectMembershipWriteError(err error) error {
 		switch pgErr.ConstraintName {
 		case "project_memberships_project_id_fkey":
 			return repository.ErrProjectNotFound
-		case "project_memberships_user_id_fkey":
+		case "project_memberships_principal_id_fkey":
 			return repository.ErrUserNotFound
 		}
 	}

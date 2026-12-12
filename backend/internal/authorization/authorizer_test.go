@@ -11,7 +11,7 @@ import (
 
 func TestAuthorizerRequireProjectRole(t *testing.T) {
 	lookup := &stubMembershipLookup{memberships: map[string]domain.ProjectMembership{
-		"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
+		"project-1": {ProjectID: "project-1", PrincipalID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
 	}}
 	viewer := NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
 	admin := NewHumanPrincipal("admin-1", domain.GlobalRoleAdmin)
@@ -134,8 +134,8 @@ func TestAuthorizerFilterProjectIDsUsesBatchedLookup(t *testing.T) {
 	lookup := &stubMembershipLookup{
 		batched: true,
 		memberships: map[string]domain.ProjectMembership{
-			"project-viewer": {ProjectID: "project-viewer", UserID: "user-1", Role: domain.ProjectMemberRoleViewer},
-			"project-owner":  {ProjectID: "project-owner", UserID: "user-1", Role: domain.ProjectMemberRoleOwner},
+			"project-viewer": {ProjectID: "project-viewer", PrincipalID: "user-1", Role: domain.ProjectMemberRoleViewer},
+			"project-owner":  {ProjectID: "project-owner", PrincipalID: "user-1", Role: domain.ProjectMemberRoleOwner},
 		},
 	}
 	authorizer := NewAuthorizer(false, lookup)
@@ -172,23 +172,23 @@ type stubMembershipLookup struct {
 	listCalls   int
 }
 
-func (s *stubMembershipLookup) GetProjectMembership(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
+func (s *stubMembershipLookup) GetProjectMembership(_ context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
 	s.getCalls++
 	membership, ok := s.memberships[projectID]
-	if !ok || membership.UserID != userID {
+	if !ok || membership.PrincipalID != principalID {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return membership, nil
 }
 
-func (s *stubMembershipLookup) ListProjectMembershipsByUser(_ context.Context, userID string) ([]domain.ProjectMembership, error) {
+func (s *stubMembershipLookup) ListProjectMembershipsByPrincipal(_ context.Context, principalID string) ([]domain.ProjectMembership, error) {
 	s.listCalls++
 	if !s.batched {
 		return nil, errors.New("unexpected batched lookup")
 	}
 	memberships := make([]domain.ProjectMembership, 0, len(s.memberships))
 	for _, membership := range s.memberships {
-		if membership.UserID == userID {
+		if membership.PrincipalID == principalID {
 			memberships = append(memberships, membership)
 		}
 	}

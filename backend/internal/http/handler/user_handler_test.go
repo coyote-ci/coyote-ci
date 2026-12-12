@@ -16,7 +16,7 @@ import (
 func TestUserHandler_GetMeUsesCurrentUser(t *testing.T) {
 	handler := NewUserHandler(service.NewUserService(memory.NewUserRepository()), auth.ModeOIDC)
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
-	ctx := auth.WithUser(httptest.NewRequest(http.MethodGet, "/api/me", nil).Context(), user)
+	ctx := withTestUser(httptest.NewRequest(http.MethodGet, "/api/me", nil).Context(), user)
 	ctx = auth.WithAuthMethod(ctx, auth.MethodOIDC)
 	request := httptest.NewRequest(http.MethodGet, "/api/me", nil).WithContext(ctx)
 	response := httptest.NewRecorder()
@@ -44,7 +44,7 @@ func TestUserHandler_GetMeUsesCurrentUser(t *testing.T) {
 func TestUserHandler_GetMeSupportsAPITokenAuth(t *testing.T) {
 	handler := NewUserHandler(service.NewUserService(memory.NewUserRepository()), auth.ModeOIDC)
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
-	ctx := auth.WithUser(httptest.NewRequest(http.MethodGet, "/api/me", nil).Context(), user)
+	ctx := withTestUser(httptest.NewRequest(http.MethodGet, "/api/me", nil).Context(), user)
 	ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
 	ctx = auth.WithAuthenticatedAPIToken(ctx, "token-1", []domain.APITokenScope{domain.APITokenScopeBuildRead})
 	request := httptest.NewRequest(http.MethodGet, "/api/me", nil).WithContext(ctx)

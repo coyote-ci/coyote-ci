@@ -46,7 +46,7 @@ func TestApplicationReleaseHandler_Authorization(t *testing.T) {
 			if testCase.token != nil {
 				request = withScopedAPIToken(request, testCase.user, testCase.token...)
 			} else {
-				request = request.WithContext(auth.WithUser(request.Context(), testCase.user))
+				request = request.WithContext(withTestUser(request.Context(), testCase.user))
 			}
 			response := httptest.NewRecorder()
 			if testCase.method == http.MethodGet {

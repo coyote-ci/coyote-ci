@@ -18,9 +18,9 @@ type artifactMembershipLookup struct {
 	memberships map[string]domain.ProjectMembership
 }
 
-func (l artifactMembershipLookup) GetProjectMembership(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
+func (l artifactMembershipLookup) GetProjectMembership(_ context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
 	membership, ok := l.memberships[projectID]
-	if !ok || membership.UserID != userID {
+	if !ok || membership.PrincipalID != principalID {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return membership, nil
@@ -59,7 +59,7 @@ func TestAuthorizedReaderAuthorizesCatalogAndArtifactOwnership(t *testing.T) {
 	record := domain.ArtifactRecord{Artifact: domain.BuildArtifact{ID: artifactID, BuildID: "build-1", LogicalPath: "dist/app.tgz", CreatedAt: now}, Build: domain.Build{ID: "build-1", ProjectID: "project-1", CreatedAt: now}}
 	repo := &fakeCatalogRepo{records: []domain.ArtifactRecord{record, record}, record: record}
 	tagRepo := authorizedReadTagRepo{tags: []domain.VersionTag{{ArtifactID: &artifactID, Kind: domain.VersionTagKindVersion, Version: "1.0.0"}, {ArtifactID: &artifactID, Kind: domain.VersionTagKindChannel, Version: "stable"}}}
-	reader := NewAuthorizedReader(&Service{catalogRepo: repo}, versiontagsvc.NewService(tagRepo), authorization.NewAuthorizer(false, artifactMembershipLookup{memberships: map[string]domain.ProjectMembership{"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer}}}))
+	reader := NewAuthorizedReader(&Service{catalogRepo: repo}, versiontagsvc.NewService(tagRepo), authorization.NewAuthorizer(false, artifactMembershipLookup{memberships: map[string]domain.ProjectMembership{"project-1": {ProjectID: "project-1", PrincipalID: "viewer-1", Role: domain.ProjectMemberRoleViewer}}}))
 	principal := authorization.NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
 	principal.APIToken = &authorization.APITokenIdentity{ID: "token-1", Scopes: []domain.APITokenScope{domain.APITokenScopeArtifactRead}}
 

@@ -270,7 +270,7 @@ func TestNotificationHandler_SendSampleBuildFailure_ConflictForDisabledOrMissing
 		user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 		req := httptest.NewRequest(http.MethodPut, "/api/me/notification-preferences/commit-author-successes", bytes.NewBufferString(`{"email_enabled":true,"slack_enabled":false}`))
-		req = req.WithContext(auth.WithUser(req.Context(), user))
+		req = req.WithContext(withTestUser(req.Context(), user))
 		res := httptest.NewRecorder()
 
 		h.SetMyCommitAuthorSuccessNotificationPreference(res, req)
@@ -343,7 +343,7 @@ func TestNotificationHandler_MyEmailTargetEndpoints(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/api/me/notification-targets/email", nil)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), user))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), user))
 	getRes := httptest.NewRecorder()
 	h.GetMyEmailTarget(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -355,7 +355,7 @@ func TestNotificationHandler_MyEmailTargetEndpoints(t *testing.T) {
 	}
 
 	ensureReq := httptest.NewRequest(http.MethodPost, "/api/me/notification-targets/email", nil)
-	ensureReq = ensureReq.WithContext(auth.WithUser(ensureReq.Context(), user))
+	ensureReq = ensureReq.WithContext(withTestUser(ensureReq.Context(), user))
 	ensureRes := httptest.NewRecorder()
 	h.EnsureMyEmailTarget(ensureRes, ensureReq)
 	if ensureRes.Code != http.StatusOK {
@@ -423,7 +423,7 @@ func TestNotificationHandler_MySlackIdentityEndpoints(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/api/me/slack-identity", nil)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), user))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), user))
 	getRes := httptest.NewRecorder()
 	h.GetMySlackIdentity(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -435,7 +435,7 @@ func TestNotificationHandler_MySlackIdentityEndpoints(t *testing.T) {
 	}
 
 	resolveReq := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity/resolve", bytes.NewBufferString(`{"method":"authenticated_email"}`))
-	resolveReq = resolveReq.WithContext(auth.WithUser(resolveReq.Context(), user))
+	resolveReq = resolveReq.WithContext(withTestUser(resolveReq.Context(), user))
 	resolveRes := httptest.NewRecorder()
 	h.ResolveMySlackIdentity(resolveRes, resolveReq)
 	if resolveRes.Code != http.StatusOK {
@@ -447,7 +447,7 @@ func TestNotificationHandler_MySlackIdentityEndpoints(t *testing.T) {
 	}
 
 	createReq := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity", bytes.NewBufferString(`{"resolution_method":"authenticated_email","workspace_integration_id":"workspace-1","slack_workspace_id":"T123","slack_user_id":"U123"}`))
-	createReq = createReq.WithContext(auth.WithUser(createReq.Context(), user))
+	createReq = createReq.WithContext(withTestUser(createReq.Context(), user))
 	createRes := httptest.NewRecorder()
 	h.CreateMySlackIdentity(createRes, createReq)
 	if createRes.Code != http.StatusOK {
@@ -461,7 +461,7 @@ func TestNotificationHandler_MySlackIdentityEndpoints(t *testing.T) {
 	}
 
 	patchReq := httptest.NewRequest(http.MethodPatch, "/api/me/slack-identity", bytes.NewBufferString(`{"enabled":false}`))
-	patchReq = patchReq.WithContext(auth.WithUser(patchReq.Context(), user))
+	patchReq = patchReq.WithContext(withTestUser(patchReq.Context(), user))
 	patchRes := httptest.NewRecorder()
 	h.PatchMySlackIdentity(patchRes, patchReq)
 	if patchRes.Code != http.StatusOK {
@@ -469,7 +469,7 @@ func TestNotificationHandler_MySlackIdentityEndpoints(t *testing.T) {
 	}
 
 	deleteReq := httptest.NewRequest(http.MethodDelete, "/api/me/slack-identity", nil)
-	deleteReq = deleteReq.WithContext(auth.WithUser(deleteReq.Context(), user))
+	deleteReq = deleteReq.WithContext(withTestUser(deleteReq.Context(), user))
 	deleteRes := httptest.NewRecorder()
 	h.DeleteMySlackIdentity(deleteRes, deleteReq)
 	if deleteRes.Code != http.StatusNoContent {
@@ -517,7 +517,7 @@ func TestNotificationHandler_MySlackIdentityConflictIsPrivacySafe(t *testing.T) 
 
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 	req := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity", bytes.NewBufferString(`{"resolution_method":"authenticated_email","workspace_integration_id":"workspace-1","slack_workspace_id":"T123","slack_user_id":"U123"}`))
-	req = req.WithContext(auth.WithUser(req.Context(), user))
+	req = req.WithContext(withTestUser(req.Context(), user))
 	res := httptest.NewRecorder()
 
 	h.CreateMySlackIdentity(res, req)
@@ -536,7 +536,7 @@ func TestNotificationHandler_MySlackIdentityResolveInvalidAuthReturnsBadRequest(
 
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 	req := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity/resolve", bytes.NewBufferString(`{"method":"authenticated_email"}`))
-	req = req.WithContext(auth.WithUser(req.Context(), user))
+	req = req.WithContext(withTestUser(req.Context(), user))
 	res := httptest.NewRecorder()
 
 	h.ResolveMySlackIdentity(res, req)
@@ -558,7 +558,7 @@ func TestNotificationHandler_MySlackIdentityResolveMissingScopeReturnsBadRequest
 
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 	req := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity/resolve", bytes.NewBufferString(`{"method":"authenticated_email"}`))
-	req = req.WithContext(auth.WithUser(req.Context(), user))
+	req = req.WithContext(withTestUser(req.Context(), user))
 	res := httptest.NewRecorder()
 
 	h.ResolveMySlackIdentity(res, req)
@@ -578,7 +578,7 @@ func TestNotificationHandler_MySlackIdentityEndpointValidationAndErrorMappings(t
 		user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 		invalidBodyReq := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity/resolve", bytes.NewBufferString(`{"method":`))
-		invalidBodyReq = invalidBodyReq.WithContext(auth.WithUser(invalidBodyReq.Context(), user))
+		invalidBodyReq = invalidBodyReq.WithContext(withTestUser(invalidBodyReq.Context(), user))
 		invalidBodyRes := httptest.NewRecorder()
 		h.ResolveMySlackIdentity(invalidBodyRes, invalidBodyReq)
 		if invalidBodyRes.Code != http.StatusBadRequest {
@@ -586,7 +586,7 @@ func TestNotificationHandler_MySlackIdentityEndpointValidationAndErrorMappings(t
 		}
 
 		invalidMethodReq := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity/resolve", bytes.NewBufferString(`{"method":"email"}`))
-		invalidMethodReq = invalidMethodReq.WithContext(auth.WithUser(invalidMethodReq.Context(), user))
+		invalidMethodReq = invalidMethodReq.WithContext(withTestUser(invalidMethodReq.Context(), user))
 		invalidMethodRes := httptest.NewRecorder()
 		h.ResolveMySlackIdentity(invalidMethodRes, invalidMethodReq)
 		if invalidMethodRes.Code != http.StatusBadRequest {
@@ -669,7 +669,7 @@ func TestNotificationHandler_MySlackIdentityEndpointValidationAndErrorMappings(t
 				h.SetAuthorization(auth.ModeOIDC)
 				h.SetPersonalSlackIdentityService(serviceDouble)
 				user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
-				req := tc.request.WithContext(auth.WithUser(tc.request.Context(), user))
+				req := tc.request.WithContext(withTestUser(tc.request.Context(), user))
 				res := httptest.NewRecorder()
 
 				tc.invoke(h, req, res)
@@ -691,7 +691,7 @@ func TestNotificationHandler_MySlackIdentityEndpointValidationAndErrorMappings(t
 
 		user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 		createReq := httptest.NewRequest(http.MethodPost, "/api/me/slack-identity", bytes.NewBufferString(`{"resolution_method":"authenticated_email","workspace_integration_id":"workspace-1","slack_workspace_id":"T123","slack_user_id":"U123"}`))
-		createReq = createReq.WithContext(auth.WithUser(createReq.Context(), user))
+		createReq = createReq.WithContext(withTestUser(createReq.Context(), user))
 		createRes := httptest.NewRecorder()
 		h.CreateMySlackIdentity(createRes, createReq)
 		if createRes.Code != http.StatusNotFound {
@@ -699,7 +699,7 @@ func TestNotificationHandler_MySlackIdentityEndpointValidationAndErrorMappings(t
 		}
 
 		patchReq := httptest.NewRequest(http.MethodPatch, "/api/me/slack-identity", bytes.NewBufferString(`{"enabled":false}`))
-		patchReq = patchReq.WithContext(auth.WithUser(patchReq.Context(), user))
+		patchReq = patchReq.WithContext(withTestUser(patchReq.Context(), user))
 		patchRes := httptest.NewRecorder()
 		h.PatchMySlackIdentity(patchRes, patchReq)
 		if patchRes.Code != http.StatusNotFound {
@@ -797,7 +797,7 @@ func TestNotificationHandler_MyEmailTargetEndpointErrors(t *testing.T) {
 			default:
 				req = httptest.NewRequest(tc.method, "/api/me/notification-targets/email", nil)
 			}
-			req = req.WithContext(auth.WithUser(req.Context(), user))
+			req = req.WithContext(withTestUser(req.Context(), user))
 			res := httptest.NewRecorder()
 
 			switch tc.method {
@@ -832,7 +832,7 @@ func TestNotificationHandler_SetMyEmailTarget(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 	req := httptest.NewRequest(http.MethodPut, "/api/me/notification-targets/email", bytes.NewBufferString(`{"enabled":false}`))
-	req = req.WithContext(auth.WithUser(req.Context(), user))
+	req = req.WithContext(withTestUser(req.Context(), user))
 	res := httptest.NewRecorder()
 
 	h.SetMyEmailTarget(res, req)
@@ -885,7 +885,7 @@ func TestNotificationHandler_MyCommitAuthorFailurePreferenceEndpoints(t *testing
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/api/me/notification-preferences/commit-author-failures", nil)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), user))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), user))
 	getRes := httptest.NewRecorder()
 	h.GetMyCommitAuthorFailureNotificationPreference(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -911,7 +911,7 @@ func TestNotificationHandler_MyCommitAuthorFailurePreferenceEndpoints(t *testing
 	}
 
 	putReq := httptest.NewRequest(http.MethodPut, "/api/me/notification-preferences/commit-author-failures", bytes.NewBufferString(`{"email_enabled":true,"slack_enabled":false}`))
-	putReq = putReq.WithContext(auth.WithUser(putReq.Context(), user))
+	putReq = putReq.WithContext(withTestUser(putReq.Context(), user))
 	putRes := httptest.NewRecorder()
 	h.SetMyCommitAuthorFailureNotificationPreference(putRes, putReq)
 	if putRes.Code != http.StatusOK {
@@ -980,7 +980,7 @@ func TestNotificationHandler_MyCommitAuthorFailurePreferenceEndpointErrors(t *te
 		user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 		putReq := httptest.NewRequest(http.MethodPut, "/api/me/notification-preferences/commit-author-failures", bytes.NewBufferString(`{"enabled":`))
-		putReq = putReq.WithContext(auth.WithUser(putReq.Context(), user))
+		putReq = putReq.WithContext(withTestUser(putReq.Context(), user))
 		putRes := httptest.NewRecorder()
 		h.SetMyCommitAuthorFailureNotificationPreference(putRes, putReq)
 		if putRes.Code != http.StatusBadRequest {
@@ -1013,7 +1013,7 @@ func TestNotificationHandler_MyCommitAuthorFailurePreferenceEndpointErrors(t *te
 			user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 			req := httptest.NewRequest(tc.method, "/api/me/notification-preferences/commit-author-failures", bytes.NewBufferString(`{"email_enabled":true,"slack_enabled":false}`))
-			req = req.WithContext(auth.WithUser(req.Context(), user))
+			req = req.WithContext(withTestUser(req.Context(), user))
 			res := httptest.NewRecorder()
 
 			if tc.method == http.MethodGet {
@@ -1068,7 +1068,7 @@ func TestNotificationHandler_MyCommitAuthorSuccessPreferenceEndpoints(t *testing
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/api/me/notification-preferences/commit-author-successes", nil)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), user))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), user))
 	getRes := httptest.NewRecorder()
 	h.GetMyCommitAuthorSuccessNotificationPreference(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -1094,7 +1094,7 @@ func TestNotificationHandler_MyCommitAuthorSuccessPreferenceEndpoints(t *testing
 	}
 
 	putReq := httptest.NewRequest(http.MethodPut, "/api/me/notification-preferences/commit-author-successes", bytes.NewBufferString(`{"email_enabled":true,"slack_enabled":false}`))
-	putReq = putReq.WithContext(auth.WithUser(putReq.Context(), user))
+	putReq = putReq.WithContext(withTestUser(putReq.Context(), user))
 	putRes := httptest.NewRecorder()
 	h.SetMyCommitAuthorSuccessNotificationPreference(putRes, putReq)
 	if putRes.Code != http.StatusOK {
@@ -1163,7 +1163,7 @@ func TestNotificationHandler_MyCommitAuthorSuccessPreferenceEndpointErrors(t *te
 		user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 		putReq := httptest.NewRequest(http.MethodPut, "/api/me/notification-preferences/commit-author-successes", bytes.NewBufferString(`{"enabled":`))
-		putReq = putReq.WithContext(auth.WithUser(putReq.Context(), user))
+		putReq = putReq.WithContext(withTestUser(putReq.Context(), user))
 		putRes := httptest.NewRecorder()
 		h.SetMyCommitAuthorSuccessNotificationPreference(putRes, putReq)
 		if putRes.Code != http.StatusBadRequest {
@@ -1196,7 +1196,7 @@ func TestNotificationHandler_MyCommitAuthorSuccessPreferenceEndpointErrors(t *te
 			user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 			req := httptest.NewRequest(tc.method, "/api/me/notification-preferences/commit-author-successes", bytes.NewBufferString(`{"email_enabled":true,"slack_enabled":false}`))
-			req = req.WithContext(auth.WithUser(req.Context(), user))
+			req = req.WithContext(withTestUser(req.Context(), user))
 			res := httptest.NewRecorder()
 
 			if tc.method == http.MethodGet {
@@ -1226,7 +1226,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/api/notification-targets", nil)
-	listReq = listReq.WithContext(auth.WithUser(listReq.Context(), admin))
+	listReq = listReq.WithContext(withTestUser(listReq.Context(), admin))
 	listRes := httptest.NewRecorder()
 	h.ListTargets(listRes, listReq)
 	if listRes.Code != http.StatusOK {
@@ -1238,7 +1238,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	createReq := httptest.NewRequest(http.MethodPost, "/api/notification-targets", bytes.NewBufferString(`{"name":"Build Alerts","address":"dev@example.com"}`))
-	createReq = createReq.WithContext(auth.WithUser(createReq.Context(), admin))
+	createReq = createReq.WithContext(withTestUser(createReq.Context(), admin))
 	createRes := httptest.NewRecorder()
 	h.CreateEmailTarget(createRes, createReq)
 	if createRes.Code != http.StatusCreated {
@@ -1251,7 +1251,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	invalidTargetReq := httptest.NewRequest(http.MethodPost, "/api/notification-targets", bytes.NewBufferString(`{"name":"Bad","address":"nope"}`))
-	invalidTargetReq = invalidTargetReq.WithContext(auth.WithUser(invalidTargetReq.Context(), admin))
+	invalidTargetReq = invalidTargetReq.WithContext(withTestUser(invalidTargetReq.Context(), admin))
 	invalidTargetRes := httptest.NewRecorder()
 	h.CreateEmailTarget(invalidTargetRes, invalidTargetReq)
 	if invalidTargetRes.Code != http.StatusBadRequest {
@@ -1260,7 +1260,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 
 	disableBody := `{"enabled":false}`
 	updateTargetReq := addURLParam(httptest.NewRequest(http.MethodPatch, "/api/notification-targets/"+targetID, bytes.NewBufferString(disableBody)), "targetID", targetID)
-	updateTargetReq = updateTargetReq.WithContext(auth.WithUser(updateTargetReq.Context(), admin))
+	updateTargetReq = updateTargetReq.WithContext(withTestUser(updateTargetReq.Context(), admin))
 	updateTargetRes := httptest.NewRecorder()
 	h.UpdateTarget(updateTargetRes, updateTargetReq)
 	if updateTargetRes.Code != http.StatusOK {
@@ -1273,7 +1273,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 
 	enableBody := `{"enabled":true}`
 	enableTargetReq := addURLParam(httptest.NewRequest(http.MethodPatch, "/api/notification-targets/"+targetID, bytes.NewBufferString(enableBody)), "targetID", targetID)
-	enableTargetReq = enableTargetReq.WithContext(auth.WithUser(enableTargetReq.Context(), admin))
+	enableTargetReq = enableTargetReq.WithContext(withTestUser(enableTargetReq.Context(), admin))
 	enableTargetRes := httptest.NewRecorder()
 	h.UpdateTarget(enableTargetRes, enableTargetReq)
 	if enableTargetRes.Code != http.StatusOK {
@@ -1281,7 +1281,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	projectReq := httptest.NewRequest(http.MethodPost, "/api/notification-subscriptions", bytes.NewBufferString(`{"target_id":"`+targetID+`","project_id":"`+projectID+`","event_type":"build_failed"}`))
-	projectReq = projectReq.WithContext(auth.WithUser(projectReq.Context(), admin))
+	projectReq = projectReq.WithContext(withTestUser(projectReq.Context(), admin))
 	projectRes := httptest.NewRecorder()
 	h.CreateSubscription(projectRes, projectReq)
 	if projectRes.Code != http.StatusCreated {
@@ -1291,7 +1291,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	projectSubID, _ := projectData["id"].(string)
 
 	jobReq := httptest.NewRequest(http.MethodPost, "/api/notification-subscriptions", bytes.NewBufferString(`{"target_id":"`+targetID+`","job_id":"`+jobID+`","event_type":"build_succeeded"}`))
-	jobReq = jobReq.WithContext(auth.WithUser(jobReq.Context(), admin))
+	jobReq = jobReq.WithContext(withTestUser(jobReq.Context(), admin))
 	jobRes := httptest.NewRecorder()
 	h.CreateSubscription(jobRes, jobReq)
 	if jobRes.Code != http.StatusCreated {
@@ -1304,7 +1304,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	bothReq := httptest.NewRequest(http.MethodPost, "/api/notification-subscriptions", bytes.NewBufferString(`{"target_id":"`+targetID+`","project_id":"`+otherProjectID+`","job_id":"`+otherJobID+`","event_type":"build_failed"}`))
-	bothReq = bothReq.WithContext(auth.WithUser(bothReq.Context(), admin))
+	bothReq = bothReq.WithContext(withTestUser(bothReq.Context(), admin))
 	bothRes := httptest.NewRecorder()
 	h.CreateSubscription(bothRes, bothReq)
 	if bothRes.Code != http.StatusBadRequest {
@@ -1312,7 +1312,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	neitherReq := httptest.NewRequest(http.MethodPost, "/api/notification-subscriptions", bytes.NewBufferString(`{"target_id":"`+targetID+`","event_type":"build_failed"}`))
-	neitherReq = neitherReq.WithContext(auth.WithUser(neitherReq.Context(), admin))
+	neitherReq = neitherReq.WithContext(withTestUser(neitherReq.Context(), admin))
 	neitherRes := httptest.NewRecorder()
 	h.CreateSubscription(neitherRes, neitherReq)
 	if neitherRes.Code != http.StatusBadRequest {
@@ -1320,7 +1320,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	duplicateReq := httptest.NewRequest(http.MethodPost, "/api/notification-subscriptions", bytes.NewBufferString(`{"target_id":"`+targetID+`","project_id":"`+projectID+`","event_type":"build_failed"}`))
-	duplicateReq = duplicateReq.WithContext(auth.WithUser(duplicateReq.Context(), admin))
+	duplicateReq = duplicateReq.WithContext(withTestUser(duplicateReq.Context(), admin))
 	duplicateRes := httptest.NewRecorder()
 	h.CreateSubscription(duplicateRes, duplicateReq)
 	if duplicateRes.Code != http.StatusConflict {
@@ -1328,7 +1328,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	projectListReq := httptest.NewRequest(http.MethodGet, "/api/notification-subscriptions?project_id="+projectID, nil)
-	projectListReq = projectListReq.WithContext(auth.WithUser(projectListReq.Context(), admin))
+	projectListReq = projectListReq.WithContext(withTestUser(projectListReq.Context(), admin))
 	projectListRes := httptest.NewRecorder()
 	h.ListSubscriptions(projectListRes, projectListReq)
 	if projectListRes.Code != http.StatusOK {
@@ -1341,7 +1341,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	jobListReq := httptest.NewRequest(http.MethodGet, "/api/notification-subscriptions?job_id="+jobID, nil)
-	jobListReq = jobListReq.WithContext(auth.WithUser(jobListReq.Context(), admin))
+	jobListReq = jobListReq.WithContext(withTestUser(jobListReq.Context(), admin))
 	jobListRes := httptest.NewRecorder()
 	h.ListSubscriptions(jobListRes, jobListReq)
 	if jobListRes.Code != http.StatusOK {
@@ -1354,7 +1354,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	updateSubReq := addURLParam(httptest.NewRequest(http.MethodPatch, "/api/notification-subscriptions/"+projectSubID, bytes.NewBufferString(`{"enabled":false}`)), "subscriptionID", projectSubID)
-	updateSubReq = updateSubReq.WithContext(auth.WithUser(updateSubReq.Context(), admin))
+	updateSubReq = updateSubReq.WithContext(withTestUser(updateSubReq.Context(), admin))
 	updateSubRes := httptest.NewRecorder()
 	h.UpdateSubscription(updateSubRes, updateSubReq)
 	if updateSubRes.Code != http.StatusOK {
@@ -1366,7 +1366,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	deleteSubReq := addURLParam(httptest.NewRequest(http.MethodDelete, "/api/notification-subscriptions/"+jobSubID, nil), "subscriptionID", jobSubID)
-	deleteSubReq = deleteSubReq.WithContext(auth.WithUser(deleteSubReq.Context(), admin))
+	deleteSubReq = deleteSubReq.WithContext(withTestUser(deleteSubReq.Context(), admin))
 	deleteSubRes := httptest.NewRecorder()
 	h.DeleteSubscription(deleteSubRes, deleteSubReq)
 	if deleteSubRes.Code != http.StatusNoContent {
@@ -1374,7 +1374,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	invalidProjectReq := httptest.NewRequest(http.MethodPost, "/api/notification-subscriptions", bytes.NewBufferString(`{"target_id":"`+targetID+`","project_id":"not-a-uuid","event_type":"build_failed"}`))
-	invalidProjectReq = invalidProjectReq.WithContext(auth.WithUser(invalidProjectReq.Context(), admin))
+	invalidProjectReq = invalidProjectReq.WithContext(withTestUser(invalidProjectReq.Context(), admin))
 	invalidProjectRes := httptest.NewRecorder()
 	h.CreateSubscription(invalidProjectRes, invalidProjectReq)
 	if invalidProjectRes.Code != http.StatusBadRequest {
@@ -1382,7 +1382,7 @@ func TestNotificationHandler_AdminEndpoints(t *testing.T) {
 	}
 
 	invalidListReq := httptest.NewRequest(http.MethodGet, "/api/notification-subscriptions?project_id=not-a-uuid", nil)
-	invalidListReq = invalidListReq.WithContext(auth.WithUser(invalidListReq.Context(), admin))
+	invalidListReq = invalidListReq.WithContext(withTestUser(invalidListReq.Context(), admin))
 	invalidListRes := httptest.NewRecorder()
 	h.ListSubscriptions(invalidListRes, invalidListReq)
 	if invalidListRes.Code != http.StatusBadRequest {
@@ -1400,7 +1400,7 @@ func TestNotificationHandler_NotificationDefaultsEndpoints(t *testing.T) {
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/api/settings/notifications/defaults", nil)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), admin))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), admin))
 	getRes := httptest.NewRecorder()
 	h.GetNotificationDefaults(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -1415,7 +1415,7 @@ func TestNotificationHandler_NotificationDefaultsEndpoints(t *testing.T) {
 	}
 
 	putReq := httptest.NewRequest(http.MethodPut, "/api/settings/notifications/defaults", bytes.NewBufferString(`{"default_commit_author_failure_email_enabled":false,"default_commit_author_success_email_enabled":true}`))
-	putReq = putReq.WithContext(auth.WithUser(putReq.Context(), admin))
+	putReq = putReq.WithContext(withTestUser(putReq.Context(), admin))
 	putRes := httptest.NewRecorder()
 	h.SetNotificationDefaults(putRes, putReq)
 	if putRes.Code != http.StatusOK {
@@ -1430,7 +1430,7 @@ func TestNotificationHandler_NotificationDefaultsEndpoints(t *testing.T) {
 	}
 
 	invalidReq := httptest.NewRequest(http.MethodPut, "/api/settings/notifications/defaults", bytes.NewBufferString(`{}`))
-	invalidReq = invalidReq.WithContext(auth.WithUser(invalidReq.Context(), admin))
+	invalidReq = invalidReq.WithContext(withTestUser(invalidReq.Context(), admin))
 	invalidRes := httptest.NewRecorder()
 	h.SetNotificationDefaults(invalidRes, invalidReq)
 	if invalidRes.Code != http.StatusBadRequest {
@@ -1464,7 +1464,7 @@ func TestNotificationHandler_NotificationDefaultsEndpointErrors(t *testing.T) {
 		user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 		getReq := httptest.NewRequest(http.MethodGet, "/api/settings/notifications/defaults", nil)
-		getReq = getReq.WithContext(auth.WithUser(getReq.Context(), user))
+		getReq = getReq.WithContext(withTestUser(getReq.Context(), user))
 		getRes := httptest.NewRecorder()
 		h.GetNotificationDefaults(getRes, getReq)
 		if getRes.Code != http.StatusForbidden {
@@ -1479,7 +1479,7 @@ func TestNotificationHandler_NotificationDefaultsEndpointErrors(t *testing.T) {
 		admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 		req := httptest.NewRequest(http.MethodPut, "/api/settings/notifications/defaults", bytes.NewBufferString(`{"default_commit_author_failure_email_enabled":true,"default_commit_author_success_email_enabled":false}`))
-		req = req.WithContext(auth.WithUser(req.Context(), admin))
+		req = req.WithContext(withTestUser(req.Context(), admin))
 		res := httptest.NewRecorder()
 		h.SetNotificationDefaults(res, req)
 		if res.Code != http.StatusInternalServerError {
@@ -1494,7 +1494,7 @@ func TestNotificationHandler_NotificationDefaultsEndpointErrors(t *testing.T) {
 		admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 		req := httptest.NewRequest(http.MethodGet, "/api/settings/notifications/defaults", nil)
-		req = req.WithContext(auth.WithUser(req.Context(), admin))
+		req = req.WithContext(withTestUser(req.Context(), admin))
 		res := httptest.NewRecorder()
 		h.GetNotificationDefaults(res, req)
 		if res.Code != http.StatusInternalServerError {
@@ -1509,7 +1509,7 @@ func TestNotificationHandler_NotificationDefaultsEndpointErrors(t *testing.T) {
 		admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 		req := httptest.NewRequest(http.MethodPut, "/api/settings/notifications/defaults", bytes.NewBufferString(`{"default_commit_author_failure_email_enabled":`))
-		req = req.WithContext(auth.WithUser(req.Context(), admin))
+		req = req.WithContext(withTestUser(req.Context(), admin))
 		res := httptest.NewRecorder()
 		h.SetNotificationDefaults(res, req)
 		if res.Code != http.StatusBadRequest {
@@ -1527,7 +1527,7 @@ func TestNotificationHandler_NotificationDefaultsEndpointErrors(t *testing.T) {
 		admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 		req := httptest.NewRequest(http.MethodPut, "/api/settings/notifications/defaults", bytes.NewBufferString(`{"default_commit_author_failure_email_enabled":true,"default_commit_author_success_email_enabled":false}`))
-		req = req.WithContext(auth.WithUser(req.Context(), admin))
+		req = req.WithContext(withTestUser(req.Context(), admin))
 		res := httptest.NewRecorder()
 		h.SetNotificationDefaults(res, req)
 		if res.Code != http.StatusBadRequest {
@@ -1548,7 +1548,7 @@ func TestNotificationHandler_TargetResponsesMaskSlackWebhookSecrets(t *testing.T
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/notification-targets", nil)
-	req = req.WithContext(auth.WithUser(req.Context(), admin))
+	req = req.WithContext(withTestUser(req.Context(), admin))
 	res := httptest.NewRecorder()
 	h.ListTargets(res, req)
 	if res.Code != http.StatusOK {
@@ -1573,7 +1573,7 @@ func TestNotificationHandler_TargetResponsesMaskSlackWebhookSecrets(t *testing.T
 	}
 
 	createReq := httptest.NewRequest(http.MethodPost, "/api/notification-targets", bytes.NewBufferString(`{"type":"slack_webhook","name":"Slack","webhook_url":"https://hooks.slack.example/services/T/B/X"}`))
-	createReq = createReq.WithContext(auth.WithUser(createReq.Context(), admin))
+	createReq = createReq.WithContext(withTestUser(createReq.Context(), admin))
 	createRes := httptest.NewRecorder()
 	h.SetAdminService(&fakeNotificationAdminService{
 		createTargetResult: domain.NotificationTarget{ID: "target-slack", Type: domain.NotificationTargetTypeSlackWebhook, Name: "Slack", Recipient: "https://hooks.slack.example/services/T/B/X", Enabled: true},
@@ -1612,7 +1612,7 @@ func TestNotificationHandler_AdminAuthorizationAndErrors(t *testing.T) {
 	}
 
 	forbiddenReq := httptest.NewRequest(http.MethodGet, "/api/notification-targets", nil)
-	forbiddenReq = forbiddenReq.WithContext(auth.WithUser(forbiddenReq.Context(), nonAdmin))
+	forbiddenReq = forbiddenReq.WithContext(withTestUser(forbiddenReq.Context(), nonAdmin))
 	forbiddenRes := httptest.NewRecorder()
 	authHandler.ListTargets(forbiddenRes, forbiddenReq)
 	if forbiddenRes.Code != http.StatusForbidden {
@@ -1620,7 +1620,7 @@ func TestNotificationHandler_AdminAuthorizationAndErrors(t *testing.T) {
 	}
 
 	invalidJSONReq := httptest.NewRequest(http.MethodPost, "/api/notification-targets", bytes.NewBufferString("{"))
-	invalidJSONReq = invalidJSONReq.WithContext(auth.WithUser(invalidJSONReq.Context(), admin))
+	invalidJSONReq = invalidJSONReq.WithContext(withTestUser(invalidJSONReq.Context(), admin))
 	invalidJSONRes := httptest.NewRecorder()
 	authHandler.CreateEmailTarget(invalidJSONRes, invalidJSONReq)
 	if invalidJSONRes.Code != http.StatusBadRequest {
@@ -1718,7 +1718,7 @@ func TestNotificationHandler_AdminAuthorizationAndErrors(t *testing.T) {
 			case "delete subscription internal":
 				req = addURLParam(httptest.NewRequest(http.MethodDelete, "/api/notification-subscriptions/missing", nil), "subscriptionID", "missing")
 			}
-			req = req.WithContext(auth.WithUser(req.Context(), admin))
+			req = req.WithContext(withTestUser(req.Context(), admin))
 			res := httptest.NewRecorder()
 			testCase.call(h, res, req)
 			if res.Code != testCase.statusCode {

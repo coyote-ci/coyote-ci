@@ -1131,14 +1131,14 @@ func newProjectMembershipTestRouter(t *testing.T, mode auth.Mode) http.Handler {
 	if _, err := userRepo.Create(ctx, domain.User{ID: "target-1", Email: "target@example.com", GlobalRole: domain.GlobalRoleUser, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("create target failed: %v", err)
 	}
-	if _, err := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: "project-1", UserID: viewer.ID, Role: "viewer"}); err != nil {
-		t.Fatalf("create viewer membership failed: %v", err)
+	if _, grantErr := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: "project-1", PrincipalID: viewer.PrincipalID, Role: "viewer"}); grantErr != nil {
+		t.Fatalf("create viewer membership failed: %v", grantErr)
 	}
-	if _, err := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: "project-1", UserID: owner.ID, Role: "owner"}); err != nil {
-		t.Fatalf("create owner membership failed: %v", err)
+	if _, grantErr := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: "project-1", PrincipalID: owner.PrincipalID, Role: "owner"}); grantErr != nil {
+		t.Fatalf("create owner membership failed: %v", grantErr)
 	}
-	if _, err := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: "project-1", UserID: maintainer.ID, Role: "maintainer"}); err != nil {
-		t.Fatalf("create maintainer membership failed: %v", err)
+	if _, grantErr := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: "project-1", PrincipalID: maintainer.PrincipalID, Role: "maintainer"}); grantErr != nil {
+		t.Fatalf("create maintainer membership failed: %v", grantErr)
 	}
 
 	return NewRouter(
@@ -1227,9 +1227,9 @@ func newRBACTestRouter(t *testing.T, withVersionTags ...bool) rbacRouterFixture 
 		}
 	}
 	memberships := []service.UpsertProjectMembershipInput{
-		{ProjectID: project.ID, UserID: "owner-rbac", Role: "owner"},
-		{ProjectID: project.ID, UserID: "maintainer-rbac", Role: "maintainer"},
-		{ProjectID: project.ID, UserID: "viewer-rbac", Role: "viewer"},
+		{ProjectID: project.ID, PrincipalID: "owner-rbac", Role: "owner"},
+		{ProjectID: project.ID, PrincipalID: "maintainer-rbac", Role: "maintainer"},
+		{ProjectID: project.ID, PrincipalID: "viewer-rbac", Role: "viewer"},
 	}
 	for _, membership := range memberships {
 		if _, membershipErr := membershipService.UpsertProjectMembership(ctx, membership); membershipErr != nil {

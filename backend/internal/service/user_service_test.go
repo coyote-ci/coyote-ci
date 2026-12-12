@@ -15,7 +15,7 @@ type bootstrapUserRepository struct {
 	repository.UserRepository
 	getByEmail func(context.Context, string) (domain.User, error)
 	create     func(context.Context, domain.User) (domain.User, error)
-	update     func(context.Context, domain.User) (domain.User, error)
+	update     func(context.Context, string, repository.UserPatch) (domain.User, error)
 }
 
 func (r bootstrapUserRepository) GetByEmail(ctx context.Context, email string) (domain.User, error) {
@@ -32,11 +32,11 @@ func (r bootstrapUserRepository) Create(ctx context.Context, user domain.User) (
 	return r.UserRepository.Create(ctx, user)
 }
 
-func (r bootstrapUserRepository) Update(ctx context.Context, user domain.User) (domain.User, error) {
+func (r bootstrapUserRepository) Update(ctx context.Context, id string, patch repository.UserPatch) (domain.User, error) {
 	if r.update != nil {
-		return r.update(ctx, user)
+		return r.update(ctx, id, patch)
 	}
-	return r.UserRepository.Update(ctx, user)
+	return r.UserRepository.Update(ctx, id, patch)
 }
 
 func TestUserService_CreateListGetUpdateDelete(t *testing.T) {
@@ -233,9 +233,9 @@ func TestUserService_BootstrapAdminsRepositoryErrors(t *testing.T) {
 			repo: bootstrapUserRepository{
 				UserRepository: base,
 				getByEmail: func(context.Context, string) (domain.User, error) {
-					return domain.User{ID: "user-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleUser}, nil
+					return domain.User{ID: "user-1", PrincipalID: "user-1", PrincipalKind: domain.PrincipalKindHuman, PrincipalStatus: domain.PrincipalStatusActive, Email: "admin@example.com", GlobalRole: domain.GlobalRoleUser}, nil
 				},
-				update: func(context.Context, domain.User) (domain.User, error) {
+				update: func(context.Context, string, repository.UserPatch) (domain.User, error) {
 					return domain.User{}, errors.New("update failed")
 				},
 			},
@@ -266,7 +266,7 @@ func TestUserService_BootstrapAdminsSkipsBlankEmailsAndRecoversCreateConflict(t 
 				}
 				return domain.User{}, repository.ErrUserNotFound
 			}
-			return domain.User{ID: "admin-1", Email: email, GlobalRole: domain.GlobalRoleAdmin}, nil
+			return domain.User{ID: "admin-1", PrincipalID: "admin-1", PrincipalKind: domain.PrincipalKindHuman, PrincipalStatus: domain.PrincipalStatusActive, Email: email, GlobalRole: domain.GlobalRoleAdmin}, nil
 		},
 		create: func(context.Context, domain.User) (domain.User, error) {
 			return domain.User{}, repository.ErrUserEmailConflict
@@ -316,7 +316,7 @@ func TestProjectMembershipService_AddUpdateListDelete(t *testing.T) {
 		t.Fatalf("create user failed: %v", err)
 	}
 
-	membership, err := membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: project.ID, UserID: user.ID, Role: "viewer"})
+	membership, err := membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: project.ID, PrincipalID: user.ID, Role: "viewer"})
 	if err != nil {
 		t.Fatalf("add membership failed: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestProjectMembershipService_AddUpdateListDelete(t *testing.T) {
 		t.Fatalf("expected viewer role, got %q", membership.Role)
 	}
 
-	updated, err := membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: project.ID, UserID: user.ID, Role: "maintainer"})
+	updated, err := membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: project.ID, PrincipalID: user.ID, Role: "maintainer"})
 	if err != nil {
 		t.Fatalf("update membership failed: %v", err)
 	}
@@ -356,11 +356,11 @@ func TestProjectMembershipService_ValidationAndMissingReferences(t *testing.T) {
 	userRepo := memory.NewUserRepository()
 	membershipService := NewProjectMembershipService(projectRepo, memory.NewProjectMembershipRepository(projectRepo, userRepo))
 
-	_, err := membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: "missing", UserID: "user", Role: "admin"})
+	_, err := membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: "missing", PrincipalID: "user", Role: "admin"})
 	if !errors.Is(err, ErrProjectMembershipRoleInvalid) {
 		t.Fatalf("expected ErrProjectMembershipRoleInvalid, got %v", err)
 	}
-	_, err = membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: "missing", UserID: "user", Role: "viewer"})
+	_, err = membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: "missing", PrincipalID: "user", Role: "viewer"})
 	if !errors.Is(err, repository.ErrProjectNotFound) {
 		t.Fatalf("expected ErrProjectNotFound, got %v", err)
 	}
@@ -370,7 +370,7 @@ func TestProjectMembershipService_ValidationAndMissingReferences(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create project failed: %v", err)
 	}
-	_, err = membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: project.ID, UserID: "missing-user", Role: "viewer"})
+	_, err = membershipService.UpsertProjectMembership(ctx, UpsertProjectMembershipInput{ProjectID: project.ID, PrincipalID: "missing-user", Role: "viewer"})
 	if !errors.Is(err, repository.ErrUserNotFound) {
 		t.Fatalf("expected ErrUserNotFound, got %v", err)
 	}

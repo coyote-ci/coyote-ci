@@ -6,13 +6,14 @@ import (
 	"strings"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
-type projectAuthorizer func(context.Context, auth.ProjectRoleLookup, auth.Mode, domain.User, string) (bool, error)
+type projectAuthorizer func(context.Context, auth.ProjectRoleLookup, auth.Mode, authorization.Principal, string) (bool, error)
 type projectMembershipBatchLookup interface {
-	ListProjectMembershipsByUser(context.Context, string) ([]domain.ProjectMembership, error)
+	ListProjectMembershipsByPrincipal(context.Context, string) ([]domain.ProjectMembership, error)
 }
 type staticProjectRoleLookup struct {
 	memberships map[string]domain.ProjectMembership
@@ -30,12 +31,12 @@ func authorizeGlobalAdmin(w http.ResponseWriter, r *http.Request, mode auth.Mode
 	if mode == auth.ModeDisabled {
 		return true
 	}
-	user, ok := auth.CurrentUser(r.Context())
-	if !ok {
+	principal, err := auth.PrincipalFromContext(r.Context())
+	if err != nil {
 		writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return false
 	}
-	if !auth.IsGlobalAdmin(user) {
+	if !principal.IsGlobalAdmin() {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", message)
 		return false
 	}
@@ -51,8 +52,8 @@ func authorizeProject(w http.ResponseWriter, r *http.Request, mode auth.Mode, lo
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "project id is required")
 		return false
 	}
-	user, ok := auth.CurrentUser(r.Context())
-	if !ok {
+	principal, principalErr := auth.PrincipalFromContext(r.Context())
+	if principalErr != nil {
 		writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return false
 	}
@@ -60,7 +61,7 @@ func authorizeProject(w http.ResponseWriter, r *http.Request, mode auth.Mode, lo
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "project authorization is not configured")
 		return false
 	}
-	allowed, err := check(r.Context(), lookup, mode, user, projectID)
+	allowed, err := check(r.Context(), lookup, mode, principal, projectID)
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return false
@@ -97,11 +98,11 @@ func projectAllowed(ctx context.Context, mode auth.Mode, lookup auth.ProjectRole
 	if lookup == nil || strings.TrimSpace(projectID) == "" {
 		return false, nil
 	}
-	user, ok := auth.CurrentUser(ctx)
-	if !ok {
+	principal, principalErr := auth.PrincipalFromContext(ctx)
+	if principalErr != nil {
 		return false, nil
 	}
-	return check(ctx, lookup, mode, user, projectID)
+	return check(ctx, lookup, mode, principal, projectID)
 }
 
 func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.ProjectRoleLookup, projectIDs []string, check projectAuthorizer) (map[string]struct{}, error) {
@@ -112,8 +113,8 @@ func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.Pro
 	if lookup == nil {
 		return map[string]struct{}{}, nil
 	}
-	user, ok := auth.CurrentUser(ctx)
-	if !ok {
+	principal, principalErr := auth.PrincipalFromContext(ctx)
+	if principalErr != nil {
 		return map[string]struct{}{}, nil
 	}
 
@@ -127,13 +128,13 @@ func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.Pro
 	if len(uniqueProjectIDs) == 0 {
 		return map[string]struct{}{}, nil
 	}
-	if auth.IsGlobalAdmin(user) {
+	if principal.IsGlobalAdmin() {
 		return uniqueProjectIDs, nil
 	}
 
 	effectiveLookup := lookup
 	if batchLookup, ok := lookup.(projectMembershipBatchLookup); ok {
-		memberships, err := batchLookup.ListProjectMembershipsByUser(ctx, user.ID)
+		memberships, err := batchLookup.ListProjectMembershipsByPrincipal(ctx, principal.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -146,7 +147,7 @@ func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.Pro
 
 	allowed := make(map[string]struct{}, len(uniqueProjectIDs))
 	for projectID := range uniqueProjectIDs {
-		projectAllowed, err := check(ctx, effectiveLookup, mode, user, projectID)
+		projectAllowed, err := check(ctx, effectiveLookup, mode, principal, projectID)
 		if err != nil {
 			return nil, err
 		}
@@ -159,7 +160,7 @@ func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.Pro
 
 func (s staticProjectRoleLookup) GetProjectMembership(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
 	membership, ok := s.memberships[projectID]
-	if !ok || membership.UserID != userID {
+	if !ok || membership.PrincipalID != userID {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return membership, nil

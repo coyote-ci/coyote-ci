@@ -6,14 +6,22 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 func TestWaitForDatabase(t *testing.T) {
@@ -215,6 +223,181 @@ func TestPostgresFailureRetry(t *testing.T) {
 	}
 	if migrateErr := migrate(ctx, provider, "status", io.Discard); migrateErr != nil {
 		t.Fatal(migrateErr)
+	}
+}
+
+func TestPostgresPrincipalMigration65(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	db := migrationDatabase(t)
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "65", policy{guard: true, maintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 64); upErr != nil {
+		t.Fatal(upErr)
+	}
+	const adminID = "00000000-0000-0000-0000-000000000011"
+	const viewerID = "00000000-0000-0000-0000-000000000012"
+	const projectID = "00000000-0000-0000-0000-000000000021"
+	const buildID = "00000000-0000-0000-0000-000000000031"
+	const releaseID = "00000000-0000-0000-0000-000000000041"
+	const channelID = "00000000-0000-0000-0000-000000000051"
+	const eventID = "00000000-0000-0000-0000-000000000061"
+	const tokenID = "00000000-0000-0000-0000-000000000071"
+	const targetID = "00000000-0000-0000-0000-000000000081"
+	const deliveryID = "00000000-0000-0000-0000-000000000082"
+	const workspaceID = "00000000-0000-0000-0000-000000000083"
+	const slackIdentityID = "00000000-0000-0000-0000-000000000084"
+	const plaintext = service.APITokenPrefix + "migration-test-credential"
+	const created = "2026-01-01T00:00:00Z"
+	const updated = "2026-02-02T00:00:00Z"
+	execSQL := func(query string, args ...any) {
+		t.Helper()
+		if _, execErr := db.ExecContext(ctx, query, args...); execErr != nil {
+			t.Fatal(execErr)
+		}
+	}
+	read := func(query string) string {
+		t.Helper()
+		var value string
+		if queryErr := db.QueryRowContext(ctx, query).Scan(&value); queryErr != nil {
+			t.Fatal(queryErr)
+		}
+		return value
+	}
+	execSQL(`INSERT INTO users (id,email,display_name,global_role,created_at,updated_at)
+		VALUES ($1,'admin@example.test','Original admin','admin',$3,$4),($2,'viewer@example.test',NULL,'user',$4,$3)`, adminID, viewerID, created, updated)
+	sessions, sessionErr := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "migration-test-session-secret"})
+	if sessionErr != nil {
+		t.Fatal(sessionErr)
+	}
+	sessionResponse := httptest.NewRecorder()
+	if createErr := sessions.CreateSession(sessionResponse, viewerID); createErr != nil {
+		t.Fatal(createErr)
+	}
+	cookies := sessionResponse.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("expected a legacy session cookie, got %d", len(cookies))
+	}
+	execSQL(`INSERT INTO projects (id,name,slug,created_at,updated_at) VALUES ($1,'Project','project',$2,$3)`, projectID, created, updated)
+	execSQL(`INSERT INTO project_memberships (project_id,user_id,role,created_at,updated_at)
+		VALUES ($1,$2,'owner',$4,$5),($1,$3,'viewer',$5,$4)`, projectID, adminID, viewerID, created, updated)
+	execSQL(`INSERT INTO api_tokens (id,user_id,name,token_hash,token_prefix,scopes,created_at,updated_at)
+		VALUES ($1,$2,'CLI',$3,$4,'["build:read","build:logs"]',$5,$6)`, tokenID, adminID, service.HashAPIToken(plaintext), service.DisplayAPITokenPrefix(plaintext), created, updated)
+	execSQL(`INSERT INTO builds (id,project_id,status,created_at,build_number,trigger_actor,source_author_email)
+		VALUES ($1,$2,'pending',$3,1,'original-actor','commit@example.test')`, buildID, projectID, created)
+	execSQL(`INSERT INTO application_releases (id,build_id,project_id,application_version,status) VALUES ($1,$2,$3,'v1','complete')`, releaseID, buildID, projectID)
+	execSQL(`INSERT INTO application_channels (id,project_id,channel_name,current_release_id) VALUES ($1,$2,'stable',$3)`, channelID, projectID, releaseID)
+	execSQL(`INSERT INTO application_channel_events (id,channel_id,new_release_id,actor_user_id,reason)
+		VALUES ($1,$2,$3,$4,'legacy promotion')`, eventID, channelID, releaseID, adminID)
+	execSQL(`INSERT INTO notification_targets (id,type,name,recipient,owner_user_id,origin)
+		VALUES ($1,'email','Legacy target','admin@example.test',$2,'manual')`, targetID, adminID)
+	execSQL(`INSERT INTO notification_deliveries (id,build_id,event_type,recipient,status,transport,destination_kind,destination_key,recipient_user_id)
+		VALUES ($1,$2,'build_failed','admin@example.test','pending','email','personal_email','admin@example.test',$3)`, deliveryID, buildID, adminID)
+	execSQL(`INSERT INTO user_notification_preferences (user_id,commit_author_failure_email_enabled,commit_author_failure_email_source,commit_author_success_email_enabled)
+		VALUES ($1,true,'user',false)`, adminID)
+	execSQL(`INSERT INTO slack_workspace_integrations (id,workspace_id,bot_token_secret,connected_at)
+		VALUES ($1,'TLEGACY','fixture-secret',$2)`, workspaceID, created)
+	execSQL(`INSERT INTO user_slack_identities (id,user_id,slack_workspace_integration_id,slack_user_id,linked_at)
+		VALUES ($1,$2,$3,'ULEGACY',$4)`, slackIdentityID, adminID, workspaceID, created)
+	const legacyUsers = `SELECT jsonb_agg(to_jsonb(u) ORDER BY id)::text FROM users u`
+	const legacyGrants = `SELECT jsonb_agg(to_jsonb(m) ORDER BY user_id)::text FROM project_memberships m`
+	const tokens = `SELECT jsonb_agg(to_jsonb(t) ORDER BY id)::text FROM api_tokens t`
+	const events = `SELECT jsonb_agg(to_jsonb(e) ORDER BY id)::text FROM application_channel_events e`
+	const builds = `SELECT jsonb_agg(to_jsonb(b) ORDER BY id)::text FROM builds b`
+	const humanLinks = `SELECT jsonb_build_array(
+		(SELECT to_jsonb(target) FROM notification_targets target),
+		(SELECT to_jsonb(delivery) FROM notification_deliveries delivery),
+		(SELECT to_jsonb(preference) FROM user_notification_preferences preference),
+		(SELECT to_jsonb(identity) FROM user_slack_identities identity),
+		(SELECT to_jsonb(workspace) FROM slack_workspace_integrations workspace))::text`
+	usersBefore, grantsBefore, tokensBefore, eventsBefore, buildsBefore := read(legacyUsers), read(legacyGrants), read(tokens), read(events), read(builds)
+	linksBefore := read(humanLinks)
+	const pairedUsers = `SELECT jsonb_agg(to_jsonb(u) || jsonb_build_object('global_role', p.global_role) ORDER BY u.id)::text
+		FROM users u JOIN principals p ON p.id=u.id AND p.human_profile_id=u.id AND p.kind='human' AND p.status='active'
+		AND p.created_at=u.created_at AND p.updated_at=u.updated_at`
+	if _, queryErr := db.ExecContext(ctx, pairedUsers); queryErr == nil {
+		t.Fatal("new identity query unexpectedly works before migration")
+	}
+	execSQL(`CREATE INDEX idx_project_memberships_principal_id ON project_memberships (user_id)`)
+	if upErr := migrate(ctx, provider, "up", io.Discard); upErr == nil || !strings.Contains(upErr.Error(), "idx_project_memberships_principal_id") {
+		t.Fatalf("expected late DDL failure, got %v", upErr)
+	}
+	if read(`SELECT (to_regclass('principals') IS NULL AND NOT EXISTS (SELECT FROM goose_db_version WHERE version_id=65))::text`) != "true" ||
+		read(legacyUsers) != usersBefore || read(legacyGrants) != grantsBefore || read(tokens) != tokensBefore || read(humanLinks) != linksBefore {
+		t.Fatal("failed migration did not restore schema and data")
+	}
+	execSQL(`DROP INDEX idx_project_memberships_principal_id`)
+	if upErr := migrate(ctx, provider, "up", io.Discard); upErr != nil {
+		t.Fatal(upErr)
+	}
+	const migratedGrants = `SELECT jsonb_agg((to_jsonb(m) - 'principal_id') || jsonb_build_object('user_id', principal_id) ORDER BY principal_id)::text FROM project_memberships m`
+	if read(pairedUsers) != usersBefore || read(migratedGrants) != grantsBefore || read(tokens) != tokensBefore || read(events) != eventsBefore || read(builds) != buildsBefore || read(humanLinks) != linksBefore {
+		t.Fatal("migration did not preserve exact users, grants, tokens, historical attribution, or human links")
+	}
+	if _, queryErr := db.ExecContext(ctx, `SELECT global_role FROM users`); queryErr == nil {
+		t.Fatal("legacy role query unexpectedly works after migration")
+	}
+	if _, queryErr := db.ExecContext(ctx, `SELECT user_id FROM project_memberships`); queryErr == nil {
+		t.Fatal("legacy membership query unexpectedly works after migration")
+	}
+	if downErr := migrate(ctx, provider, "down", io.Discard); downErr == nil || !strings.Contains(downErr.Error(), "cannot be reversed automatically") {
+		t.Fatalf("expected unsupported down migration, got %v", downErr)
+	}
+	if read(pairedUsers) != usersBefore {
+		t.Fatal("unsupported down migration changed persisted identities")
+	}
+	if read(`SELECT count(*)::text FROM pg_constraint WHERE conname IN ('principals_human_profile_fkey','users_human_principal_fkey','project_memberships_principal_id_fkey') AND convalidated`) != "3" {
+		t.Fatal("principal foreign keys were not validated")
+	}
+	users := postgres.NewUserRepository(db)
+	middleware := auth.Middleware(auth.MiddlewareConfig{
+		Mode: auth.ModeOIDC, Sessions: sessions, APITokens: service.NewAPITokenService(postgres.NewAPITokenRepository(db), users),
+	}, service.NewUserService(users))
+	for _, test := range []struct {
+		method auth.Method
+		id     string
+		role   domain.GlobalRole
+	}{
+		{auth.MethodOIDC, viewerID, domain.GlobalRoleUser},
+		{auth.MethodAPIToken, adminID, domain.GlobalRoleAdmin},
+	} {
+		t.Run(string(test.method), func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil).WithContext(ctx)
+			if test.method == auth.MethodAPIToken {
+				request.Header.Set("Authorization", "Bearer "+plaintext)
+			} else {
+				request.AddCookie(cookies[0])
+			}
+			response := httptest.NewRecorder()
+			middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				principal, principalErr := auth.PrincipalFromContext(r.Context())
+				method, ok := auth.CurrentAuthMethod(r.Context())
+				if principalErr != nil || principal.ID != test.id || principal.GlobalRole != test.role || !ok || method != test.method {
+					t.Fatalf("unexpected migrated principal: %+v, method %q, error %v", principal, method, principalErr)
+				}
+				if test.method == auth.MethodAPIToken && (principal.APIToken == nil || principal.APIToken.ID != tokenID ||
+					len(principal.APIToken.Scopes) != 2 || !slices.Contains(principal.APIToken.Scopes, "build:read") || !slices.Contains(principal.APIToken.Scopes, "build:logs")) {
+					t.Fatalf("unexpected migrated token identity: %+v", principal.APIToken)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})).ServeHTTP(response, request)
+			if response.Code != http.StatusNoContent {
+				t.Fatalf("legacy credential rejected: %d %s", response.Code, response.Body.String())
+			}
+		})
+	}
+	execSQL(`DELETE FROM principals WHERE id=$1`, adminID)
+	if read(`SELECT count(*)::text FROM application_channel_events WHERE actor_user_id IS NULL AND reason='legacy promotion'`) != "1" ||
+		read(`SELECT count(*)::text FROM api_tokens`) != "0" || read(`SELECT count(*)::text FROM project_memberships`) != "1" ||
+		read(`SELECT count(*)::text FROM users`) != "1" || read(builds) != buildsBefore ||
+		read(`SELECT (EXISTS (SELECT FROM notification_targets WHERE owner_user_id IS NULL AND name='Legacy target')
+			AND EXISTS (SELECT FROM notification_deliveries WHERE recipient_user_id IS NULL AND destination_key='admin@example.test')
+			AND EXISTS (SELECT FROM slack_workspace_integrations WHERE workspace_id='TLEGACY')
+			AND NOT EXISTS (SELECT FROM user_notification_preferences)
+			AND NOT EXISTS (SELECT FROM user_slack_identities))::text`) != "true" {
+		t.Fatal("principal deletion did not preserve historical cascade and nulling behavior")
 	}
 }
 

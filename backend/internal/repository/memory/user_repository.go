@@ -32,6 +32,18 @@ func (r *UserRepository) Create(_ context.Context, user domain.User) (domain.Use
 	if r.emailExistsLocked(user.Email, "") {
 		return domain.User{}, repository.ErrUserEmailConflict
 	}
+	if _, exists := r.users[user.ID]; exists {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	if user.GlobalRole == "" {
+		user.GlobalRole = domain.GlobalRoleUser
+	}
+	user.PrincipalID = user.ID
+	user.PrincipalKind = domain.PrincipalKindHuman
+	user.PrincipalStatus = domain.PrincipalStatusActive
+	if !user.HasValidHumanPrincipal() {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
 	r.users[user.ID] = user
 	return user, nil
 }
@@ -76,16 +88,36 @@ func (r *UserRepository) List(_ context.Context) ([]domain.User, error) {
 	return out, nil
 }
 
-func (r *UserRepository) Update(_ context.Context, user domain.User) (domain.User, error) {
+func (r *UserRepository) Update(_ context.Context, id string, patch repository.UserPatch) (domain.User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, ok := r.users[user.ID]; !ok {
+	user, ok := r.users[id]
+	if !ok {
 		return domain.User{}, repository.ErrUserNotFound
 	}
-	if r.emailExistsLocked(user.Email, user.ID) {
-		return domain.User{}, repository.ErrUserEmailConflict
+	if patch.RequireActive && user.PrincipalStatus != domain.PrincipalStatusActive {
+		return domain.User{}, repository.ErrInactiveHumanIdentity
 	}
+	if patch.ExpectedEmail != nil && user.Email != *patch.ExpectedEmail {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	if patch.Email != nil {
+		if r.emailExistsLocked(*patch.Email, id) {
+			return domain.User{}, repository.ErrUserEmailConflict
+		}
+		user.Email = *patch.Email
+	}
+	if patch.SetDisplayName {
+		user.DisplayName = patch.DisplayName
+	}
+	if patch.GlobalRole != nil {
+		user.GlobalRole = *patch.GlobalRole
+	}
+	if !user.HasValidHumanPrincipal() {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	user.UpdatedAt = patch.UpdatedAt
 	r.users[user.ID] = user
 	return user, nil
 }
@@ -102,7 +134,7 @@ func (r *UserRepository) Delete(_ context.Context, id string) error {
 	r.mu.Unlock()
 
 	if memberships != nil {
-		memberships.deleteByUserID(id)
+		memberships.deleteByPrincipalID(id)
 	}
 	return nil
 }
@@ -145,15 +177,19 @@ func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership dom
 		}
 	}
 	if r.users != nil {
-		if _, err := r.users.GetByID(ctx, membership.UserID); err != nil {
+		user, err := r.users.GetByID(ctx, membership.PrincipalID)
+		if err != nil {
 			return domain.ProjectMembership{}, err
+		}
+		if !user.HasValidHumanPrincipal() || user.ID != membership.PrincipalID {
+			return domain.ProjectMembership{}, repository.ErrUserNotFound
 		}
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	key := membershipKey(membership.ProjectID, membership.UserID)
+	key := membershipKey(membership.ProjectID, membership.PrincipalID)
 	if current, ok := r.memberships[key]; ok {
 		membership.CreatedAt = current.CreatedAt
 	}
@@ -161,24 +197,24 @@ func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership dom
 	return membership, nil
 }
 
-func (r *ProjectMembershipRepository) Get(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
+func (r *ProjectMembershipRepository) Get(_ context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	membership, ok := r.memberships[membershipKey(projectID, userID)]
+	membership, ok := r.memberships[membershipKey(projectID, principalID)]
 	if !ok {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return membership, nil
 }
 
-func (r *ProjectMembershipRepository) ListByUserID(_ context.Context, userID string) ([]domain.ProjectMembership, error) {
+func (r *ProjectMembershipRepository) ListByPrincipalID(_ context.Context, principalID string) ([]domain.ProjectMembership, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	memberships := make([]domain.ProjectMembership, 0)
 	for _, membership := range r.memberships {
-		if membership.UserID == userID {
+		if membership.PrincipalID == principalID {
 			memberships = append(memberships, membership)
 		}
 	}
@@ -209,7 +245,7 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 
 	out := make([]domain.ProjectMembershipWithUser, 0, len(memberships))
 	for _, membership := range memberships {
-		user, err := r.users.GetByID(ctx, membership.UserID)
+		user, err := r.users.GetByID(ctx, membership.PrincipalID)
 		if err != nil {
 			return nil, err
 		}
@@ -221,18 +257,18 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Email == out[j].Email {
-			return out[i].UserID < out[j].UserID
+			return out[i].PrincipalID < out[j].PrincipalID
 		}
 		return out[i].Email < out[j].Email
 	})
 	return out, nil
 }
 
-func (r *ProjectMembershipRepository) Delete(_ context.Context, projectID string, userID string) error {
+func (r *ProjectMembershipRepository) Delete(_ context.Context, projectID string, principalID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	key := membershipKey(projectID, userID)
+	key := membershipKey(projectID, principalID)
 	if _, ok := r.memberships[key]; !ok {
 		return repository.ErrProjectMembershipNotFound
 	}
@@ -240,17 +276,17 @@ func (r *ProjectMembershipRepository) Delete(_ context.Context, projectID string
 	return nil
 }
 
-func (r *ProjectMembershipRepository) deleteByUserID(userID string) {
+func (r *ProjectMembershipRepository) deleteByPrincipalID(principalID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	for key, membership := range r.memberships {
-		if membership.UserID == userID {
+		if membership.PrincipalID == principalID {
 			delete(r.memberships, key)
 		}
 	}
 }
 
-func membershipKey(projectID string, userID string) string {
-	return projectID + ":" + userID
+func membershipKey(projectID string, principalID string) string {
+	return projectID + ":" + principalID
 }

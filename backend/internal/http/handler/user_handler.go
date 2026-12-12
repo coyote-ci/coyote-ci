@@ -204,8 +204,8 @@ func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *UserHandler) canManageUsers(r *http.Request) bool {
-	user, _ := auth.CurrentUser(r.Context())
-	return auth.CanManageUsers(h.authMode, user)
+	principal, _ := auth.PrincipalFromContext(r.Context())
+	return auth.CanManageUsers(h.authMode, principal)
 }
 
 func (h *UserHandler) writeUserError(w http.ResponseWriter, err error) {

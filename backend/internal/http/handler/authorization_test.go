@@ -10,9 +10,24 @@ import (
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
+
+func withTestUser(ctx context.Context, user domain.User) context.Context {
+	user.PrincipalID = user.ID
+	user.PrincipalKind = domain.PrincipalKindHuman
+	user.PrincipalStatus = domain.PrincipalStatusActive
+	if user.GlobalRole == "" {
+		user.GlobalRole = domain.GlobalRoleUser
+	}
+	authenticated, err := auth.WithValidatedHuman(ctx, user, user.ID)
+	if err != nil {
+		panic(err)
+	}
+	return authenticated
+}
 
 func TestNormalizedAuthMode(t *testing.T) {
 	if normalizedAuthMode("") != auth.ModeDisabled {
@@ -36,8 +51,9 @@ func TestAuthorizeGlobalAdmin(t *testing.T) {
 	}{
 		{name: "disabled mode bypasses auth", mode: auth.ModeDisabled, ctx: context.Background(), expectedOK: true, expectedStatus: http.StatusOK},
 		{name: "missing user is unauthorized", mode: auth.ModeOIDC, ctx: context.Background(), expectedOK: false, expectedStatus: http.StatusUnauthorized},
-		{name: "non-admin is forbidden", mode: auth.ModeOIDC, ctx: auth.WithUser(context.Background(), member), expectedOK: false, expectedStatus: http.StatusForbidden},
-		{name: "admin is allowed", mode: auth.ModeOIDC, ctx: auth.WithUser(context.Background(), admin), expectedOK: true, expectedStatus: http.StatusOK},
+		{name: "non-admin is forbidden", mode: auth.ModeOIDC, ctx: withTestUser(context.Background(), member), expectedOK: false, expectedStatus: http.StatusForbidden},
+		{name: "admin is allowed", mode: auth.ModeOIDC, ctx: withTestUser(context.Background(), admin), expectedOK: true, expectedStatus: http.StatusOK},
+		{name: "bare admin profile is unauthenticated", mode: auth.ModeOIDC, ctx: auth.WithUser(context.Background(), admin), expectedStatus: http.StatusUnauthorized},
 	}
 
 	for _, tc := range tests {
@@ -57,7 +73,7 @@ func TestAuthorizeGlobalAdmin(t *testing.T) {
 }
 
 func TestAuthorizeProject(t *testing.T) {
-	lookup := &stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleViewer}}
+	lookup := &stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleViewer}}
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 	checkErr := errors.New("lookup failed")
 
@@ -72,14 +88,14 @@ func TestAuthorizeProject(t *testing.T) {
 		expectedStatus int
 	}{
 		{name: "disabled mode bypasses checks", mode: auth.ModeDisabled, projectID: "", ctx: context.Background(), expectedOK: true, expectedStatus: http.StatusOK},
-		{name: "blank project id is rejected", mode: auth.ModeOIDC, projectID: " ", ctx: auth.WithUser(context.Background(), user), lookup: lookup, check: auth.CanReadProject, expectedOK: false, expectedStatus: http.StatusBadRequest},
+		{name: "blank project id is rejected", mode: auth.ModeOIDC, projectID: " ", ctx: withTestUser(context.Background(), user), lookup: lookup, check: auth.CanReadProject, expectedOK: false, expectedStatus: http.StatusBadRequest},
 		{name: "missing user is unauthorized", mode: auth.ModeOIDC, projectID: "project-1", ctx: context.Background(), lookup: lookup, check: auth.CanReadProject, expectedOK: false, expectedStatus: http.StatusUnauthorized},
-		{name: "missing lookup is internal error", mode: auth.ModeOIDC, projectID: "project-1", ctx: auth.WithUser(context.Background(), user), check: auth.CanReadProject, expectedOK: false, expectedStatus: http.StatusInternalServerError},
-		{name: "authorizer error is internal error", mode: auth.ModeOIDC, projectID: "project-1", ctx: auth.WithUser(context.Background(), user), lookup: lookup, check: func(context.Context, auth.ProjectRoleLookup, auth.Mode, domain.User, string) (bool, error) {
+		{name: "missing lookup is internal error", mode: auth.ModeOIDC, projectID: "project-1", ctx: withTestUser(context.Background(), user), check: auth.CanReadProject, expectedOK: false, expectedStatus: http.StatusInternalServerError},
+		{name: "authorizer error is internal error", mode: auth.ModeOIDC, projectID: "project-1", ctx: withTestUser(context.Background(), user), lookup: lookup, check: func(context.Context, auth.ProjectRoleLookup, auth.Mode, authorization.Principal, string) (bool, error) {
 			return false, checkErr
 		}, expectedOK: false, expectedStatus: http.StatusInternalServerError},
-		{name: "forbidden member is rejected", mode: auth.ModeOIDC, projectID: "project-1", ctx: auth.WithUser(context.Background(), user), lookup: lookup, check: auth.CanManageProjectJobs, expectedOK: false, expectedStatus: http.StatusForbidden},
-		{name: "allowed member passes", mode: auth.ModeOIDC, projectID: "project-1", ctx: auth.WithUser(context.Background(), user), lookup: lookup, check: auth.CanReadProject, expectedOK: true, expectedStatus: http.StatusOK},
+		{name: "forbidden member is rejected", mode: auth.ModeOIDC, projectID: "project-1", ctx: withTestUser(context.Background(), user), lookup: lookup, check: auth.CanManageProjectJobs, expectedOK: false, expectedStatus: http.StatusForbidden},
+		{name: "allowed member passes", mode: auth.ModeOIDC, projectID: "project-1", ctx: withTestUser(context.Background(), user), lookup: lookup, check: auth.CanReadProject, expectedOK: true, expectedStatus: http.StatusOK},
 	}
 
 	for _, tc := range tests {
@@ -100,7 +116,7 @@ func TestAuthorizeProject(t *testing.T) {
 
 func TestProjectAllowed(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
-	lookup := &stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleMaintainer}}
+	lookup := &stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleMaintainer}}
 	checkErr := errors.New("boom")
 
 	allowed, err := projectAllowed(context.Background(), auth.ModeDisabled, nil, "", auth.CanReadProject)
@@ -123,12 +139,12 @@ func TestProjectAllowed(t *testing.T) {
 		t.Fatalf("expected missing user to deny without error, got allowed=%t err=%v", allowed, err)
 	}
 
-	allowed, err = projectAllowed(auth.WithUser(context.Background(), user), auth.ModeOIDC, lookup, "project-1", auth.CanManageProjectJobs)
+	allowed, err = projectAllowed(withTestUser(context.Background(), user), auth.ModeOIDC, lookup, "project-1", auth.CanManageProjectJobs)
 	if err != nil || !allowed {
 		t.Fatalf("expected maintainer access, got allowed=%t err=%v", allowed, err)
 	}
 
-	allowed, err = projectAllowed(auth.WithUser(context.Background(), user), auth.ModeOIDC, lookup, "project-1", func(context.Context, auth.ProjectRoleLookup, auth.Mode, domain.User, string) (bool, error) {
+	allowed, err = projectAllowed(withTestUser(context.Background(), user), auth.ModeOIDC, lookup, "project-1", func(context.Context, auth.ProjectRoleLookup, auth.Mode, authorization.Principal, string) (bool, error) {
 		return false, checkErr
 	})
 	if !errors.Is(err, checkErr) || allowed {
@@ -140,14 +156,14 @@ func TestAllowedProjectsForUserUsesBatchedMembershipLookup(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 	lookup := &stubProjectRoleLookup{
 		membershipsByProject: map[string]domain.ProjectMembership{
-			"project-1": {ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleViewer},
-			"project-2": {ProjectID: "project-2", UserID: "user-1", Role: domain.ProjectMemberRoleMaintainer},
+			"project-1": {ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleViewer},
+			"project-2": {ProjectID: "project-2", PrincipalID: "user-1", Role: domain.ProjectMemberRoleMaintainer},
 		},
 		batched: true,
 	}
 
 	allowed, err := allowedProjectsForUser(
-		auth.WithUser(context.Background(), user),
+		withTestUser(context.Background(), user),
 		auth.ModeOIDC,
 		lookup,
 		[]string{"project-1", "project-2", "project-2"},
@@ -174,7 +190,7 @@ func TestRequireAPITokenScope(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 	t.Run("session auth bypasses token scope checks", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(auth.WithUser(context.Background(), user))
+		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(withTestUser(context.Background(), user))
 		res := httptest.NewRecorder()
 		if !requireAPITokenScope(res, req, domain.APITokenScopeBuildRead) {
 			t.Fatal("expected session auth to bypass token scope checks")
@@ -182,7 +198,7 @@ func TestRequireAPITokenScope(t *testing.T) {
 	})
 
 	t.Run("api token without scope is forbidden", func(t *testing.T) {
-		ctx := auth.WithUser(context.Background(), user)
+		ctx := withTestUser(context.Background(), user)
 		ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
 		ctx = auth.WithAuthenticatedAPIToken(ctx, "token-1", []domain.APITokenScope{domain.APITokenScopeBuildLogs})
 		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
@@ -197,7 +213,7 @@ func TestRequireAPITokenScope(t *testing.T) {
 	})
 
 	t.Run("api token auth without token context is internal error", func(t *testing.T) {
-		ctx := auth.WithUser(context.Background(), user)
+		ctx := withTestUser(context.Background(), user)
 		ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
 		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
 		res := httptest.NewRecorder()
@@ -210,7 +226,7 @@ func TestRequireAPITokenScope(t *testing.T) {
 	})
 
 	t.Run("api token with scope is allowed", func(t *testing.T) {
-		ctx := auth.WithUser(context.Background(), user)
+		ctx := withTestUser(context.Background(), user)
 		ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
 		ctx = auth.WithAuthenticatedAPIToken(ctx, "token-1", []domain.APITokenScope{domain.APITokenScopeBuildRead})
 		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
@@ -230,24 +246,24 @@ type stubProjectRoleLookup struct {
 	batched              bool
 }
 
-func (s *stubProjectRoleLookup) GetProjectMembership(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
+func (s *stubProjectRoleLookup) GetProjectMembership(_ context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
 	s.getCalls++
 	if s.err != nil {
 		return domain.ProjectMembership{}, s.err
 	}
 	if membership, ok := s.membershipsByProject[projectID]; ok {
-		if membership.UserID != userID {
+		if membership.PrincipalID != principalID {
 			return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 		}
 		return membership, nil
 	}
-	if s.membership.ProjectID != projectID || s.membership.UserID != userID {
+	if s.membership.ProjectID != projectID || s.membership.PrincipalID != principalID {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return s.membership, nil
 }
 
-func (s *stubProjectRoleLookup) ListProjectMembershipsByUser(_ context.Context, userID string) ([]domain.ProjectMembership, error) {
+func (s *stubProjectRoleLookup) ListProjectMembershipsByPrincipal(_ context.Context, principalID string) ([]domain.ProjectMembership, error) {
 	s.listCalls++
 	if !s.batched {
 		return nil, errors.New("unexpected batched membership lookup")
@@ -257,7 +273,7 @@ func (s *stubProjectRoleLookup) ListProjectMembershipsByUser(_ context.Context, 
 	}
 	memberships := make([]domain.ProjectMembership, 0, len(s.membershipsByProject))
 	for _, membership := range s.membershipsByProject {
-		if membership.UserID == userID {
+		if membership.PrincipalID == principalID {
 			memberships = append(memberships, membership)
 		}
 	}

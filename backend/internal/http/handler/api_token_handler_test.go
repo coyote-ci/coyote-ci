@@ -105,7 +105,7 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 }
 
 func withUserAndAuthMethod(req *http.Request, user domain.User, method auth.Method) *http.Request {
-	ctx := auth.WithUser(req.Context(), user)
+	ctx := withTestUser(req.Context(), user)
 	ctx = auth.WithAuthMethod(ctx, method)
 	return req.WithContext(ctx)
 }
@@ -203,7 +203,7 @@ func TestAPITokenHandler_RejectsInvalidExpiresAt(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "dev@example.com", GlobalRole: domain.GlobalRoleUser}
 	h := NewAPITokenHandler(service.NewAPITokenService(memory.NewAPITokenRepository(), memory.NewUserRepository()))
 	req := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"bad","expires_at":"soon"}`))
-	req = req.WithContext(auth.WithUser(req.Context(), user))
+	req = req.WithContext(withTestUser(req.Context(), user))
 	res := httptest.NewRecorder()
 	h.CreateMyToken(res, req)
 	if res.Code != http.StatusBadRequest {

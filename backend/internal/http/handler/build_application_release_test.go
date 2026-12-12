@@ -31,7 +31,7 @@ func TestApplicationReleaseHandlerGetByBuild(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			request := addURLParam(httptest.NewRequest(http.MethodGet, "/api/builds/build-1/application-release", nil), "buildID", "build-1")
-			request = request.WithContext(auth.WithUser(request.Context(), testCase.user))
+			request = request.WithContext(withTestUser(request.Context(), testCase.user))
 			response := httptest.NewRecorder()
 			handler.GetByBuild(response, request)
 			if response.Code != testCase.want {

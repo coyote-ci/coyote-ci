@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -21,6 +22,7 @@ const (
 )
 
 type contextKey struct{}
+type principalContextKey struct{}
 type authMethodContextKey struct{}
 type apiTokenContextKey struct{}
 
@@ -93,11 +95,19 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 				}
 				authenticated, err := cfg.APITokens.AuthenticateAPIToken(r.Context(), token)
 				if err != nil {
-					writeUnauthorized(w, "invalid api token")
+					if errors.Is(err, service.ErrAPITokenInvalid) {
+						writeUnauthorized(w, "invalid api token")
+					} else {
+						writeAuthenticationUnavailable(w)
+					}
 					return
 				}
 
-				ctx := WithUser(r.Context(), authenticated.User)
+				ctx, identityErr := WithValidatedHuman(r.Context(), authenticated.User, authenticated.Token.UserID)
+				if identityErr != nil || strings.TrimSpace(authenticated.Token.ID) == "" {
+					writeUnauthorized(w, "invalid api token")
+					return
+				}
 				ctx = WithAuthMethod(ctx, MethodAPIToken)
 				ctx = WithAuthenticatedAPIToken(ctx, authenticated.Token.ID, authenticated.Token.Scopes)
 				next.ServeHTTP(w, r.WithContext(ctx))
@@ -118,11 +128,15 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 
 				user, resolveErr := resolver.GetUser(r.Context(), userID)
 				if resolveErr != nil {
-					writeUnauthorized(w, "unable to resolve session user")
+					writeIdentityError(w, resolveErr, "unable to resolve session user")
 					return
 				}
 
-				ctx := WithUser(r.Context(), user)
+				ctx, identityErr := WithValidatedHuman(r.Context(), user, userID)
+				if identityErr != nil {
+					writeUnauthorized(w, "unable to resolve session user")
+					return
+				}
 				ctx = WithAuthMethod(ctx, MethodOIDC)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -140,11 +154,15 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 
 			user, err := resolver.ResolveHeaderUser(r.Context(), email, displayName)
 			if err != nil {
-				writeUnauthorized(w, "unable to resolve user")
+				writeIdentityError(w, err, "unable to resolve user")
 				return
 			}
 
-			ctx := WithUser(r.Context(), user)
+			ctx, identityErr := WithValidatedHuman(r.Context(), user, user.ID)
+			if identityErr != nil {
+				writeUnauthorized(w, "unable to resolve user")
+				return
+			}
 			ctx = WithAuthMethod(ctx, MethodHeader)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -153,6 +171,14 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 
 func WithUser(ctx context.Context, user domain.User) context.Context {
 	return context.WithValue(ctx, contextKey{}, user)
+}
+
+func WithValidatedHuman(ctx context.Context, user domain.User, expectedID string) (context.Context, error) {
+	if err := service.ValidateHumanIdentity(user, expectedID); err != nil {
+		return nil, err
+	}
+	principal := authorization.NewHumanPrincipal(user.PrincipalID, user.GlobalRole)
+	return context.WithValue(WithUser(ctx, user), principalContextKey{}, principal), nil
 }
 
 func CurrentUser(ctx context.Context) (domain.User, bool) {
@@ -188,11 +214,10 @@ func CurrentAuthenticatedAPIToken(ctx context.Context) (AuthenticatedAPIToken, b
 }
 
 func PrincipalFromContext(ctx context.Context) (authorization.Principal, error) {
-	user, ok := CurrentUser(ctx)
-	if !ok || strings.TrimSpace(user.ID) == "" {
+	principal, ok := ctx.Value(principalContextKey{}).(authorization.Principal)
+	if !ok {
 		return authorization.Principal{}, authorization.ErrUnauthenticated
 	}
-	principal := authorization.NewHumanPrincipal(user.ID, user.GlobalRole)
 	method, ok := CurrentAuthMethod(ctx)
 	if !ok || method != MethodAPIToken {
 		return principal, nil
@@ -233,87 +258,84 @@ func DisabledModeUser() domain.User {
 	}
 }
 
-func IsGlobalAdmin(user domain.User) bool {
-	return authorization.IsGlobalAdmin(user.GlobalRole)
+func IsGlobalAdmin(principal authorization.Principal) bool {
+	return principal.IsGlobalAdmin()
 }
 
-func CanManageUsers(mode Mode, user domain.User) bool {
+func CanManageUsers(mode Mode, principal authorization.Principal) bool {
 	if mode == ModeDisabled {
 		return true
 	}
-	return IsGlobalAdmin(user)
+	return principal.IsGlobalAdmin()
 }
 
 type ProjectRoleLookup = authorization.ProjectRoleLookup
 
-func HasProjectRole(ctx context.Context, lookup ProjectRoleLookup, user domain.User, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
-	return authorization.HasProjectRole(ctx, lookup, user.ID, projectID, minimum)
+func CanViewProjectMembers(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return CanReadProject(ctx, lookup, mode, principal, projectID)
 }
 
-func CanViewProjectMembers(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	if mode == ModeDisabled {
-		return true, nil
-	}
-	if IsGlobalAdmin(user) {
-		return true, nil
-	}
-	return HasProjectRole(ctx, lookup, user, projectID, domain.ProjectMemberRoleViewer)
+func CanManageProjectMembers(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return CanUpdateProject(ctx, lookup, mode, principal, projectID)
 }
 
-func CanManageProjectMembers(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	if mode == ModeDisabled {
-		return true, nil
-	}
-	if IsGlobalAdmin(user) {
-		return true, nil
-	}
-	return HasProjectRole(ctx, lookup, user, projectID, domain.ProjectMemberRoleOwner)
+func CanReadProject(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return canAccessProject(ctx, lookup, mode, principal, projectID, domain.ProjectMemberRoleViewer)
 }
 
-func CanReadProject(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	return canAccessProject(ctx, lookup, mode, user, projectID, domain.ProjectMemberRoleViewer)
+func CanUpdateProject(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return canAccessProject(ctx, lookup, mode, principal, projectID, domain.ProjectMemberRoleOwner)
 }
 
-func CanUpdateProject(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	return canAccessProject(ctx, lookup, mode, user, projectID, domain.ProjectMemberRoleOwner)
+func CanManageProjectJobs(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return canAccessProject(ctx, lookup, mode, principal, projectID, domain.ProjectMemberRoleMaintainer)
 }
 
-func CanManageProjectJobs(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	return canAccessProject(ctx, lookup, mode, user, projectID, domain.ProjectMemberRoleMaintainer)
+func CanTriggerBuild(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return CanManageProjectJobs(ctx, lookup, mode, principal, projectID)
 }
 
-func CanTriggerBuild(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	return canAccessProject(ctx, lookup, mode, user, projectID, domain.ProjectMemberRoleMaintainer)
+func CanCancelBuild(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return CanManageProjectJobs(ctx, lookup, mode, principal, projectID)
 }
 
-func CanCancelBuild(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	return canAccessProject(ctx, lookup, mode, user, projectID, domain.ProjectMemberRoleMaintainer)
+func CanReadProjectResources(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return CanReadProject(ctx, lookup, mode, principal, projectID)
 }
 
-func CanReadProjectResources(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	return canAccessProject(ctx, lookup, mode, user, projectID, domain.ProjectMemberRoleViewer)
+func CanDownloadArtifact(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string) (bool, error) {
+	return CanReadProject(ctx, lookup, mode, principal, projectID)
 }
 
-func CanDownloadArtifact(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
-	return canAccessProject(ctx, lookup, mode, user, projectID, domain.ProjectMemberRoleViewer)
+func CanManageCredentials(mode Mode, principal authorization.Principal) bool {
+	return CanManageUsers(mode, principal)
 }
 
-func CanManageCredentials(mode Mode, user domain.User) bool {
-	if mode == ModeDisabled {
-		return true
-	}
-	return IsGlobalAdmin(user)
-}
-
-func canAccessProject(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
+func canAccessProject(ctx context.Context, lookup ProjectRoleLookup, mode Mode, principal authorization.Principal, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
 	authorizer := authorization.NewAuthorizer(mode == ModeDisabled, lookup)
-	return authorizer.CanAccessProject(ctx, authorization.NewHumanPrincipal(user.ID, user.GlobalRole), projectID, minimum)
+	return authorizer.CanAccessProject(ctx, principal, projectID, minimum)
 }
 
 func writeUnauthorized(w http.ResponseWriter, message string) {
+	writeAuthenticationError(w, http.StatusUnauthorized, "unauthorized", message)
+}
+
+func writeIdentityError(w http.ResponseWriter, err error, message string) {
+	if service.IsHumanIdentityRejection(err) {
+		writeUnauthorized(w, message)
+		return
+	}
+	writeAuthenticationUnavailable(w)
+}
+
+func writeAuthenticationUnavailable(w http.ResponseWriter) {
+	writeAuthenticationError(w, http.StatusServiceUnavailable, "authentication_unavailable", "authentication service unavailable")
+}
+
+func writeAuthenticationError(w http.ResponseWriter, status int, code string, message string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusUnauthorized)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(api.ErrorResponse{
-		Error: api.ErrorBody{Code: "unauthorized", Message: message},
+		Error: api.ErrorBody{Code: code, Message: message},
 	})
 }

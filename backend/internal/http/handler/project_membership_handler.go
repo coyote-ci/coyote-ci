@@ -104,9 +104,9 @@ func (h *ProjectMembershipHandler) upsertProjectMember(w http.ResponseWriter, r 
 		return
 	}
 	membership, err := h.memberships.UpsertProjectMembership(r.Context(), service.UpsertProjectMembershipInput{
-		ProjectID: projectID,
-		UserID:    strings.TrimSpace(chi.URLParam(r, "user_id")),
-		Role:      req.Role,
+		ProjectID:   projectID,
+		PrincipalID: strings.TrimSpace(chi.URLParam(r, "user_id")),
+		Role:        req.Role,
 	})
 	if err != nil {
 		h.writeMembershipError(w, err)
@@ -140,8 +140,12 @@ func (h *ProjectMembershipHandler) DeleteProjectMember(w http.ResponseWriter, r 
 }
 
 func (h *ProjectMembershipHandler) canViewProjectMembers(w http.ResponseWriter, r *http.Request, projectID string) bool {
-	user, _ := auth.CurrentUser(r.Context())
-	allowed, err := auth.CanViewProjectMembers(r.Context(), h.memberships, h.authMode, user, projectID)
+	principal, principalErr := auth.PrincipalFromContext(r.Context())
+	if principalErr != nil && h.authMode != auth.ModeDisabled {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "project membership visibility requires a project membership or global admin")
+		return false
+	}
+	allowed, err := auth.CanViewProjectMembers(r.Context(), h.memberships, h.authMode, principal, projectID)
 	if err != nil {
 		h.writeMembershipError(w, err)
 		return false
@@ -154,8 +158,12 @@ func (h *ProjectMembershipHandler) canViewProjectMembers(w http.ResponseWriter, 
 }
 
 func (h *ProjectMembershipHandler) canManageProjectMembers(w http.ResponseWriter, r *http.Request, projectID string) bool {
-	user, _ := auth.CurrentUser(r.Context())
-	allowed, err := auth.CanManageProjectMembers(r.Context(), h.memberships, h.authMode, user, projectID)
+	principal, principalErr := auth.PrincipalFromContext(r.Context())
+	if principalErr != nil && h.authMode != auth.ModeDisabled {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "global admin or project owner is required")
+		return false
+	}
+	allowed, err := auth.CanManageProjectMembers(r.Context(), h.memberships, h.authMode, principal, projectID)
 	if err != nil {
 		h.writeMembershipError(w, err)
 		return false
@@ -190,7 +198,7 @@ func projectIDParam(r *http.Request) string {
 func toProjectMembershipResponse(membership domain.ProjectMembership) api.ProjectMembershipResponse {
 	return api.ProjectMembershipResponse{
 		ProjectID: membership.ProjectID,
-		UserID:    membership.UserID,
+		UserID:    membership.PrincipalID,
 		Role:      string(membership.Role),
 		CreatedAt: membership.CreatedAt.Format(time.RFC3339),
 		UpdatedAt: membership.UpdatedAt.Format(time.RFC3339),

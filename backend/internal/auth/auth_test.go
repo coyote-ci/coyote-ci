@@ -175,7 +175,7 @@ func requireHumanPrincipal(t *testing.T, ctx context.Context, user domain.User) 
 
 func TestPrincipalFromContextPreservesAPITokenIdentity(t *testing.T) {
 	user := domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleAdmin}
-	ctx := WithUser(context.Background(), user)
+	ctx := withTestHuman(t, context.Background(), user)
 	ctx = WithAuthMethod(ctx, MethodAPIToken)
 	ctx = WithAuthenticatedAPIToken(ctx, "token-1", []domain.APITokenScope{domain.APITokenScopeBuildRead})
 
@@ -192,15 +192,28 @@ func TestPrincipalFromContextPreservesAPITokenIdentity(t *testing.T) {
 	}
 }
 
+func withTestHuman(t *testing.T, ctx context.Context, user domain.User) context.Context {
+	t.Helper()
+	user.PrincipalID = user.ID
+	user.PrincipalKind = domain.PrincipalKindHuman
+	user.PrincipalStatus = domain.PrincipalStatusActive
+	authenticated, err := WithValidatedHuman(ctx, user, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return authenticated
+}
+
 func TestPrincipalFromContextRejectsIncompleteAuthentication(t *testing.T) {
 	ctx := context.Background()
-	tokenCtx := WithAuthMethod(WithUser(ctx, domain.User{ID: "user-1"}), MethodAPIToken)
+	tokenCtx := WithAuthMethod(withTestHuman(t, ctx, domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleUser}), MethodAPIToken)
 	for _, test := range []struct {
 		name string
 		ctx  context.Context
 		want error
 	}{
 		{name: "missing user", ctx: ctx, want: authorization.ErrUnauthenticated},
+		{name: "bare admin profile", ctx: WithUser(ctx, domain.User{ID: "admin-1", GlobalRole: domain.GlobalRoleAdmin}), want: authorization.ErrUnauthenticated},
 		{name: "missing user ID", ctx: WithUser(ctx, domain.User{GlobalRole: domain.GlobalRoleAdmin}), want: authorization.ErrUnauthenticated},
 		{name: "missing token context", ctx: tokenCtx, want: authorization.ErrAPITokenIdentityUnavailable},
 		{name: "missing token ID", ctx: WithAuthenticatedAPIToken(tokenCtx, " ", []domain.APITokenScope{domain.APITokenScopeBuildRead}), want: authorization.ErrAPITokenIdentityUnavailable},
@@ -310,60 +323,159 @@ func TestMiddleware_OIDCModeLoadsSessionUser(t *testing.T) {
 	}
 }
 
+func TestMiddleware_RejectsIdentityAndAuthenticationFailures(t *testing.T) {
+	const userID = "user-1"
+	validUser := domain.User{
+		ID: userID, Email: "dev@example.com", GlobalRole: domain.GlobalRoleUser,
+		PrincipalID: userID, PrincipalKind: domain.PrincipalKindHuman, PrincipalStatus: domain.PrincipalStatusActive,
+	}
+	sessions, err := NewCookieSessionManager(CookieSessionConfig{Secret: "test-session-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := httptest.NewRecorder()
+	if sessionErr := sessions.CreateSession(login, userID); sessionErr != nil {
+		t.Fatal(sessionErr)
+	}
+	cookies := login.Result().Cookies()
+	outage := errors.New("identity store unavailable")
+	tests := []struct {
+		name       string
+		method     Method
+		alterUser  func(*domain.User)
+		lookupErr  error
+		wantStatus int
+	}{
+		{name: "inactive principal", alterUser: func(user *domain.User) { user.PrincipalStatus = domain.PrincipalStatusInactive }, wantStatus: http.StatusUnauthorized},
+		{name: "missing principal", alterUser: func(user *domain.User) { user.PrincipalID = "" }, wantStatus: http.StatusUnauthorized},
+		{name: "profile and principal IDs differ", alterUser: func(user *domain.User) { user.PrincipalID = "another-user" }, wantStatus: http.StatusUnauthorized},
+		{name: "unsupported principal kind", alterUser: func(user *domain.User) { user.PrincipalKind = "unsupported" }, wantStatus: http.StatusUnauthorized},
+		{name: "dependency outage", lookupErr: outage, wantStatus: http.StatusServiceUnavailable},
+		{name: "session and resolved user IDs differ", method: MethodOIDC, alterUser: func(user *domain.User) { user.ID, user.PrincipalID = "another-user", "another-user" }, wantStatus: http.StatusUnauthorized},
+		{name: "token owner and resolved user IDs differ", method: MethodAPIToken, alterUser: func(user *domain.User) { user.ID, user.PrincipalID = "another-user", "another-user" }, wantStatus: http.StatusUnauthorized},
+		{name: "resolver rejects malformed identity", method: MethodOIDC, lookupErr: repository.ErrInvalidHumanIdentity, wantStatus: http.StatusUnauthorized},
+		{name: "resolver rejects inactive identity", method: MethodHeader, lookupErr: repository.ErrInactiveHumanIdentity, wantStatus: http.StatusUnauthorized},
+		{name: "authenticator rejects token owner", method: MethodAPIToken, lookupErr: errors.Join(service.ErrAPITokenInvalid, service.ErrAPITokenOwnerInvalid), wantStatus: http.StatusUnauthorized},
+	}
+	for _, method := range []Method{MethodOIDC, MethodHeader, MethodAPIToken} {
+		t.Run(string(method), func(t *testing.T) {
+			for _, test := range tests {
+				if test.method != "" && test.method != method {
+					continue
+				}
+				t.Run(test.name, func(t *testing.T) {
+					user := validUser
+					if test.alterUser != nil {
+						test.alterUser(&user)
+					}
+					req := httptest.NewRequest(http.MethodGet, "/", nil)
+					cfg := MiddlewareConfig{Mode: ModeOIDC, Sessions: sessions}
+					var resolver UserResolver = stubUserResolver{user: user, err: test.lookupErr}
+					switch method {
+					case MethodOIDC:
+						for _, cookie := range cookies {
+							req.AddCookie(cookie)
+						}
+					case MethodHeader:
+						cfg.Mode = ModeHeader
+						req.Header.Set("X-Coyote-User-Email", validUser.Email)
+					case MethodAPIToken:
+						resolver = nil
+						cfg.APITokens = stubAPITokenAuthenticator{
+							authenticated: service.AuthenticatedAPIToken{User: user, Token: domain.APIToken{ID: "token-1", UserID: userID}},
+							err:           test.lookupErr,
+						}
+						req.Header.Set("Authorization", "Bearer coyote_pat_fixture")
+					}
+					res := httptest.NewRecorder()
+					Middleware(cfg, resolver)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+						t.Fatal("downstream handler called after authentication failure")
+					})).ServeHTTP(res, req)
+					if res.Code != test.wantStatus {
+						t.Fatalf("expected status %d, got %d: %s", test.wantStatus, res.Code, res.Body.String())
+					}
+				})
+			}
+		})
+	}
+}
+
+type stubUserResolver struct {
+	user domain.User
+	err  error
+}
+
+func (resolver stubUserResolver) GetUser(context.Context, string) (domain.User, error) {
+	return resolver.user, resolver.err
+}
+
+func (resolver stubUserResolver) ResolveHeaderUser(context.Context, string, *string) (domain.User, error) {
+	return resolver.user, resolver.err
+}
+
+type stubAPITokenAuthenticator struct {
+	authenticated service.AuthenticatedAPIToken
+	err           error
+}
+
+func (authenticator stubAPITokenAuthenticator) AuthenticateAPIToken(context.Context, string) (service.AuthenticatedAPIToken, error) {
+	return authenticator.authenticated, authenticator.err
+}
+
 func TestCanViewProjectMembers(t *testing.T) {
 	lookup := stubProjectRoleLookup{
 		membership: domain.ProjectMembership{
-			ProjectID: "project-1",
-			UserID:    "user-1",
-			Role:      domain.ProjectMemberRoleViewer,
+			ProjectID:   "project-1",
+			PrincipalID: "user-1",
+			Role:        domain.ProjectMemberRoleViewer,
 		},
 	}
 	viewer := domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleUser}
 	admin := domain.User{ID: "admin-1", GlobalRole: domain.GlobalRoleAdmin}
 
-	allowed, err := CanViewProjectMembers(context.Background(), lookup, ModeDisabled, domain.User{}, "project-1")
+	allowed, err := CanViewProjectMembers(context.Background(), lookup, ModeDisabled, authorization.Principal{}, "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected disabled mode to allow access, allowed=%v err=%v", allowed, err)
 	}
 
-	allowed, err = CanViewProjectMembers(context.Background(), lookup, ModeHeader, admin, "project-1")
+	allowed, err = CanViewProjectMembers(context.Background(), lookup, ModeHeader, authorization.NewHumanPrincipal(admin.ID, admin.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected admin to allow access, allowed=%v err=%v", allowed, err)
 	}
 
-	allowed, err = CanViewProjectMembers(context.Background(), lookup, ModeHeader, viewer, "project-1")
+	allowed, err = CanViewProjectMembers(context.Background(), lookup, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected viewer membership to allow access, allowed=%v err=%v", allowed, err)
 	}
 
-	allowed, err = CanViewProjectMembers(context.Background(), stubProjectRoleLookup{err: repository.ErrProjectMembershipNotFound}, ModeHeader, viewer, "project-1")
+	allowed, err = CanViewProjectMembers(context.Background(), stubProjectRoleLookup{err: repository.ErrProjectMembershipNotFound}, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || allowed {
 		t.Fatalf("expected missing membership to deny without error, allowed=%v err=%v", allowed, err)
 	}
 
 	expectedErr := errors.New("lookup failed")
-	allowed, err = CanViewProjectMembers(context.Background(), stubProjectRoleLookup{err: expectedErr}, ModeHeader, viewer, "project-1")
+	allowed, err = CanViewProjectMembers(context.Background(), stubProjectRoleLookup{err: expectedErr}, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if !errors.Is(err, expectedErr) || allowed {
 		t.Fatalf("expected lookup error to bubble, allowed=%v err=%v", allowed, err)
 	}
 }
 
 func TestProjectRoleCapabilities(t *testing.T) {
-	maintainerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleMaintainer}}
-	viewerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleViewer}}
+	maintainerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleMaintainer}}
+	viewerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleViewer}}
 	user := domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleUser}
 
-	allowed, err := CanManageProjectJobs(context.Background(), maintainerLookup, ModeHeader, user, "project-1")
+	allowed, err := CanManageProjectJobs(context.Background(), maintainerLookup, ModeHeader, authorization.NewHumanPrincipal(user.ID, user.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected maintainer to manage jobs, allowed=%v err=%v", allowed, err)
 	}
 
-	allowed, err = CanManageProjectJobs(context.Background(), viewerLookup, ModeHeader, user, "project-1")
+	allowed, err = CanManageProjectJobs(context.Background(), viewerLookup, ModeHeader, authorization.NewHumanPrincipal(user.ID, user.GlobalRole), "project-1")
 	if err != nil || allowed {
 		t.Fatalf("expected viewer to be denied job management, allowed=%v err=%v", allowed, err)
 	}
 
-	allowed, err = CanDownloadArtifact(context.Background(), viewerLookup, ModeHeader, user, "project-1")
+	allowed, err = CanDownloadArtifact(context.Background(), viewerLookup, ModeHeader, authorization.NewHumanPrincipal(user.ID, user.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected viewer to download artifacts, allowed=%v err=%v", allowed, err)
 	}
@@ -392,9 +504,9 @@ func TestParseModeAndBootstrapAdminEmails(t *testing.T) {
 func TestCurrentUserHelpersAndPermissionChecks(t *testing.T) {
 	admin := domain.User{ID: "admin-1", GlobalRole: domain.GlobalRoleAdmin}
 	viewer := domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleUser}
-	lookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleViewer}}
-	maintainerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleMaintainer}}
-	ownerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", UserID: "user-1", Role: domain.ProjectMemberRoleOwner}}
+	lookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleViewer}}
+	maintainerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleMaintainer}}
+	ownerLookup := stubProjectRoleLookup{membership: domain.ProjectMembership{ProjectID: "project-1", PrincipalID: "user-1", Role: domain.ProjectMemberRoleOwner}}
 
 	ctx := WithUser(context.Background(), viewer)
 	current, ok := CurrentUser(ctx)
@@ -405,41 +517,41 @@ func TestCurrentUserHelpersAndPermissionChecks(t *testing.T) {
 	if disabled.GlobalRole != domain.GlobalRoleAdmin {
 		t.Fatalf("expected disabled mode user to be admin, got %q", disabled.GlobalRole)
 	}
-	if !IsGlobalAdmin(admin) || IsGlobalAdmin(viewer) {
+	if !IsGlobalAdmin(authorization.NewHumanPrincipal(admin.ID, admin.GlobalRole)) || IsGlobalAdmin(authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole)) {
 		t.Fatalf("unexpected global admin detection")
 	}
-	if !CanManageUsers(ModeDisabled, viewer) || CanManageUsers(ModeHeader, viewer) {
+	if !CanManageUsers(ModeDisabled, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole)) || CanManageUsers(ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole)) {
 		t.Fatalf("unexpected user management permissions")
 	}
-	if !CanManageCredentials(ModeHeader, admin) || CanManageCredentials(ModeHeader, viewer) {
+	if !CanManageCredentials(ModeHeader, authorization.NewHumanPrincipal(admin.ID, admin.GlobalRole)) || CanManageCredentials(ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole)) {
 		t.Fatalf("unexpected credential permissions")
 	}
 
-	allowed, err := CanReadProject(context.Background(), lookup, ModeHeader, viewer, "project-1")
+	allowed, err := CanReadProject(context.Background(), lookup, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected viewer read access, allowed=%v err=%v", allowed, err)
 	}
-	allowed, err = CanUpdateProject(context.Background(), lookup, ModeHeader, viewer, "project-1")
+	allowed, err = CanUpdateProject(context.Background(), lookup, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || allowed {
 		t.Fatalf("expected viewer update denied, allowed=%v err=%v", allowed, err)
 	}
-	allowed, err = CanTriggerBuild(context.Background(), maintainerLookup, ModeHeader, viewer, "project-1")
+	allowed, err = CanTriggerBuild(context.Background(), maintainerLookup, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected maintainer trigger access, allowed=%v err=%v", allowed, err)
 	}
-	allowed, err = CanCancelBuild(context.Background(), maintainerLookup, ModeHeader, viewer, "project-1")
+	allowed, err = CanCancelBuild(context.Background(), maintainerLookup, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected maintainer cancel access, allowed=%v err=%v", allowed, err)
 	}
-	allowed, err = CanReadProjectResources(context.Background(), lookup, ModeHeader, viewer, "project-1")
+	allowed, err = CanReadProjectResources(context.Background(), lookup, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected viewer resource access, allowed=%v err=%v", allowed, err)
 	}
-	allowed, err = CanManageProjectMembers(context.Background(), ownerLookup, ModeHeader, viewer, "project-1")
+	allowed, err = CanManageProjectMembers(context.Background(), ownerLookup, ModeHeader, authorization.NewHumanPrincipal(viewer.ID, viewer.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected owner membership management access, allowed=%v err=%v", allowed, err)
 	}
-	allowed, err = CanManageProjectMembers(context.Background(), ownerLookup, ModeHeader, admin, "project-1")
+	allowed, err = CanManageProjectMembers(context.Background(), ownerLookup, ModeHeader, authorization.NewHumanPrincipal(admin.ID, admin.GlobalRole), "project-1")
 	if err != nil || !allowed {
 		t.Fatalf("expected global admin membership management access, allowed=%v err=%v", allowed, err)
 	}

@@ -255,7 +255,7 @@ func TestAPITokenService_AuthenticateDependencyErrors(t *testing.T) {
 		t.Fatalf("create token fixture failed: %v", err)
 	}
 	missingUserService := NewAPITokenService(missingUserTokenRepo, memory.NewUserRepository())
-	if _, authErr := missingUserService.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, repository.ErrUserNotFound) || !errors.Is(authErr, ErrAPITokenOwnerResolutionFailure) {
+	if _, authErr := missingUserService.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, ErrAPITokenInvalid) || !errors.Is(authErr, ErrAPITokenOwnerInvalid) {
 		t.Fatalf("expected missing owner error, got %v", authErr)
 	}
 
@@ -282,6 +282,62 @@ func TestAPITokenService_AuthenticateDependencyErrors(t *testing.T) {
 	if _, authErr := failingRepositoryService.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, ErrAPITokenRepositoryFailure) || !errors.Is(authErr, repositoryFailure) {
 		t.Fatalf("expected token repository failure, got %v", authErr)
 	}
+}
+
+func TestAPITokenService_DeniedPrincipalDoesNotTouchToken(t *testing.T) {
+	ctx := context.Background()
+	const ownerID = "owner"
+	plaintext := APITokenPrefix + "principal-validation-fixture"
+	tokens := memory.NewAPITokenRepository()
+	now := time.Now().UTC()
+	if _, createErr := tokens.Create(ctx, domain.APIToken{ID: "token", UserID: ownerID, TokenHash: HashAPIToken(plaintext), CreatedAt: now, UpdatedAt: now}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	unavailable := errors.New("storage unavailable")
+	for _, test := range []struct {
+		name      string
+		alter     func(*domain.User)
+		lookupErr error
+	}{
+		{name: "no matching owner", lookupErr: repository.ErrUserNotFound},
+		{name: "owner lookup outage", lookupErr: unavailable},
+		{name: "missing principal", alter: func(user *domain.User) { user.PrincipalID = "" }},
+		{name: "mismatched principal", alter: func(user *domain.User) { user.PrincipalID = "other" }},
+		{name: "mismatched owner", alter: func(user *domain.User) { user.ID, user.PrincipalID = "other", "other" }},
+		{name: "unsupported kind", alter: func(user *domain.User) { user.PrincipalKind = "machine" }},
+		{name: "invalid role", alter: func(user *domain.User) { user.GlobalRole = "unknown" }},
+		{name: "invalid status", alter: func(user *domain.User) { user.PrincipalStatus = "deleted" }},
+		{name: "inactive", alter: func(user *domain.User) { user.PrincipalStatus = domain.PrincipalStatusInactive }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			owner := domain.User{ID: ownerID, PrincipalID: ownerID, PrincipalKind: domain.PrincipalKindHuman, PrincipalStatus: domain.PrincipalStatusActive, GlobalRole: domain.GlobalRoleUser}
+			if test.alter != nil {
+				test.alter(&owner)
+			}
+			_, authErr := NewAPITokenService(tokens, tokenOwnerLookup{owner: owner, err: test.lookupErr}).AuthenticateAPIToken(ctx, plaintext)
+			if test.lookupErr == unavailable {
+				if !errors.Is(authErr, ErrAPITokenOwnerResolutionFailure) || !errors.Is(authErr, unavailable) || errors.Is(authErr, ErrAPITokenInvalid) {
+					t.Fatalf("expected owner resolution failure, got %v", authErr)
+				}
+			} else if !errors.Is(authErr, ErrAPITokenInvalid) || !errors.Is(authErr, ErrAPITokenOwnerInvalid) {
+				t.Fatalf("expected invalid token owner, got %v", authErr)
+			}
+			stored, lookupErr := tokens.GetByHash(ctx, HashAPIToken(plaintext))
+			if lookupErr != nil || stored.LastUsedAt != nil {
+				t.Fatalf("denied PAT touched last-used timestamp: %v %v", stored.LastUsedAt, lookupErr)
+			}
+		})
+	}
+}
+
+type tokenOwnerLookup struct {
+	repository.UserRepository
+	owner domain.User
+	err   error
+}
+
+func (lookup tokenOwnerLookup) GetByID(context.Context, string) (domain.User, error) {
+	return lookup.owner, lookup.err
 }
 
 type getByHashErrorAPITokenRepository struct {

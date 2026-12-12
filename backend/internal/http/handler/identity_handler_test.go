@@ -24,14 +24,14 @@ func TestUserHandler_HeaderModeAuthorization(t *testing.T) {
 	nonAdmin := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
-	forbiddenReq := httptest.NewRequest(http.MethodGet, "/users", nil).WithContext(auth.WithUser(context.Background(), nonAdmin))
+	forbiddenReq := httptest.NewRequest(http.MethodGet, "/users", nil).WithContext(withTestUser(context.Background(), nonAdmin))
 	forbiddenRes := httptest.NewRecorder()
 	handler.ListUsers(forbiddenRes, forbiddenReq)
 	if forbiddenRes.Code != http.StatusForbidden {
 		t.Fatalf("expected non-admin status %d, got %d", http.StatusForbidden, forbiddenRes.Code)
 	}
 
-	allowedReq := httptest.NewRequest(http.MethodGet, "/users", nil).WithContext(auth.WithUser(context.Background(), admin))
+	allowedReq := httptest.NewRequest(http.MethodGet, "/users", nil).WithContext(withTestUser(context.Background(), admin))
 	allowedRes := httptest.NewRecorder()
 	handler.ListUsers(allowedRes, allowedReq)
 	if allowedRes.Code != http.StatusOK {
@@ -64,15 +64,15 @@ func TestProjectMembershipHandler_HeaderModeAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create target failed: %v", err)
 	}
-	if _, err := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: project.ID, UserID: owner.ID, Role: "owner"}); err != nil {
+	if _, err := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: project.ID, PrincipalID: owner.ID, Role: "owner"}); err != nil {
 		t.Fatalf("create owner membership failed: %v", err)
 	}
-	if _, err := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: project.ID, UserID: viewer.ID, Role: "viewer"}); err != nil {
+	if _, err := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: project.ID, PrincipalID: viewer.ID, Role: "viewer"}); err != nil {
 		t.Fatalf("create viewer membership failed: %v", err)
 	}
 
 	viewerReq := addURLParams(httptest.NewRequest(http.MethodPut, "/projects/project-1/members/target-1", bytes.NewBufferString(`{"role":"viewer"}`)), map[string]string{"id": project.ID, "user_id": target.ID})
-	viewerReq = viewerReq.WithContext(auth.WithUser(viewerReq.Context(), viewer))
+	viewerReq = viewerReq.WithContext(withTestUser(viewerReq.Context(), viewer))
 	viewerRes := httptest.NewRecorder()
 	handler.UpsertProjectMember(viewerRes, viewerReq)
 	if viewerRes.Code != http.StatusForbidden {
@@ -80,7 +80,7 @@ func TestProjectMembershipHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	viewerListReq := addURLParams(httptest.NewRequest(http.MethodGet, "/projects/project-1/members", nil), map[string]string{"id": project.ID})
-	viewerListReq = viewerListReq.WithContext(auth.WithUser(viewerListReq.Context(), viewer))
+	viewerListReq = viewerListReq.WithContext(withTestUser(viewerListReq.Context(), viewer))
 	viewerListRes := httptest.NewRecorder()
 	handler.ListProjectMembers(viewerListRes, viewerListReq)
 	if viewerListRes.Code != http.StatusOK {
@@ -89,7 +89,7 @@ func TestProjectMembershipHandler_HeaderModeAuthorization(t *testing.T) {
 
 	nonMember := domain.User{ID: "outsider-1", Email: "outsider@example.com", GlobalRole: domain.GlobalRoleUser}
 	nonMemberListReq := addURLParams(httptest.NewRequest(http.MethodGet, "/projects/project-1/members", nil), map[string]string{"id": project.ID})
-	nonMemberListReq = nonMemberListReq.WithContext(auth.WithUser(nonMemberListReq.Context(), nonMember))
+	nonMemberListReq = nonMemberListReq.WithContext(withTestUser(nonMemberListReq.Context(), nonMember))
 	nonMemberListRes := httptest.NewRecorder()
 	handler.ListProjectMembers(nonMemberListRes, nonMemberListReq)
 	if nonMemberListRes.Code != http.StatusForbidden {
@@ -97,7 +97,7 @@ func TestProjectMembershipHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	ownerReq := addURLParams(httptest.NewRequest(http.MethodPut, "/projects/project-1/members/target-1", bytes.NewBufferString(`{"role":"maintainer"}`)), map[string]string{"id": project.ID, "user_id": target.ID})
-	ownerReq = ownerReq.WithContext(auth.WithUser(ownerReq.Context(), owner))
+	ownerReq = ownerReq.WithContext(withTestUser(ownerReq.Context(), owner))
 	ownerRes := httptest.NewRecorder()
 	handler.UpsertProjectMember(ownerRes, ownerReq)
 	if ownerRes.Code != http.StatusOK {
@@ -105,7 +105,7 @@ func TestProjectMembershipHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	ownerListReq := addURLParams(httptest.NewRequest(http.MethodGet, "/projects/project-1/members", nil), map[string]string{"id": project.ID})
-	ownerListReq = ownerListReq.WithContext(auth.WithUser(ownerListReq.Context(), owner))
+	ownerListReq = ownerListReq.WithContext(withTestUser(ownerListReq.Context(), owner))
 	ownerListRes := httptest.NewRecorder()
 	handler.ListProjectMembers(ownerListRes, ownerListReq)
 	if ownerListRes.Code != http.StatusOK {
@@ -128,7 +128,7 @@ func TestProjectMembershipHandler_MissingProjectErrors(t *testing.T) {
 	}
 
 	listReq := addURLParams(httptest.NewRequest(http.MethodGet, "/projects/missing/members", nil), map[string]string{"id": "missing"})
-	listReq = listReq.WithContext(auth.WithUser(listReq.Context(), admin))
+	listReq = listReq.WithContext(withTestUser(listReq.Context(), admin))
 	listRes := httptest.NewRecorder()
 	handler.ListProjectMembers(listRes, listReq)
 	if listRes.Code != http.StatusNotFound {
@@ -139,7 +139,7 @@ func TestProjectMembershipHandler_MissingProjectErrors(t *testing.T) {
 	}
 
 	upsertReq := addURLParams(httptest.NewRequest(http.MethodPut, "/projects/missing/members/admin-1", bytes.NewBufferString(`{"role":"viewer"}`)), map[string]string{"id": "missing", "user_id": admin.ID})
-	upsertReq = upsertReq.WithContext(auth.WithUser(upsertReq.Context(), admin))
+	upsertReq = upsertReq.WithContext(withTestUser(upsertReq.Context(), admin))
 	upsertRes := httptest.NewRecorder()
 	handler.UpsertProjectMember(upsertRes, upsertReq)
 	if upsertRes.Code != http.StatusNotFound {

@@ -158,6 +158,36 @@ describe("Layout", () => {
   });
 
   it.each([
+    ["oidc", "oidc", "admin", true],
+    ["oidc", "oidc", "user", false],
+    ["oidc", "api_token", "admin", false],
+    ["oidc", undefined, "admin", false],
+    ["header", "header", "admin", false],
+    ["disabled", undefined, "admin", false],
+  ] as const)(
+    "shows Service Accounts only for eligible sessions (%s, %s, %s)",
+    async (mode, method, role, visible) => {
+      mockedGetMe.mockResolvedValue({
+        auth_mode: mode,
+        auth_method: method,
+        email_verified: null,
+        user: { id: "user-1", email: "user@example.com", global_role: role },
+      });
+      renderLayout("/settings/service-accounts/account-id");
+      const settings = within(
+        await screen.findByRole("navigation", { name: "Settings views" }),
+      );
+      const link = settings.queryByRole("link", { name: "Service Accounts" });
+      if (visible) {
+        expect(link).toHaveAttribute("href", "/settings/service-accounts");
+        expect(link).toHaveAttribute("aria-current", "location");
+      } else {
+        expect(link).toBeNull();
+      }
+    },
+  );
+
+  it.each([
     ["/builds", "Activity", "Builds", "page"],
     ["/builds/run-1?step=0#step-0", "Activity", "Builds", "location"],
     ["/queue?project_id=1", "Activity", "Queue", "page"],

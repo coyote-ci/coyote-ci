@@ -121,6 +121,8 @@ export function AuthProvider({
     () => ({
       currentUser,
       authMode,
+      authMethod:
+        authStatus === "authenticated" ? data?.auth_method : undefined,
       authStatus,
       error,
       isGlobalAdmin: currentUser?.global_role === "admin",
@@ -133,6 +135,7 @@ export function AuthProvider({
       authMode,
       authStatus,
       currentUser,
+      data?.auth_method,
       error,
       loginUrl,
       login,

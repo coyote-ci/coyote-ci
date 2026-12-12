@@ -7,6 +7,7 @@ export type AuthStatus =
 export interface AuthContextValue {
   currentUser: User | null;
   authMode: AuthConfigResponse["auth_mode"] | MeResponse["auth_mode"] | null;
+  authMethod?: MeResponse["auth_method"];
   authStatus: AuthStatus;
   error: Error | null;
   isGlobalAdmin: boolean;
@@ -17,6 +18,16 @@ export interface AuthContextValue {
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function canManageServiceAccounts(auth: AuthContextValue): boolean {
+  return (
+    auth.authStatus === "authenticated" &&
+    auth.authMode === "oidc" &&
+    auth.authMethod === "oidc" &&
+    auth.isGlobalAdmin &&
+    auth.currentUser !== null
+  );
+}
 
 export function useAuth(): AuthContextValue {
   const context = useContext(AuthContext);

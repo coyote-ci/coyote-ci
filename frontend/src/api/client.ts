@@ -99,6 +99,19 @@ export {
   revokeAPIToken,
 } from "./personalTokenClient";
 export {
+  createServiceAccount,
+  disableServiceAccount,
+  getServiceAccount,
+  grantServiceAccountProject,
+  issueServiceAccountCredential,
+  listServiceAccountCredentials,
+  listServiceAccounts,
+  reactivateServiceAccount,
+  removeServiceAccountProject,
+  revokeServiceAccountCredential,
+  updateServiceAccount,
+} from "./serviceAccountClient";
+export {
   getPublicBuild,
   getPublicProject,
   listPublicBuilds,

@@ -25,7 +25,7 @@ func TestSourceCredentialHandler_HeaderModeAuthorization(t *testing.T) {
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 	forbiddenReq := httptest.NewRequest(http.MethodGet, "/source-credentials", nil)
-	forbiddenReq = forbiddenReq.WithContext(auth.WithUser(forbiddenReq.Context(), domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}))
+	forbiddenReq = forbiddenReq.WithContext(withTestUser(forbiddenReq.Context(), domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}))
 	forbiddenRes := httptest.NewRecorder()
 	h.ListSourceCredentials(forbiddenRes, forbiddenReq)
 	if forbiddenRes.Code != http.StatusForbidden {
@@ -33,7 +33,7 @@ func TestSourceCredentialHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	allowedReq := httptest.NewRequest(http.MethodGet, "/source-credentials", nil)
-	allowedReq = allowedReq.WithContext(auth.WithUser(allowedReq.Context(), admin))
+	allowedReq = allowedReq.WithContext(withTestUser(allowedReq.Context(), admin))
 	allowedRes := httptest.NewRecorder()
 	h.ListSourceCredentials(allowedRes, allowedReq)
 	if allowedRes.Code != http.StatusOK {
@@ -41,7 +41,7 @@ func TestSourceCredentialHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	createReq := httptest.NewRequest(http.MethodPost, "/source-credentials", bytes.NewBufferString(`{"name":"gh-token","kind":"https_token","username":"x-access-token","secret_ref":"COYOTE_TOKEN"}`))
-	createReq = createReq.WithContext(auth.WithUser(createReq.Context(), admin))
+	createReq = createReq.WithContext(withTestUser(createReq.Context(), admin))
 	createRes := httptest.NewRecorder()
 	h.CreateSourceCredential(createRes, createReq)
 	if createRes.Code != http.StatusCreated {
@@ -54,7 +54,7 @@ func TestSourceCredentialHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	getReq := addURLParam(httptest.NewRequest(http.MethodGet, "/source-credentials/"+credentialID, nil), "credentialID", credentialID)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), admin))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), admin))
 	getRes := httptest.NewRecorder()
 	h.GetSourceCredential(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -62,7 +62,7 @@ func TestSourceCredentialHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	missingReq := addURLParam(httptest.NewRequest(http.MethodGet, "/source-credentials/missing", nil), "credentialID", "missing")
-	missingReq = missingReq.WithContext(auth.WithUser(missingReq.Context(), admin))
+	missingReq = missingReq.WithContext(withTestUser(missingReq.Context(), admin))
 	missingRes := httptest.NewRecorder()
 	h.GetSourceCredential(missingRes, missingReq)
 	if missingRes.Code != http.StatusNotFound {
@@ -70,7 +70,7 @@ func TestSourceCredentialHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	updateReq := addURLParam(httptest.NewRequest(http.MethodPut, "/source-credentials/"+credentialID, bytes.NewBufferString(`{"name":"github-token"}`)), "credentialID", credentialID)
-	updateReq = updateReq.WithContext(auth.WithUser(updateReq.Context(), admin))
+	updateReq = updateReq.WithContext(withTestUser(updateReq.Context(), admin))
 	updateRes := httptest.NewRecorder()
 	h.UpdateSourceCredential(updateRes, updateReq)
 	if updateRes.Code != http.StatusOK {
@@ -78,7 +78,7 @@ func TestSourceCredentialHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 
 	deleteReq := addURLParam(httptest.NewRequest(http.MethodDelete, "/source-credentials/"+credentialID, nil), "credentialID", credentialID)
-	deleteReq = deleteReq.WithContext(auth.WithUser(deleteReq.Context(), admin))
+	deleteReq = deleteReq.WithContext(withTestUser(deleteReq.Context(), admin))
 	deleteRes := httptest.NewRecorder()
 	h.DeleteSourceCredential(deleteRes, deleteReq)
 	if deleteRes.Code != http.StatusNoContent {
@@ -103,7 +103,7 @@ func TestArtifactHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	h.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
 	listReq := httptest.NewRequest(http.MethodGet, "/artifacts", nil)
-	listReq = listReq.WithContext(auth.WithUser(listReq.Context(), fixture.viewer))
+	listReq = listReq.WithContext(withTestUser(listReq.Context(), fixture.viewer))
 	listRes := httptest.NewRecorder()
 	h.ListArtifacts(listRes, listReq)
 	if listRes.Code != http.StatusOK {
@@ -116,7 +116,7 @@ func TestArtifactHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	forbiddenReq := httptest.NewRequest(http.MethodGet, "/artifacts?project_id="+fixture.projectOther.ID, nil)
-	forbiddenReq = forbiddenReq.WithContext(auth.WithUser(forbiddenReq.Context(), fixture.viewer))
+	forbiddenReq = forbiddenReq.WithContext(withTestUser(forbiddenReq.Context(), fixture.viewer))
 	forbiddenRes := httptest.NewRecorder()
 	h.ListArtifacts(forbiddenRes, forbiddenReq)
 	if forbiddenRes.Code != http.StatusForbidden {
@@ -130,7 +130,7 @@ func TestProjectHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	h.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
 	createReq := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(`{"name":"Blocked","slug":"blocked"}`))
-	createReq = createReq.WithContext(auth.WithUser(createReq.Context(), fixture.viewer))
+	createReq = createReq.WithContext(withTestUser(createReq.Context(), fixture.viewer))
 	createRes := httptest.NewRecorder()
 	h.CreateProject(createRes, createReq)
 	if createRes.Code != http.StatusForbidden {
@@ -138,7 +138,7 @@ func TestProjectHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	adminCreateReq := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(`{"name":"Allowed","slug":"allowed"}`))
-	adminCreateReq = adminCreateReq.WithContext(auth.WithUser(adminCreateReq.Context(), fixture.admin))
+	adminCreateReq = adminCreateReq.WithContext(withTestUser(adminCreateReq.Context(), fixture.admin))
 	adminCreateRes := httptest.NewRecorder()
 	h.CreateProject(adminCreateRes, adminCreateReq)
 	if adminCreateRes.Code != http.StatusCreated {
@@ -146,7 +146,7 @@ func TestProjectHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/projects", nil)
-	listReq = listReq.WithContext(auth.WithUser(listReq.Context(), fixture.viewer))
+	listReq = listReq.WithContext(withTestUser(listReq.Context(), fixture.viewer))
 	listRes := httptest.NewRecorder()
 	h.ListProjects(listRes, listReq)
 	if listRes.Code != http.StatusOK {
@@ -159,7 +159,7 @@ func TestProjectHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	viewerUpdateReq := addURLParam(httptest.NewRequest(http.MethodPatch, "/projects/"+fixture.projectViewer.ID, bytes.NewBufferString(`{"name":"Viewer Blocked"}`)), "id", fixture.projectViewer.ID)
-	viewerUpdateReq = viewerUpdateReq.WithContext(auth.WithUser(viewerUpdateReq.Context(), fixture.viewer))
+	viewerUpdateReq = viewerUpdateReq.WithContext(withTestUser(viewerUpdateReq.Context(), fixture.viewer))
 	viewerUpdateRes := httptest.NewRecorder()
 	h.UpdateProject(viewerUpdateRes, viewerUpdateReq)
 	if viewerUpdateRes.Code != http.StatusForbidden {
@@ -167,7 +167,7 @@ func TestProjectHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	ownerUpdateReq := addURLParam(httptest.NewRequest(http.MethodPatch, "/projects/"+fixture.projectViewer.ID, bytes.NewBufferString(`{"name":"Owner Allowed"}`)), "id", fixture.projectViewer.ID)
-	ownerUpdateReq = ownerUpdateReq.WithContext(auth.WithUser(ownerUpdateReq.Context(), fixture.owner))
+	ownerUpdateReq = ownerUpdateReq.WithContext(withTestUser(ownerUpdateReq.Context(), fixture.owner))
 	ownerUpdateRes := httptest.NewRecorder()
 	h.UpdateProject(ownerUpdateRes, ownerUpdateReq)
 	if ownerUpdateRes.Code != http.StatusOK {
@@ -175,7 +175,7 @@ func TestProjectHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	jobsReq := addURLParam(httptest.NewRequest(http.MethodGet, "/projects/"+fixture.projectViewer.ID+"/jobs", nil), "id", fixture.projectViewer.ID)
-	jobsReq = jobsReq.WithContext(auth.WithUser(jobsReq.Context(), fixture.viewer))
+	jobsReq = jobsReq.WithContext(withTestUser(jobsReq.Context(), fixture.viewer))
 	jobsRes := httptest.NewRecorder()
 	h.ListProjectJobs(jobsRes, jobsReq)
 	if jobsRes.Code != http.StatusOK {
@@ -209,7 +209,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	h.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
 	viewerCreateReq := httptest.NewRequest(http.MethodPost, "/jobs", bytes.NewBufferString(`{"project_id":"`+fixture.projectViewer.ID+`","name":"viewer-job","repository_url":"https://github.com/example/backend.git","default_ref":"main","pipeline_yaml":"version: 1\nsteps:\n  - name: test\n    run: go test ./...\n"}`))
-	viewerCreateReq = viewerCreateReq.WithContext(auth.WithUser(viewerCreateReq.Context(), fixture.viewer))
+	viewerCreateReq = viewerCreateReq.WithContext(withTestUser(viewerCreateReq.Context(), fixture.viewer))
 	viewerCreateRes := httptest.NewRecorder()
 	h.CreateJob(viewerCreateRes, viewerCreateReq)
 	if viewerCreateRes.Code != http.StatusForbidden {
@@ -217,7 +217,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	maintainerCreateReq := httptest.NewRequest(http.MethodPost, "/jobs", bytes.NewBufferString(`{"project_id":"`+fixture.projectViewer.ID+`","name":"maintainer-job","repository_url":"https://github.com/example/backend.git","default_ref":"main","pipeline_yaml":"version: 1\nsteps:\n  - name: test\n    run: go test ./...\n"}`))
-	maintainerCreateReq = maintainerCreateReq.WithContext(auth.WithUser(maintainerCreateReq.Context(), fixture.maintainer))
+	maintainerCreateReq = maintainerCreateReq.WithContext(withTestUser(maintainerCreateReq.Context(), fixture.maintainer))
 	maintainerCreateRes := httptest.NewRecorder()
 	h.CreateJob(maintainerCreateRes, maintainerCreateReq)
 	if maintainerCreateRes.Code != http.StatusCreated {
@@ -225,7 +225,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/jobs", nil)
-	listReq = listReq.WithContext(auth.WithUser(listReq.Context(), fixture.viewer))
+	listReq = listReq.WithContext(withTestUser(listReq.Context(), fixture.viewer))
 	listRes := httptest.NewRecorder()
 	h.ListJobs(listRes, listReq)
 	if listRes.Code != http.StatusOK {
@@ -238,7 +238,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	getReq := addURLParam(httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID, nil), "jobID", job.ID)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), fixture.viewer))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), fixture.viewer))
 	getRes := httptest.NewRecorder()
 	h.GetJob(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -246,7 +246,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	updateReq := addURLParam(httptest.NewRequest(http.MethodPut, "/jobs/"+job.ID, bytes.NewBufferString(`{"name":"blocked"}`)), "jobID", job.ID)
-	updateReq = updateReq.WithContext(auth.WithUser(updateReq.Context(), fixture.viewer))
+	updateReq = updateReq.WithContext(withTestUser(updateReq.Context(), fixture.viewer))
 	updateRes := httptest.NewRecorder()
 	h.UpdateJob(updateRes, updateReq)
 	if updateRes.Code != http.StatusForbidden {
@@ -254,7 +254,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	runReq := addURLParam(httptest.NewRequest(http.MethodPost, "/jobs/"+job.ID+"/run", nil), "jobID", job.ID)
-	runReq = runReq.WithContext(auth.WithUser(runReq.Context(), fixture.maintainer))
+	runReq = runReq.WithContext(withTestUser(runReq.Context(), fixture.maintainer))
 	runRes := httptest.NewRecorder()
 	h.RunNow(runRes, runReq)
 	if runRes.Code != http.StatusCreated {
@@ -262,7 +262,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	buildsReq := addURLParam(httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID+"/builds", nil), "jobID", job.ID)
-	buildsReq = buildsReq.WithContext(auth.WithUser(buildsReq.Context(), fixture.viewer))
+	buildsReq = buildsReq.WithContext(withTestUser(buildsReq.Context(), fixture.viewer))
 	buildsRes := httptest.NewRecorder()
 	h.ListJobBuilds(buildsRes, buildsReq)
 	if buildsRes.Code != http.StatusOK {
@@ -379,7 +379,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	h.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
 	createReq := httptest.NewRequest(http.MethodPost, "/builds", bytes.NewBufferString(`{"project_id":"`+fixture.projectViewer.ID+`","steps":[{"name":"build","command":"go","args":["test","./..."]}]}`))
-	createReq = createReq.WithContext(auth.WithUser(createReq.Context(), fixture.viewer))
+	createReq = createReq.WithContext(withTestUser(createReq.Context(), fixture.viewer))
 	createRes := httptest.NewRecorder()
 	h.CreateBuild(createRes, createReq)
 	if createRes.Code != http.StatusForbidden {
@@ -387,7 +387,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	maintainerCreateReq := httptest.NewRequest(http.MethodPost, "/builds", bytes.NewBufferString(`{"project_id":"`+fixture.projectViewer.ID+`","steps":[{"name":"build","command":"go","args":["test","./..."]}]}`))
-	maintainerCreateReq = maintainerCreateReq.WithContext(auth.WithUser(maintainerCreateReq.Context(), fixture.maintainer))
+	maintainerCreateReq = maintainerCreateReq.WithContext(withTestUser(maintainerCreateReq.Context(), fixture.maintainer))
 	maintainerCreateRes := httptest.NewRecorder()
 	h.CreateBuild(maintainerCreateRes, maintainerCreateReq)
 	if maintainerCreateRes.Code != http.StatusCreated {
@@ -395,7 +395,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/builds", nil)
-	listReq = listReq.WithContext(auth.WithUser(listReq.Context(), fixture.viewer))
+	listReq = listReq.WithContext(withTestUser(listReq.Context(), fixture.viewer))
 	listRes := httptest.NewRecorder()
 	h.ListBuilds(listRes, listReq)
 	if listRes.Code != http.StatusOK {
@@ -408,7 +408,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	getReq := addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/"+buildViewer.ID, nil), buildViewer.ID)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), fixture.viewer))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), fixture.viewer))
 	getRes := httptest.NewRecorder()
 	h.GetBuild(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -416,7 +416,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	artifactsReq := addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/"+buildViewer.ID+"/artifacts", nil), buildViewer.ID)
-	artifactsReq = artifactsReq.WithContext(auth.WithUser(artifactsReq.Context(), fixture.viewer))
+	artifactsReq = artifactsReq.WithContext(withTestUser(artifactsReq.Context(), fixture.viewer))
 	artifactsRes := httptest.NewRecorder()
 	h.GetBuildArtifacts(artifactsRes, artifactsReq)
 	if artifactsRes.Code != http.StatusOK {
@@ -424,7 +424,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	queueReq := addBuildIDParam(httptest.NewRequest(http.MethodPost, "/builds/"+buildViewer.ID+"/queue", nil), buildViewer.ID)
-	queueReq = queueReq.WithContext(auth.WithUser(queueReq.Context(), fixture.viewer))
+	queueReq = queueReq.WithContext(withTestUser(queueReq.Context(), fixture.viewer))
 	queueRes := httptest.NewRecorder()
 	h.QueueBuild(queueRes, queueReq)
 	if queueRes.Code != http.StatusForbidden {
@@ -432,7 +432,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	maintainerQueueReq := addBuildIDParam(httptest.NewRequest(http.MethodPost, "/builds/"+buildViewer.ID+"/queue", nil), buildViewer.ID)
-	maintainerQueueReq = maintainerQueueReq.WithContext(auth.WithUser(maintainerQueueReq.Context(), fixture.maintainer))
+	maintainerQueueReq = maintainerQueueReq.WithContext(withTestUser(maintainerQueueReq.Context(), fixture.maintainer))
 	maintainerQueueRes := httptest.NewRecorder()
 	h.QueueBuild(maintainerQueueRes, maintainerQueueReq)
 	if maintainerQueueRes.Code != http.StatusOK && maintainerQueueRes.Code != http.StatusConflict {
@@ -440,7 +440,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	startReq := addBuildIDParam(httptest.NewRequest(http.MethodPost, "/builds/"+buildViewer.ID+"/start", nil), buildViewer.ID)
-	startReq = startReq.WithContext(auth.WithUser(startReq.Context(), fixture.maintainer))
+	startReq = startReq.WithContext(withTestUser(startReq.Context(), fixture.maintainer))
 	startRes := httptest.NewRecorder()
 	h.StartBuild(startRes, startReq)
 	if startRes.Code != http.StatusOK {
@@ -448,7 +448,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	completeReq := addBuildIDParam(httptest.NewRequest(http.MethodPost, "/builds/"+buildViewer.ID+"/complete", nil), buildViewer.ID)
-	completeReq = completeReq.WithContext(auth.WithUser(completeReq.Context(), fixture.maintainer))
+	completeReq = completeReq.WithContext(withTestUser(completeReq.Context(), fixture.maintainer))
 	completeRes := httptest.NewRecorder()
 	h.CompleteBuild(completeRes, completeReq)
 	if completeRes.Code != http.StatusOK {
@@ -456,7 +456,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	viewerDownloadReq := addURLParams(httptest.NewRequest(http.MethodGet, "/builds/"+buildViewer.ID+"/artifacts/missing/download", nil), map[string]string{"buildID": buildViewer.ID, "artifactID": "missing"})
-	viewerDownloadReq = viewerDownloadReq.WithContext(auth.WithUser(viewerDownloadReq.Context(), fixture.viewer))
+	viewerDownloadReq = viewerDownloadReq.WithContext(withTestUser(viewerDownloadReq.Context(), fixture.viewer))
 	viewerDownloadRes := httptest.NewRecorder()
 	h.DownloadBuildArtifact(viewerDownloadRes, viewerDownloadReq)
 	if viewerDownloadRes.Code != http.StatusNotFound {
@@ -464,7 +464,7 @@ func TestBuildHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 
 	cancelReq := addBuildIDParam(httptest.NewRequest(http.MethodPost, "/builds/"+buildViewer.ID+"/cancel", nil), buildViewer.ID)
-	cancelReq = cancelReq.WithContext(auth.WithUser(cancelReq.Context(), fixture.viewer))
+	cancelReq = cancelReq.WithContext(withTestUser(cancelReq.Context(), fixture.viewer))
 	cancelRes := httptest.NewRecorder()
 	h.CancelBuild(cancelRes, cancelReq)
 	if cancelRes.Code != http.StatusForbidden {
@@ -490,11 +490,11 @@ func TestBuildHandlerGetBuildUsesSharedAuthorization(t *testing.T) {
 		wantCode  int
 		errorCode string
 	}{
-		{name: "viewer can read", ctx: auth.WithUser(context.Background(), fixture.viewer), wantCode: http.StatusOK},
-		{name: "maintainer can read", ctx: auth.WithUser(context.Background(), fixture.maintainer), wantCode: http.StatusOK},
-		{name: "owner can read", ctx: auth.WithUser(context.Background(), fixture.owner), wantCode: http.StatusOK},
-		{name: "global admin can read", ctx: auth.WithUser(context.Background(), fixture.admin), wantCode: http.StatusOK},
-		{name: "missing membership is forbidden", ctx: auth.WithUser(context.Background(), fixture.outsider), wantCode: http.StatusForbidden, errorCode: "forbidden"},
+		{name: "viewer can read", ctx: withTestUser(context.Background(), fixture.viewer), wantCode: http.StatusOK},
+		{name: "maintainer can read", ctx: withTestUser(context.Background(), fixture.maintainer), wantCode: http.StatusOK},
+		{name: "owner can read", ctx: withTestUser(context.Background(), fixture.owner), wantCode: http.StatusOK},
+		{name: "global admin can read", ctx: withTestUser(context.Background(), fixture.admin), wantCode: http.StatusOK},
+		{name: "missing membership is forbidden", ctx: withTestUser(context.Background(), fixture.outsider), wantCode: http.StatusForbidden, errorCode: "forbidden"},
 		{
 			name: "token with scope can read",
 			ctx: withScopedAPIToken(
@@ -650,7 +650,7 @@ func TestBuildHandler_RetryJobAuthorizesSourceBuildBeforeMutation(t *testing.T) 
 	h.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
 	retryReq := addURLParam(httptest.NewRequest(http.MethodPost, "/builds/jobs/"+failedJob.ID+"/retry", nil), "jobID", failedJob.ID)
-	retryReq = retryReq.WithContext(auth.WithUser(retryReq.Context(), fixture.viewer))
+	retryReq = retryReq.WithContext(withTestUser(retryReq.Context(), fixture.viewer))
 	retryRes := httptest.NewRecorder()
 	h.RetryJob(retryRes, retryReq)
 
@@ -883,7 +883,7 @@ func TestScopedAPITokenRouteEnforcement(t *testing.T) {
 }
 
 func withScopedAPIToken(req *http.Request, user domain.User, scopes ...domain.APITokenScope) *http.Request {
-	ctx := auth.WithUser(req.Context(), user)
+	ctx := withTestUser(req.Context(), user)
 	ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
 	ctx = auth.WithAuthenticatedAPIToken(ctx, "token-1", scopes)
 	return req.WithContext(ctx)
@@ -958,7 +958,7 @@ func newHandlerAuthzFixture(t *testing.T) handlerAuthzFixture {
 		{projectID: projectViewer.ID, userID: maintainer.ID, role: "maintainer"},
 		{projectID: projectViewer.ID, userID: owner.ID, role: "owner"},
 	} {
-		if _, upsertMembershipErr := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: membership.projectID, UserID: membership.userID, Role: membership.role}); upsertMembershipErr != nil {
+		if _, upsertMembershipErr := membershipService.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: membership.projectID, PrincipalID: membership.userID, Role: membership.role}); upsertMembershipErr != nil {
 			t.Fatalf("create membership failed: %v", upsertMembershipErr)
 		}
 	}

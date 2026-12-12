@@ -101,7 +101,7 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusUnauthorized
 			code = "unauthorized"
 			message = "email claim is required"
-		} else if errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
+		} else if service.IsHumanIdentityRejection(resolveErr) {
 			status = http.StatusForbidden
 			code = "invite_only"
 			message = "sign-in is invite-only"

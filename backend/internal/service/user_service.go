@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -76,30 +77,26 @@ func (s *UserService) UpdateUser(ctx context.Context, id string, input UpdateUse
 		return domain.User{}, repository.ErrUserNotFound
 	}
 
-	current, err := s.users.GetByID(ctx, trimmedID)
-	if err != nil {
-		return domain.User{}, err
-	}
+	patch := repository.UserPatch{SetDisplayName: input.DisplayName.Set, UpdatedAt: s.now().UTC()}
 	if input.Email != nil {
 		email := NormalizeEmail(*input.Email)
 		if email == "" {
 			return domain.User{}, ErrUserEmailRequired
 		}
-		current.Email = email
+		patch.Email = &email
 	}
 	if input.DisplayName.Set {
-		current.DisplayName = normalizeStringPtr(input.DisplayName.Value)
+		patch.DisplayName = normalizeStringPtr(input.DisplayName.Value)
 	}
 	if input.GlobalRole != nil {
 		role, roleErr := normalizeGlobalRole(*input.GlobalRole)
 		if roleErr != nil {
 			return domain.User{}, roleErr
 		}
-		current.GlobalRole = role
+		patch.GlobalRole = &role
 	}
 
-	current.UpdatedAt = s.now().UTC()
-	return s.users.Update(ctx, current)
+	return s.users.Update(ctx, trimmedID, patch)
 }
 
 func (s *UserService) DeleteUser(ctx context.Context, id string) error {
@@ -142,13 +139,25 @@ func (s *UserService) BootstrapAdmins(ctx context.Context, emails map[string]str
 		if err != nil {
 			return err
 		}
+		if user.Email != normalizedEmail {
+			return repository.ErrInvalidHumanIdentity
+		}
+		identityErr := ValidateHumanIdentity(user, user.ID)
+		if errors.Is(identityErr, repository.ErrInactiveHumanIdentity) {
+			log.Printf("bootstrap skipped inactive human principal %s", user.ID)
+			continue
+		}
+		if identityErr != nil {
+			return identityErr
+		}
 		if user.GlobalRole == domain.GlobalRoleAdmin {
 			continue
 		}
 
-		user.GlobalRole = domain.GlobalRoleAdmin
-		user.UpdatedAt = s.now().UTC()
-		if _, updateErr := s.users.Update(ctx, user); updateErr != nil {
+		role := domain.GlobalRoleAdmin
+		if _, updateErr := s.users.Update(ctx, user.ID, repository.UserPatch{ExpectedEmail: &normalizedEmail, GlobalRole: &role, UpdatedAt: s.now().UTC(), RequireActive: true}); errors.Is(updateErr, repository.ErrInactiveHumanIdentity) {
+			log.Printf("bootstrap skipped inactive human principal %s", user.ID)
+		} else if updateErr != nil {
 			return updateErr
 		}
 	}
@@ -168,16 +177,44 @@ func (s *UserService) resolveExternalUser(ctx context.Context, email string, dis
 	if err != nil {
 		return domain.User{}, err
 	}
+	if user.Email != normalizedEmail {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	if identityErr := ValidateHumanIdentity(user, user.ID); identityErr != nil {
+		return domain.User{}, identityErr
+	}
 
 	if updateDisplayName && displayName != nil {
 		normalizedName := normalizeStringPtr(displayName)
 		if normalizedName != nil && (user.DisplayName == nil || *user.DisplayName != *normalizedName) {
-			user.DisplayName = normalizedName
-			user.UpdatedAt = s.now().UTC()
-			return s.users.Update(ctx, user)
+			updated, updateErr := s.users.Update(ctx, user.ID, repository.UserPatch{
+				ExpectedEmail: &normalizedEmail, SetDisplayName: true, DisplayName: normalizedName, UpdatedAt: s.now().UTC(), RequireActive: true,
+			})
+			if updateErr != nil {
+				return domain.User{}, updateErr
+			}
+			if identityErr := ValidateHumanIdentity(updated, user.ID); identityErr != nil {
+				return domain.User{}, identityErr
+			}
+			return updated, nil
 		}
 	}
 	return user, nil
+}
+
+func ValidateHumanIdentity(user domain.User, expectedID string) error {
+	if !user.HasValidHumanPrincipal() || user.ID != expectedID {
+		return repository.ErrInvalidHumanIdentity
+	}
+	if user.PrincipalStatus != domain.PrincipalStatusActive {
+		return repository.ErrInactiveHumanIdentity
+	}
+	return nil
+}
+
+func IsHumanIdentityRejection(err error) bool {
+	return errors.Is(err, repository.ErrUserNotFound) || errors.Is(err, repository.ErrInvalidHumanIdentity) ||
+		errors.Is(err, repository.ErrInactiveHumanIdentity) || errors.Is(err, ErrUserNotPreauthorized)
 }
 
 func NormalizeEmail(value string) string {

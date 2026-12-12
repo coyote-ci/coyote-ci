@@ -21,6 +21,7 @@ const (
 	apiTokenAuthenticationFailureTokenNotFound apiTokenAuthenticationFailure = "token_not_found"
 	apiTokenAuthenticationFailureTokenRevoked  apiTokenAuthenticationFailure = "token_revoked"
 	apiTokenAuthenticationFailureTokenExpired  apiTokenAuthenticationFailure = "token_expired"
+	apiTokenAuthenticationFailureOwnerInvalid  apiTokenAuthenticationFailure = "token_owner_invalid"
 	apiTokenAuthenticationFailureRepository    apiTokenAuthenticationFailure = "token_repository_failure"
 	apiTokenAuthenticationFailureOwner         apiTokenAuthenticationFailure = "token_owner_resolution_failure"
 	apiTokenAuthenticationFailureUnexpected    apiTokenAuthenticationFailure = "unexpected_internal_failure"
@@ -43,7 +44,7 @@ func withPATAuthentication(tokens *service.APITokenService) func(http.Handler) h
 				case apiTokenAuthenticationFailureInvalidFormat,
 					apiTokenAuthenticationFailureTokenNotFound,
 					apiTokenAuthenticationFailureTokenRevoked,
-					apiTokenAuthenticationFailureTokenExpired:
+					apiTokenAuthenticationFailureTokenExpired, apiTokenAuthenticationFailureOwnerInvalid:
 					http.Error(w, "invalid api token", http.StatusUnauthorized)
 				case apiTokenAuthenticationFailureRepository,
 					apiTokenAuthenticationFailureOwner:
@@ -54,7 +55,7 @@ func withPATAuthentication(tokens *service.APITokenService) func(http.Handler) h
 				return
 			}
 
-			principal := authorization.NewHumanPrincipal(authenticated.User.ID, authenticated.User.GlobalRole)
+			principal := authorization.NewHumanPrincipal(authenticated.User.PrincipalID, authenticated.User.GlobalRole)
 			principal.APIToken = &authorization.APITokenIdentity{
 				ID:     authenticated.Token.ID,
 				Scopes: domain.CloneAPITokenScopes(authenticated.Token.Scopes),
@@ -74,6 +75,8 @@ func classifyAPITokenAuthenticationFailure(err error) apiTokenAuthenticationFail
 		return apiTokenAuthenticationFailureTokenRevoked
 	case errors.Is(err, service.ErrAPITokenExpired):
 		return apiTokenAuthenticationFailureTokenExpired
+	case errors.Is(err, service.ErrAPITokenOwnerInvalid):
+		return apiTokenAuthenticationFailureOwnerInvalid
 	case errors.Is(err, service.ErrAPITokenRepositoryFailure):
 		return apiTokenAuthenticationFailureRepository
 	case errors.Is(err, service.ErrAPITokenOwnerResolutionFailure):

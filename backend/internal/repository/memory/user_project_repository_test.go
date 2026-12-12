@@ -55,7 +55,7 @@ func TestUserRepository_CRUDConflictAndOrdering(t *testing.T) {
 	}
 
 	alice.Email = "alice-updated@example.com"
-	updated, updateErr := repo.Update(ctx, alice)
+	updated, updateErr := repo.Update(ctx, alice.ID, repository.UserPatch{Email: &alice.Email})
 	if updateErr != nil {
 		t.Fatalf("update alice: %v", updateErr)
 	}
@@ -64,7 +64,7 @@ func TestUserRepository_CRUDConflictAndOrdering(t *testing.T) {
 	}
 
 	bob.Email = "alice-updated@example.com"
-	_, updateConflictErr := repo.Update(ctx, bob)
+	_, updateConflictErr := repo.Update(ctx, bob.ID, repository.UserPatch{Email: &bob.Email})
 	if !errors.Is(updateConflictErr, repository.ErrUserEmailConflict) {
 		t.Fatalf("expected update email conflict, got %v", updateConflictErr)
 	}
@@ -189,20 +189,20 @@ func TestProjectMembershipRepository_ListsAndDeletesMemberships(t *testing.T) {
 		t.Fatalf("create bob: %v", createBobErr)
 	}
 
-	first, upsertFirstErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectB.ID, UserID: alice.ID, Role: domain.ProjectMemberRoleViewer, CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(time.Minute)})
+	first, upsertFirstErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectB.ID, PrincipalID: alice.ID, Role: domain.ProjectMemberRoleViewer, CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(time.Minute)})
 	if upsertFirstErr != nil {
 		t.Fatalf("upsert first membership: %v", upsertFirstErr)
 	}
-	_, upsertSecondErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectA.ID, UserID: alice.ID, Role: domain.ProjectMemberRoleMaintainer, CreatedAt: now, UpdatedAt: now})
+	_, upsertSecondErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectA.ID, PrincipalID: alice.ID, Role: domain.ProjectMemberRoleMaintainer, CreatedAt: now, UpdatedAt: now})
 	if upsertSecondErr != nil {
 		t.Fatalf("upsert second membership: %v", upsertSecondErr)
 	}
-	_, upsertBobErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectA.ID, UserID: bob.ID, Role: domain.ProjectMemberRoleViewer, CreatedAt: now.Add(2 * time.Minute), UpdatedAt: now.Add(2 * time.Minute)})
+	_, upsertBobErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectA.ID, PrincipalID: bob.ID, Role: domain.ProjectMemberRoleViewer, CreatedAt: now.Add(2 * time.Minute), UpdatedAt: now.Add(2 * time.Minute)})
 	if upsertBobErr != nil {
 		t.Fatalf("upsert bob membership: %v", upsertBobErr)
 	}
 
-	updatedFirst, updateFirstErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectB.ID, UserID: alice.ID, Role: domain.ProjectMemberRoleOwner, CreatedAt: now.Add(5 * time.Minute), UpdatedAt: now.Add(5 * time.Minute)})
+	updatedFirst, updateFirstErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectB.ID, PrincipalID: alice.ID, Role: domain.ProjectMemberRoleOwner, CreatedAt: now.Add(5 * time.Minute), UpdatedAt: now.Add(5 * time.Minute)})
 	if updateFirstErr != nil {
 		t.Fatalf("update first membership: %v", updateFirstErr)
 	}
@@ -210,7 +210,7 @@ func TestProjectMembershipRepository_ListsAndDeletesMemberships(t *testing.T) {
 		t.Fatalf("expected preserved created_at and updated role, got %+v", updatedFirst)
 	}
 
-	byUser, byUserErr := membershipRepo.ListByUserID(ctx, alice.ID)
+	byUser, byUserErr := membershipRepo.ListByPrincipalID(ctx, alice.ID)
 	if byUserErr != nil {
 		t.Fatalf("list by user: %v", byUserErr)
 	}
@@ -239,7 +239,7 @@ func TestProjectMembershipRepository_ListsAndDeletesMemberships(t *testing.T) {
 	if deleteUserErr != nil {
 		t.Fatalf("delete alice: %v", deleteUserErr)
 	}
-	afterCascade, afterCascadeErr := membershipRepo.ListByUserID(ctx, alice.ID)
+	afterCascade, afterCascadeErr := membershipRepo.ListByPrincipalID(ctx, alice.ID)
 	if afterCascadeErr != nil {
 		t.Fatalf("list alice memberships after delete: %v", afterCascadeErr)
 	}
@@ -247,11 +247,11 @@ func TestProjectMembershipRepository_ListsAndDeletesMemberships(t *testing.T) {
 		t.Fatalf("expected user delete to remove memberships, got %+v", afterCascade)
 	}
 
-	_, missingProjectErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: "missing", UserID: bob.ID})
+	_, missingProjectErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: "missing", PrincipalID: bob.ID})
 	if !errors.Is(missingProjectErr, repository.ErrProjectNotFound) {
 		t.Fatalf("expected missing project error, got %v", missingProjectErr)
 	}
-	_, missingUserErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectA.ID, UserID: "missing"})
+	_, missingUserErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: projectA.ID, PrincipalID: "missing"})
 	if !errors.Is(missingUserErr, repository.ErrUserNotFound) {
 		t.Fatalf("expected missing user error, got %v", missingUserErr)
 	}

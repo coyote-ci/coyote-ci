@@ -31,6 +31,7 @@ var ErrAPITokenRevoked = errors.New("api token is revoked")
 var ErrAPITokenExpired = errors.New("api token is expired")
 var ErrAPITokenRepositoryFailure = errors.New("api token repository failure")
 var ErrAPITokenOwnerResolutionFailure = errors.New("api token owner resolution failure")
+var ErrAPITokenOwnerInvalid = errors.New("api token owner is not an active human principal")
 
 type APITokenService struct {
 	tokens repository.APITokenRepository
@@ -146,7 +147,13 @@ func (s *APITokenService) AuthenticateAPIToken(ctx context.Context, plaintext st
 	}
 	user, err := s.users.GetByID(ctx, token.UserID)
 	if err != nil {
+		if IsHumanIdentityRejection(err) {
+			return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenOwnerInvalid)
+		}
 		return AuthenticatedAPIToken{}, fmt.Errorf("%w: %w", ErrAPITokenOwnerResolutionFailure, err)
+	}
+	if identityErr := ValidateHumanIdentity(user, token.UserID); identityErr != nil {
+		return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenOwnerInvalid)
 	}
 	if shouldTouchAPITokenLastUsed(token, now) {
 		_ = s.tokens.TouchLastUsed(ctx, token.ID, now)

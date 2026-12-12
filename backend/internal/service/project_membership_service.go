@@ -23,18 +23,18 @@ func NewProjectMembershipService(projects repository.ProjectRepository, membersh
 }
 
 type UpsertProjectMembershipInput struct {
-	ProjectID string
-	UserID    string
-	Role      string
+	ProjectID   string
+	PrincipalID string
+	Role        string
 }
 
 func (s *ProjectMembershipService) UpsertProjectMembership(ctx context.Context, input UpsertProjectMembershipInput) (domain.ProjectMembership, error) {
 	projectID := strings.TrimSpace(input.ProjectID)
-	userID := strings.TrimSpace(input.UserID)
+	principalID := strings.TrimSpace(input.PrincipalID)
 	if projectID == "" {
 		return domain.ProjectMembership{}, repository.ErrProjectNotFound
 	}
-	if userID == "" {
+	if principalID == "" {
 		return domain.ProjectMembership{}, repository.ErrUserNotFound
 	}
 	role, err := normalizeProjectMemberRole(input.Role)
@@ -44,24 +44,24 @@ func (s *ProjectMembershipService) UpsertProjectMembership(ctx context.Context, 
 
 	now := s.now().UTC()
 	return s.memberships.Upsert(ctx, domain.ProjectMembership{
-		ProjectID: projectID,
-		UserID:    userID,
-		Role:      role,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ProjectID:   projectID,
+		PrincipalID: principalID,
+		Role:        role,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	})
 }
 
-func (s *ProjectMembershipService) GetProjectMembership(ctx context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
-	return s.memberships.Get(ctx, strings.TrimSpace(projectID), strings.TrimSpace(userID))
+func (s *ProjectMembershipService) GetProjectMembership(ctx context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
+	return s.memberships.Get(ctx, strings.TrimSpace(projectID), strings.TrimSpace(principalID))
 }
 
-func (s *ProjectMembershipService) ListProjectMembershipsByUser(ctx context.Context, userID string) ([]domain.ProjectMembership, error) {
-	trimmedUserID := strings.TrimSpace(userID)
+func (s *ProjectMembershipService) ListProjectMembershipsByPrincipal(ctx context.Context, principalID string) ([]domain.ProjectMembership, error) {
+	trimmedUserID := strings.TrimSpace(principalID)
 	if trimmedUserID == "" {
 		return []domain.ProjectMembership{}, nil
 	}
-	return s.memberships.ListByUserID(ctx, trimmedUserID)
+	return s.memberships.ListByPrincipalID(ctx, trimmedUserID)
 }
 
 func (s *ProjectMembershipService) ListProjectMembers(ctx context.Context, projectID string) ([]domain.ProjectMembershipWithUser, error) {
@@ -77,9 +77,9 @@ func (s *ProjectMembershipService) ListProjectMembers(ctx context.Context, proje
 	return s.memberships.ListByProjectID(ctx, trimmedProjectID)
 }
 
-func (s *ProjectMembershipService) DeleteProjectMembership(ctx context.Context, projectID string, userID string) error {
+func (s *ProjectMembershipService) DeleteProjectMembership(ctx context.Context, projectID string, principalID string) error {
 	trimmedProjectID := strings.TrimSpace(projectID)
-	trimmedUserID := strings.TrimSpace(userID)
+	trimmedUserID := strings.TrimSpace(principalID)
 	if trimmedProjectID == "" {
 		return repository.ErrProjectNotFound
 	}

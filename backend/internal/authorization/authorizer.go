@@ -20,7 +20,7 @@ type ProjectRoleLookup interface {
 }
 
 type ProjectMembershipBatchLookup interface {
-	ListProjectMembershipsByUser(context.Context, string) ([]domain.ProjectMembership, error)
+	ListProjectMembershipsByPrincipal(context.Context, string) ([]domain.ProjectMembership, error)
 }
 
 type PrincipalKind string
@@ -39,7 +39,12 @@ func NewHumanPrincipal(id string, globalRole domain.GlobalRole) Principal {
 }
 
 func (p Principal) isAuthenticatedHuman() bool {
-	return p.Kind == PrincipalKindHuman && strings.TrimSpace(p.ID) != ""
+	return p.Kind == PrincipalKindHuman && strings.TrimSpace(p.ID) != "" &&
+		(p.GlobalRole == domain.GlobalRoleUser || p.GlobalRole == domain.GlobalRoleAdmin)
+}
+
+func (p Principal) IsGlobalAdmin() bool {
+	return p.isAuthenticatedHuman() && IsGlobalAdmin(p.GlobalRole)
 }
 
 type APITokenIdentity struct {
@@ -86,7 +91,7 @@ func (a Authorizer) CanAccessProject(ctx context.Context, principal Principal, p
 	if !principal.isAuthenticatedHuman() {
 		return false, ErrUnauthenticated
 	}
-	if IsGlobalAdmin(principal.GlobalRole) {
+	if principal.IsGlobalAdmin() {
 		return true, nil
 	}
 	if a.Memberships == nil {
@@ -138,7 +143,7 @@ func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, p
 			uniqueProjectIDs[trimmedProjectID] = struct{}{}
 		}
 	}
-	if len(uniqueProjectIDs) == 0 || a.AuthDisabled || IsGlobalAdmin(principal.GlobalRole) {
+	if len(uniqueProjectIDs) == 0 || a.AuthDisabled || principal.IsGlobalAdmin() {
 		return uniqueProjectIDs, nil
 	}
 	if a.Memberships == nil {
@@ -147,7 +152,7 @@ func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, p
 
 	lookup := a.Memberships
 	if batchLookup, ok := a.Memberships.(ProjectMembershipBatchLookup); ok {
-		memberships, err := batchLookup.ListProjectMembershipsByUser(ctx, principal.ID)
+		memberships, err := batchLookup.ListProjectMembershipsByPrincipal(ctx, principal.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -175,9 +180,9 @@ type staticProjectRoleLookup struct {
 	memberships map[string]domain.ProjectMembership
 }
 
-func (s staticProjectRoleLookup) GetProjectMembership(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
+func (s staticProjectRoleLookup) GetProjectMembership(_ context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
 	membership, ok := s.memberships[projectID]
-	if !ok || membership.UserID != userID {
+	if !ok || membership.PrincipalID != principalID {
 		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
 	}
 	return membership, nil

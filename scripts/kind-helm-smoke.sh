@@ -42,11 +42,11 @@ load_image() {
   local build_args=(--platform "linux/$architecture" --provenance=false --tag "$image:smoke" --output "type=oci,dest=$archive")
   build_args+=("$@")
   [[ -z "$target" ]] || build_args+=(--target "$target")
-  docker buildx build "${build_args[@]}" "$context" >&2
-  docker exec -i "$cluster-control-plane" ctr --namespace k8s.io images import --digests - <"$archive" >&2
+  docker buildx build "${build_args[@]}" "$context" >&2 || return 1
+  docker exec -i "$cluster-control-plane" ctr --namespace k8s.io images import --digests - <"$archive" >&2 || return 1
   local digest
-  digest="$(tar -xOf "$archive" index.json | jq -r '.manifests[0].digest')"
-  docker exec "$cluster-control-plane" ctr --namespace k8s.io images tag "$image:smoke" "$image@$digest" >&2
+  digest="$(tar -xOf "$archive" index.json | jq -er '.manifests[0].digest')" || return 1
+  docker exec "$cluster-control-plane" ctr --namespace k8s.io images tag "$image:smoke" "$image@$digest" >&2 || return 1
   printf '%s@%s' "$image" "$digest"
 }
 migrate_image="$(load_image migrate "$repo_root/backend" migrate-runtime)"
@@ -80,9 +80,11 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=oidc \
 cat "$repo_root/backend/Dockerfile" >"$work_dir/Dockerfile.smoke"
 cat >>"$work_dir/Dockerfile.smoke" <<'EOF'
 
-FROM source-runtime AS smoke-runtime
+FROM certificates AS smoke-certificates
 COPY --from=fixture tls.crt /usr/local/share/ca-certificates/test-oidc.crt
 RUN update-ca-certificates
+FROM source-runtime AS smoke-runtime
+COPY --from=smoke-certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 FROM migrate-runtime AS smoke-migrate
 COPY --from=fixture pending.sql /migrations/
 EOF
@@ -237,12 +239,15 @@ printf 'portable Helm artifact persistence\n' >"$work_dir/expected"
 checksum="$(shasum -a 256 "$work_dir/expected" | cut -d ' ' -f 1)"
 token_hash="$(shasum -a 256 "$work_dir/token" | cut -d ' ' -f 1)"
 kubectl -n "$namespace" exec -i postgres -- psql -U coyote -d coyote -v ON_ERROR_STOP=1 >"$work_dir/seed.log" <<EOF
-INSERT INTO users (id,email,global_role,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','smoke@example.invalid','user',now(),now());
-INSERT INTO project_memberships (project_id,user_id,role,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','viewer',now(),now());
+BEGIN;
+INSERT INTO principals (id,kind,global_role,status,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','human','user','active',now(),now());
+INSERT INTO users (id,email,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','smoke@example.invalid',now(),now());
+INSERT INTO project_memberships (project_id,principal_id,role,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','viewer',now(),now());
 INSERT INTO api_tokens (id,user_id,name,token_hash,token_prefix,scopes,expires_at,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000010','smoke','$token_hash','coyote_pat_','["artifact:read"]',now()+interval '1 hour',now(),now());
 INSERT INTO builds (id,project_id,status,build_number,created_at) VALUES ('00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000001','success',1,now());
 INSERT INTO artifact_packages (id,project_id,scope_build_id,logical_path) VALUES ('00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000012','smoke.txt');
 INSERT INTO build_artifacts (id,build_id,package_id,logical_path,storage_key,storage_provider,size_bytes,checksum_sha256) VALUES ('00000000-0000-0000-0000-000000000014','00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000013','smoke.txt','smoke/smoke.txt','filesystem',$(wc -c <"$work_dir/expected"),'$checksum');
+COMMIT;
 EOF
 kubectl -n "$namespace" exec -i deployment/coyote-server -c server -- sh -ec \
   'test "$(id -u)" = 10001; umask 077; mkdir -p "$ARTIFACT_STORAGE_ROOT/smoke"; cat >"$ARTIFACT_STORAGE_ROOT/smoke/smoke.txt"' <"$work_dir/expected"

@@ -1,8 +1,20 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type GlobalRole string
+
+type PrincipalKind string
+type PrincipalStatus string
+
+const (
+	PrincipalKindHuman      PrincipalKind   = "human"
+	PrincipalStatusActive   PrincipalStatus = "active"
+	PrincipalStatusInactive PrincipalStatus = "inactive"
+)
 
 const (
 	GlobalRoleAdmin GlobalRole = "admin"
@@ -18,12 +30,21 @@ const (
 )
 
 type User struct {
-	ID          string
-	Email       string
-	DisplayName *string
-	GlobalRole  GlobalRole
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID              string
+	Email           string
+	DisplayName     *string
+	GlobalRole      GlobalRole
+	PrincipalID     string
+	PrincipalKind   PrincipalKind
+	PrincipalStatus PrincipalStatus
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+func (user User) HasValidHumanPrincipal() bool {
+	return strings.TrimSpace(user.ID) != "" && user.ID == user.PrincipalID && user.PrincipalKind == PrincipalKindHuman &&
+		(user.GlobalRole == GlobalRoleAdmin || user.GlobalRole == GlobalRoleUser) &&
+		(user.PrincipalStatus == PrincipalStatusActive || user.PrincipalStatus == PrincipalStatusInactive)
 }
 
 type APIToken struct {
@@ -41,11 +62,11 @@ type APIToken struct {
 }
 
 type ProjectMembership struct {
-	ProjectID string
-	UserID    string
-	Role      ProjectMemberRole
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ProjectID   string
+	PrincipalID string
+	Role        ProjectMemberRole
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type ProjectMembershipWithUser struct {

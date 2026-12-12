@@ -3,27 +3,40 @@ package repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 var ErrUserNotFound = errors.New("user not found")
 var ErrUserEmailConflict = errors.New("user email already exists")
+var ErrInvalidHumanIdentity = errors.New("invalid human principal")
+var ErrInactiveHumanIdentity = errors.New("inactive human principal")
 var ErrProjectMembershipNotFound = errors.New("project membership not found")
+
+type UserPatch struct {
+	Email          *string
+	ExpectedEmail  *string
+	SetDisplayName bool
+	DisplayName    *string
+	GlobalRole     *domain.GlobalRole
+	UpdatedAt      time.Time
+	RequireActive  bool
+}
 
 type UserRepository interface {
 	Create(ctx context.Context, user domain.User) (domain.User, error)
 	GetByID(ctx context.Context, id string) (domain.User, error)
 	GetByEmail(ctx context.Context, email string) (domain.User, error)
 	List(ctx context.Context) ([]domain.User, error)
-	Update(ctx context.Context, user domain.User) (domain.User, error)
+	Update(ctx context.Context, id string, patch UserPatch) (domain.User, error)
 	Delete(ctx context.Context, id string) error
 }
 
 type ProjectMembershipRepository interface {
 	Upsert(ctx context.Context, membership domain.ProjectMembership) (domain.ProjectMembership, error)
-	Get(ctx context.Context, projectID string, userID string) (domain.ProjectMembership, error)
-	ListByUserID(ctx context.Context, userID string) ([]domain.ProjectMembership, error)
+	Get(ctx context.Context, projectID string, principalID string) (domain.ProjectMembership, error)
+	ListByPrincipalID(ctx context.Context, principalID string) ([]domain.ProjectMembership, error)
 	ListByProjectID(ctx context.Context, projectID string) ([]domain.ProjectMembershipWithUser, error)
-	Delete(ctx context.Context, projectID string, userID string) error
+	Delete(ctx context.Context, projectID string, principalID string) error
 }

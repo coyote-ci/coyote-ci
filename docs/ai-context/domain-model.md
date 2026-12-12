@@ -39,12 +39,12 @@ This file is a navigational summary of the main domain relationships. Use it to 
 
 ## Identity and authorization
 
-- Users have a global role and may also hold project memberships.
-- Project memberships apply project-scoped roles such as owner, maintainer, or viewer.
+- Principals own global roles and active/inactive status. Human profiles share their principal UUID; PostgreSQL enforces the pairing, and user responses project the principal role.
+- Project memberships apply project-scoped roles to principals (`owner`, `maintainer`, or `viewer`); the human administration API still uses `user_id`. Only human principals are supported today.
 - API tokens are user-scoped credentials used to call the API without an interactive session.
 - API tokens now persist explicit scopes such as `build:read`, `build:logs`, `build:run`, and `artifact:read`; a token never grants more access than the owning user's normal authorization.
 - CLI contexts are local client-side records that bind a human-chosen name to one server URL plus an optional credential reference and default output mode.
-- Authorization checks sit at handler/service boundaries but are grounded in user role and project membership state.
+- REST and MCP authorize only after resolving an active human principal from storage. Human PATs, Slack identities, and notification preferences remain profile-specific. User deletion still hard-deletes the pair, cascades grants and credentials, and nulls existing nullable attribution links.
 
 ## Notification and Slack concepts
 

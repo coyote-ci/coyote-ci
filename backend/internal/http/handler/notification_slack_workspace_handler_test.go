@@ -107,7 +107,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_AdminAndAuthorization(t *
 	member := domain.User{ID: "user-1", Email: "user@example.com", GlobalRole: domain.GlobalRoleUser}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/settings/integrations/slack", nil)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), admin))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), admin))
 	getRes := httptest.NewRecorder()
 	h.GetSlackWorkspaceIntegration(getRes, getReq)
 	if getRes.Code != http.StatusOK {
@@ -119,7 +119,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_AdminAndAuthorization(t *
 	}
 
 	forbiddenReq := httptest.NewRequest(http.MethodGet, "/settings/integrations/slack", nil)
-	forbiddenReq = forbiddenReq.WithContext(auth.WithUser(forbiddenReq.Context(), member))
+	forbiddenReq = forbiddenReq.WithContext(withTestUser(forbiddenReq.Context(), member))
 	forbiddenRes := httptest.NewRecorder()
 	h.GetSlackWorkspaceIntegration(forbiddenRes, forbiddenReq)
 	if forbiddenRes.Code != http.StatusForbidden {
@@ -134,7 +134,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_ConnectAndNoTokenInRespon
 
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 	req := httptest.NewRequest(http.MethodPut, "/settings/integrations/slack", bytes.NewBufferString(`{"bot_token":"xoxb-secret"}`))
-	req = req.WithContext(auth.WithUser(req.Context(), admin))
+	req = req.WithContext(withTestUser(req.Context(), admin))
 	res := httptest.NewRecorder()
 
 	h.PutSlackWorkspaceIntegration(res, req)
@@ -166,7 +166,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_ServiceUnavailableAndInva
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/settings/integrations/slack", nil)
-	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), admin))
+	getReq = getReq.WithContext(withTestUser(getReq.Context(), admin))
 	getRes := httptest.NewRecorder()
 	h.GetSlackWorkspaceIntegration(getRes, getReq)
 	if getRes.Code != http.StatusNotFound {
@@ -175,7 +175,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_ServiceUnavailableAndInva
 
 	h.SetSlackWorkspaceIntegrationService(&fakeSlackWorkspaceAdminService{})
 	putReq := httptest.NewRequest(http.MethodPut, "/settings/integrations/slack", bytes.NewBufferString("{"))
-	putReq = putReq.WithContext(auth.WithUser(putReq.Context(), admin))
+	putReq = putReq.WithContext(withTestUser(putReq.Context(), admin))
 	putRes := httptest.NewRecorder()
 	h.PutSlackWorkspaceIntegration(putRes, putReq)
 	if putRes.Code != http.StatusBadRequest {
@@ -183,7 +183,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_ServiceUnavailableAndInva
 	}
 
 	patchReq := httptest.NewRequest(http.MethodPatch, "/settings/integrations/slack", bytes.NewBufferString("{"))
-	patchReq = patchReq.WithContext(auth.WithUser(patchReq.Context(), admin))
+	patchReq = patchReq.WithContext(withTestUser(patchReq.Context(), admin))
 	patchRes := httptest.NewRecorder()
 	h.PatchSlackWorkspaceIntegration(patchRes, patchReq)
 	if patchRes.Code != http.StatusBadRequest {
@@ -208,7 +208,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_PatchTestAndDelete(t *tes
 
 	admin := domain.User{ID: "admin-1", Email: "admin@example.com", GlobalRole: domain.GlobalRoleAdmin}
 	patchReq := httptest.NewRequest(http.MethodPatch, "/settings/integrations/slack", bytes.NewBufferString(`{"enabled":false}`))
-	patchReq = patchReq.WithContext(auth.WithUser(patchReq.Context(), admin))
+	patchReq = patchReq.WithContext(withTestUser(patchReq.Context(), admin))
 	patchRes := httptest.NewRecorder()
 	h.PatchSlackWorkspaceIntegration(patchRes, patchReq)
 	if patchRes.Code != http.StatusOK {
@@ -216,7 +216,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_PatchTestAndDelete(t *tes
 	}
 
 	testReq := httptest.NewRequest(http.MethodPost, "/settings/integrations/slack/test", nil)
-	testReq = testReq.WithContext(auth.WithUser(testReq.Context(), admin))
+	testReq = testReq.WithContext(withTestUser(testReq.Context(), admin))
 	testRes := httptest.NewRecorder()
 	h.TestSlackWorkspaceIntegration(testRes, testReq)
 	if testRes.Code != http.StatusOK {
@@ -224,7 +224,7 @@ func TestNotificationHandler_SlackWorkspaceIntegration_PatchTestAndDelete(t *tes
 	}
 
 	deleteReq := httptest.NewRequest(http.MethodDelete, "/settings/integrations/slack", nil)
-	deleteReq = deleteReq.WithContext(auth.WithUser(deleteReq.Context(), admin))
+	deleteReq = deleteReq.WithContext(withTestUser(deleteReq.Context(), admin))
 	deleteRes := httptest.NewRecorder()
 	h.DeleteSlackWorkspaceIntegration(deleteRes, deleteReq)
 	if deleteRes.Code != http.StatusNoContent {

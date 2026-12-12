@@ -201,12 +201,12 @@ func TestAuthenticatedMCPHandlerAuthenticationFailureDiagnostics(t *testing.T) {
 			wantReason: string(apiTokenAuthenticationFailureRepository),
 		},
 		{
-			name:       "owner resolution failure",
+			name:       "missing owner",
 			tokens:     ownerFailureService,
 			token:      sensitiveToken,
-			wantStatus: http.StatusServiceUnavailable,
-			wantBody:   "authentication service unavailable\n",
-			wantReason: string(apiTokenAuthenticationFailureOwner),
+			wantStatus: http.StatusUnauthorized,
+			wantBody:   "invalid api token\n",
+			wantReason: string(apiTokenAuthenticationFailureOwnerInvalid),
 		},
 	}
 
@@ -270,6 +270,7 @@ func TestPATAuthenticationMapsAuthenticationFailuresSafely(t *testing.T) {
 		t.Fatalf("create owner lookup token fixture: %v", createErr)
 	}
 	ownerFailureService := service.NewAPITokenService(ownerTokenRepo, repositorymemory.NewUserRepository())
+	ownerOutageService := service.NewAPITokenService(ownerTokenRepo, failingTokenOwnerRepository{err: repositoryFailure})
 
 	tests := []struct {
 		name       string
@@ -286,8 +287,15 @@ func TestPATAuthenticationMapsAuthenticationFailuresSafely(t *testing.T) {
 			wantLog:    apiTokenAuthenticationFailureRepository,
 		},
 		{
-			name:       "owner resolution failure",
+			name:       "missing owner",
 			tokens:     ownerFailureService,
+			wantStatus: http.StatusUnauthorized,
+			wantBody:   "invalid api token\n",
+			wantLog:    apiTokenAuthenticationFailureOwnerInvalid,
+		},
+		{
+			name:       "owner lookup outage",
+			tokens:     ownerOutageService,
 			wantStatus: http.StatusServiceUnavailable,
 			wantBody:   "authentication service unavailable\n",
 			wantLog:    apiTokenAuthenticationFailureOwner,
@@ -324,6 +332,15 @@ func TestPATAuthenticationMapsAuthenticationFailuresSafely(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failingTokenOwnerRepository struct {
+	repository.UserRepository
+	err error
+}
+
+func (repo failingTokenOwnerRepository) GetByID(context.Context, string) (domain.User, error) {
+	return domain.User{}, repo.err
 }
 
 func TestClassifyAPITokenAuthenticationFailure(t *testing.T) {
@@ -666,7 +683,7 @@ func newAuthenticatedMCPFixture(t *testing.T) authenticatedMCPFixture {
 	for name, role := range map[string]domain.ProjectMemberRole{
 		"viewer": domain.ProjectMemberRoleViewer, "maintainer": domain.ProjectMemberRoleMaintainer, "owner": domain.ProjectMemberRoleOwner, "missing_scope": domain.ProjectMemberRoleViewer, "log_reader": domain.ProjectMemberRoleViewer,
 	} {
-		if _, membershipErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: "project-1", UserID: users[name].ID, Role: role, CreatedAt: now, UpdatedAt: now}); membershipErr != nil {
+		if _, membershipErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: "project-1", PrincipalID: users[name].ID, Role: role, CreatedAt: now, UpdatedAt: now}); membershipErr != nil {
 			t.Fatalf("create %s membership failed: %v", name, membershipErr)
 		}
 	}

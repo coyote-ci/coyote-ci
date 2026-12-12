@@ -697,6 +697,114 @@ func TestNewRouter_HeaderModeUsersRouteForbiddenForNonAdmin(t *testing.T) {
 	}
 }
 
+type userAdministrationAuditSpy struct {
+	repository.UserRepository
+	actor *domain.AuditActor
+}
+
+func (repo *userAdministrationAuditSpy) Update(ctx context.Context, id string, patch repository.UserPatch) (domain.User, error) {
+	repo.actor = patch.AuditActor
+	return repo.UserRepository.Update(ctx, id, patch)
+}
+
+func (repo *userAdministrationAuditSpy) Delete(ctx context.Context, id string, actor *domain.AuditActor) error {
+	repo.actor = actor
+	return repo.UserRepository.Delete(ctx, id, actor)
+}
+
+func TestNewRouterHumanAdministratorGuard(t *testing.T) {
+	for _, authCase := range []struct {
+		name string
+		mode auth.Mode
+	}{
+		{"OIDC", auth.ModeOIDC}, {"PAT", auth.ModeOIDC}, {"header", auth.ModeHeader}, {"disabled", auth.ModeDisabled},
+	} {
+		for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+			t.Run(authCase.name+"/"+method, func(t *testing.T) {
+				repo := &userAdministrationAuditSpy{UserRepository: repositorymemory.NewUserRepository()}
+				users := service.NewUserService(repo)
+				tokens := service.NewAPITokenService(repositorymemory.NewAPITokenRepository(), repo)
+				admin, err := users.CreateUser(t.Context(), service.CreateUserInput{Email: "first@example.test", GlobalRole: "admin"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "user-administration-test-session-secret"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cookie *http.Cookie
+				var bearer string
+				switch authCase.name {
+				case "OIDC":
+					response := httptest.NewRecorder()
+					if sessionErr := sessions.CreateSession(response, admin.ID); sessionErr != nil {
+						t.Fatal(sessionErr)
+					}
+					cookie = response.Result().Cookies()[0]
+				case "PAT":
+					token, tokenErr := tokens.CreateAPIToken(t.Context(), service.CreateAPITokenInput{UserID: admin.ID, Name: "Read PAT", Scopes: []string{"build:read"}})
+					if tokenErr != nil {
+						t.Fatal(tokenErr)
+					}
+					bearer = "Bearer " + token.PlaintextToken
+				}
+				middleware := auth.Middleware(auth.MiddlewareConfig{Mode: authCase.mode, Sessions: sessions, APITokens: tokens}, users)
+				router := NewRouter(nil, nil, nil, nil, nil, nil, nil, "", WithAuthMiddleware(middleware), WithUserHandler(handler.NewUserHandler(users, authCase.mode)))
+				request := func(verb, path, body string, machine bool, want int) *httptest.ResponseRecorder {
+					t.Helper()
+					req := httptest.NewRequest(verb, path, strings.NewReader(body))
+					req.Header.Set("X-Request-ID", "untrusted-client-id")
+					if cookie != nil {
+						req.AddCookie(cookie)
+					}
+					if authCase.mode == auth.ModeHeader {
+						req.Header.Set("X-Coyote-User-Email", admin.Email)
+					}
+					if bearer != "" {
+						req.Header.Set("Authorization", bearer)
+					}
+					if machine {
+						req.Header.Set("Authorization", "Bearer coyote_sa_not-a-credential")
+					}
+					response := httptest.NewRecorder()
+					router.ServeHTTP(response, req)
+					if response.Code != want {
+						t.Fatalf("%s %s: got %d, want %d: %s", verb, path, response.Code, want, response.Body)
+					}
+					return response
+				}
+				path := "/api/users/" + admin.ID
+				const demote = `{"global_role":"user"}`
+				request(method, path, demote, true, http.StatusUnauthorized)
+				conflict := request(method, path, demote, false, http.StatusConflict)
+				var payload api.ErrorResponse
+				if decodeErr := json.Unmarshal(conflict.Body.Bytes(), &payload); decodeErr != nil || payload.Error.Code != "conflict" ||
+					payload.Error.Message != "Promote another active human administrator before removing this one." {
+					t.Fatalf("unexpected conflict envelope: %s (%v)", conflict.Body, decodeErr)
+				}
+				request(http.MethodPost, "/api/users", `{"email":"second@example.test","global_role":"admin"}`, false, http.StatusCreated)
+				successStatus, afterStatus := http.StatusOK, http.StatusForbidden
+				if method == http.MethodDelete {
+					successStatus, afterStatus = http.StatusNoContent, http.StatusUnauthorized
+				}
+				success := request(method, path, demote, false, successStatus)
+				if authCase.mode == auth.ModeDisabled {
+					if repo.actor != nil {
+						t.Fatalf("disabled mode fabricated an actor: %+v", repo.actor)
+					}
+					afterStatus = http.StatusOK
+				} else {
+					requestID := success.Header().Get("X-Request-ID")
+					if uuid.Validate(requestID) != nil || repo.actor == nil || repo.actor.PrincipalID != admin.ID || repo.actor.RequestID != requestID {
+						t.Fatalf("audit attribution did not use the server request ID and active principal: %+v, response ID %q", repo.actor, requestID)
+					}
+				}
+				request(http.MethodGet, "/api/users", "", false, afterStatus)
+			})
+		}
+	}
+}
+
 func TestNewRouter_HeaderModeProjectMembershipMutationForbiddenForViewer(t *testing.T) {
 	r := newProjectMembershipTestRouter(t, auth.ModeHeader)
 

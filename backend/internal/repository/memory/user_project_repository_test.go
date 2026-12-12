@@ -69,7 +69,7 @@ func TestUserRepository_CRUDConflictAndOrdering(t *testing.T) {
 		t.Fatalf("expected update email conflict, got %v", updateConflictErr)
 	}
 
-	deleteErr := repo.Delete(ctx, generated.ID)
+	deleteErr := repo.Delete(ctx, generated.ID, nil)
 	if deleteErr != nil {
 		t.Fatalf("delete generated user: %v", deleteErr)
 	}
@@ -235,7 +235,7 @@ func TestProjectMembershipRepository_ListsAndDeletesMemberships(t *testing.T) {
 		t.Fatalf("expected deleted membership not found, got %v", deletedErr)
 	}
 
-	deleteUserErr := userRepo.Delete(ctx, alice.ID)
+	deleteUserErr := userRepo.Delete(ctx, alice.ID, nil)
 	if deleteUserErr != nil {
 		t.Fatalf("delete alice: %v", deleteUserErr)
 	}

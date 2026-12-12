@@ -12,6 +12,7 @@ var ErrUserNotFound = errors.New("user not found")
 var ErrUserEmailConflict = errors.New("user email already exists")
 var ErrInvalidHumanIdentity = errors.New("invalid human principal")
 var ErrInactiveHumanIdentity = errors.New("inactive human principal")
+var ErrLastActiveHumanAdministrator = errors.New("cannot remove the last active human administrator")
 var ErrProjectMembershipNotFound = errors.New("project membership not found")
 
 type UserPatch struct {
@@ -22,6 +23,7 @@ type UserPatch struct {
 	GlobalRole     *domain.GlobalRole
 	UpdatedAt      time.Time
 	RequireActive  bool
+	AuditActor     *domain.AuditActor
 }
 
 type UserRepository interface {
@@ -30,7 +32,7 @@ type UserRepository interface {
 	GetByEmail(ctx context.Context, email string) (domain.User, error)
 	List(ctx context.Context) ([]domain.User, error)
 	Update(ctx context.Context, id string, patch UserPatch) (domain.User, error)
-	Delete(ctx context.Context, id string) error
+	Delete(ctx context.Context, id string, actor *domain.AuditActor) error
 }
 
 type ProjectMembershipRepository interface {

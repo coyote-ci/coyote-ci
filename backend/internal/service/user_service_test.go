@@ -73,6 +73,9 @@ func TestUserService_CreateListGetUpdateDelete(t *testing.T) {
 	if got.Email != created.Email {
 		t.Fatalf("expected email %q, got %q", created.Email, got.Email)
 	}
+	if _, createErr := service.CreateUser(context.Background(), CreateUserInput{Email: "backup@example.com", GlobalRole: "admin"}); createErr != nil {
+		t.Fatal(createErr)
+	}
 
 	updated, err := service.UpdateUser(context.Background(), created.ID, UpdateUserInput{
 		Email:       strPtr("owner@example.com"),
@@ -86,13 +89,30 @@ func TestUserService_CreateListGetUpdateDelete(t *testing.T) {
 		t.Fatalf("unexpected updated user: %+v", updated)
 	}
 
-	err = service.DeleteUser(context.Background(), created.ID)
+	err = service.DeleteUser(context.Background(), created.ID, nil)
 	if err != nil {
 		t.Fatalf("delete user failed: %v", err)
 	}
 	_, err = service.GetUser(context.Background(), created.ID)
 	if !errors.Is(err, repository.ErrUserNotFound) {
 		t.Fatalf("expected ErrUserNotFound after delete, got %v", err)
+	}
+}
+
+func TestUserService_LastActiveHumanAdministratorConflict(t *testing.T) {
+	users := NewUserService(memory.NewUserRepository())
+	admin, err := users.CreateUser(t.Context(), CreateUserInput{Email: "admin@example.test", GlobalRole: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, updateErr := users.UpdateUser(t.Context(), admin.ID, UpdateUserInput{GlobalRole: strPtr("user"), Email: strPtr("changed@example.test")}); !errors.Is(updateErr, repository.ErrLastActiveHumanAdministrator) {
+		t.Fatalf("demotion sentinel: %v", updateErr)
+	}
+	if deleteErr := users.DeleteUser(t.Context(), admin.ID, nil); !errors.Is(deleteErr, repository.ErrLastActiveHumanAdministrator) {
+		t.Fatalf("deletion sentinel: %v", deleteErr)
+	}
+	if current, getErr := users.GetUser(t.Context(), admin.ID); getErr != nil || current.Email != admin.Email || current.GlobalRole != admin.GlobalRole {
+		t.Fatalf("conflict changed the administrator: %+v, %v", current, getErr)
 	}
 }
 

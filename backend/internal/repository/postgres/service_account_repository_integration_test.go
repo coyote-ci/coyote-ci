@@ -247,7 +247,12 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 	if _, err = db.ExecContext(ctx, `DELETE FROM projects WHERE id=$1`, projectID); err != nil {
 		t.Fatal(err)
 	}
-	if err = users.Delete(ctx, actorID); err != nil {
+	backupID := uuid.NewString()
+	if _, createErr := users.Create(ctx, domain.User{ID: backupID, Email: backupID + "@example.test", GlobalRole: domain.GlobalRoleAdmin, CreatedAt: now, UpdatedAt: now}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM principals WHERE id=$1`, backupID) })
+	if err = users.Delete(ctx, actorID, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertCount(0, `SELECT count(*) FROM project_memberships WHERE principal_id=$1`, accountID)

@@ -27,6 +27,7 @@ func TestPrincipalPersistenceLifecyclePostgres(t *testing.T) {
 	if _, identityErr := users.GetByID(ctx, created.ID); identityErr != nil || !created.HasValidHumanPrincipal() || created.PrincipalStatus != domain.PrincipalStatusActive {
 		t.Fatalf("missing active paired identity: %+v %v", created, identityErr)
 	}
+	createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
 	duplicateID := uuid.NewString()
 	if _, createErr := users.Create(ctx, domain.User{ID: duplicateID, Email: created.Email, GlobalRole: domain.GlobalRoleUser}); !errors.Is(createErr, repository.ErrUserEmailConflict) {
 		t.Fatalf("expected duplicate email conflict, got %v", createErr)
@@ -55,10 +56,10 @@ func TestPrincipalPersistenceLifecyclePostgres(t *testing.T) {
 	if all, listErr := userService.ListUsers(ctx); listErr != nil || len(all) < 2 {
 		t.Fatalf("list projected human users: %v, count=%d", listErr, len(all))
 	}
-	if deleteErr := userService.DeleteUser(ctx, created.ID); deleteErr != nil {
+	if deleteErr := userService.DeleteUser(ctx, created.ID, nil); deleteErr != nil {
 		t.Fatal(deleteErr)
 	}
-	if deleteErr := userService.DeleteUser(ctx, created.ID); !errors.Is(deleteErr, repository.ErrUserNotFound) {
+	if deleteErr := userService.DeleteUser(ctx, created.ID, nil); !errors.Is(deleteErr, repository.ErrUserNotFound) {
 		t.Fatalf("second delete: %v", deleteErr)
 	}
 }
@@ -214,6 +215,7 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
 	role := "user"
 	if _, demoteErr := userService.UpdateUser(ctx, user.ID, service.UpdateUserInput{GlobalRole: &role}); demoteErr != nil {
 		t.Fatal(demoteErr)
@@ -279,6 +281,358 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 	stored, err := tokens.GetByHash(ctx, pat.Token.TokenHash)
 	if err != nil || stored.LastUsedAt != nil {
 		t.Fatalf("denied PAT touched last-used timestamp: %+v %v", stored.LastUsedAt, err)
+	}
+}
+
+func TestPrincipalPersistenceAdministratorProtectionPostgres(t *testing.T) {
+	db, ctx := principalTestDB(t)
+	users := NewUserRepository(db)
+	userService := service.NewUserService(users)
+	assertAdministratorPopulation(t, ctx, db, 0)
+	ordinary := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	if deleteErr := users.Delete(ctx, ordinary.ID, nil); deleteErr != nil {
+		t.Fatalf("unrelated deletion on an empty installation: %v", deleteErr)
+	}
+	email := uuid.NewString() + "@example.test"
+	if bootstrapErr := userService.BootstrapAdmins(ctx, map[string]struct{}{email: {}}); bootstrapErr != nil {
+		t.Fatal(bootstrapErr)
+	}
+	first, err := users.GetByEmail(ctx, email)
+	if err != nil || first.GlobalRole != domain.GlobalRoleAdmin || first.PrincipalStatus != domain.PrincipalStatusActive {
+		t.Fatalf("first administrator: %+v, %v", first, err)
+	}
+	cleanupAdministratorTestUser(t, db, first.ID)
+	inactive := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	if _, statusErr := db.ExecContext(ctx, `UPDATE principals SET status='inactive' WHERE id=$1`, inactive.ID); statusErr != nil {
+		t.Fatal(statusErr)
+	}
+	if bootstrapErr := userService.BootstrapAdmins(ctx, map[string]struct{}{email: {}, inactive.Email: {}}); bootstrapErr != nil {
+		t.Fatal(bootstrapErr)
+	}
+	if current, getErr := users.GetByEmail(ctx, email); getErr != nil || current.ID != first.ID {
+		t.Fatalf("repeat bootstrap replaced the identity: %+v, %v", current, getErr)
+	}
+	if current, getErr := users.GetByID(ctx, inactive.ID); getErr != nil || current.PrincipalStatus != domain.PrincipalStatusInactive || current.GlobalRole != domain.GlobalRoleAdmin {
+		t.Fatalf("repeat bootstrap modified inactive admin: %+v, %v", current, getErr)
+	}
+	machineID := uuid.NewString()
+	if _, createErr := db.ExecContext(ctx, `WITH machine AS (
+		INSERT INTO principals(id,kind,global_role,status,created_at,updated_at)
+		VALUES ($1,'service_account','user','active',now(),now()) RETURNING id)
+		INSERT INTO service_accounts(id,slug,display_name,created_by_principal_id,created_at,updated_at)
+		SELECT id,id::text,'Machine',$2,now(),now() FROM machine`, machineID, first.ID); createErr != nil {
+		t.Fatal(createErr)
+	}
+	t.Cleanup(func() {
+		_, cleanupErr := db.Exec(`WITH removed AS (DELETE FROM service_accounts WHERE id=$1) DELETE FROM principals WHERE id=$1`, machineID)
+		if cleanupErr != nil {
+			t.Error(cleanupErr)
+		}
+	})
+	assertAdministratorPopulation(t, ctx, db, 1)
+
+	second := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	actor := domain.AuditActor{PrincipalID: first.ID, RequestID: uuid.NewString()}
+	otherActor := domain.AuditActor{PrincipalID: second.ID, RequestID: uuid.NewString()}
+	brokenActor := domain.AuditActor{PrincipalID: first.ID}
+	admin, user := domain.GlobalRoleAdmin, domain.GlobalRoleUser
+	name := "Must roll back"
+	patch := repository.UserPatch{GlobalRole: &user, SetDisplayName: true, DisplayName: &name, AuditActor: &actor, UpdatedAt: time.Now()}
+	if _, updateErr := users.Update(ctx, first.ID, patch); !errors.Is(updateErr, repository.ErrLastActiveHumanAdministrator) {
+		t.Fatalf("last admin demotion: %v", updateErr)
+	}
+	projectID := uuid.NewString()
+	if _, createErr := db.ExecContext(ctx, `INSERT INTO projects (id,name,slug,created_at,updated_at) VALUES ($1,'Cascade test',$1::uuid::text,now(),now())`, projectID); createErr != nil {
+		t.Fatal(createErr)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM projects WHERE id=$1`, projectID) })
+	if _, createErr := db.ExecContext(ctx, `INSERT INTO project_memberships VALUES ($1,$2,'viewer',now(),now())`, projectID, first.ID); createErr != nil {
+		t.Fatal(createErr)
+	}
+	tokenService := service.NewAPITokenService(NewAPITokenRepository(db), users)
+	token, err := tokenService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: first.ID, Name: "Cascade test", Scopes: []string{"build:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleteErr := users.Delete(ctx, first.ID, &actor); !errors.Is(deleteErr, repository.ErrLastActiveHumanAdministrator) {
+		t.Fatalf("last admin deletion: %v", deleteErr)
+	}
+	assertUnchanged := func() {
+		t.Helper()
+		if current, getErr := users.GetByID(ctx, first.ID); getErr != nil || current.GlobalRole != admin || current.DisplayName != nil || !current.UpdatedAt.Equal(first.UpdatedAt) {
+			t.Fatalf("rollback did not preserve profile and role: %+v, %v", current, getErr)
+		}
+		if _, grantErr := NewProjectMembershipRepository(db).Get(ctx, projectID, first.ID); grantErr != nil {
+			t.Fatalf("rollback lost membership: %v", grantErr)
+		}
+		if _, tokenErr := tokenService.AuthenticateAPIToken(ctx, token.PlaintextToken); tokenErr != nil {
+			t.Fatalf("rollback lost PAT: %v", tokenErr)
+		}
+	}
+	assertUnchanged()
+	if _, updateErr := users.Update(ctx, second.ID, repository.UserPatch{GlobalRole: &admin, AuditActor: &actor, UpdatedAt: time.Now()}); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if _, updateErr := users.Update(ctx, second.ID, repository.UserPatch{GlobalRole: &admin, AuditActor: &actor, UpdatedAt: time.Now()}); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	patch.AuditActor = &brokenActor
+	_, auditUpdateErr := users.Update(ctx, first.ID, patch)
+	requirePrincipalSQLState(t, auditUpdateErr, "23514")
+	requirePrincipalSQLState(t, users.Delete(ctx, first.ID, &brokenActor), "23514")
+	assertUnchanged()
+	assertAdministratorPopulation(t, ctx, db, 2)
+
+	otherDB, _ := administratorTestConnection(t, ctx)
+	if _, updateErr := NewUserRepository(otherDB).Update(ctx, first.ID, repository.UserPatch{GlobalRole: &user, AuditActor: &actor, UpdatedAt: time.Now()}); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	assertAdministratorPopulation(t, ctx, db, 1)
+	if _, updateErr := users.Update(ctx, first.ID, repository.UserPatch{GlobalRole: &admin, AuditActor: &otherActor, UpdatedAt: time.Now()}); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if deleteErr := users.Delete(ctx, first.ID, &actor); deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	if _, getErr := users.GetByID(ctx, first.ID); !errors.Is(getErr, repository.ErrUserNotFound) {
+		t.Fatalf("successful self-delete did not remove profile: %v", getErr)
+	}
+	assertAdministratorPopulation(t, ctx, db, 1)
+	rows, err := db.QueryContext(ctx, `SELECT actor_principal_id,target_principal_id,operation,request_id,outcome,
+		metadata='{}'::jsonb AND project_id IS NULL AND credential_id IS NULL
+		FROM audit_events WHERE target_principal_id IN ($1,$2) ORDER BY occurred_at`, first.ID, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for _, want := range []struct {
+		actor     domain.AuditActor
+		target    string
+		operation domain.AuditOperation
+	}{
+		{actor, second.ID, domain.AuditHumanUserPromote},
+		{actor, first.ID, domain.AuditHumanUserDemote},
+		{otherActor, first.ID, domain.AuditHumanUserPromote},
+		{actor, first.ID, domain.AuditHumanUserDeleteAdmin},
+	} {
+		var actualActor, target, requestID, outcome string
+		var operation domain.AuditOperation
+		var emptyMetadata bool
+		if !rows.Next() {
+			t.Fatalf("missing %s event: %v", want.operation, rows.Err())
+		}
+		if scanErr := rows.Scan(&actualActor, &target, &operation, &requestID, &outcome, &emptyMetadata); scanErr != nil {
+			t.Fatal(scanErr)
+		}
+		if actualActor != want.actor.PrincipalID || requestID != want.actor.RequestID || target != want.target || operation != want.operation || outcome != "success" || !emptyMetadata {
+			t.Fatalf("unexpected audit event: actor=%s target=%s operation=%s request=%s outcome=%s empty=%v", actualActor, target, operation, requestID, outcome, emptyMetadata)
+		}
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("unexpected additional audit event or error: %v", rows.Err())
+	}
+}
+
+func TestPrincipalPersistenceAdministratorConcurrencyPostgres(t *testing.T) {
+	for _, test := range []struct {
+		first, second string
+		firstRejects  bool
+		secondRejects bool
+		remaining     int
+	}{
+		{"demote", "demote", false, true, 1},
+		{"delete", "delete", false, true, 1},
+		{"demote", "delete", false, true, 1},
+		{"promote", "delete", false, false, 1},
+		{"delete", "promote", true, false, 2},
+		{"bootstrap-create", "delete", false, false, 1},
+		{"delete", "bootstrap-create", true, false, 2},
+		{"bootstrap-promote", "demote", false, false, 1},
+		{"demote", "bootstrap-promote", true, false, 2},
+	} {
+		t.Run(test.first+"_before_"+test.second, func(t *testing.T) {
+			db, ctx := principalTestDB(t)
+			assertAdministratorPopulation(t, ctx, db, 0)
+			firstDB, firstPID := administratorTestConnection(t, ctx)
+			secondDB, secondPID := administratorTestConnection(t, ctx)
+			target := func(operation string) domain.User {
+				if operation == "bootstrap-create" {
+					return domain.User{Email: uuid.NewString() + "@example.test"}
+				}
+				role := domain.GlobalRoleAdmin
+				if operation == "promote" || operation == "bootstrap-promote" {
+					role = domain.GlobalRoleUser
+				}
+				return createAdministratorTestUser(t, ctx, db, role)
+			}
+			first, second := target(test.first), target(test.second)
+			for _, candidate := range []domain.User{first, second} {
+				if candidate.ID == "" {
+					t.Cleanup(func() {
+						if _, cleanupErr := db.Exec(`DELETE FROM principals WHERE human_profile_id=(SELECT id FROM users WHERE email=$1)`, candidate.Email); cleanupErr != nil {
+							t.Error(cleanupErr)
+						}
+					})
+				}
+			}
+			coordinator, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = coordinator.Rollback() }()
+			var coordinatorPID int
+			if scanErr := coordinator.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&coordinatorPID); scanErr != nil {
+				t.Fatal(scanErr)
+			}
+			if test.first == "bootstrap-create" {
+				if _, lockErr := coordinator.ExecContext(ctx, `LOCK TABLE users IN SHARE MODE`); lockErr != nil {
+					t.Fatal(lockErr)
+				}
+			} else if _, lockErr := coordinator.ExecContext(ctx, `SELECT id FROM principals WHERE id=$1 FOR UPDATE`, first.ID); lockErr != nil {
+				t.Fatal(lockErr)
+			}
+			firstResult, secondResult := make(chan error, 1), make(chan error, 1)
+			go func() { firstResult <- runAdministratorMutation(ctx, firstDB, first, test.first) }()
+			waitForAdministratorLock(t, ctx, db, firstPID, coordinatorPID, true)
+			go func() { secondResult <- runAdministratorMutation(ctx, secondDB, second, test.second) }()
+			waitForAdministratorLock(t, ctx, db, secondPID, firstPID, false)
+			if commitErr := coordinator.Commit(); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			assertAdministratorMutation(t, ctx, firstResult, test.firstRejects)
+			assertAdministratorMutation(t, ctx, secondResult, test.secondRejects)
+			assertAdministratorPopulation(t, ctx, db, test.remaining)
+		})
+	}
+
+	t.Run("cancelled_waiter_releases_transaction", func(t *testing.T) {
+		db, ctx := principalTestDB(t)
+		admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+		candidate := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+		waitingDB, waitingPID := administratorTestConnection(t, ctx)
+		nextDB, _ := administratorTestConnection(t, ctx)
+		coordinator, err := NewUserRepository(db).beginUserMutation(ctx, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = coordinator.Rollback() }()
+		var coordinatorPID int
+		if scanErr := coordinator.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&coordinatorPID); scanErr != nil {
+			t.Fatal(scanErr)
+		}
+		operationContext, cancel := context.WithCancel(ctx)
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { result <- runAdministratorMutation(operationContext, waitingDB, admin, "delete") }()
+		waitForAdministratorLock(t, ctx, db, waitingPID, coordinatorPID, false)
+		cancel()
+		select {
+		case waitErr := <-result:
+			if !errors.Is(waitErr, context.Canceled) {
+				t.Fatalf("lock wait cancellation: %v", waitErr)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if rollbackErr := coordinator.Rollback(); rollbackErr != nil {
+			t.Fatal(rollbackErr)
+		}
+		if promoteErr := runAdministratorMutation(ctx, nextDB, candidate, "promote"); promoteErr != nil {
+			t.Fatalf("another writer could not acquire the lock: %v", promoteErr)
+		}
+		assertAdministratorPopulation(t, ctx, db, 2)
+	})
+}
+
+func administratorTestConnection(t *testing.T, ctx context.Context) (*sql.DB, int) {
+	t.Helper()
+	db := openNotificationIntegrationDB(t)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { closeNotificationIntegrationDB(t, db) })
+	if _, err := db.ExecContext(ctx, `SET default_transaction_isolation TO 'repeatable read'`); err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	return db, pid
+}
+
+func waitForAdministratorLock(t *testing.T, ctx context.Context, observer *sql.DB, waitingPID, blockingPID int, granted bool) {
+	t.Helper()
+	for {
+		var blocked bool
+		err := observer.QueryRowContext(ctx, `SELECT $2::int = ANY(pg_blocking_pids($1)) AND EXISTS (
+			SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND classid=$3::oid AND objid=$4::oid AND objsubid=2 AND granted=$5)`,
+			waitingPID, blockingPID, humanAdministratorLockClass, humanAdministratorLockObject, granted).Scan(&blocked)
+		if err != nil {
+			t.Fatalf("waiting for backend %d to block on %d (advisory granted=%v): %v", waitingPID, blockingPID, granted, err)
+		}
+		if blocked {
+			return
+		}
+	}
+}
+
+func runAdministratorMutation(ctx context.Context, db *sql.DB, target domain.User, operation string) error {
+	users := NewUserRepository(db)
+	role := domain.GlobalRoleAdmin
+	switch operation {
+	case "bootstrap-create", "bootstrap-promote":
+		return service.NewUserService(users).BootstrapAdmins(ctx, map[string]struct{}{target.Email: {}})
+	case "delete":
+		return users.Delete(ctx, target.ID, nil)
+	case "demote":
+		role = domain.GlobalRoleUser
+	}
+	_, err := users.Update(ctx, target.ID, repository.UserPatch{GlobalRole: &role, UpdatedAt: time.Now()})
+	return err
+}
+
+func assertAdministratorMutation(t *testing.T, ctx context.Context, result <-chan error, rejects bool) {
+	t.Helper()
+	select {
+	case err := <-result:
+		if (rejects && !errors.Is(err, repository.ErrLastActiveHumanAdministrator)) || (!rejects && err != nil) {
+			t.Fatalf("administrator mutation rejected=%v: %v", rejects, err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func createAdministratorTestUser(t *testing.T, ctx context.Context, db *sql.DB, role domain.GlobalRole) domain.User {
+	t.Helper()
+	user, err := service.NewUserService(NewUserRepository(db)).CreateUser(ctx, service.CreateUserInput{
+		Email: uuid.NewString() + "@example.test", GlobalRole: string(role),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupAdministratorTestUser(t, db, user.ID)
+	return user
+}
+
+func cleanupAdministratorTestUser(t *testing.T, db *sql.DB, id string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if _, err := db.Exec(`DELETE FROM audit_events WHERE target_principal_id=$1`, id); err != nil {
+			t.Error(err)
+		}
+		if _, err := db.Exec(`DELETE FROM principals WHERE id=$1`, id); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func assertAdministratorPopulation(t *testing.T, ctx context.Context, db *sql.DB, want int) {
+	t.Helper()
+	var count int
+	err := db.QueryRowContext(ctx, `SELECT count(*) FROM principals p JOIN users u ON u.id = p.id
+		WHERE p.kind='human' AND p.global_role='admin' AND p.status='active'`).Scan(&count)
+	if err != nil || count != want {
+		t.Fatalf("eligible human administrators: got %d, want %d: %v", count, want, err)
 	}
 }
 

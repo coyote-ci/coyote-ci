@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
@@ -125,7 +126,7 @@ func (h *UserHandler) GetUser(w http.ResponseWriter, r *http.Request) {
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
-// @Failure 409 {object} api.ErrorResponse
+// @Failure 409 {object} api.ErrorResponse "Email conflict or last active human administrator"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /users/{id} [patch]
 func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
@@ -143,6 +144,7 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		Email:       req.Email,
 		DisplayName: service.OptionalStringPatch{Set: req.DisplayName.Set, Value: req.DisplayName.Value},
 		GlobalRole:  req.GlobalRole,
+		AuditActor:  h.administratorAuditActor(w, r),
 	})
 	if err != nil {
 		h.writeUserError(w, err)
@@ -159,6 +161,7 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 // @Success 204
 // @Failure 403 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
+// @Failure 409 {object} api.ErrorResponse "Last active human administrator"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /users/{id} [delete]
 func (h *UserHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +170,7 @@ func (h *UserHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.users.DeleteUser(r.Context(), strings.TrimSpace(chi.URLParam(r, "id"))); err != nil {
+	if err := h.users.DeleteUser(r.Context(), strings.TrimSpace(chi.URLParam(r, "id")), h.administratorAuditActor(w, r)); err != nil {
 		h.writeUserError(w, err)
 		return
 	}
@@ -208,7 +211,21 @@ func (h *UserHandler) canManageUsers(r *http.Request) bool {
 	return auth.CanManageUsers(h.authMode, principal)
 }
 
+func (h *UserHandler) administratorAuditActor(w http.ResponseWriter, r *http.Request) *domain.AuditActor {
+	if h.authMode == auth.ModeDisabled {
+		return nil
+	}
+	principal, _ := auth.PrincipalFromContext(r.Context())
+	requestID := middleware.GetReqID(r.Context())
+	w.Header().Set("X-Request-ID", requestID)
+	return &domain.AuditActor{PrincipalID: principal.ID, RequestID: requestID}
+}
+
 func (h *UserHandler) writeUserError(w http.ResponseWriter, err error) {
+	if errors.Is(err, repository.ErrLastActiveHumanAdministrator) {
+		writeErrorJSON(w, http.StatusConflict, "conflict", "Promote another active human administrator before removing this one.")
+		return
+	}
 	if errors.Is(err, repository.ErrUserNotFound) {
 		writeErrorJSON(w, http.StatusNotFound, "not_found", err.Error())
 		return

@@ -19,9 +19,10 @@ import (
 // bodies. Requests exceeding this size receive 413 Request Entity Too Large.
 const maxRequestBodySize = 1 << 20 // 1 MiB
 
-func serviceAccountRequestID(next nethttp.Handler) nethttp.Handler {
+func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
-		if serviceAccountAdminPath(r.URL.Path) {
+		humanMutation := strings.HasPrefix(r.URL.Path, "/api/users/") && (r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodDelete)
+		if humanMutation || serviceAccountAdminPath(r.URL.Path) {
 			r = r.Clone(r.Context())
 			r.Header.Set(middleware.RequestIDHeader, uuid.NewString())
 		}
@@ -152,8 +153,8 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	policies := make(operationPolicies)
 	operations := &operationRouter{Mux: r, policies: policies, credentials: cfg.machineCredentials}
 
-	if cfg.serviceAccountHandler != nil {
-		r.Use(serviceAccountRequestID)
+	if cfg.serviceAccountHandler != nil || cfg.userHandler != nil {
+		r.Use(administrationRequestID)
 	}
 	r.Use(middleware.RequestID)
 	if cfg.serviceAccountHandler != nil {

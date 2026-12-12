@@ -21,6 +21,9 @@ const (
 	AuditServiceAccountReactivate       AuditOperation = "service_account.reactivate"
 	AuditServiceAccountCredentialIssue  AuditOperation = "service_account.credential.issue"
 	AuditServiceAccountCredentialRevoke AuditOperation = "service_account.credential.revoke"
+	AuditHumanUserPromote               AuditOperation = "human_user.promote"
+	AuditHumanUserDemote                AuditOperation = "human_user.demote"
+	AuditHumanUserDeleteAdmin           AuditOperation = "human_user.delete_admin"
 )
 
 type AuditEvent struct {

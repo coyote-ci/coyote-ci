@@ -189,16 +189,16 @@ func CurrentAuthenticatedAPIToken(ctx context.Context) (AuthenticatedAPIToken, b
 
 func PrincipalFromContext(ctx context.Context) (authorization.Principal, error) {
 	user, ok := CurrentUser(ctx)
-	if !ok {
+	if !ok || strings.TrimSpace(user.ID) == "" {
 		return authorization.Principal{}, authorization.ErrUnauthenticated
 	}
-	principal := authorization.Principal{User: user}
+	principal := authorization.NewHumanPrincipal(user.ID, user.GlobalRole)
 	method, ok := CurrentAuthMethod(ctx)
 	if !ok || method != MethodAPIToken {
 		return principal, nil
 	}
 	token, ok := CurrentAuthenticatedAPIToken(ctx)
-	if !ok {
+	if !ok || strings.TrimSpace(token.ID) == "" {
 		return authorization.Principal{}, authorization.ErrAPITokenIdentityUnavailable
 	}
 	principal.APIToken = &authorization.APITokenIdentity{
@@ -234,7 +234,7 @@ func DisabledModeUser() domain.User {
 }
 
 func IsGlobalAdmin(user domain.User) bool {
-	return authorization.IsGlobalAdmin(user)
+	return authorization.IsGlobalAdmin(user.GlobalRole)
 }
 
 func CanManageUsers(mode Mode, user domain.User) bool {
@@ -247,7 +247,7 @@ func CanManageUsers(mode Mode, user domain.User) bool {
 type ProjectRoleLookup = authorization.ProjectRoleLookup
 
 func HasProjectRole(ctx context.Context, lookup ProjectRoleLookup, user domain.User, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
-	return authorization.HasProjectRole(ctx, lookup, user, projectID, minimum)
+	return authorization.HasProjectRole(ctx, lookup, user.ID, projectID, minimum)
 }
 
 func CanViewProjectMembers(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string) (bool, error) {
@@ -307,7 +307,7 @@ func CanManageCredentials(mode Mode, user domain.User) bool {
 
 func canAccessProject(ctx context.Context, lookup ProjectRoleLookup, mode Mode, user domain.User, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
 	authorizer := authorization.NewAuthorizer(mode == ModeDisabled, lookup)
-	return authorizer.CanAccessProject(ctx, authorization.Principal{User: user}, projectID, minimum)
+	return authorizer.CanAccessProject(ctx, authorization.NewHumanPrincipal(user.ID, user.GlobalRole), projectID, minimum)
 }
 
 func writeUnauthorized(w http.ResponseWriter, message string) {

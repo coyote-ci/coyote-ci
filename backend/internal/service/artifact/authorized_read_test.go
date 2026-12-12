@@ -60,7 +60,8 @@ func TestAuthorizedReaderAuthorizesCatalogAndArtifactOwnership(t *testing.T) {
 	repo := &fakeCatalogRepo{records: []domain.ArtifactRecord{record, record}, record: record}
 	tagRepo := authorizedReadTagRepo{tags: []domain.VersionTag{{ArtifactID: &artifactID, Kind: domain.VersionTagKindVersion, Version: "1.0.0"}, {ArtifactID: &artifactID, Kind: domain.VersionTagKindChannel, Version: "stable"}}}
 	reader := NewAuthorizedReader(&Service{catalogRepo: repo}, versiontagsvc.NewService(tagRepo), authorization.NewAuthorizer(false, artifactMembershipLookup{memberships: map[string]domain.ProjectMembership{"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer}}}))
-	principal := authorization.Principal{User: domain.User{ID: "viewer-1"}, APIToken: &authorization.APITokenIdentity{ID: "token-1", Scopes: []domain.APITokenScope{domain.APITokenScopeArtifactRead}}}
+	principal := authorization.NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
+	principal.APIToken = &authorization.APITokenIdentity{ID: "token-1", Scopes: []domain.APITokenScope{domain.APITokenScopeArtifactRead}}
 
 	listed, listErr := reader.ListCatalog(context.Background(), principal, "project-1", CatalogOptions{Limit: 1})
 	if listErr != nil || len(listed.Records) != 1 || listed.NextOffset == nil || *listed.NextOffset != 1 || len(listed.TagsByID[artifactID]) != 2 {
@@ -69,7 +70,8 @@ func TestAuthorizedReaderAuthorizesCatalogAndArtifactOwnership(t *testing.T) {
 	if _, _, getErr := reader.GetArtifact(context.Background(), principal, artifactID); getErr != nil {
 		t.Fatalf("get authorized artifact: %v", getErr)
 	}
-	outsider := authorization.Principal{User: domain.User{ID: "outsider"}, APIToken: &authorization.APITokenIdentity{Scopes: []domain.APITokenScope{domain.APITokenScopeArtifactRead}}}
+	outsider := authorization.NewHumanPrincipal("outsider", domain.GlobalRoleUser)
+	outsider.APIToken = principal.APIToken
 	if _, _, getErr := reader.GetArtifact(context.Background(), outsider, artifactID); !errors.Is(getErr, authorization.ErrForbidden) {
 		t.Fatalf("expected cross-project denial, got %v", getErr)
 	}

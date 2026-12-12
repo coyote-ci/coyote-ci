@@ -23,9 +23,23 @@ type ProjectMembershipBatchLookup interface {
 	ListProjectMembershipsByUser(context.Context, string) ([]domain.ProjectMembership, error)
 }
 
+type PrincipalKind string
+
+const PrincipalKindHuman PrincipalKind = "human"
+
 type Principal struct {
-	User     domain.User
-	APIToken *APITokenIdentity
+	ID         string
+	Kind       PrincipalKind
+	GlobalRole domain.GlobalRole
+	APIToken   *APITokenIdentity
+}
+
+func NewHumanPrincipal(id string, globalRole domain.GlobalRole) Principal {
+	return Principal{ID: id, Kind: PrincipalKindHuman, GlobalRole: globalRole}
+}
+
+func (p Principal) isAuthenticatedHuman() bool {
+	return p.Kind == PrincipalKindHuman && strings.TrimSpace(p.ID) != ""
 }
 
 type APITokenIdentity struct {
@@ -50,12 +64,12 @@ func NewAuthorizer(authDisabled bool, memberships ProjectRoleLookup) Authorizer 
 	return Authorizer{AuthDisabled: authDisabled, Memberships: memberships}
 }
 
-func IsGlobalAdmin(user domain.User) bool {
-	return user.GlobalRole == domain.GlobalRoleAdmin
+func IsGlobalAdmin(role domain.GlobalRole) bool {
+	return role == domain.GlobalRoleAdmin
 }
 
-func HasProjectRole(ctx context.Context, lookup ProjectRoleLookup, user domain.User, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
-	membership, err := lookup.GetProjectMembership(ctx, projectID, user.ID)
+func HasProjectRole(ctx context.Context, lookup ProjectRoleLookup, principalID string, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
+	membership, err := lookup.GetProjectMembership(ctx, projectID, principalID)
 	if err != nil {
 		if errors.Is(err, repository.ErrProjectMembershipNotFound) {
 			return false, nil
@@ -66,13 +80,19 @@ func HasProjectRole(ctx context.Context, lookup ProjectRoleLookup, user domain.U
 }
 
 func (a Authorizer) CanAccessProject(ctx context.Context, principal Principal, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
-	if a.AuthDisabled || IsGlobalAdmin(principal.User) {
+	if a.AuthDisabled {
+		return true, nil
+	}
+	if !principal.isAuthenticatedHuman() {
+		return false, ErrUnauthenticated
+	}
+	if IsGlobalAdmin(principal.GlobalRole) {
 		return true, nil
 	}
 	if a.Memberships == nil {
 		return false, ErrProjectAuthorizationNotConfigured
 	}
-	return HasProjectRole(ctx, a.Memberships, principal.User, projectID, minimum)
+	return HasProjectRole(ctx, a.Memberships, principal.ID, projectID, minimum)
 }
 
 func (a Authorizer) RequireProjectRole(ctx context.Context, principal Principal, projectID string, minimum domain.ProjectMemberRole) error {
@@ -81,9 +101,6 @@ func (a Authorizer) RequireProjectRole(ctx context.Context, principal Principal,
 	}
 	if strings.TrimSpace(projectID) == "" {
 		return ErrProjectIDRequired
-	}
-	if strings.TrimSpace(principal.User.ID) == "" {
-		return ErrUnauthenticated
 	}
 	allowed, err := a.CanAccessProject(ctx, principal, projectID, minimum)
 	if err != nil {
@@ -96,6 +113,9 @@ func (a Authorizer) RequireProjectRole(ctx context.Context, principal Principal,
 }
 
 func (a Authorizer) RequireAPITokenScope(principal Principal, scope domain.APITokenScope) error {
+	if !a.AuthDisabled && !principal.isAuthenticatedHuman() {
+		return ErrUnauthenticated
+	}
 	if principal.APIToken == nil {
 		return nil
 	}
@@ -109,17 +129,17 @@ func (a Authorizer) RequireAPITokenScope(principal Principal, scope domain.APITo
 }
 
 func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, projectIDs []string, minimum domain.ProjectMemberRole) (map[string]struct{}, error) {
+	if !a.AuthDisabled && !principal.isAuthenticatedHuman() {
+		return nil, ErrUnauthenticated
+	}
 	uniqueProjectIDs := make(map[string]struct{}, len(projectIDs))
 	for _, projectID := range projectIDs {
 		if trimmedProjectID := strings.TrimSpace(projectID); trimmedProjectID != "" {
 			uniqueProjectIDs[trimmedProjectID] = struct{}{}
 		}
 	}
-	if len(uniqueProjectIDs) == 0 || a.AuthDisabled || IsGlobalAdmin(principal.User) {
+	if len(uniqueProjectIDs) == 0 || a.AuthDisabled || IsGlobalAdmin(principal.GlobalRole) {
 		return uniqueProjectIDs, nil
-	}
-	if strings.TrimSpace(principal.User.ID) == "" {
-		return nil, ErrUnauthenticated
 	}
 	if a.Memberships == nil {
 		return nil, ErrProjectAuthorizationNotConfigured
@@ -127,7 +147,7 @@ func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, p
 
 	lookup := a.Memberships
 	if batchLookup, ok := a.Memberships.(ProjectMembershipBatchLookup); ok {
-		memberships, err := batchLookup.ListProjectMembershipsByUser(ctx, principal.User.ID)
+		memberships, err := batchLookup.ListProjectMembershipsByUser(ctx, principal.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -140,7 +160,7 @@ func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, p
 
 	allowed := make(map[string]struct{}, len(uniqueProjectIDs))
 	for projectID := range uniqueProjectIDs {
-		hasRole, err := HasProjectRole(ctx, lookup, principal.User, projectID, minimum)
+		hasRole, err := HasProjectRole(ctx, lookup, principal.ID, projectID, minimum)
 		if err != nil {
 			return nil, err
 		}

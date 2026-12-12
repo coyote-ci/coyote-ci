@@ -54,12 +54,10 @@ func withPATAuthentication(tokens *service.APITokenService) func(http.Handler) h
 				return
 			}
 
-			principal := authorization.Principal{
-				User: authenticated.User,
-				APIToken: &authorization.APITokenIdentity{
-					ID:     authenticated.Token.ID,
-					Scopes: domain.CloneAPITokenScopes(authenticated.Token.Scopes),
-				},
+			principal := authorization.NewHumanPrincipal(authenticated.User.ID, authenticated.User.GlobalRole)
+			principal.APIToken = &authorization.APITokenIdentity{
+				ID:     authenticated.Token.ID,
+				Scopes: domain.CloneAPITokenScopes(authenticated.Token.Scopes),
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, principal)))
 		})

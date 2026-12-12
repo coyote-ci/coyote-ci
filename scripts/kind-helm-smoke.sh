@@ -150,6 +150,64 @@ kubectl -n "$namespace" wait --for=condition=Ready pod/postgres pod/oidc --timeo
 jq -n --arg server "$server_image" --arg frontend "$frontend_image" --arg migrate "$migrate_image" --arg issuer "$issuer" --arg target "$schema_target" \
   '{images: {server: $server, worker: $server, frontend: $frontend, migrate: $migrate}, auth: {oidc: {issuerURL: $issuer}}, release: {version: "1.0.0"}, compatibility: {schema_target: $target, upgrade_from: ">=1.0.0 <2.0.0"}}' >"$work_dir/images.json"
 control_args=(portable "$repo_root/deploy/helm/coyote-ci" --namespace "$namespace" --values "$repo_root/deploy/helm/examples/generic-values.yaml" --values "$work_dir/images.json")
+
+printf 'portable Helm artifact persistence\n' >"$work_dir/expected"
+checksum="$(shasum -a 256 "$work_dir/expected" | cut -d ' ' -f 1)"
+token_hash="$(shasum -a 256 "$work_dir/token" | cut -d ' ' -f 1)"
+seed_human_artifact() {
+  kubectl -n "$namespace" exec -i postgres -- psql -U coyote -d coyote -v ON_ERROR_STOP=1 >"$work_dir/seed.log" <<EOF
+BEGIN;
+INSERT INTO principals (id,kind,global_role,status,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','human','user','active',now(),now());
+INSERT INTO users (id,email,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','smoke@example.invalid',now(),now());
+INSERT INTO project_memberships (project_id,principal_id,role,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','viewer',now(),now());
+INSERT INTO api_tokens (id,user_id,name,token_hash,token_prefix,scopes,expires_at,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000010','smoke','$token_hash','coyote_pat_','["artifact:read"]',now()+interval '1 hour',now(),now());
+INSERT INTO builds (id,project_id,status,build_number,created_at) VALUES ('00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000001','success',1,now());
+INSERT INTO artifact_packages (id,project_id,scope_build_id,logical_path) VALUES ('00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000012','smoke.txt');
+INSERT INTO build_artifacts (id,build_id,package_id,logical_path,storage_key,storage_provider,size_bytes,checksum_sha256) VALUES ('00000000-0000-0000-0000-000000000014','00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000013','smoke.txt','smoke/smoke.txt','filesystem',$(wc -c <"$work_dir/expected"),'$checksum');
+COMMIT;
+EOF
+}
+
+if [[ "$schema_target" == 66 ]]; then
+  kubectl -n "$namespace" apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: schema-65-fixture}
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: seed
+      image: $migrate_image
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-ec"]
+      args:
+        - mkdir /tmp/schema65; cp /migrations/*.sql /tmp/schema65/;
+          rm /tmp/schema65/00066_service_accounts.sql;
+          exec /usr/local/bin/migrate -dir /tmp/schema65 -target 65 up
+      env:
+        - name: DATABASE_URL
+          valueFrom: {secretKeyRef: {name: coyote-database, key: url}}
+EOF
+  kubectl -n "$namespace" wait --for=jsonpath='{.status.phase}'=Succeeded pod/schema-65-fixture --timeout=180s
+  seed_human_artifact
+  if helm upgrade --install "${control_args[@]}" --set-string migration.sourceVersion=1.0.0 \
+    --set migration.onlineUpgradeApproved=true,migration.maintenanceAcknowledged=false --wait --timeout 15m \
+    >"$work_dir/schema-66-refused.log" 2>&1; then
+    echo "Expected migration 66 to reject online-only approval" >&2
+    exit 1
+  fi
+  refused_revision="$(helm history portable -n "$namespace" -o json | jq -r 'last.revision')"
+  kubectl -n "$namespace" logs "job/coyote-migrate-portable-$refused_revision" -c migrate | grep -q 'migration 66 requires an acknowledged maintenance window'
+  kubectl -n "$namespace" get job "coyote-migrate-portable-$refused_revision" -o json | jq -e '
+    any(.status.conditions[]; .type == "Failed" and .status == "True") and
+    ([.spec.template.spec.containers[] | select(.name == "migrate") | .env[] | {key: .name, value: .value}] | from_entries |
+    .MIGRATION_ONLINE_APPROVED == "true" and .MIGRATION_MAINTENANCE_ACKNOWLEDGED == "false")' >/dev/null
+  [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == 65 ]]
+  [[ "$(kubectl -n "$namespace" get deployment coyote-server --ignore-not-found -o name)" == "" ]]
+  echo "Schema 66 hook refused online-only approval and left schema 65 untouched"
+fi
+
 initial_args=("${control_args[@]}")
 initial_args+=(--set-string release.version= --set-string compatibility.upgrade_from=)
 initial_args+=(--set migration.maintenanceAcknowledged=true --set server.replicas=0,frontend.replicas=0,mcp.replicas=0,worker.replicas=0)
@@ -181,6 +239,12 @@ kubectl -n "$namespace" get deployments -o json | jq -e '.items | length == 2 an
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker -o jsonpath='{.spec.replicas}')" == 0 ]]
 kubectl -n "$namespace" get configmap coyote-control-plane -o json | jq -e '(.metadata.annotations["coyote-ci/release-version"] // "") == ""' >/dev/null
 [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == "$schema_target" ]]
+if [[ "$schema_target" == 66 ]]; then
+  jq -e 'any(.status.conditions[]; .type == "Complete" and .status == "True") and
+    any(.spec.template.spec.containers[].env[]; .name == "MIGRATION_MAINTENANCE_ACKNOWLEDGED" and .value == "true")' \
+    "$work_dir/initial-migration.json" >/dev/null
+  echo "Schema 65 to 66 hook completed with maintenance acknowledged"
+fi
 kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT row_to_json(history) FROM goose_db_version history ORDER BY id' >"$work_dir/bootstrap-history-before.jsonl"
 helm upgrade "${control_args[@]}" --set-string release.version= --set-string compatibility.upgrade_from= --wait --timeout 15m
 bootstrap_revision="$(helm history portable -n "$namespace" -o json | jq -r 'last.revision')"
@@ -235,20 +299,9 @@ worker_uid="$(kubectl -n portable-execution get deployment coyote-kubernetes-wor
 [[ "$(kubectl auth can-i get pods -n "$namespace" --as=system:serviceaccount:portable-execution:coyote-workspace-helper)" == no ]]
 [[ "$(kubectl auth can-i get pods -n portable-execution --as="system:serviceaccount:$namespace:coyote-server")" == yes ]]
 
-printf 'portable Helm artifact persistence\n' >"$work_dir/expected"
-checksum="$(shasum -a 256 "$work_dir/expected" | cut -d ' ' -f 1)"
-token_hash="$(shasum -a 256 "$work_dir/token" | cut -d ' ' -f 1)"
-kubectl -n "$namespace" exec -i postgres -- psql -U coyote -d coyote -v ON_ERROR_STOP=1 >"$work_dir/seed.log" <<EOF
-BEGIN;
-INSERT INTO principals (id,kind,global_role,status,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','human','user','active',now(),now());
-INSERT INTO users (id,email,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','smoke@example.invalid',now(),now());
-INSERT INTO project_memberships (project_id,principal_id,role,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','viewer',now(),now());
-INSERT INTO api_tokens (id,user_id,name,token_hash,token_prefix,scopes,expires_at,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000010','smoke','$token_hash','coyote_pat_','["artifact:read"]',now()+interval '1 hour',now(),now());
-INSERT INTO builds (id,project_id,status,build_number,created_at) VALUES ('00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000001','success',1,now());
-INSERT INTO artifact_packages (id,project_id,scope_build_id,logical_path) VALUES ('00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000012','smoke.txt');
-INSERT INTO build_artifacts (id,build_id,package_id,logical_path,storage_key,storage_provider,size_bytes,checksum_sha256) VALUES ('00000000-0000-0000-0000-000000000014','00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000013','smoke.txt','smoke/smoke.txt','filesystem',$(wc -c <"$work_dir/expected"),'$checksum');
-COMMIT;
-EOF
+if [[ "$schema_target" != 66 ]]; then
+  seed_human_artifact
+fi
 kubectl -n "$namespace" exec -i deployment/coyote-server -c server -- sh -ec \
   'test "$(id -u)" = 10001; umask 077; mkdir -p "$ARTIFACT_STORAGE_ROOT/smoke"; cat >"$ARTIFACT_STORAGE_ROOT/smoke/smoke.txt"' <"$work_dir/expected"
 claim_uid="$(kubectl -n "$namespace" get pvc coyote-data -o jsonpath='{.metadata.uid}')"

@@ -118,7 +118,7 @@ jobs:
             -coverpkg=./... \
             -coverprofile=release-integration-coverage.out \
             ./internal/repository/postgres \
-            -run '^(TestApplicationReleaseRepository_.*_Postgres|TestArtifactLabelRepository_ImmutableVersions_Postgres|TestNotificationPlan(Restart|Atomicity)Postgres|TestArtifactBuildTransaction|TestPrincipalPersistence.*Postgres)$'
+            -run '^(TestApplicationReleaseRepository_.*_Postgres|TestArtifactLabelRepository_ImmutableVersions_Postgres|TestNotificationPlan(Restart|Atomicity)Postgres|TestArtifactBuildTransaction|TestPrincipalPersistence.*Postgres|TestServiceAccount.*Postgres)$'
 
       - name: Verify coverage files
         working-directory: backend

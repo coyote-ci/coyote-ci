@@ -87,7 +87,7 @@ func TestPrincipalPersistenceConstraintsPostgres(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{"unsupported kind", "23514", insertPrincipal, []any{missingID, "service_account", "user", "active"}},
+		{"unsupported kind", "23514", insertPrincipal, []any{missingID, "unsupported", "user", "active"}},
 		{"invalid role", "23514", insertPrincipal, []any{missingID, "human", "owner", "active"}},
 		{"invalid status", "23514", insertPrincipal, []any{missingID, "human", "admin", "deleted"}},
 		{"orphan principal cannot commit", "23503", insertPrincipal, []any{missingID, "human", "user", "active"}},
@@ -149,14 +149,15 @@ func TestPrincipalPersistenceConstraintsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, alterErr := tx.ExecContext(ctx, `ALTER TABLE principals DROP CONSTRAINT principals_kind_check`); alterErr != nil {
-		t.Fatal(alterErr)
-	}
 	if _, insertErr := tx.ExecContext(ctx, insertPrincipal, missingID, "service_account", "user", "active"); insertErr != nil {
 		t.Fatal(insertErr)
 	}
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO service_accounts (id,slug,display_name,created_by_principal_id,created_at,updated_at)
+		VALUES ($1,$1::uuid::text,'Machine',$2,now(),now())`, missingID, userID); insertErr != nil {
+		t.Fatal(insertErr)
+	}
 	if _, immediateErr := tx.ExecContext(ctx, `SET CONSTRAINTS ALL IMMEDIATE`); immediateErr != nil {
-		t.Fatalf("future nonhuman kind should not require a human profile: %v", immediateErr)
+		t.Fatalf("service account should not require a human profile: %v", immediateErr)
 	}
 	_, mismatchErr := tx.ExecContext(ctx, insertProfile, missingID, "machine@example.test")
 	requirePrincipalSQLState(t, mismatchErr, "23503")

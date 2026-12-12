@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
@@ -17,11 +18,23 @@ import (
 // bodies. Requests exceeding this size receive 413 Request Entity Too Large.
 const maxRequestBodySize = 1 << 20 // 1 MiB
 
+func serviceAccountRequestID(next nethttp.Handler) nethttp.Handler {
+	const path = "/api/admin/service-accounts"
+	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if r.URL.Path == path || strings.HasPrefix(r.URL.Path, path+"/") {
+			r = r.Clone(r.Context())
+			r.Header.Set(middleware.RequestIDHeader, uuid.NewString())
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 type routerConfig struct {
 	authMiddleware            func(nethttp.Handler) nethttp.Handler
 	authHandler               *handler.AuthHandler
 	notificationHandler       *handler.NotificationHandler
 	userHandler               *handler.UserHandler
+	serviceAccountHandler     *handler.ServiceAccountHandler
 	serverInfoHandler         *handler.ServerInfoHandler
 	apiTokenHandler           *handler.APITokenHandler
 	projectMembershipHandler  *handler.ProjectMembershipHandler
@@ -48,6 +61,10 @@ func WithUserHandler(userHandler *handler.UserHandler) RouterOption {
 	return func(cfg *routerConfig) {
 		cfg.userHandler = userHandler
 	}
+}
+
+func WithServiceAccountHandler(accounts *handler.ServiceAccountHandler) RouterOption {
+	return func(cfg *routerConfig) { cfg.serviceAccountHandler = accounts }
 }
 
 func WithNotificationHandler(notificationHandler *handler.NotificationHandler) RouterOption {
@@ -112,6 +129,9 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 
 	r := chi.NewRouter()
 
+	if cfg.serviceAccountHandler != nil {
+		r.Use(serviceAccountRequestID)
+	}
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
@@ -173,6 +193,24 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 		r.Route("/webhooks", func(r chi.Router) {
 			r.Post("/github/apps/{registrationID}", eventHandler.IngestGitHubWebhook)
 		})
+
+		if accounts := cfg.serviceAccountHandler; accounts != nil {
+			r.Group(func(r chi.Router) {
+				r.Use(handler.RecordServiceAccountAdministration)
+				if cfg.authMiddleware != nil {
+					r.Use(cfg.authMiddleware)
+				}
+				r.Use(accounts.RequireAdministrator)
+				r.Post("/admin/service-accounts", accounts.Create)
+				r.Get("/admin/service-accounts", accounts.List)
+				r.Get("/admin/service-accounts/{id}", accounts.Get)
+				r.Patch("/admin/service-accounts/{id}", accounts.Update)
+				r.Put("/admin/service-accounts/{id}/projects/{projectID}", accounts.Grant)
+				r.Delete("/admin/service-accounts/{id}/projects/{projectID}", accounts.RemoveGrant)
+				r.Post("/admin/service-accounts/{id}/disable", accounts.Disable)
+				r.Post("/admin/service-accounts/{id}/reactivate", accounts.Reactivate)
+			})
+		}
 
 		r.Group(func(r chi.Router) {
 			if cfg.authMiddleware != nil {

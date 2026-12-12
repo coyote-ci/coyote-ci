@@ -166,6 +166,45 @@ before choosing recovery. `Down` is intentionally unsupported. After commit,
 use a forward fix or restore the verified database and matching storage backup
 with compatible binaries. Helm rollback alone does not restore the schema.
 
+### Migration 66: service accounts and administrative audit
+
+Schema 66 extends the principal kind constraint, adds a stored generated key
+and paired service-account profile, and creates the administrative audit table.
+It does not backfill or change human identities, roles, memberships, PATs, or
+historical attribution. Adding the generated key can rewrite and exclusively
+lock `principals`; schedule maintenance. On an existing database the guarded
+Helm migrator requires `migration.maintenanceAcknowledged: true` to apply 66,
+even if online approval is set. Fresh installs do not require that approval.
+The release declares `schema_target: "66"`; `maintenance: active` still refers
+to release support, not migration approval.
+
+1. Block external ingress, new triggers and claims. Drain active workloads and
+   background tasks, keeping internal completion paths available until drained.
+2. Stop every database consumer and confirm it has exited. Pause autoscalers
+   and reconcilers that could restart consumers. Scaling down in the same Helm
+   upgrade is too late: the blocking pre-upgrade hook runs first.
+3. Check Goose history and record the schema-65 baseline and pinned images.
+   With writers quiesced, take the final verified, restorable database backup
+   and matching artifact/workspace storage snapshot. Retain the session signing
+   configuration.
+4. Apply the pinned migrator targeting 66 with maintenance acknowledged.
+   For Helm, keep desired replicas at zero to inspect migrated data before
+   restarting consumers. For Compose, use the one-shot migrator while stopped.
+   Verify Goose history, validated human and service-account pairing and role
+   constraints, and exact human principal, membership, PAT, and attribution
+   parity without disclosing secrets. Verify the new tables are initially empty.
+5. Start the compatible consumers and retire older API and admin writers
+   before provisioning service accounts. Verify existing session and PAT reads
+   (including artifact retrieval) and session-only administration before
+   reopening ingress and restoring triggers and reconciliation. There is no
+   machine authentication in this release.
+
+Goose applies 66 in one transaction. A failure rolls back this migration; check
+the actual history before retrying. `Down` is intentionally unsupported. After
+commit, use a forward fix or restore the verified database and matching storage
+backup with compatible images;
+Helm rollback alone does not restore schema or recover subsequent writes.
+
 ### Failure and retry
 
 1. Inspect the failed release and retained Job before changing anything:

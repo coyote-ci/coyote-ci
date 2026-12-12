@@ -32,7 +32,14 @@ func NewServiceAccountHandler(accounts *service.ServiceAccountService, mode auth
 	var origin string
 	if redirect, err := url.Parse(oidcRedirectURL); err == nil && redirect.Host != "" && redirect.User == nil &&
 		(redirect.Scheme == "https" || redirect.Scheme == "http") {
-		origin = (&url.URL{Scheme: redirect.Scheme, Host: redirect.Host}).String()
+		host := redirect.Host
+		if (redirect.Scheme == "https" && redirect.Port() == "443") || (redirect.Scheme == "http" && redirect.Port() == "80") {
+			host = redirect.Hostname()
+			if redirect.Host[0] == '[' {
+				host = "[" + host + "]"
+			}
+		}
+		origin = (&url.URL{Scheme: redirect.Scheme, Host: host}).String()
 	}
 	return &ServiceAccountHandler{accounts: accounts, mode: mode, origin: origin}
 }

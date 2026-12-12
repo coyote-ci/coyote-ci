@@ -410,6 +410,95 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 	}
 }
 
+func TestPostgresMachineCredentialMigration67(t *testing.T) {
+	const human = "00000000-0000-4000-8000-000000000067"
+	const account = "00000000-0000-4000-8000-000000000066"
+	const project = "00000000-0000-0000-0000-000000000001"
+	for _, source := range []int64{0, 65, 66} {
+		t.Run(fmt.Sprintf("from_%d", source), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			db := migrationDatabase(t)
+			files := os.DirFS("../../db/migrations")
+			provider, err := newProvider(db, files, "", policy{guard: true, online: source != 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			users := postgres.NewUserRepository(db)
+			tokens := service.NewAPITokenService(postgres.NewAPITokenRepository(db), users)
+			var existingPAT, before string
+			snapshot := func() string {
+				t.Helper()
+				var captured string
+				if readErr := db.QueryRowContext(ctx, `SELECT jsonb_build_object(
+					'principal', (SELECT to_jsonb(principal) FROM principals principal WHERE id=$1),
+					'account', (SELECT to_jsonb(account) FROM service_accounts account WHERE id=$1),
+					'grant', (SELECT to_jsonb(grant_row) FROM project_memberships grant_row WHERE principal_id=$1 AND project_id=$2),
+					'audit', (SELECT jsonb_agg(to_jsonb(event) ORDER BY id) FROM audit_events event WHERE target_principal_id=$1),
+					'pat', (SELECT to_jsonb(token) FROM api_tokens token WHERE user_id=$3))`, account, project, human).Scan(&captured); readErr != nil {
+					t.Fatal(readErr)
+				}
+				return captured
+			}
+			if source != 0 {
+				if _, seedErr := provider.UpTo(ctx, source); seedErr != nil {
+					t.Fatal(seedErr)
+				}
+				if _, createErr := users.Create(ctx, domain.User{ID: human, Email: "schema67@example.test", GlobalRole: domain.GlobalRoleAdmin}); createErr != nil {
+					t.Fatal(createErr)
+				}
+				pat, tokenErr := tokens.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: human, Name: "before schema 67", Scopes: []string{"artifact:read"}})
+				if tokenErr != nil {
+					t.Fatal(tokenErr)
+				}
+				existingPAT = pat.PlaintextToken
+				if source == 66 {
+					accounts := postgres.NewServiceAccountRepository(db)
+					actor := domain.AuditActor{PrincipalID: human, RequestID: "before-schema-67"}
+					now := time.Now().UTC()
+					if _, createErr := accounts.Create(ctx, domain.ServiceAccount{ID: account, Slug: "existing-machine", DisplayName: "Existing machine", CreatedAt: now}, actor); createErr != nil {
+						t.Fatal(createErr)
+					}
+					if _, grantErr := accounts.GrantViewer(ctx, account, project, actor, now); grantErr != nil {
+						t.Fatal(grantErr)
+					}
+					before = snapshot()
+				}
+				if _, refusal := provider.UpTo(ctx, 67); refusal == nil || !strings.Contains(refusal.Error(), fmt.Sprintf("migration %d requires an acknowledged maintenance window", source+1)) {
+					t.Fatalf("unexpected online upgrade result: %v", refusal)
+				}
+				var version int64
+				if readErr := db.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&version); readErr != nil || version != source {
+					t.Fatalf("refusal changed schema version to %d: %v", version, readErr)
+				}
+				if source == 66 && snapshot() != before {
+					t.Fatal("maintenance refusal changed schema-66 account, grant, audit, or PAT rows")
+				}
+				provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, upErr := provider.UpTo(ctx, 67); upErr != nil {
+				t.Fatal(upErr)
+			}
+			var version, humans int64
+			var tableExists bool
+			if readErr := db.QueryRowContext(ctx, `SELECT (SELECT max(version_id) FROM goose_db_version WHERE is_applied), (SELECT count(*) FROM users WHERE email='schema67@example.test'), to_regclass('service_account_credentials') IS NOT NULL`).Scan(&version, &humans, &tableExists); readErr != nil || version != 67 || !tableExists || (humans == 1) != (source != 0) {
+				t.Fatalf("schema=%d preserved humans=%d credentials table=%v: %v", version, humans, tableExists, readErr)
+			}
+			if source == 66 && snapshot() != before {
+				t.Fatal("migration 67 changed schema-66 account, grant, audit, or PAT rows")
+			}
+			if source != 0 {
+				if authenticated, authErr := tokens.AuthenticateAPIToken(ctx, existingPAT); authErr != nil || authenticated.User.ID != human {
+					t.Fatalf("existing PAT stopped authenticating after migration: %v", authErr)
+				}
+			}
+		})
+	}
+}
+
 func TestPostgresServiceAccountMigration66(t *testing.T) {
 	for _, fresh := range []bool{true, false} {
 		name := "upgrade"
@@ -461,6 +550,10 @@ func TestPostgresServiceAccountMigration66(t *testing.T) {
 				AND (SELECT count(*) FROM pg_constraint WHERE conname IN ('principals_service_account_profile_fkey',
 				'principals_service_account_role_check', 'service_accounts_id_fkey') AND convalidated)=3`).Scan(&ready); queryErr != nil || !ready {
 				t.Fatalf("schema 66 not installed: %v", queryErr)
+			}
+			provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+			if err != nil {
+				t.Fatal(err)
 			}
 			if downErr := migrate(ctx, provider, "down", io.Discard); downErr == nil || !strings.Contains(downErr.Error(), "66 cannot be reversed automatically") {
 				t.Fatalf("expected forward-only migration: %v", downErr)

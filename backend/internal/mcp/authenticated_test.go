@@ -642,6 +642,46 @@ func TestAuthenticatedMCPDisabledModeRequiresExplicitDependency(t *testing.T) {
 	}
 }
 
+func TestMCPRejectsReservedMachineBearerBeforeAuthentication(t *testing.T) {
+	fixture := newAuthenticatedMCPFixture(t)
+	legacy, err := NewHandler(testConfig(), nil, testImplementation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pat := "Bearer " + fixture.tokens["viewer"]
+	const machine = "Bearer coyote_sa_invalid"
+	for _, test := range []struct {
+		name    string
+		handler http.Handler
+	}{
+		{"unconfigured", legacy},
+		{"PAT authentication", fixture.handler(t, false)},
+		{"disabled authentication", fixture.handler(t, true)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			control := httptest.NewRecorder()
+			test.handler.ServeHTTP(control, httptest.NewRequest(http.MethodGet, HealthPath, nil))
+			if control.Code != http.StatusOK {
+				t.Fatalf("ordinary health request returned %d", control.Code)
+			}
+			for _, route := range []struct{ method, path string }{{http.MethodGet, HealthPath}, {http.MethodGet, ReadyPath}, {http.MethodPost, Path}} {
+				for _, headers := range [][]string{{machine}, {pat, machine}, {pat + ", " + machine}, {`Bearer "coyote_sa_invalid"`}} {
+					req := httptest.NewRequest(route.method, route.path, nil)
+					for _, value := range headers {
+						req.Header.Add("Authorization", value)
+					}
+					response := httptest.NewRecorder()
+					test.handler.ServeHTTP(response, req)
+					if response.Code != http.StatusUnauthorized || response.Header().Get("Cache-Control") != "no-store" ||
+						!strings.Contains(response.Body.String(), "invalid service account credential") {
+						t.Fatalf("%s %s: status=%d body=%q", route.method, route.path, response.Code, response.Body)
+					}
+				}
+			}
+		})
+	}
+}
+
 type authenticatedMCPFixture struct {
 	build        domain.Build
 	tokens       map[string]string

@@ -165,7 +165,7 @@ func (h *VersionTagHandler) CreateJobVersionTags(w http.ResponseWriter, r *http.
 
 // ListJobVersionTags godoc
 // @Summary Query job version tags by label
-// @Description Returns artifact versions, artifact channels, and managed image version tags matching the label. Requires project viewer access or higher, or global admin; API tokens also require artifact:read and build:read.
+// @Description Returns tags matching the label. Human clients can see artifact versions, artifact channels, and managed image version tags; human API tokens also require artifact:read and build:read. Service account bearers require both scopes and an exact viewer grant on the job's project and receive only immutable artifact version bindings for that job.
 // @Tags version-tags
 // @Produce json
 // @Param jobID path string true "Job ID"
@@ -198,7 +198,25 @@ func (h *VersionTagHandler) ListJobVersionTags(w http.ResponseWriter, r *http.Re
 		h.writeServiceError(w, err)
 		return
 	}
+	if auth.IsMachine(r.Context()) {
+		tags = machineArtifactVersionTags(tags, jobID, "")
+		auth.RecordMachineCredentialUse(r.Context())
+	}
 	writeDataJSON(w, http.StatusOK, api.JobVersionTagsResponse{JobID: jobID, Version: strings.TrimSpace(version), Tags: toVersionTagResponses(tags)})
+}
+
+func machineArtifactVersionTags(tags []domain.VersionTag, jobID, artifactID string) []domain.VersionTag {
+	filtered := make([]domain.VersionTag, 0, len(tags))
+	if jobID == "" {
+		return filtered
+	}
+	for _, tag := range tags {
+		if tag.JobID == jobID && tag.Kind == domain.VersionTagKindVersion && tag.TargetType == domain.VersionTagTargetArtifact &&
+			tag.ArtifactID != nil && *tag.ArtifactID != "" && tag.ManagedImageVersionID == nil && (artifactID == "" || *tag.ArtifactID == artifactID) {
+			filtered = append(filtered, tag)
+		}
+	}
+	return filtered
 }
 
 func (h *VersionTagHandler) loadJob(w http.ResponseWriter, r *http.Request, jobID string) (domain.Job, bool) {

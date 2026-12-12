@@ -54,6 +54,37 @@ func TestMainFailsForInvalidDatabaseURLFile(t *testing.T) {
 	}
 }
 
+func TestMainRejectsMachineCredentialConfigurationBeforeDatabase(t *testing.T) {
+	const subprocess = "COYOTE_TEST_INVALID_MACHINE_CREDENTIAL_CONFIG"
+	if os.Getenv(subprocess) == "1" {
+		main()
+		return
+	}
+	for _, test := range []struct {
+		name, mode, enabled, defaultLifetime, maxLifetime, reason string
+	}{
+		{"invalid boolean", "oidc", "False", "1h", "2h", "must be true or false"},
+		{"empty lifetime while disabled", "disabled", "false", "", "2h", "must be a duration of at least 1us"},
+		{"sub-microsecond maximum", "header", "false", "1us", "999ns", "must be a duration of at least 1us"},
+		{"default exceeds maximum", "oidc", "true", "2h", "1h", "default lifetime exceeds maximum lifetime"},
+		{"enabled without authentication", "disabled", "true", "1h", "2h", "require enabled authentication"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestMainRejectsMachineCredentialConfigurationBeforeDatabase$")
+			command.Env = append(os.Environ(), subprocess+"=1", "DATABASE_URL_FILE=/does/not/exist", "AUTH_MODE="+test.mode,
+				"COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED="+test.enabled,
+				"COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME="+test.defaultLifetime,
+				"COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME="+test.maxLifetime)
+			output, commandErr := command.CombinedOutput()
+			message := string(output)
+			if commandErr == nil || !strings.Contains(message, "invalid service account credential configuration:") ||
+				!strings.Contains(message, test.reason) || strings.Contains(message, "database config:") {
+				t.Fatalf("server startup error=%v output=%q", commandErr, output)
+			}
+		})
+	}
+}
+
 func TestNewWorkspaceHelperHandlerIsControlledByHelperConfiguration(t *testing.T) {
 	workspaceHelperHandler, handlerErr := newWorkspaceHelperHandler(config.Config{ExecutionBackend: "docker"}, nil, nil)
 	if handlerErr != nil {

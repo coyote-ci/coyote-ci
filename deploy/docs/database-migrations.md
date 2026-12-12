@@ -74,6 +74,8 @@ The V3 manifest format and publication immutability contract are unchanged.
 - Do not depend on app startup auto-migration.
 - Avoid concurrent first-start migration races.
 
+Schema 67 is forward-only. On an existing database, schedule downtime and drain and stop old writers before applying it, including when starting from schema 65 (which also needs migration 66). Take and verify a coordinated backup of PostgreSQL and authoritative blob stores before acknowledging maintenance. Helm uses `migration.maintenanceAcknowledged=true`; the Compose migrator uses `MIGRATION_MAINTENANCE_ACKNOWLEDGED=true`. Online-upgrade approval alone is not sufficient. Fresh installs do not require acknowledgment. On failure keep writers stopped, inspect the migration logs and Goose history, and retry only after correcting the cause. Recover an incompatible upgrade by restoring the coordinated backup to a stopped installation with the matching release, not by trying to reverse migration 67 or deleting ledger rows.
+
 ## Recommended sequences
 
 ### Local development

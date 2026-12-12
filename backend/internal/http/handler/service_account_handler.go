@@ -23,12 +23,13 @@ import (
 type serviceAccountActorKey struct{}
 
 type ServiceAccountHandler struct {
-	accounts *service.ServiceAccountService
-	mode     auth.Mode
-	origin   string
+	accounts    *service.ServiceAccountService
+	credentials *service.ServiceAccountCredentialService
+	mode        auth.Mode
+	origin      string
 }
 
-func NewServiceAccountHandler(accounts *service.ServiceAccountService, mode auth.Mode, oidcRedirectURL string) *ServiceAccountHandler {
+func NewServiceAccountHandler(accounts *service.ServiceAccountService, credentials *service.ServiceAccountCredentialService, mode auth.Mode, oidcRedirectURL string) *ServiceAccountHandler {
 	var origin string
 	if redirect, err := url.Parse(oidcRedirectURL); err == nil && redirect.Host != "" && redirect.User == nil &&
 		(redirect.Scheme == "https" || redirect.Scheme == "http") {
@@ -41,9 +42,81 @@ func NewServiceAccountHandler(accounts *service.ServiceAccountService, mode auth
 		}
 		origin = (&url.URL{Scheme: redirect.Scheme, Host: host}).String()
 	}
-	return &ServiceAccountHandler{accounts: accounts, mode: mode, origin: origin}
+	return &ServiceAccountHandler{accounts: accounts, credentials: credentials, mode: mode, origin: origin}
 }
 
+// @Summary Issue a service account credential
+// @Description Requires a same-origin OIDC administrator session. The plaintext secret is returned only once.
+// @Tags service-accounts
+// @Accept json
+// @Produce json
+// @Param id path string true "Service account UUID"
+// @Param request body api.IssueServiceAccountCredentialRequest true "Credential request"
+// @Success 201 {object} api.IssuedServiceAccountCredentialEnvelope
+// @Header 201 {string} Cache-Control "no-store"
+// @Failure 400,401,403,404,409,500,503 {object} api.ErrorResponse
+// @Router /admin/service-accounts/{id}/credentials [post]
+func (handler *ServiceAccountHandler) IssueCredential(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	input, ok := decodeServiceAccountRequest[api.IssueServiceAccountCredentialRequest](w, r)
+	if !ok {
+		return
+	}
+	issued, err := handler.credentials.Issue(r.Context(), chi.URLParam(r, "id"), input.Name, input.Scopes, input.ExpiresAt, serviceAccountActor(r))
+	if err != nil {
+		writeServiceAccountError(w, r, err)
+		return
+	}
+	writeDataJSON(w, http.StatusCreated, api.IssuedServiceAccountCredentialResponse{Credential: toServiceAccountCredentialResponse(issued.Credential), Secret: issued.Secret})
+}
+
+// @Summary List service account credentials without secrets
+// @Tags service-accounts
+// @Produce json
+// @Param id path string true "Service account UUID"
+// @Success 200 {object} api.ServiceAccountCredentialListEnvelope
+// @Failure 400,401,403,404,500,503 {object} api.ErrorResponse
+// @Router /admin/service-accounts/{id}/credentials [get]
+func (handler *ServiceAccountHandler) ListCredentials(w http.ResponseWriter, r *http.Request) {
+	credentials, err := handler.credentials.List(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		writeServiceAccountError(w, r, err)
+		return
+	}
+	listed := make([]api.ServiceAccountCredentialResponse, 0, len(credentials))
+	for _, credential := range credentials {
+		listed = append(listed, toServiceAccountCredentialResponse(credential))
+	}
+	writeDataJSON(w, http.StatusOK, api.ServiceAccountCredentialListResponse{Credentials: listed})
+}
+
+// @Summary Revoke a service account credential
+// @Description Requires a same-origin OIDC administrator session. Revocation is permanent and idempotent.
+// @Tags service-accounts
+// @Param id path string true "Service account UUID"
+// @Param credentialID path string true "Credential UUID"
+// @Success 204
+// @Failure 400,401,403,404,500,503 {object} api.ErrorResponse
+// @Router /admin/service-accounts/{id}/credentials/{credentialID} [delete]
+func (handler *ServiceAccountHandler) RevokeCredential(w http.ResponseWriter, r *http.Request) {
+	if err := handler.credentials.Revoke(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "credentialID"), serviceAccountActor(r)); err != nil {
+		writeServiceAccountError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func toServiceAccountCredentialResponse(credential domain.ServiceAccountCredential) api.ServiceAccountCredentialResponse {
+	scopes := make([]string, 0, len(credential.Scopes))
+	for _, scope := range credential.Scopes {
+		scopes = append(scopes, string(scope))
+	}
+	return api.ServiceAccountCredentialResponse{
+		ID: credential.ID, ServiceAccountID: credential.ServiceAccountID, Name: credential.Name, Scopes: scopes,
+		DisplayPrefix: credential.DisplayPrefix, IssuedByPrincipalID: credential.IssuedByPrincipalID,
+		CreatedAt: credential.CreatedAt, ExpiresAt: credential.ExpiresAt, LastUsedAt: credential.LastUsedAt, RevokedAt: credential.RevokedAt,
+	}
+}
 func RecordServiceAccountAdministration(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := middleware.GetReqID(r.Context())
@@ -298,6 +371,12 @@ func writeServiceAccountError(w http.ResponseWriter, r *http.Request, err error)
 		errors.Is(err, service.ErrServiceAccountSlugInvalid), errors.Is(err, service.ErrServiceAccountNameInvalid),
 		errors.Is(err, service.ErrServiceAccountDescriptionInvalid), errors.Is(err, service.ErrServiceAccountGrantRoleInvalid):
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, service.ErrMachineCredentialName), errors.Is(err, service.ErrMachineCredentialScopes), errors.Is(err, repository.ErrServiceAccountCredentialExpiration):
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, repository.ErrServiceAccountCredentialNotFound):
+		writeErrorJSON(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, repository.ErrServiceAccountInactive), errors.Is(err, service.ErrMachineCredentialsDisabled):
+		writeErrorJSON(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, repository.ErrServiceAccountNotFound), errors.Is(err, repository.ErrProjectNotFound):
 		writeErrorJSON(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, repository.ErrServiceAccountSlugConflict):

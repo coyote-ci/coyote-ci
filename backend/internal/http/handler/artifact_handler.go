@@ -128,7 +128,7 @@ func (h *ArtifactHandler) ListArtifactCatalog(w http.ResponseWriter, r *http.Req
 
 // GetArtifact godoc
 // @Summary Get artifact detail
-// @Description Returns one persisted artifact instance with build, job, step, and stable download metadata.
+// @Description Returns one persisted artifact instance. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.
 // @Tags artifacts
 // @Produce json
 // @Param artifactID path string true "Artifact ID"
@@ -169,13 +169,23 @@ func (h *ArtifactHandler) GetArtifact(w http.ResponseWriter, r *http.Request) {
 		record.Artifact.VersionTags = tags
 	}
 
+	if auth.IsMachine(r.Context()) {
+		jobID := jobIDValue(record.Build.JobID)
+		record.Artifact.VersionTags = machineArtifactVersionTags(record.Artifact.VersionTags, jobID, record.Artifact.ID)
+	}
 	projectLookup, jobLookup, err := h.catalogContextLookup(r.Context(), []domain.ArtifactRecord{record})
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
 
-	writeDataJSON(w, http.StatusOK, toArtifactDetailResponse(record, projectLookup, jobLookup))
+	response := toArtifactDetailResponse(record, projectLookup, jobLookup)
+	if auth.IsMachine(r.Context()) {
+		response.StepID, response.StepIndex, response.StepName = nil, nil, nil
+		response.Lineage = nil
+		auth.RecordMachineCredentialUse(r.Context())
+	}
+	writeDataJSON(w, http.StatusOK, response)
 }
 
 // ListArtifacts godoc

@@ -182,9 +182,13 @@ func DisplayAPITokenPrefix(plaintext string) string {
 }
 
 func (s *APITokenService) generatePlaintextToken() (string, error) {
+	return generateBearer(s.random, APITokenPrefix)
+}
+
+func generateBearer(random io.Reader, prefix string) (string, error) {
 	buf := make([]byte, 32)
-	if _, err := io.ReadFull(s.random, buf); err != nil {
+	if _, err := io.ReadFull(random, buf); err != nil {
 		return "", err
 	}
-	return APITokenPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+	return prefix + base64.RawURLEncoding.EncodeToString(buf), nil
 }

@@ -127,6 +127,10 @@ auth:
     redirectURL: ""
     scopes: openid email profile
   publicURL: ""
+  serviceAccountCredentials:
+    enabled: false
+    defaultLifetime: "2160h"
+    maxLifetime: "2160h"
 
 server:
   extraEnvSecrets: {}

@@ -112,13 +112,14 @@ jobs:
       - name: Run PostgreSQL integration tests with coverage
         env:
           COYOTE_TEST_DATABASE_URL: postgres://postgres:coyote-test@localhost:5432/coyote_release_test?sslmode=disable
+          COYOTE_MIGRATION_TEST_DATABASE_URL: postgres://postgres:coyote-test@localhost:5432/postgres?sslmode=disable
         run: |
           DATABASE_URL="$COYOTE_TEST_DATABASE_URL" go run ./cmd/migrate -dir db/migrations up
           go test -count=1 -v -race -covermode=atomic \
             -coverpkg=./... \
             -coverprofile=release-integration-coverage.out \
-            ./internal/repository/postgres \
-            -run '^(TestApplicationReleaseRepository_.*_Postgres|TestArtifactLabelRepository_ImmutableVersions_Postgres|TestNotificationPlan(Restart|Atomicity)Postgres|TestArtifactBuildTransaction|TestPrincipalPersistence.*Postgres|TestServiceAccount.*Postgres)$'
+            ./internal/repository/postgres ./cmd/migrate \
+            -run '^(TestApplicationReleaseRepository_.*_Postgres|TestArtifactLabelRepository_ImmutableVersions_Postgres|TestNotificationPlan(Restart|Atomicity)Postgres|TestArtifactBuildTransaction|TestPrincipalPersistence.*Postgres|TestServiceAccount.*Postgres|TestMachineCredential.*Postgres|TestPostgres.*Migration(65|66|67))$'
 
       - name: Verify coverage files
         working-directory: backend

@@ -28,6 +28,56 @@ import (
 const accountRoute = "/api/admin/service-accounts"
 const accountTestOrigin = "https://coyote.example.test"
 
+func TestMachineCredentialNeverFallsBackToHumanAuthentication(t *testing.T) {
+	fixture := newServiceAccountRouterFixture(t)
+	const machine = "Bearer coyote_sa_not-a-credential"
+	pat := "Bearer " + fixture.adminPAT
+	for _, test := range []struct {
+		name      string
+		mode      auth.Mode
+		cookie    *http.Cookie
+		header    string
+		control   []string
+		ambiguous [][]string
+	}{
+		{"OIDC session", auth.ModeOIDC, fixture.adminCookie, "", nil, [][]string{{machine}, {`Bearer "coyote_sa_invalid"`}, {"Bearer coyote_sa_"}}},
+		{"PAT and OIDC session", auth.ModeOIDC, fixture.adminCookie, "", []string{pat}, [][]string{{pat, machine}, {machine, pat}, {pat + ", " + machine}, {machine, machine}}},
+		{"trusted header", auth.ModeHeader, nil, fixture.admin.Email, nil, [][]string{{machine}, {"Basic coyote_sa_invalid"}, {"coyote_sa_invalid"}}},
+		{"auth disabled", auth.ModeDisabled, nil, "", nil, [][]string{{machine}, {pat, machine}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			middleware := auth.Middleware(auth.MiddlewareConfig{Mode: test.mode, Sessions: fixture.sessions, APITokens: fixture.tokens}, fixture.users)
+			router := NewRouter(nil, nil, nil, nil, nil, nil, nil, "", WithAuthMiddleware(middleware), WithUserHandler(handler.NewUserHandler(fixture.users, test.mode)))
+			request := func(path string, authorization []string, want int) {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				if test.cookie != nil {
+					req.AddCookie(test.cookie)
+				}
+				if test.header != "" {
+					req.Header.Set("X-Coyote-User-Email", test.header)
+				}
+				for _, value := range authorization {
+					req.Header.Add("Authorization", value)
+				}
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, req)
+				if response.Code != want || want == http.StatusUnauthorized && response.Header().Get("Cache-Control") != "no-store" {
+					t.Fatalf("got status %d, want %d: %s", response.Code, want, response.Body)
+				}
+			}
+			path := "/api/me"
+			if test.mode == auth.ModeDisabled {
+				path = "/health"
+			}
+			request(path, test.control, http.StatusOK)
+			for _, headers := range test.ambiguous {
+				request(path, headers, http.StatusUnauthorized)
+			}
+		})
+	}
+}
+
 func TestServiceAccountRouterRequestCorrelation(t *testing.T) {
 	var access, rejected bytes.Buffer
 	originalAccess, originalSlog := middleware.DefaultLogger, slog.Default()
@@ -90,6 +140,8 @@ func TestServiceAccountRouterRequiresAnOIDCAdministrator(t *testing.T) {
 		{http.MethodGet, item}, {http.MethodPatch, item},
 		{http.MethodPut, item + "/projects/" + uuid.NewString()}, {http.MethodDelete, item + "/projects/" + uuid.NewString()},
 		{http.MethodPost, item + "/disable"}, {http.MethodPost, item + "/reactivate"},
+		{http.MethodPost, item + "/credentials"}, {http.MethodGet, item + "/credentials"},
+		{http.MethodDelete, item + "/credentials/" + uuid.NewString()},
 	} {
 		for _, test := range []struct {
 			name     string
@@ -256,6 +308,10 @@ func newServiceAccountRouterFixture(t *testing.T) serviceAccountRouterFixture {
 }
 
 func (fixture serviceAccountRouterFixture) router(mode auth.Mode, bareUser bool) http.Handler {
+	return fixture.routerWithCredentials(mode, bareUser, nil)
+}
+
+func (fixture serviceAccountRouterFixture) routerWithCredentials(mode auth.Mode, bareUser bool, credentials *service.ServiceAccountCredentialService) http.Handler {
 	middleware := auth.Middleware(auth.MiddlewareConfig{Mode: mode, Sessions: fixture.sessions, APITokens: fixture.tokens}, fixture.users)
 	if bareUser {
 		middleware = func(next http.Handler) http.Handler {
@@ -265,7 +321,84 @@ func (fixture serviceAccountRouterFixture) router(mode auth.Mode, bareUser bool)
 		}
 	}
 	return NewRouter(nil, nil, nil, nil, nil, nil, nil, "", WithAuthMiddleware(middleware),
-		WithServiceAccountHandler(handler.NewServiceAccountHandler(service.NewServiceAccountService(fixture.repo), mode, accountTestOrigin+"/auth/callback")))
+		WithServiceAccountHandler(handler.NewServiceAccountHandler(service.NewServiceAccountService(fixture.repo), credentials, mode, accountTestOrigin+"/auth/callback")))
+}
+
+type credentialAdminRepository struct {
+	repository.ServiceAccountCredentialRepository
+	credential domain.ServiceAccountCredential
+	hash       string
+	actor      domain.AuditActor
+}
+
+func (repo *credentialAdminRepository) IssueCredential(_ context.Context, credential domain.ServiceAccountCredential, hash string, actor domain.AuditActor) (domain.ServiceAccountCredential, error) {
+	repo.credential, repo.hash, repo.actor = credential, hash, actor
+	return credential, nil
+}
+
+func (repo *credentialAdminRepository) ListCredentials(_ context.Context, accountID string) ([]domain.ServiceAccountCredential, error) {
+	if repo.credential.ServiceAccountID != accountID {
+		return nil, repository.ErrServiceAccountNotFound
+	}
+	return []domain.ServiceAccountCredential{repo.credential}, nil
+}
+
+func (repo *credentialAdminRepository) RevokeCredential(_ context.Context, accountID, credentialID string, _ domain.AuditActor) error {
+	if repo.credential.ServiceAccountID != accountID || repo.credential.ID != credentialID {
+		return repository.ErrServiceAccountCredentialNotFound
+	}
+	if repo.credential.RevokedAt == nil {
+		now := time.Now().UTC()
+		repo.credential.RevokedAt = &now
+	}
+	return nil
+}
+
+func TestServiceAccountCredentialAdminLifecycle(t *testing.T) {
+	fixture := newServiceAccountRouterFixture(t)
+	repo := &credentialAdminRepository{}
+	enabled := fixture.routerWithCredentials(auth.ModeOIDC, false, service.NewServiceAccountCredentialService(repo, true, time.Hour, 2*time.Hour))
+	disabled := fixture.routerWithCredentials(auth.ModeOIDC, false, service.NewServiceAccountCredentialService(repo, false, time.Hour, 2*time.Hour))
+	accountID := uuid.NewString()
+	path := accountRoute + "/" + accountID + "/credentials"
+	const input = `{"name":"deployment","scopes":["build:read","artifact:read"]}`
+	request := func(router http.Handler, method, path, body, origin string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.AddCookie(fixture.adminCookie)
+		req.Header.Set("Origin", origin)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != status || response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s %s: got %d want %d: %s", method, path, response.Code, status, response.Body)
+		}
+		return response
+	}
+	request(enabled, http.MethodPost, path, input, "https://foreign.example.test", http.StatusForbidden)
+	request(disabled, http.MethodPost, path, input, accountTestOrigin, http.StatusConflict)
+	if repo.credential.ID != "" {
+		t.Fatal("rejected issuance reached repository")
+	}
+	issued := request(enabled, http.MethodPost, path, input, accountTestOrigin, http.StatusCreated)
+	var response struct {
+		Data struct{ Secret string }
+	}
+	if err := json.Unmarshal(issued.Body.Bytes(), &response); err != nil || !strings.HasPrefix(response.Data.Secret, domain.ServiceAccountCredentialPrefix) || repo.hash != service.HashAPIToken(response.Data.Secret) || repo.actor.PrincipalID != fixture.admin.ID || repo.actor.RequestID != issued.Header().Get("X-Request-ID") {
+		t.Fatal("issuance missing one-time secret or trusted audit attribution")
+	}
+	list := request(disabled, http.MethodGet, path, "", "", http.StatusOK)
+	if !strings.Contains(list.Body.String(), repo.credential.ID) || strings.Contains(list.Body.String(), response.Data.Secret) || strings.Contains(list.Body.String(), repo.hash) {
+		t.Fatal("list is missing metadata or exposes secret material")
+	}
+	item := path + "/" + repo.credential.ID
+	request(disabled, http.MethodDelete, item, "", "https://foreign.example.test", http.StatusForbidden)
+	request(disabled, http.MethodDelete, accountRoute+"/"+uuid.NewString()+"/credentials/"+repo.credential.ID, "", accountTestOrigin, http.StatusNotFound)
+	for range 2 {
+		request(disabled, http.MethodDelete, item, "", accountTestOrigin, http.StatusNoContent)
+	}
+	if repo.credential.RevokedAt == nil {
+		t.Fatal("disabled instance did not revoke credential")
+	}
 }
 
 type serviceAccountRouterRepository struct {

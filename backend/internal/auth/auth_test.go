@@ -400,6 +400,42 @@ func TestMiddleware_RejectsIdentityAndAuthenticationFailures(t *testing.T) {
 	}
 }
 
+func TestMachineBearerReservedHeaders(t *testing.T) {
+	const machine = "coyote_sa_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	const pat = "Bearer coyote_pat_regular"
+	for _, test := range []struct {
+		name     string
+		headers  []string
+		token    string
+		reserved bool
+	}{
+		{"absent", nil, "", false},
+		{"normal PAT", []string{pat}, "", false},
+		{"unrelated substring", []string{"Basic unrelated_" + machine}, "", false},
+		{"valid", []string{"bEaReR\t" + machine}, machine, true},
+		{"malformed token forwarded for validation", []string{"Bearer coyote_sa_"}, "coyote_sa_", true},
+		{"extra field", []string{"Bearer " + machine + " extra"}, "", true},
+		{"missing space", []string{"Bearer" + machine}, "", true},
+		{"bare namespace", []string{machine}, "", true},
+		{"quoted", []string{`Bearer "` + machine + `"`}, "", true},
+		{"wrong scheme", []string{"Basic " + machine}, "", true},
+		{"ambiguous comma", []string{pat + ", Bearer " + machine}, "", true},
+		{"duplicate", []string{"Bearer " + machine, "Bearer " + machine}, "", true},
+		{"human first", []string{pat, "Bearer " + machine}, "", true},
+		{"machine first", []string{"Bearer " + machine, pat}, "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			for _, value := range test.headers {
+				req.Header.Add("Authorization", value)
+			}
+			if token, reserved := MachineBearer(req); token != test.token || reserved != test.reserved {
+				t.Fatalf("unexpected reserved header classification: token present=%t reserved=%t", token != "", reserved)
+			}
+		})
+	}
+}
+
 type stubUserResolver struct {
 	user domain.User
 	err  error

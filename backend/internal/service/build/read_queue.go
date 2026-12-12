@@ -250,12 +250,12 @@ func (s *BuildService) OpenBuildArtifact(ctx context.Context, buildID string, ar
 		return domain.BuildArtifact{}, nil, ErrArtifactNotFound
 	}
 
-	meta, err := s.artifactRepo.GetByID(ctx, buildID, artifactID)
-	if err != nil {
-		if errors.Is(err, repository.ErrArtifactNotFound) {
+	meta, lookupErr := s.artifactRepo.GetByID(ctx, buildID, artifactID)
+	if lookupErr != nil {
+		if errors.Is(lookupErr, repository.ErrArtifactNotFound) {
 			return domain.BuildArtifact{}, nil, ErrArtifactNotFound
 		}
-		return domain.BuildArtifact{}, nil, err
+		return domain.BuildArtifact{}, nil, lookupErr
 	}
 
 	store := s.artifactStore

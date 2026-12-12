@@ -49,7 +49,7 @@
         }
       }
     },
-    "auth": {"type": "object", "required": ["mode", "bootstrapAdminEmails", "oidc", "publicURL"], "properties": {"mode": {"type": "string", "enum": ["oidc"]}, "bootstrapAdminEmails": {"type": "string", "minLength": 1}, "publicURL": {"type": "string", "pattern": "^https://"}, "oidc": {"type": "object", "required": ["issuerURL", "clientID", "redirectURL"], "properties": {"issuerURL": {"type": "string", "pattern": "^https://"}, "clientID": {"type": "string", "minLength": 1}, "redirectURL": {"type": "string", "pattern": "^https://"}}}}},
+    "auth": {"type": "object", "required": ["mode", "bootstrapAdminEmails", "oidc", "publicURL", "serviceAccountCredentials"], "properties": {"mode": {"type": "string", "enum": ["oidc"]}, "bootstrapAdminEmails": {"type": "string", "minLength": 1}, "publicURL": {"type": "string", "pattern": "^https://"}, "oidc": {"type": "object", "required": ["issuerURL", "clientID", "redirectURL"], "properties": {"issuerURL": {"type": "string", "pattern": "^https://"}, "clientID": {"type": "string", "minLength": 1}, "redirectURL": {"type": "string", "pattern": "^https://"}}}, "serviceAccountCredentials": {"type": "object", "required": ["enabled", "defaultLifetime", "maxLifetime"], "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "defaultLifetime": {"type": "string", "minLength": 1}, "maxLifetime": {"type": "string", "minLength": 1}}}}},
     "execution": {
       "type": "object", "additionalProperties": false, "required": ["profiles"],
       "properties": {"profiles": {

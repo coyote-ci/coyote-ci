@@ -93,6 +93,10 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 
 func main() {
 	cfg := config.Load()
+	machineCredentials, credentialConfigErr := config.LoadServiceAccountCredentials(cfg.AuthMode)
+	if credentialConfigErr != nil {
+		log.Fatalf("invalid service account credential configuration: %v", credentialConfigErr)
+	}
 	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
 	if profilesErr != nil {
 		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
@@ -307,8 +311,10 @@ func main() {
 	jobHandler.SetAuthorization(authMode, projectMembershipService)
 	projectHandler.SetAuthorization(authMode, projectMembershipService)
 	userHandler := handler.NewUserHandler(userService, authMode)
-	serviceAccountService := service.NewServiceAccountService(repositorypostgres.NewServiceAccountRepository(db))
-	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, authMode, cfg.OIDCRedirectURL)
+	serviceAccountRepo := repositorypostgres.NewServiceAccountRepository(db)
+	serviceAccountService := service.NewServiceAccountService(serviceAccountRepo)
+	credentialService := service.NewServiceAccountCredentialService(serviceAccountRepo, machineCredentials.Enabled, machineCredentials.DefaultLifetime, machineCredentials.MaxLifetime)
+	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, credentialService, authMode, cfg.OIDCRedirectURL)
 	serverInfoHandler := handler.NewServerInfoHandler()
 	apiTokenHandler := handler.NewAPITokenHandler(apiTokenService)
 	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode)
@@ -414,6 +420,7 @@ func main() {
 		cfg.PushEventSecret,
 		apphttp.WithAuthHandler(authHandler),
 		apphttp.WithAuthMiddleware(authMiddleware),
+		apphttp.WithMachineCredentials(credentialService),
 		apphttp.WithSCMHandler(scmHandler),
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
@@ -438,7 +445,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run(ctx)
-	server := &nethttp.Server{Addr: addr, Handler: mux}
+	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateMachineCredentials(router, mux)}
 	var wg sync.WaitGroup
 	wg.Go(func() { jobService.RunArtifactTriggerRecovery(ctx, 10*time.Second) })
 	wg.Add(1)

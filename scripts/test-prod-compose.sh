@@ -32,6 +32,30 @@ done
 if env -u COYOTE_MIGRATE_IMAGE docker compose --env-file /dev/null -f docker-compose.prod.yml config --quiet 2>/dev/null; then exit 1; fi
 printf 'Passed 12 database/auth/MCP render combinations and missing-image rejection.\n'
 
+for compose_file in docker-compose.yml docker-compose.prod.yml; do
+  for mode in defaults overrides empty; do
+    enabled=false default_lifetime=2160h max_lifetime=2160h
+    settings=(env -u COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED -u COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME -u COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME)
+    case "$mode" in
+      overrides) enabled=true default_lifetime=30m max_lifetime=2h ;;
+      empty) enabled= default_lifetime= max_lifetime= ;;
+    esac
+    if [[ "$mode" != defaults ]]; then
+      settings+=("COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED=$enabled"
+        "COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME=$default_lifetime"
+        "COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME=$max_lifetime")
+    fi
+    "${settings[@]}" docker compose --env-file /dev/null -f "$compose_file" --profile mcp config --format json |
+      jq -e --arg enabled "$enabled" --arg default "$default_lifetime" --arg max "$max_lifetime" '
+        .services as $services |
+        ($services.server.environment | [.COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED,
+          .COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME, .COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME]) == [$enabled,$default,$max] and
+        all($services|to_entries[]|select(.key!="server");
+          all((.value.environment // {})|keys[]; startswith("COYOTE_SERVICE_ACCOUNT_CREDENTIAL")|not))' >/dev/null
+  done
+done
+printf 'Passed server-only machine credential defaults, overrides, and explicit empty inputs for both Compose files.\n'
+
 export repo=$PWD
 real_docker=$(command -v docker)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/coyote-installer-XXXXXXXX")

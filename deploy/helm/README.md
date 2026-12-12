@@ -95,6 +95,8 @@ kubectl -n "$EXECUTION_NAMESPACE" rollout status deployment/coyote-kubernetes-wo
 
 The blocking migration hook validates the target and Goose history before application rollout. Do not disable hooks or assume rollback reverses a migration. Check the [migration runbook](../docs/database-migrations.md) before upgrading an existing database.
 
+For releases targeting schema 67, leave `auth.serviceAccountCredentials.enabled: false` until the [activation prerequisites](../../backend/docs/service-account-credentials.md#instance-policy) are met. Set `auth.serviceAccountCredentials.defaultLifetime` and `auth.serviceAccountCredentials.maxLifetime` independently in site values (both default to `2160h`). A settings change rolls the API pods; the settings are not passed to workers or MCP. Verify the same settings across all API replicas before permitting machine traffic.
+
 In a second terminal run `kubectl -n coyote-control port-forward svc/coyote-frontend 13000:3000`. Test the private service **before** creating ingress. Verify both OIDC and [push-event authentication](../docs/operations.md#protect-access): the anonymous generic push below must return 401 whether or not generic ingress is enabled. A parsing error is not proof of authentication.
 
 ```sh

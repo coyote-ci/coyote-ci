@@ -64,6 +64,23 @@ export function ServiceAccountCredentials({
     queryKey,
     queryFn: () => listServiceAccountCredentials(account.id),
   });
+  const [now, setNow] = useState(() => Date.now());
+  useLayoutEffect(() => {
+    const nextExpiration = Math.min(
+      ...(credentials.data ?? [])
+        .filter((credential) => !credential.revoked_at)
+        .map((credential) => Date.parse(credential.expires_at))
+        .filter(
+          (expiration) => Number.isFinite(expiration) && expiration > now,
+        ),
+    );
+    if (!Number.isFinite(nextExpiration)) return;
+    const timer = window.setTimeout(
+      () => setNow(Date.now()),
+      Math.min(Math.max(nextExpiration - Date.now(), 0), 2_147_483_647),
+    );
+    return () => window.clearTimeout(timer);
+  }, [credentials.data, now]);
   const refresh = () => client.invalidateQueries({ queryKey });
   const revoke = useMutation({
     mutationFn: (credentialID: string) =>

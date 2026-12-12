@@ -242,7 +242,10 @@ function AccountDetail({ id }: { id: string }) {
       detailKey,
       (current) => current && { ...current, ...updated },
     );
-    return client.invalidateQueries({ queryKey: accountListKey, exact: true });
+    return Promise.all([
+      client.invalidateQueries({ queryKey: accountListKey, exact: true }),
+      client.invalidateQueries({ queryKey: detailKey, exact: true }),
+    ]).then(() => undefined);
   }
 
   return (

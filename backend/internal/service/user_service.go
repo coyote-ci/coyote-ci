@@ -36,6 +36,7 @@ type UpdateUserInput struct {
 	Email       *string
 	DisplayName OptionalStringPatch
 	GlobalRole  *string
+	AuditActor  *domain.AuditActor
 }
 
 func (s *UserService) CreateUser(ctx context.Context, input CreateUserInput) (domain.User, error) {
@@ -77,7 +78,7 @@ func (s *UserService) UpdateUser(ctx context.Context, id string, input UpdateUse
 		return domain.User{}, repository.ErrUserNotFound
 	}
 
-	patch := repository.UserPatch{SetDisplayName: input.DisplayName.Set, UpdatedAt: s.now().UTC()}
+	patch := repository.UserPatch{SetDisplayName: input.DisplayName.Set, UpdatedAt: s.now().UTC(), AuditActor: input.AuditActor}
 	if input.Email != nil {
 		email := NormalizeEmail(*input.Email)
 		if email == "" {
@@ -99,12 +100,12 @@ func (s *UserService) UpdateUser(ctx context.Context, id string, input UpdateUse
 	return s.users.Update(ctx, trimmedID, patch)
 }
 
-func (s *UserService) DeleteUser(ctx context.Context, id string) error {
+func (s *UserService) DeleteUser(ctx context.Context, id string, actor *domain.AuditActor) error {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
 		return repository.ErrUserNotFound
 	}
-	return s.users.Delete(ctx, trimmed)
+	return s.users.Delete(ctx, trimmed, actor)
 }
 
 func (s *UserService) ResolveHeaderUser(ctx context.Context, email string, displayName *string) (domain.User, error) {

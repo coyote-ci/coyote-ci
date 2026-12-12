@@ -112,6 +112,9 @@ func (r *UserRepository) Update(_ context.Context, id string, patch repository.U
 		user.DisplayName = patch.DisplayName
 	}
 	if patch.GlobalRole != nil {
+		if isActiveHumanAdministrator(user) && *patch.GlobalRole == domain.GlobalRoleUser && !r.hasOtherActiveHumanAdministratorLocked(id) {
+			return domain.User{}, repository.ErrLastActiveHumanAdministrator
+		}
 		user.GlobalRole = *patch.GlobalRole
 	}
 	if !user.HasValidHumanPrincipal() {
@@ -122,12 +125,17 @@ func (r *UserRepository) Update(_ context.Context, id string, patch repository.U
 	return user, nil
 }
 
-func (r *UserRepository) Delete(_ context.Context, id string) error {
+func (r *UserRepository) Delete(_ context.Context, id string, _ *domain.AuditActor) error {
 	r.mu.Lock()
 
-	if _, ok := r.users[id]; !ok {
+	user, ok := r.users[id]
+	if !ok {
 		r.mu.Unlock()
 		return repository.ErrUserNotFound
+	}
+	if isActiveHumanAdministrator(user) && !r.hasOtherActiveHumanAdministratorLocked(id) {
+		r.mu.Unlock()
+		return repository.ErrLastActiveHumanAdministrator
 	}
 	delete(r.users, id)
 	memberships := r.memberships
@@ -137,6 +145,19 @@ func (r *UserRepository) Delete(_ context.Context, id string) error {
 		memberships.deleteByPrincipalID(id)
 	}
 	return nil
+}
+
+func isActiveHumanAdministrator(user domain.User) bool {
+	return user.HasValidHumanPrincipal() && user.GlobalRole == domain.GlobalRoleAdmin && user.PrincipalStatus == domain.PrincipalStatusActive
+}
+
+func (r *UserRepository) hasOtherActiveHumanAdministratorLocked(id string) bool {
+	for otherID, user := range r.users {
+		if otherID != id && isActiveHumanAdministrator(user) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *UserRepository) emailExistsLocked(email string, excludeID string) bool {

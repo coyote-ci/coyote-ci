@@ -88,6 +88,14 @@ Configure native login with `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SE
 
 Global administrators manage users, credentials and projects. Within a project, viewers inspect builds and download artifacts; maintainers can also manage jobs and trigger/cancel builds; owners can also update the project and manage membership. Project visibility matters when granting access. [API tokens](docs/api-tokens.md) cannot extend the owner's access.
 
+### Administrator protection and recovery
+
+Ordinary user administration cannot demote or delete the last active human global administrator. An eligible administrator has an active human principal, the `admin` role, and a paired user profile. One administrator is sufficient; inactive users, service accounts, and the synthetic local admin do not count. Self-demotion and self-deletion are allowed when another eligible administrator remains; otherwise the API returns `409 Conflict`.
+
+To provision the first administrator or recover an installation with none, set `BOOTSTRAP_ADMIN_EMAILS` to a verified human email that can authenticate and is either absent or already active, then use normal server startup. Startup creates a missing user or promotes an active user but never reactivates an inactive user. Remove retired addresses from the configuration so a later start cannot recreate or re-promote them. If no eligible identity can be provisioned, use approved operator recovery or a verified restore. The safeguard does not check IdP availability or whether a changed email can sign in. The Users page still submits the role on Save; stale role submissions remain a separate human administration concern.
+
+PostgreSQL serializes eligible-set writes with the two-integer transaction advisory lock `(0x434f5954, 1)` at `READ COMMITTED`. Administrator creation, all role-bearing updates, and human deletion acquire it before row locks; future status, kind, or profile-pairing changes must do the same. This protocol does not constrain privileged direct SQL or older API writers. Authenticated promotions, demotions, and deletion of admin-role humans append a success audit in the mutation transaction; bootstrap and disabled mode have no authenticated actor.
+
 ## Worker status
 
 Set `WORKER_STATUS_ADDR` (for example `127.0.0.1:9091`) to enable the worker's internal status listener; empty disables it. `GET /healthz` is process health. `GET /internal/status/worker` reports `timestamp_utc` and counters for claims, reclaims, renewals, stale renewals, rejected stale completions and reclaim misses. This is not a public backend API or proof that Docker can run steps. See [persisted lifecycle rules](docs/state-machine.md) for what a claim means.

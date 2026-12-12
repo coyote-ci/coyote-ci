@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -24,7 +25,7 @@ const selectHumanUser = `SELECT u.id, u.email, u.display_name, u.created_at, u.u
 	FROM users u LEFT JOIN principals p ON p.id = u.id`
 
 func (r *UserRepository) Create(ctx context.Context, user domain.User) (domain.User, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.beginUserMutation(ctx, user.GlobalRole == domain.GlobalRoleAdmin)
 	if err != nil {
 		return domain.User{}, err
 	}
@@ -81,20 +82,16 @@ func (r *UserRepository) List(ctx context.Context) (users []domain.User, err err
 }
 
 func (r *UserRepository) Update(ctx context.Context, id string, patch repository.UserPatch) (domain.User, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.beginUserMutation(ctx, patch.GlobalRole != nil)
 	if err != nil {
 		return domain.User{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var status domain.PrincipalStatus
-	lockErr := tx.QueryRowContext(ctx, `SELECT status FROM principals WHERE human_profile_id = $1 FOR UPDATE`, id).Scan(&status)
-	if errors.Is(lockErr, sql.ErrNoRows) {
-		return domain.User{}, repository.ErrUserNotFound
-	}
+	principal, lockErr := lockHumanPrincipal(ctx, tx, id)
 	if lockErr != nil {
 		return domain.User{}, lockErr
 	}
-	if patch.RequireActive && status != domain.PrincipalStatusActive {
+	if patch.RequireActive && principal.status != domain.PrincipalStatusActive {
 		return domain.User{}, repository.ErrInactiveHumanIdentity
 	}
 	if patch.GlobalRole != nil {
@@ -117,23 +114,106 @@ func (r *UserRepository) Update(ctx context.Context, id string, patch repository
 	if err != nil {
 		return domain.User{}, err
 	}
+	if principal.isActiveAdministrator() && updated.GlobalRole != principal.role {
+		if populationErr := requireActiveHumanAdministrator(ctx, tx); populationErr != nil {
+			return domain.User{}, populationErr
+		}
+	}
+	if patch.AuditActor != nil && updated.GlobalRole != principal.role {
+		operation := domain.AuditHumanUserPromote
+		if principal.role == domain.GlobalRoleAdmin {
+			operation = domain.AuditHumanUserDemote
+		}
+		if auditErr := appendHumanAdministratorAudit(ctx, tx, *patch.AuditActor, updated.PrincipalID, operation); auditErr != nil {
+			return domain.User{}, auditErr
+		}
+	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return domain.User{}, commitErr
 	}
 	return updated, nil
 }
 
-func (r *UserRepository) Delete(ctx context.Context, id string) error {
-	result, err := r.db.ExecContext(ctx, `DELETE FROM principals WHERE human_profile_id = $1`, id)
+func (r *UserRepository) Delete(ctx context.Context, id string, actor *domain.AuditActor) error {
+	tx, err := r.beginUserMutation(ctx, true)
 	if err != nil {
 		return err
 	}
-	rowsAffected, err := result.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+	principal, lockErr := lockHumanPrincipal(ctx, tx, id)
+	if lockErr != nil {
+		return lockErr
+	}
+	if _, deleteErr := tx.ExecContext(ctx, `DELETE FROM principals WHERE id = $1`, principal.id); deleteErr != nil {
+		return deleteErr
+	}
+	if principal.isActiveAdministrator() {
+		if populationErr := requireActiveHumanAdministrator(ctx, tx); populationErr != nil {
+			return populationErr
+		}
+	}
+	if actor != nil && principal.role == domain.GlobalRoleAdmin {
+		if auditErr := appendHumanAdministratorAudit(ctx, tx, *actor, principal.id, domain.AuditHumanUserDeleteAdmin); auditErr != nil {
+			return auditErr
+		}
+	}
+	return tx.Commit()
+}
+
+func appendHumanAdministratorAudit(ctx context.Context, tx *sql.Tx, actor domain.AuditActor, targetID string, operation domain.AuditOperation) error {
+	return appendAuditEvent(ctx, tx, domain.AuditEvent{
+		Actor: actor, TargetPrincipalID: targetID, Operation: operation, Outcome: "success", OccurredAt: time.Now().UTC(),
+	})
+}
+
+// The two-int key (COYT, 1) is reserved for the human administrator set.
+// Future status, kind, and pairing mutations must take it before any row lock.
+const humanAdministratorLockClass = 0x434f5954
+const humanAdministratorLockObject = 1
+
+func (r *UserRepository) beginUserMutation(ctx context.Context, lockAdministratorSet bool) (*sql.Tx, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	if lockAdministratorSet {
+		if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1::int, $2::int)`, humanAdministratorLockClass, humanAdministratorLockObject); lockErr != nil {
+			_ = tx.Rollback()
+			return nil, lockErr
+		}
+	}
+	return tx, nil
+}
+
+type lockedHumanPrincipal struct {
+	id     string
+	role   domain.GlobalRole
+	status domain.PrincipalStatus
+}
+
+func (principal lockedHumanPrincipal) isActiveAdministrator() bool {
+	return principal.role == domain.GlobalRoleAdmin && principal.status == domain.PrincipalStatusActive
+}
+
+func lockHumanPrincipal(ctx context.Context, tx *sql.Tx, id string) (lockedHumanPrincipal, error) {
+	var principal lockedHumanPrincipal
+	err := tx.QueryRowContext(ctx, `SELECT p.id, p.global_role, p.status FROM principals p
+		JOIN users u ON u.id = p.human_profile_id WHERE u.id = $1 FOR UPDATE OF p`, id).Scan(&principal.id, &principal.role, &principal.status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return lockedHumanPrincipal{}, repository.ErrUserNotFound
+	}
+	return principal, err
+}
+
+func requireActiveHumanAdministrator(ctx context.Context, tx *sql.Tx) error {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM principals p JOIN users u ON u.id = p.human_profile_id
+		WHERE p.kind = 'human' AND p.global_role = 'admin' AND p.status = 'active')`).Scan(&exists)
 	if err != nil {
 		return err
 	}
-	if rowsAffected == 0 {
-		return repository.ErrUserNotFound
+	if !exists {
+		return repository.ErrLastActiveHumanAdministrator
 	}
 	return nil
 }

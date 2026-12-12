@@ -83,6 +83,37 @@ auth:
 EOF
 expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/incomplete-oidc.yaml"
 
+helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" >"$temp_dir/credential-defaults.yaml"
+helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" \
+  --set auth.serviceAccountCredentials.enabled=true \
+  --set-string auth.serviceAccountCredentials.defaultLifetime=30m,auth.serviceAccountCredentials.maxLifetime=2h >"$temp_dir/credential-overrides.yaml"
+ruby -ryaml - "$temp_dir/credential-defaults.yaml" "$temp_dir/credential-overrides.yaml" <<'RUBY'
+keys = %w[COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME]
+digests = ARGV.zip([%w[false 2160h 2160h], %w[true 30m 2h]]).map do |path, expected|
+  documents = YAML.load_stream(File.read(path)).compact
+  config = documents.find { |doc| doc["kind"] == "ConfigMap" && doc.dig("metadata", "name") == "coyote-control-plane" }
+  abort "invalid credential settings" unless config.fetch("data").values_at(*keys) == expected
+  consumers = documents.flat_map do |doc|
+    pod = doc.dig("spec", "template", "spec") || {}
+    (Array(pod["containers"]) + Array(pod["initContainers"])).select do |container|
+      Array(container["envFrom"]).any? { |entry| entry.dig("configMapRef", "name") == "coyote-control-plane" } ||
+        Array(container["env"]).any? { |entry| keys.include?(entry["name"]) }
+    end.map { |container| container["name"] }
+  end
+  abort "unexpected credential settings consumers: #{consumers.inspect}" unless consumers == ["server"]
+  server = documents.find { |doc| doc["kind"] == "Deployment" && doc.dig("metadata", "name") == "coyote-server" }
+  server.dig("spec", "template", "metadata", "annotations", "coyote-ci/service-account-credentials-digest")
+end
+abort "missing or identical server credential rollout digests" unless digests.all? && digests.uniq.size == 2
+RUBY
+for invalid in enabled=not-a-bool defaultLifetime= maxLifetime=; do
+  if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" \
+    --set-string "auth.serviceAccountCredentials.$invalid" >/dev/null 2>&1; then
+    echo "expected Helm machine credential settings validation failure: $invalid" >&2
+    exit 1
+  fi
+done
+
 cat >"$temp_dir/incomplete-gateway.yaml" <<'EOF'
 gateway:
   enabled: true

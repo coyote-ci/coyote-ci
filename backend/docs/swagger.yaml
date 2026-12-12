@@ -1287,6 +1287,36 @@ definitions:
           $ref: '#/definitions/api.VersionTagResponse'
         type: array
     type: object
+  api.IssueServiceAccountCredentialRequest:
+    properties:
+      expires_at:
+        type: string
+      name:
+        maxLength: 120
+        type: string
+      scopes:
+        items:
+          enum:
+          - build:read
+          - artifact:read
+          type: string
+        type: array
+    required:
+    - name
+    - scopes
+    type: object
+  api.IssuedServiceAccountCredentialEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.IssuedServiceAccountCredentialResponse'
+    type: object
+  api.IssuedServiceAccountCredentialResponse:
+    properties:
+      credential:
+        $ref: '#/definitions/api.ServiceAccountCredentialResponse'
+      secret:
+        type: string
+    type: object
   api.JobArtifactTriggerRequest:
     properties:
       path:
@@ -1964,6 +1994,45 @@ definitions:
       version:
         type: string
     type: object
+  api.ServiceAccountCredentialListEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.ServiceAccountCredentialListResponse'
+    type: object
+  api.ServiceAccountCredentialListResponse:
+    properties:
+      credentials:
+        items:
+          $ref: '#/definitions/api.ServiceAccountCredentialResponse'
+        type: array
+    type: object
+  api.ServiceAccountCredentialResponse:
+    properties:
+      created_at:
+        type: string
+      display_prefix:
+        type: string
+      expires_at:
+        type: string
+      id:
+        type: string
+      issued_by_principal_id:
+        type: string
+      last_used_at:
+        type: string
+        x-nullable: true
+      name:
+        type: string
+      revoked_at:
+        type: string
+        x-nullable: true
+      scopes:
+        items:
+          type: string
+        type: array
+      service_account_id:
+        type: string
+    type: object
   api.ServiceAccountDetailEnvelope:
     properties:
       data:
@@ -2516,6 +2585,152 @@ paths:
       summary: Update service account metadata
       tags:
       - service-accounts
+  /admin/service-accounts/{id}/credentials:
+    get:
+      parameters:
+      - description: Service account UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ServiceAccountCredentialListEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List service account credentials without secrets
+      tags:
+      - service-accounts
+    post:
+      consumes:
+      - application/json
+      description: Requires a same-origin OIDC administrator session. The plaintext
+        secret is returned only once.
+      parameters:
+      - description: Service account UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Credential request
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/api.IssueServiceAccountCredentialRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          headers:
+            Cache-Control:
+              description: no-store
+              type: string
+          schema:
+            $ref: '#/definitions/api.IssuedServiceAccountCredentialEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Issue a service account credential
+      tags:
+      - service-accounts
+  /admin/service-accounts/{id}/credentials/{credentialID}:
+    delete:
+      description: Requires a same-origin OIDC administrator session. Revocation is
+        permanent and idempotent.
+      parameters:
+      - description: Service account UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Credential UUID
+        in: path
+        name: credentialID
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Revoke a service account credential
+      tags:
+      - service-accounts
   /admin/service-accounts/{id}/disable:
     post:
       description: Requires a same-origin OIDC administrator request. Retains project
@@ -2878,8 +3093,10 @@ paths:
       - artifacts
   /artifacts/{artifactID}:
     get:
-      description: Returns one persisted artifact instance with build, job, step,
-        and stable download metadata.
+      description: Returns one persisted artifact instance. Service account bearers
+        require artifact:read and an exact viewer grant on the producing build's project.
+        They receive stable download metadata and immutable version bindings for the
+        producing job and artifact, without step details or lineage.
       parameters:
       - description: Artifact ID
         in: path
@@ -3075,7 +3292,10 @@ paths:
       - builds
   /builds/{buildID}:
     get:
-      description: Returns build details by id.
+      description: Returns build details by id. Service account bearers require build:read
+        and an exact viewer grant on the build's project. They receive build state,
+        timing, and minimal source provenance with a sanitized repository URL, without
+        steps, pipeline contents, execution details, or upstream provenance.
       parameters:
       - description: Build ID
         in: path
@@ -3204,7 +3424,9 @@ paths:
       - builds
   /builds/{buildID}/artifacts/{artifactID}/download:
     get:
-      description: Streams stored artifact content for a build artifact.
+      description: Streams stored artifact content for a build artifact. Service account
+        bearers require artifact:read and an exact viewer grant on the build's project.
+        The artifact must belong to the requested build.
       parameters:
       - description: Build ID
         in: path
@@ -3826,7 +4048,10 @@ paths:
       - jobs
   /jobs/{jobID}:
     get:
-      description: Returns job details by id.
+      description: Returns job details by id. Service account bearers require build:read
+        and an exact viewer grant on the job's project. They receive saved-job identity,
+        state, and source location with a sanitized repository URL, without pipeline
+        contents, SCM configuration, or trigger details.
       parameters:
       - description: Job ID
         in: path
@@ -3964,9 +4189,11 @@ paths:
       - jobs
   /jobs/{jobID}/version-tags:
     get:
-      description: Returns artifact versions, artifact channels, and managed image
-        version tags matching the label. Requires project viewer access or higher,
-        or global admin; API tokens also require artifact:read and build:read.
+      description: Returns tags matching the label. Human clients can see artifact
+        versions, artifact channels, and managed image version tags; human API tokens
+        also require artifact:read and build:read. Service account bearers require
+        both scopes and an exact viewer grant on the job's project and receive only
+        immutable artifact version bindings for that job.
       parameters:
       - description: Job ID
         in: path
@@ -4693,7 +4920,8 @@ paths:
       tags:
       - projects
     get:
-      description: Returns one project.
+      description: Returns one project. Service account bearers require build:read
+        and an exact viewer grant on the resolved project.
       parameters:
       - description: Project ID
         in: path

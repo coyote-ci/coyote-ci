@@ -9,6 +9,7 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	artifactsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/artifact"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
@@ -22,6 +23,16 @@ const (
 
 type ReadinessChecker interface {
 	Check(context.Context) error
+}
+
+func rejectReservedMachineCredentials(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, reserved := auth.MachineBearer(r); reserved {
+			auth.RejectMachineBearer(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type ReadinessCheckFunc func(context.Context) error
@@ -49,7 +60,7 @@ func NewHandler(cfg Config, readiness ReadinessChecker, implementation *sdkmcp.I
 	mux.HandleFunc(HealthPath, health)
 	mux.HandleFunc(ReadyPath, ready(readiness))
 	mux.Handle(Path, protectedMCP)
-	return mux, nil
+	return rejectReservedMachineCredentials(mux), nil
 }
 
 type Dependencies struct {
@@ -83,7 +94,7 @@ func NewAuthenticatedHandler(cfg Config, readiness ReadinessChecker, implementat
 	mux.HandleFunc(HealthPath, health)
 	mux.HandleFunc(ReadyPath, ready(readiness))
 	mux.Handle(Path, protectedMCP)
-	return mux, nil
+	return rejectReservedMachineCredentials(mux), nil
 }
 
 func newProtocolHandler(cfg Config, implementation *sdkmcp.Implementation) (http.Handler, error) {

@@ -24,14 +24,16 @@ const (
 type contextKey struct{}
 type principalContextKey struct{}
 type authMethodContextKey struct{}
-type apiTokenContextKey struct{}
+type credentialContextKey struct{}
+type machineUseContextKey struct{}
 
 type Method string
 
 const (
-	MethodHeader   Method = "header"
-	MethodOIDC     Method = "oidc"
-	MethodAPIToken Method = "api_token"
+	MethodHeader            Method = "header"
+	MethodOIDC              Method = "oidc"
+	MethodAPIToken          Method = "api_token"
+	MethodMachineCredential Method = "machine_credential"
 )
 
 type UserResolver interface {
@@ -79,6 +81,14 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, reserved := MachineBearer(r); reserved {
+				if IsMachine(r.Context()) && mode != ModeDisabled {
+					next.ServeHTTP(w, r)
+					return
+				}
+				RejectMachineBearer(w)
+				return
+			}
 			if mode == ModeDisabled {
 				next.ServeHTTP(w, r)
 				return
@@ -200,23 +210,103 @@ type AuthenticatedAPIToken struct {
 	Scopes []domain.APITokenScope
 }
 
+type CredentialKind string
+
+const (
+	CredentialHumanPAT CredentialKind = "human_pat"
+	CredentialMachine  CredentialKind = "machine"
+)
+
+type Credential struct {
+	Kind   CredentialKind
+	ID     string
+	Scopes []domain.APITokenScope
+}
+
+func CurrentCredential(ctx context.Context) (Credential, bool) {
+	credential, ok := ctx.Value(credentialContextKey{}).(Credential)
+	credential.Scopes = domain.CloneAPITokenScopes(credential.Scopes)
+	return credential, ok
+}
+
+func IsMachine(ctx context.Context) bool {
+	credential, ok := ctx.Value(credentialContextKey{}).(Credential)
+	return ok && credential.Kind == CredentialMachine
+}
+
+func WithMachineCredential(ctx context.Context, authenticated domain.ServiceAccountCredential, recordUse func(context.Context, domain.ServiceAccountCredential)) context.Context {
+	principal := authorization.Principal{ID: authenticated.ServiceAccountID, Kind: authorization.PrincipalKindServiceAccount, GlobalRole: domain.GlobalRoleUser}
+	ctx = context.WithValue(ctx, principalContextKey{}, principal)
+	ctx = WithAuthMethod(ctx, MethodMachineCredential)
+	ctx = context.WithValue(ctx, credentialContextKey{}, Credential{Kind: CredentialMachine, ID: authenticated.ID, Scopes: domain.CloneAPITokenScopes(authenticated.Scopes)})
+	return context.WithValue(ctx, machineUseContextKey{}, func(ctx context.Context) { recordUse(ctx, authenticated) })
+}
+
+func RecordMachineCredentialUse(ctx context.Context) {
+	if record, ok := ctx.Value(machineUseContextKey{}).(func(context.Context)); ok {
+		record(ctx)
+	}
+}
+
 func WithAuthenticatedAPIToken(ctx context.Context, tokenID string, scopes []domain.APITokenScope) context.Context {
-	return context.WithValue(ctx, apiTokenContextKey{}, AuthenticatedAPIToken{ID: tokenID, Scopes: domain.CloneAPITokenScopes(scopes)})
+	return context.WithValue(ctx, credentialContextKey{}, Credential{Kind: CredentialHumanPAT, ID: tokenID, Scopes: domain.CloneAPITokenScopes(scopes)})
 }
 
 func CurrentAuthenticatedAPIToken(ctx context.Context) (AuthenticatedAPIToken, bool) {
-	token, ok := ctx.Value(apiTokenContextKey{}).(AuthenticatedAPIToken)
-	if !ok {
+	credential, ok := CurrentCredential(ctx)
+	if !ok || credential.Kind != CredentialHumanPAT {
 		return AuthenticatedAPIToken{}, false
 	}
-	token.Scopes = domain.CloneAPITokenScopes(token.Scopes)
-	return token, true
+	return AuthenticatedAPIToken{ID: credential.ID, Scopes: credential.Scopes}, true
+}
+
+func MachineBearer(r *http.Request) (string, bool) {
+	headers := r.Header.Values("Authorization")
+	for _, header := range headers {
+		fields := strings.Fields(strings.ReplaceAll(strings.ToLower(header), ",", " "))
+		for _, field := range fields {
+			if strings.HasPrefix(field, "bearer"+domain.ServiceAccountCredentialPrefix) {
+				return "", true
+			}
+			if !strings.HasPrefix(strings.TrimLeft(field, `"'`), domain.ServiceAccountCredentialPrefix) {
+				continue
+			}
+			if len(headers) != 1 || strings.Contains(header, ",") || len(fields) != 2 || fields[0] != "bearer" ||
+				!strings.HasPrefix(fields[1], domain.ServiceAccountCredentialPrefix) {
+				return "", true
+			}
+			token, _ := bearerToken(r)
+			return token, true
+		}
+	}
+	return "", false
+}
+
+func RejectMachineBearer(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeUnauthorized(w, "invalid service account credential")
+}
+
+func WriteMachineAuthenticationError(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrMachineCredentialInvalid) {
+		RejectMachineBearer(w)
+		return
+	}
+	writeAuthenticationUnavailable(w)
 }
 
 func PrincipalFromContext(ctx context.Context) (authorization.Principal, error) {
 	principal, ok := ctx.Value(principalContextKey{}).(authorization.Principal)
 	if !ok {
 		return authorization.Principal{}, authorization.ErrUnauthenticated
+	}
+	if principal.Kind == authorization.PrincipalKindServiceAccount {
+		credential, found := CurrentCredential(ctx)
+		if !found || credential.Kind != CredentialMachine || credential.ID == "" || !domain.ValidServiceAccountCredentialScopes(credential.Scopes) {
+			return authorization.Principal{}, authorization.ErrUnauthenticated
+		}
+		principal.MachineScopes = credential.Scopes
+		return principal, nil
 	}
 	method, ok := CurrentAuthMethod(ctx)
 	if !ok || method != MethodAPIToken {

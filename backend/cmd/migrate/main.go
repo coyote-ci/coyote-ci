@@ -31,7 +31,7 @@ type policy struct {
 
 func (p policy) check(applied []int64) error {
 	var current int64
-	var serviceAccountsApplied bool
+	appliedVersions := make(map[int64]bool, len(applied))
 	for _, version := range applied {
 		if version != 0 && !p.versions[version] {
 			return fmt.Errorf("database migration %d is not in this image; downgrades and unknown history are unsupported", version)
@@ -39,10 +39,14 @@ func (p policy) check(applied []int64) error {
 		if version > current {
 			current = version
 		}
-		serviceAccountsApplied = serviceAccountsApplied || version == 66
+		appliedVersions[version] = true
 	}
-	if p.guard && current > 0 && p.versions[66] && !serviceAccountsApplied && !p.maintenance {
-		return errors.New("migration 66 requires an acknowledged maintenance window on an existing database")
+	if p.guard && current > 0 && !p.maintenance {
+		for _, version := range []int64{66, 67} {
+			if p.versions[version] && !appliedVersions[version] {
+				return fmt.Errorf("migration %d requires an acknowledged maintenance window on an existing database", version)
+			}
+		}
 	}
 	if p.guard && current > 0 && current < p.target && !p.online && !p.maintenance {
 		return errors.New("pending migrations on an existing database require a supported source and online-upgrade approval, or an acknowledged maintenance window")

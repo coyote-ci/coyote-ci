@@ -267,6 +267,223 @@ const docTemplate = `{
                 }
             }
         },
+        "/admin/service-accounts/{id}/credentials": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "service-accounts"
+                ],
+                "summary": "List service account credentials without secrets",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Service account UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.ServiceAccountCredentialListEnvelope"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Requires a same-origin OIDC administrator session. The plaintext secret is returned only once.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "service-accounts"
+                ],
+                "summary": "Issue a service account credential",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Service account UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Credential request",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/api.IssueServiceAccountCredentialRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/api.IssuedServiceAccountCredentialEnvelope"
+                        },
+                        "headers": {
+                            "Cache-Control": {
+                                "type": "string",
+                                "description": "no-store"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/service-accounts/{id}/credentials/{credentialID}": {
+            "delete": {
+                "description": "Requires a same-origin OIDC administrator session. Revocation is permanent and idempotent.",
+                "tags": [
+                    "service-accounts"
+                ],
+                "summary": "Revoke a service account credential",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Service account UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Credential UUID",
+                        "name": "credentialID",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/admin/service-accounts/{id}/disable": {
             "post": {
                 "description": "Requires a same-origin OIDC administrator request. Retains project grants; repeating this request is a no-op.",
@@ -882,7 +1099,7 @@ const docTemplate = `{
         },
         "/artifacts/{artifactID}": {
             "get": {
-                "description": "Returns one persisted artifact instance with build, job, step, and stable download metadata.",
+                "description": "Returns one persisted artifact instance. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.",
                 "produces": [
                     "application/json"
                 ],
@@ -1235,7 +1452,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}": {
             "get": {
-                "description": "Returns build details by id.",
+                "description": "Returns build details by id. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.",
                 "produces": [
                     "application/json"
                 ],
@@ -1429,7 +1646,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/artifacts/{artifactID}/download": {
             "get": {
-                "description": "Streams stored artifact content for a build artifact.",
+                "description": "Streams stored artifact content for a build artifact. Service account bearers require artifact:read and an exact viewer grant on the build's project. The artifact must belong to the requested build.",
                 "produces": [
                     "application/octet-stream"
                 ],
@@ -2280,7 +2497,7 @@ const docTemplate = `{
         },
         "/jobs/{jobID}": {
             "get": {
-                "description": "Returns job details by id.",
+                "description": "Returns job details by id. Service account bearers require build:read and an exact viewer grant on the job's project. They receive saved-job identity, state, and source location with a sanitized repository URL, without pipeline contents, SCM configuration, or trigger details.",
                 "produces": [
                     "application/json"
                 ],
@@ -2489,7 +2706,7 @@ const docTemplate = `{
         },
         "/jobs/{jobID}/version-tags": {
             "get": {
-                "description": "Returns artifact versions, artifact channels, and managed image version tags matching the label. Requires project viewer access or higher, or global admin; API tokens also require artifact:read and build:read.",
+                "description": "Returns tags matching the label. Human clients can see artifact versions, artifact channels, and managed image version tags; human API tokens also require artifact:read and build:read. Service account bearers require both scopes and an exact viewer grant on the job's project and receive only immutable artifact version bindings for that job.",
                 "produces": [
                     "application/json"
                 ],
@@ -3467,7 +3684,7 @@ const docTemplate = `{
         },
         "/projects/{id}": {
             "get": {
-                "description": "Returns one project.",
+                "description": "Returns one project. Service account bearers require build:read and an exact viewer grant on the resolved project.",
                 "produces": [
                     "application/json"
                 ],
@@ -7076,6 +7293,51 @@ const docTemplate = `{
                 }
             }
         },
+        "api.IssueServiceAccountCredentialRequest": {
+            "type": "object",
+            "required": [
+                "name",
+                "scopes"
+            ],
+            "properties": {
+                "expires_at": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string",
+                    "maxLength": 120
+                },
+                "scopes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": [
+                            "build:read",
+                            "artifact:read"
+                        ]
+                    }
+                }
+            }
+        },
+        "api.IssuedServiceAccountCredentialEnvelope": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "$ref": "#/definitions/api.IssuedServiceAccountCredentialResponse"
+                }
+            }
+        },
+        "api.IssuedServiceAccountCredentialResponse": {
+            "type": "object",
+            "properties": {
+                "credential": {
+                    "$ref": "#/definitions/api.ServiceAccountCredentialResponse"
+                },
+                "secret": {
+                    "type": "string"
+                }
+            }
+        },
         "api.JobArtifactTriggerRequest": {
             "type": "object",
             "properties": {
@@ -8119,6 +8381,65 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "version": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.ServiceAccountCredentialListEnvelope": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "$ref": "#/definitions/api.ServiceAccountCredentialListResponse"
+                }
+            }
+        },
+        "api.ServiceAccountCredentialListResponse": {
+            "type": "object",
+            "properties": {
+                "credentials": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.ServiceAccountCredentialResponse"
+                    }
+                }
+            }
+        },
+        "api.ServiceAccountCredentialResponse": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "display_prefix": {
+                    "type": "string"
+                },
+                "expires_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "issued_by_principal_id": {
+                    "type": "string"
+                },
+                "last_used_at": {
+                    "type": "string",
+                    "x-nullable": true
+                },
+                "name": {
+                    "type": "string"
+                },
+                "revoked_at": {
+                    "type": "string",
+                    "x-nullable": true
+                },
+                "scopes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "service_account_id": {
                     "type": "string"
                 }
             }

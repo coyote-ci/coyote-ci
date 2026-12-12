@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
@@ -72,7 +73,7 @@ func (h *BuildHandler) GetBuildArtifacts(w http.ResponseWriter, r *http.Request)
 
 // DownloadBuildArtifact godoc
 // @Summary Download build artifact
-// @Description Streams stored artifact content for a build artifact.
+// @Description Streams stored artifact content for a build artifact. Service account bearers require artifact:read and an exact viewer grant on the build's project. The artifact must belong to the requested build.
 // @Tags builds
 // @Produce application/octet-stream
 // @Param buildID path string true "Build ID"
@@ -105,6 +106,7 @@ func (h *BuildHandler) DownloadBuildArtifact(w http.ResponseWriter, r *http.Requ
 	defer func() {
 		_ = reader.Close()
 	}()
+	auth.RecordMachineCredentialUse(r.Context())
 
 	contentType := "application/octet-stream"
 	if meta.ContentType != nil && strings.TrimSpace(*meta.ContentType) != "" {

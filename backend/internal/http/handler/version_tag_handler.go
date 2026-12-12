@@ -165,7 +165,7 @@ func (h *VersionTagHandler) CreateJobVersionTags(w http.ResponseWriter, r *http.
 
 // ListJobVersionTags godoc
 // @Summary Query job version tags by label
-// @Description Returns artifact versions, artifact channels, and managed image version tags matching the label. Requires project viewer access or higher, or global admin; API tokens also require artifact:read and build:read.
+// @Description Returns tags matching the label. Human clients can see artifact versions, artifact channels, and managed image version tags; human API tokens also require artifact:read and build:read. Service account bearers require both scopes and an exact viewer grant on the job's project and receive only immutable artifact version bindings for that job.
 // @Tags version-tags
 // @Produce json
 // @Param jobID path string true "Job ID"
@@ -186,19 +186,42 @@ func (h *VersionTagHandler) ListJobVersionTags(w http.ResponseWriter, r *http.Re
 	if !requireAPITokenScope(w, r, domain.APITokenScopeArtifactRead) || !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
 		return
 	}
+	isMachine := auth.IsMachine(r.Context())
+	lookupJobID := jobID
 	if normalizedAuthMode(h.authMode) != auth.ModeDisabled {
 		job, ok := h.loadJob(w, r, jobID)
 		if !ok || !authorizeProject(w, r, h.authMode, h.projectRoles, job.ProjectID, auth.CanReadProjectResources, "project membership is required") {
 			return
 		}
+		if isMachine {
+			lookupJobID = job.ID
+		}
 	}
 	version := r.URL.Query().Get("version")
-	tags, err := h.service.ListJobVersionTags(r.Context(), jobID, version)
+	tags, err := h.service.ListJobVersionTags(r.Context(), lookupJobID, version)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
+	if isMachine {
+		tags = machineArtifactVersionTags(tags, lookupJobID, "")
+		auth.RecordMachineCredentialUse(r.Context())
+	}
 	writeDataJSON(w, http.StatusOK, api.JobVersionTagsResponse{JobID: jobID, Version: strings.TrimSpace(version), Tags: toVersionTagResponses(tags)})
+}
+
+func machineArtifactVersionTags(tags []domain.VersionTag, jobID, artifactID string) []domain.VersionTag {
+	filtered := make([]domain.VersionTag, 0, len(tags))
+	if jobID == "" {
+		return filtered
+	}
+	for _, tag := range tags {
+		if tag.JobID == jobID && tag.Kind == domain.VersionTagKindVersion && tag.TargetType == domain.VersionTagTargetArtifact &&
+			tag.ArtifactID != nil && *tag.ArtifactID != "" && tag.ManagedImageVersionID == nil && (artifactID == "" || *tag.ArtifactID == artifactID) {
+			filtered = append(filtered, tag)
+		}
+	}
+	return filtered
 }
 
 func (h *VersionTagHandler) loadJob(w http.ResponseWriter, r *http.Request, jobID string) (domain.Job, bool) {

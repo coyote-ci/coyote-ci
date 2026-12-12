@@ -9,6 +9,30 @@ namespace=portable-control
 created=false
 export KUBECONFIG="$work_dir/kubeconfig"
 
+fixture_diagnostics() {
+  local pod="$1"
+  kubectl -n "$namespace" logs "$pod" --all-containers --tail=80 >"$work_dir/$pod.log" 2>&1 || true
+  kubectl -n "$namespace" get pod "$pod" -o json | jq '{phase: .status.phase, containers: [.status.containerStatuses[]? | {name, state, lastState}]}' \
+    >"$work_dir/$pod-status.json" || true
+  kubectl -n "$namespace" get events --field-selector "involvedObject.kind=Pod,involvedObject.name=$pod" \
+    >"$work_dir/$pod-events.log" 2>&1 || true
+  tail -80 "$work_dir/$pod.log" >&2
+  cat "$work_dir/$pod-status.json" >&2
+}
+
+wait_for_fixture() {
+  local pod="$1" timeout="$2" phase
+  while IFS= read -r phase; do
+    case "$phase" in
+      Succeeded) return 0 ;;
+      Failed) break ;;
+    esac
+  done < <(kubectl -n "$namespace" get pod "$pod" --watch --request-timeout="$timeout" -o 'jsonpath={.status.phase}{"\n"}')
+  echo "Fixture $pod did not succeed (phase: ${phase:-unknown})" >&2
+  fixture_diagnostics "$pod"
+  return 1
+}
+
 cleanup() {
   local result=$?
   if [[ "$created" == true ]]; then
@@ -116,7 +140,7 @@ spec:
         - {name: POSTGRES_USER, value: coyote}
         - {name: POSTGRES_DB, value: coyote}
         - {name: POSTGRES_PASSWORD, valueFrom: {secretKeyRef: {name: postgres, key: password}}}
-      readinessProbe: {exec: {command: [pg_isready, -U, coyote, -d, coyote]}, periodSeconds: 2}
+      readinessProbe: {exec: {command: [pg_isready, -h, 127.0.0.1, -U, coyote, -d, coyote]}, periodSeconds: 2}
 ---
 apiVersion: v1
 kind: Service
@@ -168,11 +192,11 @@ COMMIT;
 EOF
 }
 
-if [[ "$schema_target" == 66 ]]; then
+if [[ "$schema_target" == 67 ]]; then
   kubectl -n "$namespace" apply -f - <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: schema-65-fixture}
+metadata: {name: schema-66-fixture}
 spec:
   automountServiceAccountToken: false
   restartPolicy: Never
@@ -182,30 +206,37 @@ spec:
       imagePullPolicy: IfNotPresent
       command: ["/bin/sh", "-ec"]
       args:
-        - mkdir /tmp/schema65; cp /migrations/*.sql /tmp/schema65/;
-          rm /tmp/schema65/00066_service_accounts.sql;
-          exec /usr/local/bin/migrate -dir /tmp/schema65 -target 65 up
+        - mkdir /tmp/schema66; cp /migrations/*.sql /tmp/schema66/;
+          rm /tmp/schema66/00067_service_account_credentials.sql;
+          exec /usr/local/bin/migrate -dir /tmp/schema66 -target 66 -connect-wait 30s up
       env:
         - name: DATABASE_URL
           valueFrom: {secretKeyRef: {name: coyote-database, key: url}}
+        - {name: MIGRATION_GUARD_UPGRADE, value: "true"}
 EOF
-  kubectl -n "$namespace" wait --for=jsonpath='{.status.phase}'=Succeeded pod/schema-65-fixture --timeout=180s
+  wait_for_fixture schema-66-fixture 180s
+  [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == 66 ]]
+  echo "Fresh schema 66 initialized without maintenance acknowledgment"
   seed_human_artifact
+  kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT row_to_json(history) FROM goose_db_version history ORDER BY id' >"$work_dir/schema-66-history.jsonl"
   if helm upgrade --install "${control_args[@]}" --set-string migration.sourceVersion=1.0.0 \
     --set migration.onlineUpgradeApproved=true,migration.maintenanceAcknowledged=false --wait --timeout 15m \
-    >"$work_dir/schema-66-refused.log" 2>&1; then
-    echo "Expected migration 66 to reject online-only approval" >&2
+    >"$work_dir/schema-67-refused.log" 2>&1; then
+    echo "Expected migration 67 to reject online-only approval" >&2
     exit 1
   fi
   refused_revision="$(helm history portable -n "$namespace" -o json | jq -r 'last.revision')"
-  kubectl -n "$namespace" logs "job/coyote-migrate-portable-$refused_revision" -c migrate | grep -q 'migration 66 requires an acknowledged maintenance window'
+  kubectl -n "$namespace" logs "job/coyote-migrate-portable-$refused_revision" -c migrate | grep -q 'migration 67 requires an acknowledged maintenance window'
   kubectl -n "$namespace" get job "coyote-migrate-portable-$refused_revision" -o json | jq -e '
     any(.status.conditions[]; .type == "Failed" and .status == "True") and
     ([.spec.template.spec.containers[] | select(.name == "migrate") | .env[] | {key: .name, value: .value}] | from_entries |
     .MIGRATION_ONLINE_APPROVED == "true" and .MIGRATION_MAINTENANCE_ACKNOWLEDGED == "false")' >/dev/null
-  [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == 65 ]]
+  [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == 66 ]]
+  kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT row_to_json(history) FROM goose_db_version history ORDER BY id' >"$work_dir/schema-67-refused-history.jsonl"
+  cmp "$work_dir/schema-66-history.jsonl" "$work_dir/schema-67-refused-history.jsonl"
+  [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc "SELECT to_regclass('service_account_credentials') IS NULL")" == t ]]
   [[ "$(kubectl -n "$namespace" get deployment coyote-server --ignore-not-found -o name)" == "" ]]
-  echo "Schema 66 hook refused online-only approval and left schema 65 untouched"
+  echo "Schema 67 hook refused online-only approval and left schema 66 untouched"
 fi
 
 initial_args=("${control_args[@]}")
@@ -239,11 +270,11 @@ kubectl -n "$namespace" get deployments -o json | jq -e '.items | length == 2 an
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker -o jsonpath='{.spec.replicas}')" == 0 ]]
 kubectl -n "$namespace" get configmap coyote-control-plane -o json | jq -e '(.metadata.annotations["coyote-ci/release-version"] // "") == ""' >/dev/null
 [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == "$schema_target" ]]
-if [[ "$schema_target" == 66 ]]; then
+if [[ "$schema_target" == 67 ]]; then
   jq -e 'any(.status.conditions[]; .type == "Complete" and .status == "True") and
     any(.spec.template.spec.containers[].env[]; .name == "MIGRATION_MAINTENANCE_ACKNOWLEDGED" and .value == "true")' \
     "$work_dir/initial-migration.json" >/dev/null
-  echo "Schema 65 to 66 hook completed with maintenance acknowledged"
+  echo "Schema 66 to 67 hook completed with maintenance acknowledged"
 fi
 kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT row_to_json(history) FROM goose_db_version history ORDER BY id' >"$work_dir/bootstrap-history-before.jsonl"
 helm upgrade "${control_args[@]}" --set-string release.version= --set-string compatibility.upgrade_from= --wait --timeout 15m
@@ -299,14 +330,15 @@ worker_uid="$(kubectl -n portable-execution get deployment coyote-kubernetes-wor
 [[ "$(kubectl auth can-i get pods -n "$namespace" --as=system:serviceaccount:portable-execution:coyote-workspace-helper)" == no ]]
 [[ "$(kubectl auth can-i get pods -n portable-execution --as="system:serviceaccount:$namespace:coyote-server")" == yes ]]
 
-if [[ "$schema_target" != 66 ]]; then
+if [[ "$schema_target" != 67 ]]; then
   seed_human_artifact
 fi
 kubectl -n "$namespace" exec -i deployment/coyote-server -c server -- sh -ec \
   'test "$(id -u)" = 10001; umask 077; mkdir -p "$ARTIFACT_STORAGE_ROOT/smoke"; cat >"$ARTIFACT_STORAGE_ROOT/smoke/smoke.txt"' <"$work_dir/expected"
 claim_uid="$(kubectl -n "$namespace" get pvc coyote-data -o jsonpath='{.metadata.uid}')"
 pod_uid="$(kubectl -n "$namespace" get pod -l app.kubernetes.io/name=coyote-server -o jsonpath='{.items[0].metadata.uid}')"
-for phase in before after; do
+download_with_human_pat() {
+  local phase="$1"
   if [[ "$phase" == after ]]; then
     next_target="$((schema_target + 1))"
     printf '%s\n' '-- +goose Up' 'CREATE TABLE helm_migration_evidence (id integer);' 'SELECT 1 / count(*) FROM helm_retry_gate;' >"$work_dir/pending.sql"
@@ -343,10 +375,48 @@ for phase in before after; do
   fi
   kubectl -n "$namespace" run "download-$phase" --image=curlimages/curl:8.12.1 --restart=Never --overrides \
     '{"spec":{"automountServiceAccountToken":false,"volumes":[{"name":"auth","secret":{"secretName":"coyote-runtime","items":[{"key":"header","path":"header"}]}}],"containers":[{"name":"download","image":"curlimages/curl:8.12.1","args":["--fail","--silent","--show-error","--header","@/auth/header","http://coyote-server:8080/api/builds/00000000-0000-0000-0000-000000000012/artifacts/00000000-0000-0000-0000-000000000014/download"],"volumeMounts":[{"name":"auth","mountPath":"/auth","readOnly":true}]}]}}'
-  kubectl -n "$namespace" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/download-$phase" --timeout=120s
+  wait_for_fixture "download-$phase" 120s
   kubectl -n "$namespace" logs "download-$phase" >"$work_dir/download-$phase"
   [[ "$(shasum -a 256 "$work_dir/download-$phase" | cut -d ' ' -f 1)" == "$checksum" ]]
-done
+  echo "Human PAT artifact checksum verified ($phase synthetic upgrade)"
+}
+download_with_human_pat before
+
+machine_token="coyote_sa_$(openssl rand -base64 32 | tr '/+' '_-' | tr -d '=\n')"
+machine_hash="$(printf '%s' "$machine_token" | shasum -a 256 | cut -d ' ' -f 1)"
+kubectl -n "$namespace" exec -i postgres -- psql -U coyote -d coyote -v ON_ERROR_STOP=1 >"$work_dir/seed-machine.log" <<EOF
+BEGIN;
+INSERT INTO principals (id,kind,global_role,status,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000020','service_account','user','active',now(),now());
+INSERT INTO service_accounts (id,slug,display_name,created_by_principal_id,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000020','smoke-machine','Smoke Machine','00000000-0000-0000-0000-000000000010',now(),now());
+INSERT INTO project_memberships (project_id,principal_id,role,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000020','viewer',now(),now());
+INSERT INTO service_account_credentials (id,service_account_id,name,display_prefix,scopes,issued_by_principal_id,created_at,expires_at,secret_hash) VALUES ('00000000-0000-0000-0000-000000000021','00000000-0000-0000-0000-000000000020','smoke','${machine_token:0:18}','{artifact:read}','00000000-0000-0000-0000-000000000010',now(),now()+interval '1 hour','$machine_hash');
+COMMIT;
+EOF
+machine_download=/api/builds/00000000-0000-0000-0000-000000000012/artifacts/00000000-0000-0000-0000-000000000014/download
+machine_probe() {
+  local probe="$1" path="$2" status="$3"
+  kubectl -n "$namespace" run "$probe" --image=curlimages/curl:8.12.1 --restart=Never --command -- sh -ec \
+    'actual=$(curl --silent --show-error --output /tmp/response --write-out "%{http_code}" --header "Authorization: Bearer $1" "http://coyote-server:8080$2"); if test "$actual" != "$3"; then echo "expected HTTP $3, got $actual" >&2; exit 1; fi; if test "$3" = 200; then cat /tmp/response; fi' smoke "$machine_token" "$path" "$status"
+  wait_for_fixture "$probe" 120s
+}
+kubectl -n "$namespace" exec deployment/coyote-server -c server -- sh -ec \
+  'test "$COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED" = false; test "$COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME" = 2160h; test "$COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME" = 2160h'
+machine_probe machine-default-disabled "$machine_download" 401
+helm upgrade "${control_args[@]}" --set auth.serviceAccountCredentials.enabled=true \
+  --set-string auth.serviceAccountCredentials.defaultLifetime=30m,auth.serviceAccountCredentials.maxLifetime=2h --wait --timeout 3m
+kubectl -n "$namespace" rollout status deployment/coyote-server --timeout=180s
+enabled_pod_uid="$(kubectl -n "$namespace" get pod -l app.kubernetes.io/name=coyote-server -o jsonpath='{.items[0].metadata.uid}')"
+[[ "$enabled_pod_uid" != "$pod_uid" ]]
+pod_uid="$enabled_pod_uid"
+kubectl -n "$namespace" exec deployment/coyote-server -c server -- sh -ec \
+  'test "$COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED" = true; test "$COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME" = 30m; test "$COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME" = 2h'
+machine_probe machine-enabled "$machine_download" 200
+kubectl -n "$namespace" logs machine-enabled >"$work_dir/machine-download"
+[[ "$(shasum -a 256 "$work_dir/machine-download" | cut -d ' ' -f 1)" == "$checksum" ]]
+machine_probe machine-denied-operation /api/info 401
+echo "Machine credential default denial, Helm override rollout, artifact checksum and operation denial passed"
+download_with_human_pat after
+
 helm upgrade "${control_args[@]}" --set worker.enabled=false --wait --timeout 3m
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker --ignore-not-found -o name)" == "" ]]
 [[ "$(kubectl -n portable-execution get serviceaccount coyote-workspace-helper --ignore-not-found -o name)" == "" ]]

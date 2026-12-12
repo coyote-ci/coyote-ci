@@ -138,7 +138,7 @@ func (h *JobHandler) ListJobs(w http.ResponseWriter, r *http.Request) {
 
 // GetJob godoc
 // @Summary Get job
-// @Description Returns job details by id.
+// @Description Returns job details by id. Service account bearers require build:read and an exact viewer grant on the job's project. They receive saved-job identity, state, and source location with a sanitized repository URL, without pipeline contents, SCM configuration, or trigger details.
 // @Tags jobs
 // @Produce json
 // @Param jobID path string true "Job ID"
@@ -163,6 +163,18 @@ func (h *JobHandler) GetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, job.ProjectID, auth.CanReadProjectResources, "project membership is required") {
+		return
+	}
+
+	if auth.IsMachine(r.Context()) {
+		full := toJobResponse(job, nil)
+		auth.RecordMachineCredentialUse(r.Context())
+		writeDataJSON(w, http.StatusOK, api.JobResponse{
+			ID: full.ID, ProjectID: full.ProjectID, Name: full.Name, Priority: full.Priority,
+			RepositoryURL: machineRepositoryURL(full.RepositoryURL), DefaultRef: full.DefaultRef,
+			DefaultCommitSHA: full.DefaultCommitSHA, PipelinePath: full.PipelinePath,
+			Enabled: full.Enabled, CreatedAt: full.CreatedAt, UpdatedAt: full.UpdatedAt,
+		})
 		return
 	}
 

@@ -103,7 +103,7 @@ func (h *ProjectHandler) CreateProject(w http.ResponseWriter, r *http.Request) {
 
 // GetProject godoc
 // @Summary Get project
-// @Description Returns one project.
+// @Description Returns one project. Service account bearers require build:read and an exact viewer grant on the resolved project.
 // @Tags projects
 // @Produce json
 // @Param id path string true "Project ID"
@@ -124,6 +124,7 @@ func (h *ProjectHandler) GetProject(w http.ResponseWriter, r *http.Request) {
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, project.ID, auth.CanReadProject, "project membership is required") {
 		return
 	}
+	auth.RecordMachineCredentialUse(r.Context())
 	writeDataJSON(w, http.StatusOK, toProjectResponse(project))
 }
 

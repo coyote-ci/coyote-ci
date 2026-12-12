@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -128,7 +129,7 @@ func (h *BuildHandler) ListQueue(w http.ResponseWriter, r *http.Request) {
 
 // GetBuild godoc
 // @Summary Get build
-// @Description Returns build details by id.
+// @Description Returns build details by id. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -166,6 +167,23 @@ func (h *BuildHandler) GetBuild(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
+	if auth.IsMachine(r.Context()) {
+		full := toBuildResponse(build)
+		response := api.BuildResponse{
+			ID: full.ID, BuildNumber: full.BuildNumber, ProjectID: full.ProjectID, JobID: full.JobID,
+			Status: full.Status, Priority: full.Priority, CreatedAt: full.CreatedAt, QueuedAt: full.QueuedAt,
+			StartedAt: full.StartedAt, FinishedAt: full.FinishedAt, CurrentStepIndex: full.CurrentStepIndex,
+			AttemptNumber: full.AttemptNumber, ApplicationVersion: full.ApplicationVersion, PipelinePath: full.PipelinePath,
+			SourceRef: full.SourceRef, SourceSHA: full.SourceSHA, SourceCommitSHA: full.SourceCommitSHA,
+			TriggerType: full.TriggerType, TriggerKind: full.TriggerKind,
+		}
+		if full.Source != nil {
+			response.Source = &api.BuildSourceResponse{RepositoryURL: machineRepositoryURL(full.Source.RepositoryURL), Ref: full.Source.Ref, SourceCommitSHA: full.Source.SourceCommitSHA}
+		}
+		auth.RecordMachineCredentialUse(r.Context())
+		writeDataJSON(w, http.StatusOK, response)
+		return
+	}
 
 	projectLookup, err := h.projectLookup(r.Context(), []domain.Build{build})
 	if err != nil {
@@ -201,6 +219,24 @@ func (h *BuildHandler) GetBuild(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeDataJSON(w, http.StatusOK, resp)
+}
+
+func machineRepositoryURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" || parsed.Opaque != "" {
+		return ""
+	}
+	switch parsed.Scheme {
+	case "https", "http", "ssh", "git":
+	default:
+		return ""
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String()
 }
 
 func (h *BuildHandler) writeBuildReadAuthorizationError(w http.ResponseWriter, err error) bool {

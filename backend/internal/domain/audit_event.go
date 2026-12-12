@@ -13,12 +13,14 @@ type AuditActor struct {
 type AuditOperation string
 
 const (
-	AuditServiceAccountCreate     AuditOperation = "service_account.create"
-	AuditServiceAccountUpdate     AuditOperation = "service_account.update"
-	AuditServiceAccountGrant      AuditOperation = "service_account.grant"
-	AuditServiceAccountRemove     AuditOperation = "service_account.remove_grant"
-	AuditServiceAccountDisable    AuditOperation = "service_account.disable"
-	AuditServiceAccountReactivate AuditOperation = "service_account.reactivate"
+	AuditServiceAccountCreate           AuditOperation = "service_account.create"
+	AuditServiceAccountUpdate           AuditOperation = "service_account.update"
+	AuditServiceAccountGrant            AuditOperation = "service_account.grant"
+	AuditServiceAccountRemove           AuditOperation = "service_account.remove_grant"
+	AuditServiceAccountDisable          AuditOperation = "service_account.disable"
+	AuditServiceAccountReactivate       AuditOperation = "service_account.reactivate"
+	AuditServiceAccountCredentialIssue  AuditOperation = "service_account.credential.issue"
+	AuditServiceAccountCredentialRevoke AuditOperation = "service_account.credential.revoke"
 )
 
 type AuditEvent struct {
@@ -43,10 +45,40 @@ type ServiceAccountUpdateAuditMetadata struct {
 
 func (ServiceAccountUpdateAuditMetadata) isAuditMetadata() {}
 
+type ServiceAccountCredentialIssueAuditMetadata struct {
+	Scopes    []APITokenScope `json:"scopes"`
+	ExpiresAt time.Time       `json:"expires_at"`
+}
+
+type ServiceAccountCredentialRevokeAuditMetadata struct{}
+
+type ServiceAccountDisableAuditMetadata struct {
+	RevokedCredentialCount int64 `json:"revoked_credential_count"`
+}
+
+func (ServiceAccountCredentialIssueAuditMetadata) isAuditMetadata()  {}
+func (ServiceAccountCredentialRevokeAuditMetadata) isAuditMetadata() {}
+func (ServiceAccountDisableAuditMetadata) isAuditMetadata()          {}
+
 func (event AuditEvent) ValidateMetadata() error {
-	switch event.Metadata.(type) {
+	switch metadata := event.Metadata.(type) {
 	case nil:
-		return nil
+		if event.Operation != AuditServiceAccountCredentialIssue && event.Operation != AuditServiceAccountCredentialRevoke {
+			return nil
+		}
+	case ServiceAccountCredentialIssueAuditMetadata:
+		if event.Operation == AuditServiceAccountCredentialIssue && event.CredentialID != nil &&
+			ValidServiceAccountCredentialScopes(metadata.Scopes) && metadata.ExpiresAt.After(event.OccurredAt) {
+			return nil
+		}
+	case ServiceAccountCredentialRevokeAuditMetadata:
+		if event.Operation == AuditServiceAccountCredentialRevoke && event.CredentialID != nil {
+			return nil
+		}
+	case ServiceAccountDisableAuditMetadata:
+		if event.Operation == AuditServiceAccountDisable && metadata.RevokedCredentialCount >= 0 {
+			return nil
+		}
 	case ServiceAccountUpdateAuditMetadata:
 		if event.Operation == AuditServiceAccountUpdate {
 			return nil

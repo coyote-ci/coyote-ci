@@ -19,7 +19,9 @@ spec:
   template:
     metadata:
       labels: {app.kubernetes.io/name: coyote-server}
-      annotations: {coyote-ci/profiles-digest: {{ .Values.execution.profiles | toJson | sha256sum | quote }}}
+      annotations:
+        coyote-ci/profiles-digest: {{ .Values.execution.profiles | toJson | sha256sum | quote }}
+        coyote-ci/service-account-credentials-digest: {{ .Values.auth.serviceAccountCredentials | toJson | sha256sum | quote }}
     spec:
       serviceAccountName: {{ .Values.serviceAccounts.server.name }}
       {{- if eq .Values.storage.provider "filesystem" }}

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 )
 
@@ -19,9 +20,8 @@ import (
 const maxRequestBodySize = 1 << 20 // 1 MiB
 
 func serviceAccountRequestID(next nethttp.Handler) nethttp.Handler {
-	const path = "/api/admin/service-accounts"
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
-		if r.URL.Path == path || strings.HasPrefix(r.URL.Path, path+"/") {
+		if serviceAccountAdminPath(r.URL.Path) {
 			r = r.Clone(r.Context())
 			r.Header.Set(middleware.RequestIDHeader, uuid.NewString())
 		}
@@ -29,7 +29,24 @@ func serviceAccountRequestID(next nethttp.Handler) nethttp.Handler {
 	})
 }
 
+func serviceAccountAdminPath(value string) bool {
+	const path = "/api/admin/service-accounts"
+	return value == path || strings.HasPrefix(value, path+"/")
+}
+
+func recordServiceAccountAdministration(next nethttp.Handler) nethttp.Handler {
+	admin := handler.RecordServiceAccountAdministration(next)
+	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if serviceAccountAdminPath(r.URL.Path) {
+			admin.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 type routerConfig struct {
+	machineCredentials        MachineCredentials
 	authMiddleware            func(nethttp.Handler) nethttp.Handler
 	authHandler               *handler.AuthHandler
 	notificationHandler       *handler.NotificationHandler
@@ -50,6 +67,10 @@ func WithApplicationReleaseHandler(applicationReleaseHandler *handler.Applicatio
 }
 
 type RouterOption func(*routerConfig)
+
+func WithMachineCredentials(credentials MachineCredentials) RouterOption {
+	return func(cfg *routerConfig) { cfg.machineCredentials = credentials }
+}
 
 func WithAuthMiddleware(middleware func(nethttp.Handler) nethttp.Handler) RouterOption {
 	return func(cfg *routerConfig) {
@@ -128,13 +149,19 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	}
 
 	r := chi.NewRouter()
+	policies := make(operationPolicies)
+	operations := &operationRouter{Mux: r, policies: policies, credentials: cfg.machineCredentials}
 
 	if cfg.serviceAccountHandler != nil {
 		r.Use(serviceAccountRequestID)
 	}
 	r.Use(middleware.RequestID)
+	if cfg.serviceAccountHandler != nil {
+		r.Use(recordServiceAccountAdministration)
+	}
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(operations.authenticate)
 	r.Use(limitRequestBody(maxRequestBodySize))
 
 	// Keep bare health endpoints for simple infra probes.
@@ -196,7 +223,6 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 
 		if accounts := cfg.serviceAccountHandler; accounts != nil {
 			r.Group(func(r chi.Router) {
-				r.Use(handler.RecordServiceAccountAdministration)
 				if cfg.authMiddleware != nil {
 					r.Use(cfg.authMiddleware)
 				}
@@ -209,6 +235,9 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 				r.Delete("/admin/service-accounts/{id}/projects/{projectID}", accounts.RemoveGrant)
 				r.Post("/admin/service-accounts/{id}/disable", accounts.Disable)
 				r.Post("/admin/service-accounts/{id}/reactivate", accounts.Reactivate)
+				r.Post("/admin/service-accounts/{id}/credentials", accounts.IssueCredential)
+				r.Get("/admin/service-accounts/{id}/credentials", accounts.ListCredentials)
+				r.Delete("/admin/service-accounts/{id}/credentials/{credentialID}", accounts.RevokeCredential)
 			})
 		}
 
@@ -301,7 +330,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 				r.Post("/repo", buildHandler.CreateRepoBuild)
 				r.Post("/jobs/{jobID}/retry", buildHandler.RetryJob)
 				r.Get("/", buildHandler.ListBuilds)
-				r.Get("/{buildID}", buildHandler.GetBuild)
+				policies.registerRead(r, "/api/builds", "/{buildID}", buildHandler.GetBuild, domain.APITokenScopeBuildRead)
 				if cfg.applicationReleaseHandler != nil {
 					r.Get("/{buildID}/application-release", cfg.applicationReleaseHandler.GetByBuild)
 				}
@@ -312,7 +341,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 				r.Get("/{buildID}/steps/{stepIndex}/logs/stream", buildHandler.StreamBuildStepLogs)
 				r.Get("/{buildID}/logs", buildHandler.GetBuildLogs)
 				r.Get("/{buildID}/artifacts", buildHandler.GetBuildArtifacts)
-				r.Get("/{buildID}/artifacts/{artifactID}/download", buildHandler.DownloadBuildArtifact)
+				policies.registerRead(r, "/api/builds", "/{buildID}/artifacts/{artifactID}/download", buildHandler.DownloadBuildArtifact, domain.APITokenScopeArtifactRead)
 				r.Post("/{buildID}/queue", buildHandler.QueueBuild)
 				r.Post("/{buildID}/start", buildHandler.StartBuild)
 				r.Post("/{buildID}/complete", buildHandler.CompleteBuild)
@@ -329,13 +358,13 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 				r.Post("/", jobHandler.CreateJob)
 				r.Get("/", jobHandler.ListJobs)
 				r.Get("/resolve", jobHandler.ResolveJob)
-				r.Get("/{jobID}", jobHandler.GetJob)
+				policies.registerRead(r, "/api/jobs", "/{jobID}", jobHandler.GetJob, domain.APITokenScopeBuildRead)
 				r.Put("/{jobID}", jobHandler.UpdateJob)
 				r.Get("/{jobID}/builds", jobHandler.ListJobBuilds)
 				r.Post("/{jobID}/run", jobHandler.RunNow)
 				if versionTagHandler != nil {
 					r.Post("/{jobID}/version-tags", versionTagHandler.CreateJobVersionTags)
-					r.Get("/{jobID}/version-tags", versionTagHandler.ListJobVersionTags)
+					policies.registerRead(r, "/api/jobs", "/{jobID}/version-tags", versionTagHandler.ListJobVersionTags, domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead)
 				}
 			})
 
@@ -343,7 +372,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 				r.Route("/projects", func(r chi.Router) {
 					r.Get("/", projectHandler.ListProjects)
 					r.Post("/", projectHandler.CreateProject)
-					r.Get("/{id}", projectHandler.GetProject)
+					policies.registerRead(r, "/api/projects", "/{id}", projectHandler.GetProject, domain.APITokenScopeBuildRead)
 					r.Patch("/{id}", projectHandler.UpdateProject)
 					r.Delete("/{id}", projectHandler.DeleteProject)
 					r.Get("/{id}/jobs", projectHandler.ListProjectJobs)
@@ -367,7 +396,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 			}
 
 			if artifactHandler != nil {
-				r.Get("/artifacts/{artifactID}", artifactHandler.GetArtifact)
+				policies.registerRead(r, "/api", "/artifacts/{artifactID}", artifactHandler.GetArtifact, domain.APITokenScopeArtifactRead)
 			}
 
 			if credentialHandler != nil {
@@ -382,7 +411,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 		})
 	})
 
-	return r
+	return operations
 }
 
 // limitRequestBody returns a middleware that caps the request body size for

@@ -124,7 +124,20 @@ func (repo *ServiceAccountRepository) SetActive(ctx context.Context, id string, 
 		if _, updateErr := tx.ExecContext(ctx, `UPDATE principals SET status=$2, updated_at=GREATEST(updated_at,$3) WHERE id=$1`, id, status, now); updateErr != nil {
 			return domain.ServiceAccount{}, updateErr
 		}
-		if auditErr := appendAuditEvent(ctx, tx, serviceAccountEvent(actor, id, operation, now)); auditErr != nil {
+		event := serviceAccountEvent(actor, id, operation, now)
+		if !active {
+			result, revokeErr := tx.ExecContext(ctx, `UPDATE service_account_credentials
+				SET revoked_at=GREATEST(created_at, clock_timestamp()) WHERE service_account_id=$1 AND revoked_at IS NULL`, id)
+			if revokeErr != nil {
+				return domain.ServiceAccount{}, revokeErr
+			}
+			count, countErr := result.RowsAffected()
+			if countErr != nil {
+				return domain.ServiceAccount{}, countErr
+			}
+			event.Metadata = domain.ServiceAccountDisableAuditMetadata{RevokedCredentialCount: count}
+		}
+		if auditErr := appendAuditEvent(ctx, tx, event); auditErr != nil {
 			return domain.ServiceAccount{}, auditErr
 		}
 		return scanServiceAccount(tx.QueryRowContext(ctx, selectServiceAccount+` WHERE sa.id=$1`, id))

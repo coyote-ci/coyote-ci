@@ -108,6 +108,55 @@ type Config struct {
 	PublicURL                              string
 }
 
+type ServiceAccountCredentialConfig struct {
+	Enabled         bool
+	DefaultLifetime time.Duration
+	MaxLifetime     time.Duration
+}
+
+func LoadServiceAccountCredentials(authMode string) (ServiceAccountCredentialConfig, error) {
+	const defaultLifetime = 90 * 24 * time.Hour
+	settings := ServiceAccountCredentialConfig{DefaultLifetime: defaultLifetime, MaxLifetime: defaultLifetime}
+	const enabledKey = "COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED"
+	if value, present := os.LookupEnv(enabledKey); present {
+		switch value {
+		case "true":
+			settings.Enabled = true
+		case "false":
+		default:
+			return ServiceAccountCredentialConfig{}, fmt.Errorf("%s must be true or false", enabledKey)
+		}
+	}
+	readLifetime := func(key string) (time.Duration, error) {
+		value, present := os.LookupEnv(key)
+		if !present {
+			return defaultLifetime, nil
+		}
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed < time.Microsecond {
+			return 0, fmt.Errorf("%s must be a duration of at least 1us", key)
+		}
+		return parsed, nil
+	}
+	var err error
+	settings.DefaultLifetime, err = readLifetime("COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME")
+	if err != nil {
+		return ServiceAccountCredentialConfig{}, err
+	}
+	settings.MaxLifetime, err = readLifetime("COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME")
+	if err != nil {
+		return ServiceAccountCredentialConfig{}, err
+	}
+	if settings.DefaultLifetime > settings.MaxLifetime {
+		return ServiceAccountCredentialConfig{}, fmt.Errorf("machine credential default lifetime exceeds maximum lifetime")
+	}
+	mode := strings.ToLower(strings.TrimSpace(authMode))
+	if settings.Enabled && mode != "oidc" && mode != "header" {
+		return ServiceAccountCredentialConfig{}, fmt.Errorf("machine credentials require enabled authentication")
+	}
+	return settings, nil
+}
+
 func Load() Config {
 	oidcRedirectURL := getEnv("OIDC_REDIRECT_URL", "")
 	return Config{

@@ -8,6 +8,48 @@ import (
 	"time"
 )
 
+func TestLoadServiceAccountCredentials(t *testing.T) {
+	const enabled = "COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED"
+	const defaultLifetime = "COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME"
+	const maxLifetime = "COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME"
+	for _, test := range []struct {
+		name, mode string
+		env        map[string]string
+		want       ServiceAccountCredentialConfig
+		invalid    bool
+	}{
+		{name: "defaults", mode: "disabled", want: ServiceAccountCredentialConfig{DefaultLifetime: 2160 * time.Hour, MaxLifetime: 2160 * time.Hour}},
+		{name: "override", mode: "oidc", env: map[string]string{enabled: "true", defaultLifetime: "30m", maxLifetime: "2h"}, want: ServiceAccountCredentialConfig{Enabled: true, DefaultLifetime: 30 * time.Minute, MaxLifetime: 2 * time.Hour}},
+		{name: "minimum", mode: "header", env: map[string]string{enabled: "true", defaultLifetime: "1us", maxLifetime: "1us"}, want: ServiceAccountCredentialConfig{Enabled: true, DefaultLifetime: time.Microsecond, MaxLifetime: time.Microsecond}},
+		{name: "disabled auth", mode: "disabled", env: map[string]string{enabled: "true"}, invalid: true},
+		{name: "unknown auth", mode: "typo", env: map[string]string{enabled: "true"}, invalid: true},
+		{name: "invalid boolean", mode: "oidc", env: map[string]string{enabled: "TRUE"}, invalid: true},
+		{name: "empty bool", mode: "oidc", env: map[string]string{enabled: ""}, invalid: true},
+		{name: "empty max", mode: "oidc", env: map[string]string{maxLifetime: ""}, invalid: true},
+		{name: "empty default", mode: "oidc", env: map[string]string{defaultLifetime: ""}, invalid: true},
+		{name: "negative", mode: "oidc", env: map[string]string{defaultLifetime: "-1h"}, invalid: true},
+		{name: "zero", mode: "oidc", env: map[string]string{defaultLifetime: "0"}, invalid: true},
+		{name: "precision", mode: "oidc", env: map[string]string{defaultLifetime: "999ns"}, invalid: true},
+		{name: "overflow", mode: "oidc", env: map[string]string{maxLifetime: "999999999999999h"}, invalid: true},
+		{name: "default exceeds max", mode: "oidc", env: map[string]string{maxLifetime: "1h"}, invalid: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, key := range []string{enabled, defaultLifetime, maxLifetime} {
+				t.Setenv(key, test.env[key])
+				if _, set := test.env[key]; !set {
+					if unsetErr := os.Unsetenv(key); unsetErr != nil {
+						t.Fatal(unsetErr)
+					}
+				}
+			}
+			settings, err := LoadServiceAccountCredentials(test.mode)
+			if (err != nil) != test.invalid || settings != test.want {
+				t.Fatalf("settings=%+v error=%v want=%+v invalid=%t", settings, err, test.want, test.invalid)
+			}
+		})
+	}
+}
+
 func TestLoad(t *testing.T) {
 	defaultWorkspaceRoot := filepath.Join(os.TempDir(), "coyote-builds")
 	defaultCacheRoot := filepath.Join(os.TempDir(), "coyote-cache")

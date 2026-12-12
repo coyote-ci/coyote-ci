@@ -26,12 +26,20 @@ type ProjectMembershipBatchLookup interface {
 type PrincipalKind string
 
 const PrincipalKindHuman PrincipalKind = "human"
+const PrincipalKindServiceAccount PrincipalKind = "service_account"
+
+type operationProjectRoleKey struct{}
+
+func WithOperationProjectRole(ctx context.Context, role domain.ProjectMemberRole) context.Context {
+	return context.WithValue(ctx, operationProjectRoleKey{}, role)
+}
 
 type Principal struct {
-	ID         string
-	Kind       PrincipalKind
-	GlobalRole domain.GlobalRole
-	APIToken   *APITokenIdentity
+	ID            string
+	Kind          PrincipalKind
+	GlobalRole    domain.GlobalRole
+	APIToken      *APITokenIdentity
+	MachineScopes []domain.APITokenScope
 }
 
 func NewHumanPrincipal(id string, globalRole domain.GlobalRole) Principal {
@@ -85,6 +93,23 @@ func HasProjectRole(ctx context.Context, lookup ProjectRoleLookup, principalID s
 }
 
 func (a Authorizer) CanAccessProject(ctx context.Context, principal Principal, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
+	if principal.Kind == PrincipalKindServiceAccount {
+		role, _ := ctx.Value(operationProjectRoleKey{}).(domain.ProjectMemberRole)
+		if a.AuthDisabled || principal.ID == "" || principal.GlobalRole != domain.GlobalRoleUser || role == "" {
+			return false, ErrUnauthenticated
+		}
+		if strings.TrimSpace(projectID) == "" || role != domain.ProjectMemberRoleViewer || minimum != role {
+			return false, ErrForbidden
+		}
+		if a.Memberships == nil {
+			return false, ErrProjectAuthorizationNotConfigured
+		}
+		membership, err := a.Memberships.GetProjectMembership(ctx, projectID, principal.ID)
+		if errors.Is(err, repository.ErrProjectMembershipNotFound) {
+			return false, nil
+		}
+		return err == nil && membership.ProjectID == projectID && membership.PrincipalID == principal.ID && membership.Role == role, err
+	}
 	if a.AuthDisabled {
 		return true, nil
 	}
@@ -118,6 +143,13 @@ func (a Authorizer) RequireProjectRole(ctx context.Context, principal Principal,
 }
 
 func (a Authorizer) RequireAPITokenScope(principal Principal, scope domain.APITokenScope) error {
+	if principal.Kind == PrincipalKindServiceAccount && principal.APIToken == nil && !a.AuthDisabled &&
+		principal.ID != "" && principal.GlobalRole == domain.GlobalRoleUser && domain.ValidServiceAccountCredentialScopes(principal.MachineScopes) {
+		if domain.HasAPITokenScope(principal.MachineScopes, scope) {
+			return nil
+		}
+		return &MissingAPITokenScopeError{Scope: scope}
+	}
 	if !a.AuthDisabled && !principal.isAuthenticatedHuman() {
 		return ErrUnauthenticated
 	}

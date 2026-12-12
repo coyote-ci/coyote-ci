@@ -101,6 +101,9 @@ func (s *WorkspaceHelperCapabilityService) Exchange(ctx context.Context, project
 	}
 	profiled, evidenceErr := s.verifyResources(ctx, job, capability)
 	if evidenceErr != nil {
+		if errors.Is(evidenceErr, ErrResourceMismatch) {
+			recordVerifiedHelper(ctx, job, capability, identity.PodName, identity.JobUID, identity.Namespace)
+		}
 		return "", domain.WorkspaceHelperCapability{}, evidenceErr
 	}
 	if !profiled {

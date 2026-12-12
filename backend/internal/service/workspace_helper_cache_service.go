@@ -277,7 +277,7 @@ func (s *WorkspaceHelperCacheService) saveWithClaim(ctx context.Context, build d
 	}
 	defer func() {
 		if releaseErr := s.entries.ReleasePublishClaim(ctx, claim); releaseErr != nil {
-			log.Printf("WARN cache publish claim release failed execution_job_id=%s", jobID)
+			log.Printf("WARN cache publish claim release failed execution_job_id=%s", executionJobID)
 		}
 	}()
 	lookupStarted := time.Now()

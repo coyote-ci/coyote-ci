@@ -86,7 +86,8 @@ func (s *BuildService) declaredOutputsForBuild(build domain.Build, jobs []domain
 
 func (s *BuildService) RunStep(ctx context.Context, request runner.RunStepRequest) (runner.RunStepResult, StepCompletionReport, error) {
 	if s.runner == nil {
-		return runner.RunStepResult{}, StepCompletionReport{CompletionOutcome: repository.StepCompletionInvalidTransition}, ErrRunnerNotConfigured
+		report, runnerErr := unconfirmedStepCompletion(ErrRunnerNotConfigured)
+		return runner.RunStepResult{}, report, runnerErr
 	}
 
 	builder := NewStepExecutionContextBuilder(s)

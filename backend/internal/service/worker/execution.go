@@ -143,8 +143,9 @@ func (step WorkerRunnableStep) logLifecycle(level, event string, fields ...obser
 }
 
 func (step WorkerRunnableStep) logCompletion(result runner.RunStepResult, report buildsvc.StepCompletionReport, runErr error) {
-	switch report.CompletionOutcome {
-	case repository.StepCompletionCompleted:
+	switch {
+	case report.CompletionUnconfirmed:
+	case report.CompletionOutcome == repository.StepCompletionCompleted:
 		fields := []observability.LifecycleField{
 			observability.LifecycleValue("outcome", string(result.Status)),
 			observability.LifecycleNumber("exit_code", int64(result.ExitCode)),
@@ -153,7 +154,7 @@ func (step WorkerRunnableStep) logCompletion(result runner.RunStepResult, report
 			fields = append(fields, observability.LifecycleNumber("duration_ms", result.FinishedAt.Sub(result.StartedAt).Milliseconds()))
 		}
 		step.logLifecycle("INFO", "execution_completed", fields...)
-	case repository.StepCompletionStaleClaim, repository.StepCompletionInvalidTransition:
+	case report.CompletionOutcome == repository.StepCompletionStaleClaim, report.CompletionOutcome == repository.StepCompletionInvalidTransition:
 		step.logLifecycle("WARN", "execution_completion_rejected", observability.LifecycleValue("reason", string(report.CompletionOutcome)))
 	}
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {

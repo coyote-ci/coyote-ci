@@ -14,14 +14,17 @@ import (
 )
 
 func TestDeliveryIngressLogsCommittedBuildsBeforeFinalization(t *testing.T) {
+	const githubDeliveryID = "6a2cb8d0-2abc-11ef-8e4c-0242ac120002"
 	for _, scenario := range []struct {
 		name       string
 		triggerErr error
 		failStatus domain.WebhookDeliveryStatus
+		omitID     bool
 	}{
 		{name: "fanout"},
 		{name: "partial_fanout", triggerErr: errors.New("sensitive creation failure")},
 		{name: "finalization_failure", failStatus: domain.WebhookDeliveryStatusQueued},
+		{name: "non_uuid_delivery", omitID: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -30,7 +33,6 @@ func TestDeliveryIngressLogsCommittedBuildsBeforeFinalization(t *testing.T) {
 			t.Cleanup(func() { log.SetOutput(previous) })
 			ctx := context.Background()
 			repo := memoryrepo.NewWebhookDeliveryRepository()
-			delivery := seedReceivedDelivery(t, ctx, repo)
 			triggerer := &recordingWebhookTriggerer{err: scenario.triggerErr, result: WebhookTriggerResult{
 				MatchedJobs: 2,
 				Builds: []WebhookMatchedBuild{
@@ -39,6 +41,15 @@ func TestDeliveryIngressLogsCommittedBuildsBeforeFinalization(t *testing.T) {
 				},
 			}}
 			ingress := NewDeliveryIngressService(failingLifecycleDeliveryRepo{repo, scenario.failStatus}, triggerer)
+			deliveryID := githubDeliveryID
+			if scenario.omitID {
+				deliveryID = "non-uuid-delivery"
+			}
+			claim, registerErr := ingress.RegisterReceived(ctx, "github", deliveryID, "push")
+			if registerErr != nil || claim.Duplicate {
+				t.Fatalf("expected new delivery: %+v %v", claim, registerErr)
+			}
+			delivery := claim.Delivery
 			_, processErr := ingress.ProcessVerifiedEvent(ctx, delivery, sampleWebhookTrigger())
 			if (processErr != nil) != (scenario.triggerErr != nil || scenario.failStatus != "") {
 				t.Fatalf("unexpected processing error: %v", processErr)
@@ -48,9 +59,16 @@ func TestDeliveryIngressLogsCommittedBuildsBeforeFinalization(t *testing.T) {
 				t.Fatalf("expected duplicate without triggering builds: %+v %v, calls=%d", duplicate, duplicateErr, triggerer.calls)
 			}
 			output := logs.String()
-			if strings.Count(output, "event=build_queued") != 2 || strings.Count(output, "delivery_id=delivery-1") != 2 ||
+			if strings.Count(output, "event=build_queued") != 2 ||
 				!strings.Contains(output, "build_id=build-1") || !strings.Contains(output, "build_id=build-2") || strings.Contains(output, "sensitive") {
 				t.Fatalf("unexpected lifecycle logs: %s", output)
+			}
+			if scenario.omitID {
+				if strings.Contains(output, "delivery_id=") || strings.Contains(output, deliveryID) {
+					t.Fatalf("non-UUID delivery ID appeared in lifecycle logs: %s", output)
+				}
+			} else if strings.Count(output, "delivery_id="+githubDeliveryID) != 2 {
+				t.Fatalf("expected both lifecycle records to include the GitHub delivery UUID: %s", output)
 			}
 		})
 	}

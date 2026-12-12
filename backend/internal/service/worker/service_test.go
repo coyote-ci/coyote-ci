@@ -646,22 +646,26 @@ func TestExecutionWorkerService_ClaimRunnableStep_FromJobClaimReclaimPreservesCa
 
 type lifecycleTestBoundary struct {
 	*fakeExecutionWorkerBoundary
+	completionUnconfirmed bool
 }
 
 func (boundary lifecycleTestBoundary) RunStep(context.Context, runner.RunStepRequest) (runner.RunStepResult, buildsvc.StepCompletionReport, error) {
-	return boundary.runStepResp, buildsvc.StepCompletionReport{CompletionOutcome: boundary.runOutcome}, boundary.runStepErr
+	return boundary.runStepResp, buildsvc.StepCompletionReport{CompletionOutcome: boundary.runOutcome, CompletionUnconfirmed: boundary.completionUnconfirmed}, boundary.runStepErr
 }
 
 func TestWorkerLifecycleDistinguishesResultFromAcceptedCompletion(t *testing.T) {
 	for _, scenario := range []struct {
-		name    string
-		outcome repository.StepCompletionOutcome
-		err     error
-		wantLog string
+		name          string
+		outcome       repository.StepCompletionOutcome
+		unconfirmed   bool
+		err           error
+		wantLog       string
+		wantRejection bool
 	}{
 		{name: "accepted command failure", outcome: repository.StepCompletionCompleted, wantLog: "INFO event=execution_completed"},
-		{name: "stale", outcome: repository.StepCompletionStaleClaim, wantLog: "WARN event=execution_completion_rejected"},
-		{name: "persist failed", err: errors.New("private-persistence-error"), wantLog: "ERROR event=execution_failed"},
+		{name: "stale", outcome: repository.StepCompletionStaleClaim, wantLog: "WARN event=execution_completion_rejected", wantRejection: true},
+		{name: "invalid transition with runner error", outcome: repository.StepCompletionInvalidTransition, err: errors.New("private-runner-error"), wantLog: "ERROR event=execution_failed", wantRejection: true},
+		{name: "persist failed", outcome: repository.StepCompletionInvalidTransition, unconfirmed: true, err: errors.New("private-persistence-error"), wantLog: "ERROR event=execution_failed"},
 		{name: "unconfirmed result"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -675,13 +679,14 @@ func TestWorkerLifecycleDistinguishesResultFromAcceptedCompletion(t *testing.T) 
 				runStepResp: runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: 2, Stderr: "private-command-output", StartedAt: now, FinishedAt: now.Add(time.Second)},
 			}
 			step := WorkerRunnableStep{BuildID: "build-1", StepID: "step-1", JobID: "job-1", WorkerID: "worker-1", AttemptNumber: 2, ClaimToken: "private-claim-token", ExecutionKind: domain.ExecutionKindShell}
-			_, runErr := NewExecutionWorkerService(lifecycleTestBoundary{boundary}).ExecuteRunnableStep(t.Context(), step)
+			_, runErr := NewExecutionWorkerService(lifecycleTestBoundary{boundary, scenario.unconfirmed}).ExecuteRunnableStep(t.Context(), step)
 			if !errors.Is(runErr, scenario.err) {
 				t.Fatalf("run error=%v", runErr)
 			}
 			logged := output.String()
 			if !strings.Contains(logged, "event=execution_started") || !strings.Contains(logged, "execution_job_id=job-1 worker_id=worker-1") ||
 				strings.Contains(logged, "private-") || strings.Contains(logged, "event=execution_completed") != (scenario.outcome == repository.StepCompletionCompleted) ||
+				strings.Contains(logged, "event=execution_completion_rejected") != scenario.wantRejection ||
 				(scenario.wantLog != "" && strings.Count(logged, scenario.wantLog) != 1) {
 				t.Fatalf("unexpected execution records: %s", logged)
 			}

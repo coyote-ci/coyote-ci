@@ -139,8 +139,10 @@ func (s *DeliveryIngressService) ProcessVerifiedEvent(ctx context.Context, deliv
 
 	triggerResult, triggerErr := s.jobService.TriggerWebhookEvent(ctx, trigger)
 	var deliveryField observability.LifecycleField
-	if len(verified.DeliveryID) <= 64 && !strings.ContainsAny(verified.DeliveryID, ".:") {
-		deliveryField = observability.LifecycleValue("delivery_id", verified.DeliveryID)
+	if len(verified.DeliveryID) == 36 {
+		if id, parseErr := uuid.Parse(verified.DeliveryID); parseErr == nil && strings.EqualFold(id.String(), verified.DeliveryID) {
+			deliveryField = observability.LifecycleValue("delivery_id", id.String())
+		}
 	}
 	for _, matched := range triggerResult.Builds {
 		observability.LogExecutionLifecycle("INFO", "build_queued", "control_plane",

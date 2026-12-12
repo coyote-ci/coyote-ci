@@ -1,9 +1,11 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"reflect"
 	"strings"
 	"testing"
@@ -612,6 +614,10 @@ func TestExecutionWorkerService_ClaimRunnableStep_FromJobClaimKeepsNilCache(t *t
 }
 
 func TestExecutionWorkerService_ClaimRunnableStep_FromJobClaimReclaimPreservesCache(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	now := time.Now().UTC()
 	expiredLease := now.Add(-time.Minute)
 	boundary := &fakeExecutionWorkerBoundary{
@@ -619,7 +625,7 @@ func TestExecutionWorkerService_ClaimRunnableStep_FromJobClaimReclaimPreservesCa
 		stepsByBuildID: map[string][]domain.BuildStep{
 			"build-1": {{ID: "step-1", BuildID: "build-1", StepIndex: 0, Name: "step-1", Status: domain.BuildStepStatusRunning, LeaseExpiresAt: &expiredLease, Cache: &domain.StepCacheConfig{Preset: "go", Policy: domain.CachePolicyPull}}},
 		},
-		jobsQueue: []domain.ExecutionJob{{ID: "job-1", BuildID: "build-1", StepID: "step-1", StepIndex: 0, Name: "step-1", Status: domain.ExecutionJobStatusRunning, CreatedAt: now}},
+		jobsQueue: []domain.ExecutionJob{{ID: "job-1", BuildID: "build-1", StepID: "step-1", StepIndex: 0, AttemptNumber: 1, Name: "step-1", Status: domain.ExecutionJobStatusRunning, CreatedAt: now}},
 	}
 
 	worker := NewExecutionWorkerServiceWithLease(boundary, "worker-1", 30*time.Second)
@@ -630,6 +636,61 @@ func TestExecutionWorkerService_ClaimRunnableStep_FromJobClaimReclaimPreservesCa
 	}
 	if boundary.reclaimCalls != 1 || runnable.Cache == nil || runnable.Cache.Preset != "go" || runnable.Cache.Policy != domain.CachePolicyPull {
 		t.Fatalf("reclaim calls=%d cache=%#v", boundary.reclaimCalls, runnable.Cache)
+	}
+	logged := output.String()
+	if strings.Count(logged, "event=execution_claimed") != 1 || !strings.Contains(logged, "execution_job_id=job-1 worker_id=worker-1 step_index=0 attempt_number=1") ||
+		strings.Contains(logged, "retry_of_job_id=") || strings.Contains(logged, runnable.ClaimToken) {
+		t.Fatalf("unexpected claim records: %s", logged)
+	}
+}
+
+type lifecycleTestBoundary struct {
+	*fakeExecutionWorkerBoundary
+	completionUnconfirmed bool
+}
+
+func (boundary lifecycleTestBoundary) RunStep(context.Context, runner.RunStepRequest) (runner.RunStepResult, buildsvc.StepCompletionReport, error) {
+	return boundary.runStepResp, buildsvc.StepCompletionReport{CompletionOutcome: boundary.runOutcome, CompletionUnconfirmed: boundary.completionUnconfirmed}, boundary.runStepErr
+}
+
+func TestWorkerLifecycleDistinguishesResultFromAcceptedCompletion(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		outcome       repository.StepCompletionOutcome
+		unconfirmed   bool
+		err           error
+		wantLog       string
+		wantRejection bool
+	}{
+		{name: "accepted command failure", outcome: repository.StepCompletionCompleted, wantLog: "INFO event=execution_completed"},
+		{name: "stale", outcome: repository.StepCompletionStaleClaim, wantLog: "WARN event=execution_completion_rejected", wantRejection: true},
+		{name: "invalid transition with runner error", outcome: repository.StepCompletionInvalidTransition, err: errors.New("private-runner-error"), wantLog: "ERROR event=execution_failed", wantRejection: true},
+		{name: "persist failed", outcome: repository.StepCompletionInvalidTransition, unconfirmed: true, err: errors.New("private-persistence-error"), wantLog: "ERROR event=execution_failed"},
+		{name: "unconfirmed result"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var output bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&output)
+			t.Cleanup(func() { log.SetOutput(previous) })
+			now := time.Now()
+			boundary := &fakeExecutionWorkerBoundary{
+				runOutcome: scenario.outcome, runStepErr: scenario.err,
+				runStepResp: runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: 2, Stderr: "private-command-output", StartedAt: now, FinishedAt: now.Add(time.Second)},
+			}
+			step := WorkerRunnableStep{BuildID: "build-1", StepID: "step-1", JobID: "job-1", WorkerID: "worker-1", AttemptNumber: 2, ClaimToken: "private-claim-token", ExecutionKind: domain.ExecutionKindShell}
+			_, runErr := NewExecutionWorkerService(lifecycleTestBoundary{boundary, scenario.unconfirmed}).ExecuteRunnableStep(t.Context(), step)
+			if !errors.Is(runErr, scenario.err) {
+				t.Fatalf("run error=%v", runErr)
+			}
+			logged := output.String()
+			if !strings.Contains(logged, "event=execution_started") || !strings.Contains(logged, "execution_job_id=job-1 worker_id=worker-1") ||
+				strings.Contains(logged, "private-") || strings.Contains(logged, "event=execution_completed") != (scenario.outcome == repository.StepCompletionCompleted) ||
+				strings.Contains(logged, "event=execution_completion_rejected") != scenario.wantRejection ||
+				(scenario.wantLog != "" && strings.Count(logged, scenario.wantLog) != 1) {
+				t.Fatalf("unexpected execution records: %s", logged)
+			}
+		})
 	}
 }
 

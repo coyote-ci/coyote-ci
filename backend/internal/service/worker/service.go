@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
@@ -56,6 +57,13 @@ type WorkerRunnableStep struct {
 	WorkingDir       string
 	TimeoutSeconds   int
 	Cache            *domain.StepCacheConfig
+}
+
+func (step WorkerRunnableStep) LifecycleFields() []observability.LifecycleField {
+	return (observability.ExecutionIdentity{
+		BuildID: step.BuildID, StepID: step.StepID, JobID: step.JobID, WorkerID: step.WorkerID,
+		ExecutionKind: string(step.ExecutionKind), StepIndex: step.StepIndex, AttemptNumber: step.AttemptNumber,
+	}).Fields()
 }
 
 type WorkerStepExecutionReport struct {

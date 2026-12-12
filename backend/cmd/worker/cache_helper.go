@@ -128,7 +128,7 @@ func logRestoreCacheTransfer(preset, key string, size int64, requestDuration, ex
 	if processingDuration < 0 {
 		processingDuration = 0
 	}
-	log.Printf("INFO cache_transfer operation=restore_client outcome=%s preset=%s cache_key=%s compressed_bytes=%d http_request_ms=%d response_body_read_ms=%d gzip_tar_extract_and_fs_ms=%d total_ms=%d error=%v", outcome, preset, key, size, requestDuration.Milliseconds(), readDuration.Milliseconds(), processingDuration.Milliseconds(), total.Milliseconds(), restoreErr)
+	log.Printf("INFO cache_transfer operation=restore_client outcome=%s preset=%s cache_key=%s compressed_bytes=%d http_request_ms=%d response_body_read_ms=%d gzip_tar_extract_and_fs_ms=%d total_ms=%d", outcome, preset, key, size, requestDuration.Milliseconds(), readDuration.Milliseconds(), processingDuration.Milliseconds(), total.Milliseconds())
 }
 
 type timedReadCloser struct {
@@ -265,7 +265,7 @@ func saveCacheComponent(ctx context.Context, apiURL, capability, executionJobID,
 		cleanupCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), cleanupDeadline)
 		defer cancel()
 		if releaseErr := releaseCachePublishClaim(cleanupCtx, apiURL, capability, executionJobID, podUID, preset, key, claimToken); releaseErr != nil {
-			log.Printf("WARN cache_transfer operation=save_client outcome=claim_release_error preset=%s cache_key=%s claim_lifecycle=release_failed error=%v", preset, key, releaseErr)
+			log.Printf("WARN cache_transfer operation=save_client outcome=claim_release_error preset=%s cache_key=%s claim_lifecycle=release_failed", preset, key)
 		}
 	}()
 	archiveStarted := time.Now()

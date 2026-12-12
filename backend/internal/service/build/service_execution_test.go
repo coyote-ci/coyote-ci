@@ -1441,8 +1441,8 @@ func TestBuildService_RunStep_ReturnsExecutionResultWhenCompletionPersistenceFai
 	if err == nil || err.Error() != "persist failed" {
 		t.Fatalf("expected persistence error, got %v", err)
 	}
-	if report.CompletionOutcome != repository.StepCompletionInvalidTransition {
-		t.Fatalf("expected invalid transition outcome on persistence error, got %q", report.CompletionOutcome)
+	if report.CompletionOutcome != repository.StepCompletionInvalidTransition || !report.CompletionUnconfirmed {
+		t.Fatalf("expected an unconfirmed completion outcome on persistence error, got %+v", report)
 	}
 	if result.Status != steprunner.RunStepStatusFailed {
 		t.Fatalf("expected failed status from runner result, got %q", result.Status)

@@ -13,6 +13,7 @@ import (
 	webhooksvc "github.com/coyote-ci/coyote-ci/backend/internal/service/webhook"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
@@ -772,6 +773,15 @@ func (s *JobService) queueArtifactTriggerDelivery(ctx context.Context, delivery 
 			created, err := s.artifactTriggerDeliveries.CreateArtifactBuild(ctx, delivery.ID, delivery.UpdatedAt, plan)
 			if err != nil && !errors.Is(err, repository.ErrArtifactBuildCommitUnknown) {
 				return domain.Build{}, errors.Join(repository.ErrArtifactBuildNotCommitted, err)
+			}
+			if err == nil && created.ID == plan.Build.ID {
+				observability.LogExecutionLifecycle("INFO", "build_queued", "control_plane",
+					observability.LifecycleValue("build_id", created.ID),
+					observability.LifecycleValue("trigger_kind", "artifact"),
+					observability.LifecycleValue("artifact_trigger_delivery_id", delivery.ID),
+					observability.LifecycleValue("producer_build_id", producerBuild.ID),
+					observability.LifecycleNumber("execution_job_count", int64(len(plan.Jobs))),
+				)
 			}
 			return created, err
 		},

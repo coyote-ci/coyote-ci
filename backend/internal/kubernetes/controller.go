@@ -22,6 +22,7 @@ import (
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
@@ -80,6 +81,13 @@ type imageBuildController interface {
 	ReconcileClaimed(context.Context, workersvc.WorkerRunnableStep) (bool, error)
 }
 
+type workloadObservation struct {
+	jobUID          string
+	podUID          string
+	buildStarted    bool
+	buildTerminated bool
+}
+
 type Controller struct {
 	client                      Client
 	service                     executionService
@@ -94,6 +102,7 @@ type Controller struct {
 	imageBuildController        imageBuildController
 	terminalLogsPersisted       map[string]bool
 	evidenceUnavailableSince    map[string]time.Time
+	observedWorkloads           map[string]workloadObservation
 	lastCancellationCleanupAt   time.Time
 	now                         func() time.Time
 }
@@ -104,7 +113,7 @@ func (c *Controller) WithImageBuildController(controller imageBuildController) *
 }
 
 func NewController(client Client, service executionService, logSink logs.LogSink, namespace string) *Controller {
-	return &Controller{client: client, service: service, logSink: logSink, namespace: defaultNamespace(namespace), maxInFlightJobs: 1, active: map[string]*workersvc.WorkerRunnableStep{}, activeImageBuilds: map[string]*workersvc.WorkerRunnableStep{}, terminalLogsPersisted: map[string]bool{}, evidenceUnavailableSince: map[string]time.Time{}, now: func() time.Time { return time.Now().UTC() }}
+	return &Controller{client: client, service: service, logSink: logSink, namespace: defaultNamespace(namespace), maxInFlightJobs: 1, active: map[string]*workersvc.WorkerRunnableStep{}, activeImageBuilds: map[string]*workersvc.WorkerRunnableStep{}, terminalLogsPersisted: map[string]bool{}, evidenceUnavailableSince: map[string]time.Time{}, observedWorkloads: map[string]workloadObservation{}, now: func() time.Time { return time.Now().UTC() }}
 }
 
 func (c *Controller) WithMaxInFlightJobs(maxInFlightJobs int) *Controller {
@@ -203,6 +212,7 @@ func (c *Controller) reconcileClaimed(ctx context.Context, step workersvc.Worker
 		}
 		return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: validationErr.Error(), StartedAt: c.now(), FinishedAt: c.now()})
 	}
+	delete(c.observedWorkloads, step.JobID)
 	c.active[step.JobID] = &step
 	return c.reconcileActive(ctx, step)
 }
@@ -233,10 +243,12 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 	defer func() {
 		if _, active := c.active[step.JobID]; !active {
 			delete(c.evidenceUnavailableSince, step.JobID)
+			delete(c.observedWorkloads, step.JobID)
 		}
 	}()
 	durable, err := c.service.GetExecutionJob(ctx, step.JobID)
 	if err != nil {
+		logWorkloadLifecycle("ERROR", "k8s_reconcile_failed", step, nil, nil, observability.LifecycleValue("reason", "execution_job_lookup_failed"))
 		return err
 	}
 	if durable.Status == domain.ExecutionJobStatusCanceled {
@@ -260,8 +272,10 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 		if step.Resources != nil {
 			return c.handleProfileEvidenceError(ctx, step, durable, target, fmt.Errorf("cannot obtain admitted Kubernetes Job: %w", errPodEvidenceUnavailable))
 		}
+		logWorkloadLifecycle("ERROR", "k8s_reconcile_failed", step, nil, nil, observability.LifecycleValue("reason", "ensure_job_failed"))
 		return ensureErr
 	}
+	c.observeJob(step, job)
 	var observed *corev1.Pod
 	if step.Resources != nil {
 		launchDigest := job.Spec.Template.Annotations[executionClaimDigestAnnotation]
@@ -320,6 +334,8 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 	}
 	if observed == nil {
 		c.recordTiming(ctx, step, durable, job)
+	} else {
+		c.observePod(step, job, observed)
 	}
 	if terminal, result := c.terminalResult(ctx, job, step, observed); terminal {
 		c.persistHelperDiagnosticLog(ctx, step, result)
@@ -329,16 +345,17 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 				logErr := sink.AppendWorkspacePrepareDiagnostic(logContext, step.JobID, step.ClaimToken, result.Stderr, c.now())
 				cancel()
 				if logErr != nil {
-					stdlog.Printf("WARN Kubernetes workspace prepare diagnostic persistence failed execution_job_id=%s", step.JobID)
+					logWorkloadLifecycle("WARN", "k8s_log_persistence_failed", step, job, nil, observability.LifecycleValue("reason", "prepare_diagnostic_write_failed"))
 				}
 			}
 		} else if logErr := c.collectTerminalLogs(ctx, step, job.Name); logErr != nil {
-			stdlog.Printf("WARN Kubernetes terminal log collection failed job=%s: %v", job.Name, logErr)
+			logWorkloadLifecycle("WARN", "k8s_log_persistence_failed", step, job, nil, observability.LifecycleValue("reason", "terminal_log_collection_failed"))
 		}
 		return c.complete(ctx, step, result)
 	}
 	continued, renewErr := c.service.RenewRunnableStepLease(ctx, step)
 	if renewErr != nil {
+		logWorkloadLifecycle("DEBUG", "execution_lease_renewal_failed", step, job, nil, observability.LifecycleValue("reason", "lease_persist_failed"))
 		return renewErr
 	}
 	if !continued {
@@ -383,6 +400,9 @@ func (c *Controller) handleProfileEvidenceError(ctx context.Context, step worker
 			}
 			return renewErr
 		}
+		logWorkloadLifecycle("ERROR", "k8s_reconcile_failed", step, nil, nil, observability.LifecycleValue("reason", "workload_evidence_unavailable"))
+	} else {
+		logWorkloadLifecycle("WARN", "k8s_workload_mismatch", step, nil, nil, observability.LifecycleValue("reason", "workload_verification_failed"))
 	}
 	started := durable.CreatedAt
 	if durable.StartedAt != nil {
@@ -400,9 +420,10 @@ func (c *Controller) recordTiming(ctx context.Context, step workersvc.WorkerRunn
 	if len(pods) > 0 {
 		selected := newestPod(pods)
 		pod = &selected
+		c.observePod(step, job, pod)
 	}
 	if _, updateErr := c.service.UpdateRunnableStepTiming(ctx, step, executionTiming(durable, job, pod)); updateErr != nil {
-		stdlog.Printf("DEBUG Kubernetes execution timing update failed job=%s: %v", step.JobID, updateErr)
+		logWorkloadLifecycle("DEBUG", "k8s_timing_write_failed", step, job, nil)
 	}
 }
 
@@ -420,6 +441,7 @@ func (c *Controller) ensureJob(ctx context.Context, step workersvc.WorkerRunnabl
 	}
 	created, createErr := c.client.CreateJob(ctx, c.namespace, buildJobWithNodeName(c.namespace, step, c.workspaceHelper, c.testStepNodeName(step.StepIndex)))
 	if createErr == nil {
+		logWorkloadLifecycle("INFO", "k8s_workload_created", step, created, nil)
 		return created, nil
 	}
 	if !apierrors.IsAlreadyExists(createErr) {
@@ -435,6 +457,62 @@ func (c *Controller) ensureJob(ctx context.Context, step workersvc.WorkerRunnabl
 	return job, nil
 }
 
+func (c *Controller) observeJob(step workersvc.WorkerRunnableStep, job *batchv1.Job) {
+	previous, attached := c.observedWorkloads[step.JobID]
+	uid := string(job.UID)
+	if attached && (uid == "" || previous.jobUID == uid) {
+		return
+	}
+	c.observedWorkloads[step.JobID] = workloadObservation{jobUID: uid}
+	if !attached || previous.jobUID == "" {
+		logWorkloadLifecycle("INFO", "k8s_workload_attached", step, job, nil)
+	} else {
+		logWorkloadLifecycle("INFO", "k8s_workload_replaced", step, job, nil, observability.LifecycleValue("previous_k8s_job_uid", previous.jobUID))
+	}
+}
+
+func (c *Controller) observePod(step workersvc.WorkerRunnableStep, job *batchv1.Job, pod *corev1.Pod) {
+	if pod.UID == "" || job.UID == "" || pod.Namespace != job.Namespace || !metav1.IsControlledBy(pod, job) {
+		return
+	}
+	observation := c.observedWorkloads[step.JobID]
+	if observation.podUID != string(pod.UID) {
+		observation.podUID = string(pod.UID)
+		observation.buildStarted = false
+		observation.buildTerminated = false
+		logWorkloadLifecycle("INFO", "k8s_pod_observed", step, job, pod)
+	}
+	for _, container := range pod.Status.ContainerStatuses {
+		if container.Name != "build" {
+			continue
+		}
+		terminated := container.State.Terminated
+		if !observation.buildStarted && (container.State.Running != nil || (terminated != nil && !terminated.StartedAt.IsZero())) {
+			logWorkloadLifecycle("INFO", "execution_started", step, job, pod, observability.LifecycleValue("outcome", "observed"))
+			observation.buildStarted = true
+		}
+		if !observation.buildTerminated && terminated != nil && !terminated.StartedAt.IsZero() && !terminated.FinishedAt.Before(&terminated.StartedAt) {
+			logWorkloadLifecycle("INFO", "execution_result_observed", step, job, pod,
+				observability.LifecycleNumber("exit_code", int64(terminated.ExitCode)),
+				observability.LifecycleNumber("duration_ms", terminated.FinishedAt.Sub(terminated.StartedAt.Time).Milliseconds()))
+			observation.buildTerminated = true
+		}
+		break
+	}
+	c.observedWorkloads[step.JobID] = observation
+}
+
+func logWorkloadLifecycle(level, event string, step workersvc.WorkerRunnableStep, job *batchv1.Job, pod *corev1.Pod, extra ...observability.LifecycleField) {
+	fields := step.LifecycleFields()
+	if job != nil {
+		fields = append(fields, observability.LifecycleValue("k8s_namespace", job.Namespace), observability.LifecycleValue("k8s_job_name", job.Name), observability.LifecycleValue("k8s_job_uid", string(job.UID)))
+	}
+	if pod != nil {
+		fields = append(fields, observability.LifecycleValue("k8s_pod_name", pod.Name), observability.LifecycleValue("k8s_pod_uid", string(pod.UID)))
+	}
+	observability.LogExecutionLifecycle(level, event, "kubernetes_controller", append(fields, extra...)...)
+}
+
 func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step workersvc.WorkerRunnableStep, observed *corev1.Pod) (bool, runner.RunStepResult) {
 	for _, condition := range job.Status.Conditions {
 		if (condition.Type != batchv1.JobComplete && condition.Type != batchv1.JobFailed) || condition.Status != corev1.ConditionTrue {
@@ -446,7 +524,9 @@ func (c *Controller) terminalResult(ctx context.Context, job *batchv1.Job, step 
 		} else {
 			pods, listErr := c.client.ListPods(ctx, c.namespace, labels.Set{"job-name": job.Name}.String())
 			if listErr == nil && len(pods) > 0 {
-				result = podResult(newestPod(pods), c.now())
+				selected := newestPod(pods)
+				c.observePod(step, job, &selected)
+				result = podResult(selected, c.now())
 			}
 		}
 		if condition.Type == batchv1.JobComplete && observed == nil && !result.WorkspacePrepareFailed {
@@ -963,7 +1043,7 @@ func podResult(pod corev1.Pod, now time.Time) runner.RunStepResult {
 		}
 	}
 	if cacheSaveFailure != "" {
-		stdlog.Printf("WARN Kubernetes cache save side effect failed pod=%s: %s", pod.Name, cacheSaveFailure)
+		stdlog.Print("WARN Kubernetes cache save side effect failed")
 	}
 	if pod.Status.Phase == corev1.PodFailed && result.Status == runner.RunStepStatusSuccess {
 		for _, status := range pod.Status.ContainerStatuses {

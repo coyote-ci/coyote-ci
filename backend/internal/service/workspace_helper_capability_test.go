@@ -1,19 +1,24 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 func TestWorkspaceHelperCapabilityServiceExchangeAndAuthorize(t *testing.T) {
 	now := time.Date(2026, time.September, 2, 12, 0, 0, 0, time.UTC)
 	jobs := &workspaceHelperExecutionJobs{job: activeWorkspaceHelperJob(now)}
+	jobs.job.BuildID, jobs.job.StepID, jobs.job.AttemptNumber = "build-1", "step-1", 2
 	identities := &workspaceHelperIdentityVerifier{identity: verifiedWorkspaceHelperIdentity("pod-1", "claim")}
 	service, err := NewWorkspaceHelperCapabilityService(jobs, &workspaceHelperCacheBuildFake{}, identities, strings.Repeat("a", 32))
 	if err != nil {
@@ -21,15 +26,27 @@ func TestWorkspaceHelperCapabilityServiceExchangeAndAuthorize(t *testing.T) {
 	}
 	service.now = func() time.Time { return now }
 
-	token, capability, exchangeErr := service.Exchange(context.Background(), "projected-token", domain.WorkspaceHelperCapability{ExecutionJobID: "job-1", PodUID: "pod-1", Role: domain.WorkspaceHelperRolePrepare})
+	exchangeContext, exchangeOperation := observability.ObserveWorkspaceHelper(t.Context())
+	token, capability, exchangeErr := service.Exchange(exchangeContext, "projected-token", domain.WorkspaceHelperCapability{ExecutionJobID: "job-1", PodUID: "pod-1", Role: domain.WorkspaceHelperRolePrepare})
 	if exchangeErr != nil {
 		t.Fatalf("exchange: %v", exchangeErr)
 	}
 	if capability.ExpiresAt.Sub(now) != workspaceHelperCapabilityLifetime {
 		t.Fatalf("expiration=%s", capability.ExpiresAt)
 	}
-	if _, authorizeErr := service.Authorize(context.Background(), token, "job-1", "pod-1", domain.WorkspaceHelperRolePrepare); authorizeErr != nil {
+	authorizeContext, authorizeOperation := observability.ObserveWorkspaceHelper(t.Context())
+	if _, authorizeErr := service.Authorize(authorizeContext, token, "job-1", "pod-1", domain.WorkspaceHelperRolePrepare); authorizeErr != nil {
 		t.Fatalf("authorize: %v", authorizeErr)
+	}
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	observability.LogExecutionLifecycle("INFO", "exchange", "control_plane", exchangeOperation.Fields...)
+	observability.LogExecutionLifecycle("INFO", "authorized", "control_plane", authorizeOperation.Fields...)
+	if logged := output.String(); strings.Count(logged, "build_id=build-1 step_id=step-1 execution_job_id=job-1") != 2 || strings.Count(logged, "helper_role=prepare k8s_pod_uid=pod-1") != 2 ||
+		strings.Contains(logged, token) || strings.Contains(logged, "projected-token") || jobs.getCalls != 2 {
+		t.Fatalf("job lookups=%d; verified records=%s", jobs.getCalls, logged)
 	}
 	for _, testCase := range []struct {
 		name string
@@ -47,13 +64,81 @@ func TestWorkspaceHelperCapabilityServiceExchangeAndAuthorize(t *testing.T) {
 			}
 		})
 	}
-	if _, authorizeErr := service.Authorize(context.Background(), token+"x", "job-1", "pod-1", domain.WorkspaceHelperRolePrepare); !errors.Is(authorizeErr, ErrWorkspaceHelperUnauthorized) {
+	invalidContext, invalidOperation := observability.ObserveWorkspaceHelper(t.Context())
+	if _, authorizeErr := service.Authorize(invalidContext, token+"x", "job-1", "pod-1", domain.WorkspaceHelperRolePrepare); !errors.Is(authorizeErr, ErrWorkspaceHelperUnauthorized) {
 		t.Fatalf("tampered token error=%v", authorizeErr)
+	}
+	if len(invalidOperation.Fields) != 0 || jobs.getCalls != 2 {
+		t.Fatalf("unverified request recorded identity or queried for it: %+v, lookups=%d", invalidOperation.Fields, jobs.getCalls)
 	}
 	service.now = func() time.Time { return capability.ExpiresAt }
 	if _, authorizeErr := service.Authorize(context.Background(), token, "job-1", "pod-1", domain.WorkspaceHelperRolePrepare); !errors.Is(authorizeErr, ErrWorkspaceHelperUnauthorized) {
 		t.Fatalf("expired token error=%v", authorizeErr)
 	}
+}
+
+func TestWorkspaceHelperCapabilityExchangeRecordsVerifiedResourceMismatch(t *testing.T) {
+	now := time.Date(2026, time.September, 2, 12, 0, 0, 0, time.UTC)
+	source := "version: 1\npipeline: {image: alpine}\nsteps:\n  - {name: test, run: echo, resource_profile: large}\n"
+	resolved, resolveErr := pipeline.LoadAndResolve([]byte(source))
+	if resolveErr != nil {
+		t.Fatal(resolveErr)
+	}
+	spec := domain.ExecutionJobSpec{Version: 2, ExecutionKind: domain.ExecutionKindShell, Resources: &domain.ExecutionResources{Profile: "large", CPUMillis: 4000, MemoryMiB: 8192}}
+	specJSON, specErr := spec.ToJSON()
+	if specErr != nil {
+		t.Fatal(specErr)
+	}
+	job := activeWorkspaceHelperJob(now)
+	job.BuildID, job.StepID, job.NodeID = "build-1", "step-1", resolved.Steps[0].NodeID
+	job.SpecVersion, job.ResolvedSpecJSON, job.SpecDigest = spec.Version, specJSON, domain.BuildSpecDigest(specJSON)
+	jobs := &workspaceHelperMismatchJobs{workspaceHelperExecutionJobs: workspaceHelperExecutionJobs{job: job}}
+	identity := verifiedWorkspaceHelperIdentity("pod-1", "claim")
+	identity.PodName = "verified-pod"
+	verifier := &workspaceHelperMismatchVerifier{workspaceHelperIdentityVerifier{identity: identity}}
+	svc, serviceErr := NewWorkspaceHelperCapabilityService(jobs, &workspaceHelperCacheBuildFake{build: domain.Build{PipelineConfigYAML: &source}}, verifier, strings.Repeat("a", 32))
+	if serviceErr != nil {
+		t.Fatal(serviceErr)
+	}
+	svc.now = func() time.Time { return now }
+	ctx, operation := observability.ObserveWorkspaceHelper(t.Context())
+	token, _, exchangeErr := svc.Exchange(ctx, "projected-token", domain.WorkspaceHelperCapability{ExecutionJobID: job.ID, PodUID: identity.PodUID, Role: domain.WorkspaceHelperRolePrepare})
+	if token != "" || !errors.Is(exchangeErr, ErrResourceMismatch) || jobs.getCalls != 1 || jobs.failureCalls != 1 ||
+		jobs.failure.JobID != job.ID || !jobs.failure.StepRequest.RequireClaim || jobs.failure.ClaimToken != *job.ClaimToken {
+		t.Fatalf("unexpected mismatch outcome: issued=%t err=%v lookups=%d completions=%d", token != "", exchangeErr, jobs.getCalls, jobs.failureCalls)
+	}
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	observability.LogExecutionLifecycle("WARN", "helper_operation_finished", "control_plane", operation.Fields...)
+	logged := output.String()
+	if !strings.Contains(logged, "build_id=build-1 step_id=step-1 execution_job_id=job-1") ||
+		!strings.Contains(logged, "helper_role=prepare k8s_pod_uid=pod-1 k8s_pod_name=verified-pod k8s_job_uid=job-uid k8s_namespace=ci") ||
+		strings.Contains(logged, "projected-token") || strings.Contains(logged, identity.ClaimDigest) {
+		t.Fatalf("unexpected mismatch attribution: %s", logged)
+	}
+}
+
+type workspaceHelperMismatchVerifier struct {
+	workspaceHelperIdentityVerifier
+}
+
+func (*workspaceHelperMismatchVerifier) VerifyPodResources(context.Context, domain.WorkspaceHelperCapability, domain.ExecutionResources) error {
+	return ErrResourceMismatch
+}
+
+type workspaceHelperMismatchJobs struct {
+	workspaceHelperExecutionJobs
+	repository.ExecutionJobCompletionRepository
+	failure      repository.CompleteFailedStepAndJobRequest
+	failureCalls int
+}
+
+func (jobs *workspaceHelperMismatchJobs) CompleteFailedStepAndJob(_ context.Context, request repository.CompleteFailedStepAndJobRequest) (repository.CompleteStepResult, domain.ExecutionJob, repository.StepCompletionOutcome, error) {
+	jobs.failure = request
+	jobs.failureCalls++
+	return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionCompleted, nil
 }
 
 func TestWorkspaceHelperCapabilityReclaimsBoundWorkload(t *testing.T) {
@@ -242,9 +327,10 @@ func (v *workspaceHelperIdentityVerifier) VerifyWorkspaceHelper(context.Context,
 }
 
 type workspaceHelperExecutionJobs struct {
-	binding repository.WorkloadBinding
-	job     domain.ExecutionJob
-	err     error
+	binding  repository.WorkloadBinding
+	job      domain.ExecutionJob
+	err      error
+	getCalls int
 }
 
 func (r *workspaceHelperExecutionJobs) BindWorkload(_ context.Context, _ string, binding repository.WorkloadBinding, launch string) (string, error) {
@@ -259,6 +345,7 @@ func (r *workspaceHelperExecutionJobs) BindWorkload(_ context.Context, _ string,
 }
 
 func (r *workspaceHelperExecutionJobs) GetJobByID(context.Context, string) (domain.ExecutionJob, error) {
+	r.getCalls++
 	return r.job, r.err
 }
 func (*workspaceHelperExecutionJobs) CreateJobsForBuild(context.Context, []domain.ExecutionJob) ([]domain.ExecutionJob, error) {

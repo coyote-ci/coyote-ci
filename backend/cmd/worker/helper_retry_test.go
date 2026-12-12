@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -97,6 +99,10 @@ func TestHelperRequestTimeoutsAndJitter(t *testing.T) {
 }
 
 func TestHelperCapabilityRetriesTimeoutAndConnectionFailure(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	synctest.Test(t, func(t *testing.T) {
 		attempts := 0
 		start := time.Now()
@@ -118,11 +124,17 @@ func TestHelperCapabilityRetriesTimeoutAndConnectionFailure(t *testing.T) {
 				return helperTestResponse(201, `{"data":{"capability":"issued","expires_at":"2026-12-10T18:00:00Z"}}`), nil
 			}
 		})
-		capability, err := exchangeHelperCapability(t.Context(), "https://helper.test", "projected", "job", "pod", domain.WorkspaceHelperRolePrepare, helperRequestLimit{})
+		ctx := context.WithValue(t.Context(), helperDiagnosticKey{}, &helperObservation{})
+		capability, err := exchangeHelperCapability(ctx, "https://helper.test", "projected", "job", "pod", domain.WorkspaceHelperRolePrepare, helperRequestLimit{})
 		if err != nil || capability.token != "issued" || capability.limit.reason != "capability expiration" || attempts != 3 {
 			t.Fatalf("exchange attempts=%d err=%v", attempts, err)
 		}
 	})
+	if logged := output.String(); strings.Count(logged, "event=helper_operation_finished") != 1 ||
+		!strings.Contains(logged, "execution_job_id=job k8s_pod_uid=pod helper_role=prepare operation=capability_exchange outcome=recovered http_retries=2 ownership_retries=0") ||
+		strings.Contains(logged, "projected") || strings.Contains(logged, "issued") || strings.Contains(logged, "https://") {
+		t.Fatalf("unexpected helper retry records: %s", logged)
+	}
 }
 
 func TestHelperRequestOverallAndCredentialBudgets(t *testing.T) {

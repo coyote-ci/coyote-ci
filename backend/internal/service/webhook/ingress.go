@@ -138,6 +138,20 @@ func (s *DeliveryIngressService) ProcessVerifiedEvent(ctx context.Context, deliv
 	s.metrics.IncOutcome(verified.Provider, readOptionalDeliveryString(verified.EventType), observability.WebhookOutcomeDeliveriesVerified)
 
 	triggerResult, triggerErr := s.jobService.TriggerWebhookEvent(ctx, trigger)
+	var deliveryField observability.LifecycleField
+	if len(verified.DeliveryID) == 36 {
+		if id, parseErr := uuid.Parse(verified.DeliveryID); parseErr == nil && strings.EqualFold(id.String(), verified.DeliveryID) {
+			deliveryField = observability.LifecycleValue("delivery_id", id.String())
+		}
+	}
+	for _, matched := range triggerResult.Builds {
+		observability.LogExecutionLifecycle("INFO", "build_queued", "control_plane",
+			observability.LifecycleValue("build_id", matched.Build.ID),
+			observability.LifecycleValue("trigger_kind", "webhook"),
+			observability.LifecycleValue("provider", verified.Provider),
+			deliveryField,
+		)
+	}
 	if triggerErr != nil {
 		failed, markErr := s.MarkFailed(ctx, verified, triggerErr.Error())
 		result := DeliveryIngressResult{Delivery: failed, Trigger: triggerResult}

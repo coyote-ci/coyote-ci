@@ -180,6 +180,9 @@ func retryHelperRequest[Result any](ctx context.Context, policy helperRetryPolic
 			return stop(budgetStop, context.DeadlineExceeded)
 		}
 		attempts++
+		if observation, ok := ctx.Value(helperDiagnosticKey{}).(*helperObservation); ok && attempts > 1 {
+			observation.httpRetries++
+		}
 		value, err := attempt(min(policy.attempt, remaining))
 		if err == nil {
 			recordHelperRecovery(ctx, attempts)

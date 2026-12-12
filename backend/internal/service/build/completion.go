@@ -62,7 +62,7 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 	if stepStatus == domain.BuildStepStatusSuccess && strings.TrimSpace(request.JobID) != "" {
 		atomicRepo, ok := s.executionJobRepo.(repository.ExecutionJobCompletionRepository)
 		if !ok {
-			return StepCompletionReport{CompletionOutcome: repository.StepCompletionInvalidTransition}, errors.New("execution job repository does not support atomic successful completion")
+			return unconfirmedStepCompletion(errors.New("execution job repository does not support atomic successful completion"))
 		}
 		completed, _, outcome, completeErr := atomicRepo.CompleteSuccessfulStepAndJob(ctx, repository.CompleteSuccessfulStepAndJobRequest{
 			JobID: request.JobID, ClaimToken: claimToken, FinishedAt: result.FinishedAt, ExitCode: result.ExitCode,
@@ -70,7 +70,7 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 			StepRequest: repository.CompleteStepRequest{BuildID: request.BuildID, StepIndex: request.StepIndex, ClaimToken: claimToken, RequireClaim: true, Update: completionUpdate},
 		})
 		if completeErr != nil {
-			return StepCompletionReport{CompletionOutcome: repository.StepCompletionInvalidTransition}, mapRepoErr(completeErr)
+			return unconfirmedStepCompletion(mapRepoErr(completeErr))
 		}
 		report := StepCompletionReport{Step: completed.Step, CompletionOutcome: outcome, BuildBecameSuccessful: outcome == repository.StepCompletionCompleted && completed.BuildBecameSuccessful}
 		report.SideEffectErr = s.postTerminalBuildByID(ctx, request.BuildID, report.BuildBecameSuccessful, deferArtifactTagging)
@@ -90,7 +90,7 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 	if stepStatus == domain.BuildStepStatusFailed && strings.TrimSpace(request.JobID) != "" {
 		atomicRepo, ok := s.executionJobRepo.(repository.ExecutionJobCompletionRepository)
 		if !ok {
-			return StepCompletionReport{CompletionOutcome: repository.StepCompletionInvalidTransition}, errors.New("execution job repository does not support atomic failed completion")
+			return unconfirmedStepCompletion(errors.New("execution job repository does not support atomic failed completion"))
 		}
 		message := "step execution failed"
 		if stepError != nil {
@@ -103,7 +103,7 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 			StepRequest: repository.CompleteStepRequest{BuildID: request.BuildID, StepIndex: request.StepIndex, ClaimToken: claimToken, RequireClaim: true, Update: completionUpdate},
 		})
 		if completeErr != nil {
-			return StepCompletionReport{CompletionOutcome: repository.StepCompletionInvalidTransition}, mapRepoErr(completeErr)
+			return unconfirmedStepCompletion(mapRepoErr(completeErr))
 		}
 		report := StepCompletionReport{Step: completed.Step, CompletionOutcome: outcome}
 		report.SideEffectErr = s.postTerminalBuildByID(ctx, request.BuildID, false, deferArtifactTagging)
@@ -128,7 +128,7 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 		Update:       completionUpdate,
 	})
 	if err != nil {
-		return StepCompletionReport{CompletionOutcome: repository.StepCompletionInvalidTransition}, mapRepoErr(err)
+		return unconfirmedStepCompletion(mapRepoErr(err))
 	}
 
 	if completionResult.Outcome != repository.StepCompletionCompleted {
@@ -151,6 +151,10 @@ func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunS
 	}
 
 	return report, nil
+}
+
+func unconfirmedStepCompletion(err error) (StepCompletionReport, error) {
+	return StepCompletionReport{CompletionOutcome: repository.StepCompletionInvalidTransition, CompletionUnconfirmed: true}, err
 }
 
 func executionFailureKind(result runner.RunStepResult) domain.ExecutionFailureKind {

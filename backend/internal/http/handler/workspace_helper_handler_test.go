@@ -203,7 +203,8 @@ func TestWorkspaceHelperPrepareDiagnosticsDoNotExposeProviderErrors(t *testing.T
 			handler.PrepareWorkspace(response, request)
 			body := response.Body.String()
 			operatorLog := output.String()
-			if response.Code != http.StatusInternalServerError || !strings.Contains(body, `"code":"`+string(test.code)+`"`) || !strings.Contains(operatorLog, "execution_job_id="+jobID+" pod_uid=unknown operation="+test.operation) {
+			if response.Code != http.StatusInternalServerError || !strings.Contains(body, `"code":"`+string(test.code)+`"`) ||
+				!strings.Contains(operatorLog, "operation=workspace_prepare") || !strings.Contains(operatorLog, "reason="+test.operation) || strings.Contains(operatorLog, jobID) {
 				t.Fatalf("status=%d body=%s log=%s", response.Code, body, operatorLog)
 			}
 			for _, secret := range []string{"signed-url-secret", "provider-key", "projected-token", "capability-secret"} {
@@ -256,7 +257,7 @@ func TestWorkspaceHelperPrepareArchiveFailureDiagnostics(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, "/api/internal/workspace-helper/prepare", strings.NewReader(`{"execution_job_id":"491c9397-2541-4340-aab7-5779d346099f","pod_uid":"8050cda1-aa08-441b-a1fd-05c27ff89c18"}`))
 			request.Header.Set("Authorization", "Bearer capability-secret")
 			workspacePrepareHandlerForTest(payload).PrepareWorkspace(writer, request)
-			if response.Code != test.want || !strings.Contains(output.String(), "operation="+test.operation) {
+			if response.Code != test.want || !strings.Contains(output.String(), "reason="+test.operation) {
 				t.Fatalf("status=%d want=%d log=%q", response.Code, test.want, output.String())
 			}
 			if strings.Contains(output.String()+response.Body.String(), privateValue) {
@@ -529,12 +530,19 @@ func TestLogWorkspaceCacheArchiveRejectionClassifiesLimits(t *testing.T) {
 	log.SetOutput(&output)
 	t.Cleanup(func() { log.SetOutput(oldOutput) })
 
-	logWorkspaceCacheArchiveRejection(fmt.Errorf("%w: cache archive: %w", service.ErrWorkspaceHelperCacheInvalidInput, &workspace.WorkspaceRevisionEntryLimitError{ObservedEntries: 100001, MaxEntries: 100000}), "job-1", "go", "go:abc")
+	recordRejection := func(err error) {
+		request := httptest.NewRequest(http.MethodPost, "/", nil)
+		writer, _, observation, finish := observeHelperRequest(httptest.NewRecorder(), request, "cache_save")
+		recordCacheArchiveRejection(observation, err)
+		writer.WriteHeader(http.StatusBadRequest)
+		finish()
+	}
+	recordRejection(fmt.Errorf("%w: cache archive: %w", service.ErrWorkspaceHelperCacheInvalidInput, &workspace.WorkspaceRevisionEntryLimitError{ObservedEntries: 100001, MaxEntries: 100000}))
 	if logged := output.String(); !strings.Contains(logged, "reason=entry_limit_exceeded") || !strings.Contains(logged, "observed_entries=100001") || !strings.Contains(logged, "configured_max_entries=100000") {
 		t.Fatalf("entry limit log=%q", logged)
 	}
 	output.Reset()
-	logWorkspaceCacheArchiveRejection(fmt.Errorf("%w: cache archive: %w", service.ErrWorkspaceHelperCacheInvalidInput, &workspace.WorkspaceRevisionSizeLimitError{ObservedBytes: 5, MaxBytes: 4}), "job-1", "go", "go:abc")
+	recordRejection(fmt.Errorf("%w: cache archive: %w", service.ErrWorkspaceHelperCacheInvalidInput, &workspace.WorkspaceRevisionSizeLimitError{ObservedBytes: 5, MaxBytes: 4}))
 	if logged := output.String(); !strings.Contains(logged, "reason=expanded_size_limit_exceeded") || !strings.Contains(logged, "observed_bytes=5") || !strings.Contains(logged, "configured_max_bytes=4") {
 		t.Fatalf("size limit log=%q", logged)
 	}

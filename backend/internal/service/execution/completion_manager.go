@@ -11,11 +11,12 @@ import (
 )
 
 // StepCompletionReport captures lifecycle completion outcome and post-persist side-effect state.
-// CompletionOutcome reflects only persisted lifecycle handling.
+// CompletionUnconfirmed marks a fallback outcome when lifecycle handling could not be confirmed.
 // SideEffectErr is set only when persistence completed and a non-lifecycle side effect failed.
 type StepCompletionReport struct {
 	Step                  domain.BuildStep
 	CompletionOutcome     repository.StepCompletionOutcome
+	CompletionUnconfirmed bool
 	BuildBecameSuccessful bool
 	SideEffectErr         error
 }

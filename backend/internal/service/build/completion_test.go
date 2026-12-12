@@ -198,7 +198,7 @@ func TestBuildService_HandleStepResult_AtomicSynchronousOutcomes(t *testing.T) {
 				beforeSteps, _ := builds.GetStepsByBuildID(context.Background(), request.BuildID)
 				beforeJob, _ := jobs.GetJobByID(context.Background(), request.JobID)
 				report, completeErr := service.HandleStepResult(context.Background(), request, result)
-				if completeErr != nil || report.CompletionOutcome != wantOutcome || report.BuildBecameSuccessful {
+				if completeErr != nil || report.CompletionOutcome != wantOutcome || report.CompletionUnconfirmed || report.BuildBecameSuccessful {
 					t.Fatalf("completion=%+v err=%v, want %s", report, completeErr, wantOutcome)
 				}
 				afterBuild, _ := builds.GetByID(context.Background(), request.BuildID)
@@ -226,7 +226,7 @@ func TestBuildService_HandleStepResult_AtomicSynchronousPersistenceErrors(t *tes
 						}{jobs})
 					}
 					report, completeErr := service.HandleStepResult(context.Background(), request, runner.RunStepResult{Status: status})
-					if report.CompletionOutcome != repository.StepCompletionInvalidTransition || report.SideEffectErr != nil || completeErr == nil {
+					if report.CompletionOutcome != repository.StepCompletionInvalidTransition || !report.CompletionUnconfirmed || report.SideEffectErr != nil || completeErr == nil {
 						t.Fatalf("persistence error reported as successful lifecycle/side effect: %+v err=%v", report, completeErr)
 					}
 					if unavailable {
@@ -238,7 +238,7 @@ func TestBuildService_HandleStepResult_AtomicSynchronousPersistenceErrors(t *tes
 					}
 					service.runner = &fakeRunner{result: runner.RunStepResult{Status: status}}
 					_, runReport, runErr := service.RunStep(context.Background(), request)
-					if runErr == nil || runErr.Error() != completeErr.Error() || runReport.SideEffectErr != nil || runReport.CompletionOutcome != repository.StepCompletionInvalidTransition {
+					if runErr == nil || runErr.Error() != completeErr.Error() || runReport.SideEffectErr != nil || runReport.CompletionOutcome != repository.StepCompletionInvalidTransition || !runReport.CompletionUnconfirmed {
 						t.Fatalf("synchronous manager lost persistence error: report=%+v err=%v", runReport, runErr)
 					}
 					build, _ := builds.GetByID(context.Background(), request.BuildID)

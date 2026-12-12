@@ -1,9 +1,11 @@
 package kubernetes
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"strings"
 	"testing"
 	"time"
@@ -526,6 +528,75 @@ func TestControllerRestartReclaimsExistingDeterministicJob(t *testing.T) {
 	if client.createCalls != 0 || service.renewCalls != 1 {
 		t.Fatalf("creates=%d renewals=%d", client.createCalls, service.renewCalls)
 	}
+}
+
+func TestControllerLifecycleTracksAttachmentAndReplacementWithoutExtraReads(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	step := testStep()
+	step.WorkerID, step.ClaimToken = "worker-a", "secret-claim-a"
+	client := &lifecycleTestClient{fakeClient: newFakeClient()}
+	controller := NewController(client, &fakeExecutionService{step: step, found: true}, nil, "default")
+	reconcile := func(controller *Controller) {
+		t.Helper()
+		if reconcileErr := controller.Reconcile(t.Context()); reconcileErr != nil {
+			t.Fatal(reconcileErr)
+		}
+	}
+	reconcile(controller)
+	name := jobName(step.JobID)
+	job := client.jobs[name]
+	client.pods = []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{
+		Name: "pod-one", Namespace: "default", UID: "pod-uid-one", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
+	}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "build", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}}
+	reconcile(controller)
+	started := time.Now()
+	client.pods[0].Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+		ExitCode: 23, StartedAt: metav1.NewTime(started), FinishedAt: metav1.NewTime(started.Add(time.Second)), Message: "private-container-output",
+	}}
+	reconcile(controller)
+	replacement := job.DeepCopy()
+	replacement.UID = "job-uid-two"
+	client.jobs[name] = replacement
+	client.pods[0].UID = "unverified-pod-uid"
+	reconcile(controller)
+	step.WorkerID, step.ClaimToken = "worker-b", "secret-claim-b"
+	reconcile(NewController(client, &fakeExecutionService{step: step, found: true}, nil, "default"))
+	logged := output.String()
+	for event, want := range map[string]int{"k8s_workload_created": 1, "k8s_workload_attached": 2, "k8s_workload_replaced": 1, "k8s_pod_observed": 1, "execution_started": 1, "execution_result_observed": 1, "execution_completed": 0} {
+		if count := strings.Count(logged, "event="+event+" "); count != want {
+			t.Fatalf("%s count=%d want=%d: %s", event, count, want, logged)
+		}
+	}
+	if client.createCalls != 1 || client.jobReads != 5 || client.podReads != 5 ||
+		!strings.Contains(logged, "k8s_job_uid=job-uid-two previous_k8s_job_uid=job-uid-one") ||
+		!strings.Contains(logged, "k8s_pod_uid=pod-uid-one exit_code=23 duration_ms=1000") ||
+		strings.Contains(logged, "private-container-output") || strings.Contains(logged, "unverified-pod-uid") || strings.Contains(logged, "secret-claim-") {
+		t.Fatalf("gets=%d pod lists=%d creates=%d logs=%s", client.jobReads, client.podReads, client.createCalls, logged)
+	}
+}
+
+type lifecycleTestClient struct {
+	*fakeClient
+	jobReads int
+	podReads int
+}
+
+func (client *lifecycleTestClient) CreateJob(ctx context.Context, namespace string, job *batchv1.Job) (*batchv1.Job, error) {
+	job.UID = "job-uid-one"
+	return client.fakeClient.CreateJob(ctx, namespace, job)
+}
+
+func (client *lifecycleTestClient) GetJob(ctx context.Context, namespace, name string) (*batchv1.Job, error) {
+	client.jobReads++
+	return client.fakeClient.GetJob(ctx, namespace, name)
+}
+
+func (client *lifecycleTestClient) ListPods(ctx context.Context, namespace, selector string) ([]corev1.Pod, error) {
+	client.podReads++
+	return client.fakeClient.ListPods(ctx, namespace, selector)
 }
 
 func TestControllerDoesNotCompleteAfterStaleClaim(t *testing.T) {

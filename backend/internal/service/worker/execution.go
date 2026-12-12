@@ -3,11 +3,11 @@ package worker
 import (
 	"context"
 	"errors"
-	"log"
 	"sync/atomic"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
@@ -30,10 +30,11 @@ func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step W
 		finishedAt := time.Now().UTC()
 		report.Step.Status = domain.BuildStepStatusCanceled
 		report.Step.FinishedAt = &finishedAt
-		log.Printf("skipping execution for terminal build: build_id=%s step=%s status=%s", step.BuildID, step.StepName, build.Status)
+		step.logLifecycle("DEBUG", "execution_skipped", observability.LifecycleValue("reason", "build_terminal"))
 		return report, nil
 	}
 	if buildErr != nil && !errors.Is(buildErr, buildsvc.ErrBuildNotFound) {
+		step.logLifecycle("ERROR", "execution_start_failed", observability.LifecycleValue("reason", "build_lookup_failed"))
 		return report, buildErr
 	}
 	requested, profileErr := pipeline.ResourceProfileForNode(build.PipelineConfigYAML, step.NodeID)
@@ -52,8 +53,7 @@ func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step W
 		return report, completeErr
 	}
 
-	log.Printf("claimed runnable work: build_id=%s step=%s", step.BuildID, step.StepName)
-	log.Printf("starting execution: build_id=%s step=%s", step.BuildID, step.StepName)
+	step.logLifecycle("INFO", "execution_started")
 
 	startedAt := time.Now().UTC()
 	report.Step.Status = domain.BuildStepStatusRunning
@@ -75,7 +75,7 @@ func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step W
 				w.recordHeartbeat(heartbeatCtx, true)
 				cont, renewErr := w.renewStepLease(heartbeatCtx, step)
 				if renewErr != nil {
-					log.Printf("lease renewal error: build_id=%s step=%s err=%v", step.BuildID, step.StepName, renewErr)
+					step.logLifecycle("DEBUG", "execution_lease_renewal_failed", observability.LifecycleValue("reason", "lease_persist_failed"))
 					continue
 				}
 				if !cont {
@@ -107,33 +107,27 @@ func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step W
 	completedAt := time.Now().UTC()
 	report.Step.FinishedAt = &completedAt
 	completionOutcome := completionReport.CompletionOutcome
+	step.logCompletion(result, completionReport, err)
 	if completionReport.SideEffectErr != nil {
-		log.Printf("post-persist side-effect failed: build_id=%s step=%s err=%v", step.BuildID, step.StepName, completionReport.SideEffectErr)
 		sideEffectMessage := completionReport.SideEffectErr.Error()
 		report.SideEffectError = &sideEffectMessage
 	}
 
 	if err != nil {
-		log.Printf("execution completed: build_id=%s step=%s status=%s exit_code=%d", step.BuildID, step.StepName, runner.RunStepStatusFailed, result.ExitCode)
 		report.Step.Status = domain.BuildStepStatusFailed
 		return report, err
 	}
 
 	if completionOutcome == repository.StepCompletionStaleClaim {
-		staleCount := atomic.AddInt64(&w.staleComplete, 1)
-		log.Printf("stale completion ignored: build_id=%s step=%s stale_completion_count=%d", step.BuildID, step.StepName, staleCount)
+		atomic.AddInt64(&w.staleComplete, 1)
 		return report, nil
 	}
 	if completionOutcome == repository.StepCompletionDuplicateTerminal {
-		log.Printf("duplicate terminal completion ignored: build_id=%s step=%s", step.BuildID, step.StepName)
 		return report, nil
 	}
 	if completionOutcome == repository.StepCompletionInvalidTransition {
-		log.Printf("invalid transition completion ignored: build_id=%s step=%s", step.BuildID, step.StepName)
 		return report, nil
 	}
-
-	log.Printf("execution completed: build_id=%s step=%s status=%s exit_code=%d", step.BuildID, step.StepName, result.Status, result.ExitCode)
 
 	if result.Status == runner.RunStepStatusSuccess {
 		report.Step.Status = domain.BuildStepStatusSuccess
@@ -142,4 +136,31 @@ func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step W
 
 	report.Step.Status = domain.BuildStepStatusFailed
 	return report, nil
+}
+
+func (step WorkerRunnableStep) logLifecycle(level, event string, fields ...observability.LifecycleField) {
+	observability.LogExecutionLifecycle(level, event, "worker", append(step.LifecycleFields(), fields...)...)
+}
+
+func (step WorkerRunnableStep) logCompletion(result runner.RunStepResult, report buildsvc.StepCompletionReport, runErr error) {
+	switch {
+	case report.CompletionUnconfirmed:
+	case report.CompletionOutcome == repository.StepCompletionCompleted:
+		fields := []observability.LifecycleField{
+			observability.LifecycleValue("outcome", string(result.Status)),
+			observability.LifecycleNumber("exit_code", int64(result.ExitCode)),
+		}
+		if !result.StartedAt.IsZero() && !result.FinishedAt.IsZero() && !result.FinishedAt.Before(result.StartedAt) {
+			fields = append(fields, observability.LifecycleNumber("duration_ms", result.FinishedAt.Sub(result.StartedAt).Milliseconds()))
+		}
+		step.logLifecycle("INFO", "execution_completed", fields...)
+	case report.CompletionOutcome == repository.StepCompletionStaleClaim, report.CompletionOutcome == repository.StepCompletionInvalidTransition:
+		step.logLifecycle("WARN", "execution_completion_rejected", observability.LifecycleValue("reason", string(report.CompletionOutcome)))
+	}
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		step.logLifecycle("ERROR", "execution_failed", observability.LifecycleValue("reason", "execution_or_persistence_failed"))
+	}
+	if report.SideEffectErr != nil {
+		step.logLifecycle("WARN", "execution_side_effect_failed", observability.LifecycleValue("reason", "post_persist_side_effect_failed"))
+	}
 }

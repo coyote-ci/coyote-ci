@@ -343,13 +343,12 @@ describe("service account directory and details", () => {
   });
 
   it("keeps slug read-only and patches only changed metadata, including null to clear", async () => {
-    vi.mocked(updateServiceAccount)
-      .mockResolvedValueOnce({ ...publisher, description: null })
-      .mockResolvedValueOnce({
-        ...publisher,
-        description: null,
-        display_name: "Revised",
-      });
+    let account = detail;
+    vi.mocked(getServiceAccount).mockImplementation(async () => account);
+    vi.mocked(updateServiceAccount).mockImplementation(async (_id, patch) => {
+      account = { ...account, ...patch };
+      return account;
+    });
     renderPage();
     const slug = await screen.findByLabelText("Slug");
     expect(slug).toHaveValue(publisher.slug);
@@ -363,11 +362,10 @@ describe("service account directory and details", () => {
         description: null,
       }),
     );
-    await waitFor(() =>
-      expect(screen.getByLabelText("Description")).not.toBe(
-        slug.closest("fieldset")?.querySelector("textarea"),
-      ),
-    );
+    await waitFor(() => expect(button("Save details")).toBeEnabled());
+    expect(screen.getByLabelText("Description")).toHaveValue("");
+    click("Save details");
+    expect(updateServiceAccount).toHaveBeenCalledTimes(1);
     fill("Display name", "  Revised  ");
     click("Save details");
     expect(
@@ -441,16 +439,21 @@ describe("service account directory and details", () => {
   });
 
   it("confirms both lifecycle actions and refreshes account and credential metadata", async () => {
-    const disabled = { ...detail, status: "inactive" as const };
-    vi.mocked(getServiceAccount)
-      .mockResolvedValueOnce(detail)
-      .mockResolvedValueOnce(disabled)
-      .mockResolvedValueOnce(detail);
-    vi.mocked(disableServiceAccount).mockResolvedValue(disabled);
-    vi.mocked(reactivateServiceAccount).mockResolvedValue(publisher);
-    vi.mocked(listServiceAccountCredentials)
-      .mockResolvedValueOnce([oldCredential])
-      .mockResolvedValue([{ ...oldCredential, revoked_at: lastUsedAt }]);
+    let account = detail;
+    let credentials = [oldCredential];
+    vi.mocked(getServiceAccount).mockImplementation(async () => account);
+    vi.mocked(disableServiceAccount).mockImplementation(async () => {
+      account = { ...account, status: "inactive" };
+      credentials = [{ ...oldCredential, revoked_at: lastUsedAt }];
+      return account;
+    });
+    vi.mocked(reactivateServiceAccount).mockImplementation(async () => {
+      account = { ...account, status: "active" };
+      return account;
+    });
+    vi.mocked(listServiceAccountCredentials).mockImplementation(
+      async () => credentials,
+    );
     renderPage();
     await screen.findByText("Unexpired");
     click("Disable account");
@@ -462,9 +465,13 @@ describe("service account directory and details", () => {
     click("Cancel");
     expect(disableServiceAccount).not.toHaveBeenCalled();
     click("Disable account");
+    vi.mocked(getServiceAccount).mockClear();
+    vi.mocked(listServiceAccountCredentials).mockClear();
     click("Confirm disable");
     expect(await screen.findByText("Inactive")).toBeTruthy();
     expect(await screen.findByText("Revoked", { selector: "td" })).toBeTruthy();
+    expect(getServiceAccount).toHaveBeenCalledWith(publisher.id);
+    expect(listServiceAccountCredentials).toHaveBeenCalledWith(publisher.id);
     expect(screen.getByRole("link", { name: project.name })).toBeTruthy();
     expect(
       screen.queryByRole("button", { name: "Issue credential" }),
@@ -475,6 +482,8 @@ describe("service account directory and details", () => {
         /issue new credentials before this account can authenticate again/i,
       ),
     ).toHaveTextContent("Reactivation will not restore previous credentials.");
+    vi.mocked(getServiceAccount).mockClear();
+    vi.mocked(listServiceAccountCredentials).mockClear();
     click("Confirm reactivation");
     expect(await screen.findByText("Active")).toBeTruthy();
     expect(button("Issue credential")).toBeEnabled();
@@ -483,8 +492,8 @@ describe("service account directory and details", () => {
     expect(reactivateServiceAccount).toHaveBeenCalledExactlyOnceWith(
       publisher.id,
     );
-    expect(getServiceAccount).toHaveBeenCalledTimes(3);
-    expect(listServiceAccountCredentials).toHaveBeenCalledTimes(3);
+    expect(getServiceAccount).toHaveBeenCalledWith(publisher.id);
+    expect(listServiceAccountCredentials).toHaveBeenCalledWith(publisher.id);
   });
 });
 

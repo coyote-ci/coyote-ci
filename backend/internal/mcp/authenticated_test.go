@@ -104,6 +104,7 @@ func TestAuthenticatedMCPRejectsInvalidCredentials(t *testing.T) {
 		{name: "missing"},
 		{name: "malformed", token: "Bearer invalid"},
 		{name: "invalid", token: "Bearer coyote_pat_not-a-real-token"},
+		{name: "unsupported machine credential", token: "Bearer coyote_sa_unsupported"},
 		{name: "expired", token: "Bearer " + fixture.expiredToken},
 		{name: "revoked", token: "Bearer " + fixture.revokedToken},
 	}
@@ -365,7 +366,7 @@ func TestPATAuthenticationPreservesPrincipalIdentityAndScopes(t *testing.T) {
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 
-	if principal.User.ID != "viewer-1" || principal.APIToken == nil {
+	if principal.ID != "viewer-1" || principal.Kind != authorization.PrincipalKindHuman || principal.GlobalRole != domain.GlobalRoleUser || principal.APIToken == nil {
 		t.Fatalf("unexpected principal: %+v", principal)
 	}
 	if !domain.HasAPITokenScope(principal.APIToken.Scopes, domain.APITokenScopeBuildRead) {
@@ -375,6 +376,9 @@ func TestPATAuthenticationPreservesPrincipalIdentityAndScopes(t *testing.T) {
 	authenticated, err := fixture.apiTokens.AuthenticateAPIToken(context.Background(), fixture.tokens["viewer"])
 	if err != nil {
 		t.Fatalf("reauthenticate token: %v", err)
+	}
+	if principal.APIToken.ID != authenticated.Token.ID {
+		t.Fatalf("expected resolved token ID %q, got %q", authenticated.Token.ID, principal.APIToken.ID)
 	}
 	if !domain.HasAPITokenScope(authenticated.Token.Scopes, domain.APITokenScopeBuildRead) {
 		t.Fatalf("request principal mutation altered persisted token scopes: %v", authenticated.Token.Scopes)

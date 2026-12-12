@@ -28,22 +28,20 @@ func TestAuthorizedReaderGetBuild(t *testing.T) {
 			"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
 		}}),
 	)
-	viewer := authorization.Principal{User: domain.User{ID: "viewer-1"}}
+	viewer := authorization.NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
 	if got, getErr := reader.GetBuild(ctx, viewer, build.ID); getErr != nil || got.ID != build.ID {
 		t.Fatalf("expected viewer build access, got build=%+v err=%v", got, getErr)
 	}
 
-	outsider := authorization.Principal{User: domain.User{ID: "outsider-1"}}
+	outsider := authorization.NewHumanPrincipal("outsider-1", domain.GlobalRoleUser)
 	if _, getErr := reader.GetBuild(ctx, outsider, build.ID); !errors.Is(getErr, authorization.ErrForbidden) {
 		t.Fatalf("expected outsider denial, got %v", getErr)
 	}
 
-	missingScope := authorization.Principal{
-		User: domain.User{ID: "viewer-1"},
-		APIToken: &authorization.APITokenIdentity{
-			ID:     "token-1",
-			Scopes: []domain.APITokenScope{domain.APITokenScopeBuildLogs},
-		},
+	missingScope := viewer
+	missingScope.APIToken = &authorization.APITokenIdentity{
+		ID:     "token-1",
+		Scopes: []domain.APITokenScope{domain.APITokenScopeBuildLogs},
 	}
 	var scopeErr *authorization.MissingAPITokenScopeError
 	if _, getErr := reader.GetBuild(ctx, missingScope, build.ID); !errors.As(getErr, &scopeErr) {
@@ -112,8 +110,10 @@ func TestAuthorizedReaderBuildFailuresAndStepLogs(t *testing.T) {
 			"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
 		}}),
 	)
-	readPrincipal := authorization.Principal{User: domain.User{ID: "viewer-1"}, APIToken: &authorization.APITokenIdentity{ID: "read", Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead}}}
-	logPrincipal := authorization.Principal{User: domain.User{ID: "viewer-1"}, APIToken: &authorization.APITokenIdentity{ID: "logs", Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead, domain.APITokenScopeBuildLogs}}}
+	readPrincipal := authorization.NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
+	readPrincipal.APIToken = &authorization.APITokenIdentity{ID: "read", Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead}}
+	logPrincipal := authorization.NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
+	logPrincipal.APIToken = &authorization.APITokenIdentity{ID: "logs", Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead, domain.APITokenScopeBuildLogs}}
 
 	failures, failuresErr := reader.GetBuildFailures(ctx, readPrincipal, build.ID)
 	if failuresErr != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
@@ -42,6 +43,9 @@ func TestMiddleware_HeaderModeLoadsExistingUser(t *testing.T) {
 		got, ok = CurrentUser(r.Context())
 		if !ok {
 			t.Fatalf("expected current user in context")
+		}
+		if principal := requireHumanPrincipal(t, r.Context(), created); principal.APIToken != nil {
+			t.Fatal("trusted-header principal unexpectedly has token credentials")
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -129,6 +133,10 @@ func TestMiddleware_BearerTokenAuthenticatesAsOwner(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected authenticated token in context")
 		}
+		principal := requireHumanPrincipal(t, r.Context(), user)
+		if principal.APIToken == nil || principal.APIToken.ID != created.Token.ID || len(principal.APIToken.Scopes) != 0 {
+			t.Fatalf("expected resolved, unscoped token identity, got %+v", principal.APIToken)
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -153,24 +161,55 @@ func TestMiddleware_BearerTokenAuthenticatesAsOwner(t *testing.T) {
 	}
 }
 
-func TestPrincipalFromContextPreservesAPITokenIdentity(t *testing.T) {
-	user := domain.User{ID: "user-1", Email: "user@example.com"}
-	ctx := WithUser(context.Background(), user)
-	ctx = WithAuthMethod(ctx, MethodAPIToken)
-	ctx = WithAuthenticatedAPIToken(ctx, "token-1", []domain.APITokenScope{domain.APITokenScopeBuildRead})
-
+func requireHumanPrincipal(t *testing.T, ctx context.Context, user domain.User) authorization.Principal {
+	t.Helper()
 	principal, err := PrincipalFromContext(ctx)
 	if err != nil {
 		t.Fatalf("principal from context failed: %v", err)
 	}
-	if principal.User.ID != user.ID {
-		t.Fatalf("expected user %q, got %q", user.ID, principal.User.ID)
+	if principal.Kind != authorization.PrincipalKindHuman || principal.ID != user.ID || principal.GlobalRole != user.GlobalRole {
+		t.Fatalf("expected human principal for %q with role %q, got %+v", user.ID, user.GlobalRole, principal)
 	}
+	return principal
+}
+
+func TestPrincipalFromContextPreservesAPITokenIdentity(t *testing.T) {
+	user := domain.User{ID: "user-1", GlobalRole: domain.GlobalRoleAdmin}
+	ctx := WithUser(context.Background(), user)
+	ctx = WithAuthMethod(ctx, MethodAPIToken)
+	ctx = WithAuthenticatedAPIToken(ctx, "token-1", []domain.APITokenScope{domain.APITokenScopeBuildRead})
+
+	principal := requireHumanPrincipal(t, ctx, user)
 	if principal.APIToken == nil || principal.APIToken.ID != "token-1" {
 		t.Fatalf("expected token identity, got %+v", principal.APIToken)
 	}
 	if !domain.HasAPITokenScope(principal.APIToken.Scopes, domain.APITokenScopeBuildRead) {
 		t.Fatalf("expected copied token scope, got %v", principal.APIToken.Scopes)
+	}
+	principal.APIToken.Scopes[0] = domain.APITokenScopeBuildRun
+	if next := requireHumanPrincipal(t, ctx, user); !domain.HasAPITokenScope(next.APIToken.Scopes, domain.APITokenScopeBuildRead) {
+		t.Fatalf("changing principal scopes must not affect request authentication: %v", next.APIToken.Scopes)
+	}
+}
+
+func TestPrincipalFromContextRejectsIncompleteAuthentication(t *testing.T) {
+	ctx := context.Background()
+	tokenCtx := WithAuthMethod(WithUser(ctx, domain.User{ID: "user-1"}), MethodAPIToken)
+	for _, test := range []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{name: "missing user", ctx: ctx, want: authorization.ErrUnauthenticated},
+		{name: "missing user ID", ctx: WithUser(ctx, domain.User{GlobalRole: domain.GlobalRoleAdmin}), want: authorization.ErrUnauthenticated},
+		{name: "missing token context", ctx: tokenCtx, want: authorization.ErrAPITokenIdentityUnavailable},
+		{name: "missing token ID", ctx: WithAuthenticatedAPIToken(tokenCtx, " ", []domain.APITokenScope{domain.APITokenScopeBuildRead}), want: authorization.ErrAPITokenIdentityUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, principalErr := PrincipalFromContext(test.ctx); !errors.Is(principalErr, test.want) {
+				t.Fatalf("expected %v, got %v", test.want, principalErr)
+			}
+		})
 	}
 }
 
@@ -182,7 +221,7 @@ func TestMiddleware_InvalidBearerTokenReturnsUnauthorized(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	for _, authorization := range []string{"Bearer coyote_pat_missing", "Bearer"} {
+	for _, authorization := range []string{"Bearer coyote_pat_missing", "Bearer", "Bearer coyote_sa_unsupported"} {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.Header.Set("Authorization", authorization)
 		res := httptest.NewRecorder()
@@ -250,6 +289,9 @@ func TestMiddleware_OIDCModeLoadsSessionUser(t *testing.T) {
 		got, ok = CurrentUser(r.Context())
 		if !ok {
 			t.Fatalf("expected current user in context")
+		}
+		if principal := requireHumanPrincipal(t, r.Context(), created); principal.APIToken != nil {
+			t.Fatal("session principal unexpectedly has token credentials")
 		}
 		w.WriteHeader(http.StatusOK)
 	}))

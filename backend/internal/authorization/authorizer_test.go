@@ -13,9 +13,9 @@ func TestAuthorizerRequireProjectRole(t *testing.T) {
 	lookup := &stubMembershipLookup{memberships: map[string]domain.ProjectMembership{
 		"project-1": {ProjectID: "project-1", UserID: "viewer-1", Role: domain.ProjectMemberRoleViewer},
 	}}
-	viewer := Principal{User: domain.User{ID: "viewer-1", GlobalRole: domain.GlobalRoleUser}}
-	admin := Principal{User: domain.User{ID: "admin-1", GlobalRole: domain.GlobalRoleAdmin}}
-	outsider := Principal{User: domain.User{ID: "outsider-1", GlobalRole: domain.GlobalRoleUser}}
+	viewer := NewHumanPrincipal("viewer-1", domain.GlobalRoleUser)
+	admin := NewHumanPrincipal("admin-1", domain.GlobalRoleAdmin)
+	outsider := NewHumanPrincipal("outsider-1", domain.GlobalRoleUser)
 	authorizer := NewAuthorizer(false, lookup)
 
 	if err := authorizer.RequireProjectRole(context.Background(), viewer, "project-1", domain.ProjectMemberRoleViewer); err != nil {
@@ -34,14 +34,15 @@ func TestAuthorizerRequireProjectRole(t *testing.T) {
 
 func TestAuthorizerRequireAPITokenScope(t *testing.T) {
 	authorizer := NewAuthorizer(false, nil)
-	principal := Principal{
-		User: domain.User{ID: "user-1"},
-		APIToken: &APITokenIdentity{
-			ID:     "token-1",
-			Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead},
-		},
+	principal := NewHumanPrincipal("admin-1", domain.GlobalRoleAdmin)
+	principal.APIToken = &APITokenIdentity{
+		ID:     "token-1",
+		Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead},
 	}
 
+	if roleErr := authorizer.RequireProjectRole(context.Background(), principal, "project-1", domain.ProjectMemberRoleOwner); roleErr != nil {
+		t.Fatalf("expected admin to bypass membership, got %v", roleErr)
+	}
 	if err := authorizer.RequireAPITokenScope(principal, domain.APITokenScopeBuildRead); err != nil {
 		t.Fatalf("expected scoped token to be allowed, got %v", err)
 	}
@@ -55,8 +56,42 @@ func TestAuthorizerRequireAPITokenScope(t *testing.T) {
 	}
 }
 
+func TestAuthorizerRejectsInvalidPrincipals(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name      string
+		principal Principal
+	}{
+		{name: "missing kind", principal: Principal{ID: "admin-1", GlobalRole: domain.GlobalRoleAdmin}},
+		{name: "unsupported machine kind", principal: Principal{ID: "admin-1", Kind: "service_account", GlobalRole: domain.GlobalRoleAdmin}},
+		{name: "invalid kind spelling", principal: Principal{ID: "admin-1", Kind: " Human ", GlobalRole: domain.GlobalRoleAdmin}},
+		{name: "missing ID", principal: NewHumanPrincipal(" ", domain.GlobalRoleAdmin)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			lookup := &stubMembershipLookup{batched: true}
+			authorizer := NewAuthorizer(false, lookup)
+			allowed, accessErr := authorizer.CanAccessProject(ctx, test.principal, "project-1", domain.ProjectMemberRoleOwner)
+			if allowed || !errors.Is(accessErr, ErrUnauthenticated) {
+				t.Fatalf("expected unauthenticated project access, allowed=%t err=%v", allowed, accessErr)
+			}
+			if roleErr := authorizer.RequireProjectRole(ctx, test.principal, "project-1", domain.ProjectMemberRoleViewer); !errors.Is(roleErr, ErrUnauthenticated) {
+				t.Fatalf("expected unauthenticated project role, got %v", roleErr)
+			}
+			if scopeErr := authorizer.RequireAPITokenScope(test.principal, domain.APITokenScopeBuildRead); !errors.Is(scopeErr, ErrUnauthenticated) {
+				t.Fatalf("expected unauthenticated scope check, got %v", scopeErr)
+			}
+			if _, filterErr := authorizer.FilterProjectIDs(ctx, test.principal, nil, domain.ProjectMemberRoleViewer); !errors.Is(filterErr, ErrUnauthenticated) {
+				t.Fatalf("expected unauthenticated project filter, got %v", filterErr)
+			}
+			if lookup.getCalls != 0 || lookup.listCalls != 0 {
+				t.Fatal("invalid identity reached membership lookup")
+			}
+		})
+	}
+}
+
 func TestAuthorizerErrorAndDisabledCases(t *testing.T) {
-	principal := Principal{User: domain.User{ID: "user-1"}}
+	principal := NewHumanPrincipal("user-1", domain.GlobalRoleUser)
 	authorizer := NewAuthorizer(false, nil)
 
 	if err := authorizer.RequireProjectRole(context.Background(), principal, "", domain.ProjectMemberRoleViewer); !errors.Is(err, ErrProjectIDRequired) {
@@ -68,7 +103,11 @@ func TestAuthorizerErrorAndDisabledCases(t *testing.T) {
 	if err := authorizer.RequireProjectRole(context.Background(), principal, "project-1", domain.ProjectMemberRoleViewer); !errors.Is(err, ErrProjectAuthorizationNotConfigured) {
 		t.Fatalf("expected unconfigured authorization error, got %v", err)
 	}
-	if err := authorizer.RequireAPITokenScope(Principal{APIToken: &APITokenIdentity{}}, domain.APITokenScopeBuildRead); !errors.Is(err, ErrAPITokenIdentityUnavailable) {
+	if scopeErr := authorizer.RequireAPITokenScope(principal, domain.APITokenScopeBuildRead); scopeErr != nil {
+		t.Fatalf("expected no scope requirement for non-token authentication, got %v", scopeErr)
+	}
+	principal.APIToken = &APITokenIdentity{Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead}}
+	if err := authorizer.RequireAPITokenScope(principal, domain.APITokenScopeBuildRead); !errors.Is(err, ErrAPITokenIdentityUnavailable) {
 		t.Fatalf("expected unavailable token identity error, got %v", err)
 	}
 	if allowed, accessErr := authorizer.CanAccessProject(context.Background(), principal, "project-1", domain.ProjectMemberRoleViewer); allowed || !errors.Is(accessErr, ErrProjectAuthorizationNotConfigured) {
@@ -76,6 +115,9 @@ func TestAuthorizerErrorAndDisabledCases(t *testing.T) {
 	}
 
 	disabled := NewAuthorizer(true, nil)
+	if scopeErr := disabled.RequireAPITokenScope(Principal{}, domain.APITokenScopeBuildRead); scopeErr != nil {
+		t.Fatalf("expected disabled authentication to work without a principal, got %v", scopeErr)
+	}
 	if err := disabled.RequireProjectRole(context.Background(), Principal{}, "", domain.ProjectMemberRoleOwner); err != nil {
 		t.Fatalf("expected disabled authorization bypass, got %v", err)
 	}
@@ -99,7 +141,7 @@ func TestAuthorizerFilterProjectIDsUsesBatchedLookup(t *testing.T) {
 	authorizer := NewAuthorizer(false, lookup)
 	allowed, err := authorizer.FilterProjectIDs(
 		context.Background(),
-		Principal{User: domain.User{ID: "user-1"}},
+		NewHumanPrincipal("user-1", domain.GlobalRoleUser),
 		[]string{"project-viewer", "project-owner", "project-other", "project-owner"},
 		domain.ProjectMemberRoleMaintainer,
 	)

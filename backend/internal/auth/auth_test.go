@@ -323,6 +323,105 @@ func TestMiddleware_OIDCModeLoadsSessionUser(t *testing.T) {
 	}
 }
 
+func TestMiddleware_RejectsIdentityAndAuthenticationFailures(t *testing.T) {
+	const userID = "user-1"
+	validUser := domain.User{
+		ID: userID, Email: "dev@example.com", GlobalRole: domain.GlobalRoleUser,
+		PrincipalID: userID, PrincipalKind: domain.PrincipalKindHuman, PrincipalStatus: domain.PrincipalStatusActive,
+	}
+	sessions, err := NewCookieSessionManager(CookieSessionConfig{Secret: "test-session-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := httptest.NewRecorder()
+	if sessionErr := sessions.CreateSession(login, userID); sessionErr != nil {
+		t.Fatal(sessionErr)
+	}
+	cookies := login.Result().Cookies()
+	outage := errors.New("identity store unavailable")
+	tests := []struct {
+		name       string
+		method     Method
+		alterUser  func(*domain.User)
+		lookupErr  error
+		wantStatus int
+	}{
+		{name: "inactive principal", alterUser: func(user *domain.User) { user.PrincipalStatus = domain.PrincipalStatusInactive }, wantStatus: http.StatusUnauthorized},
+		{name: "missing principal", alterUser: func(user *domain.User) { user.PrincipalID = "" }, wantStatus: http.StatusUnauthorized},
+		{name: "profile and principal IDs differ", alterUser: func(user *domain.User) { user.PrincipalID = "another-user" }, wantStatus: http.StatusUnauthorized},
+		{name: "unsupported principal kind", alterUser: func(user *domain.User) { user.PrincipalKind = "unsupported" }, wantStatus: http.StatusUnauthorized},
+		{name: "dependency outage", lookupErr: outage, wantStatus: http.StatusServiceUnavailable},
+		{name: "session and resolved user IDs differ", method: MethodOIDC, alterUser: func(user *domain.User) { user.ID, user.PrincipalID = "another-user", "another-user" }, wantStatus: http.StatusUnauthorized},
+		{name: "token owner and resolved user IDs differ", method: MethodAPIToken, alterUser: func(user *domain.User) { user.ID, user.PrincipalID = "another-user", "another-user" }, wantStatus: http.StatusUnauthorized},
+		{name: "resolver rejects malformed identity", method: MethodOIDC, lookupErr: repository.ErrInvalidHumanIdentity, wantStatus: http.StatusUnauthorized},
+		{name: "resolver rejects inactive identity", method: MethodHeader, lookupErr: repository.ErrInactiveHumanIdentity, wantStatus: http.StatusUnauthorized},
+		{name: "authenticator rejects token owner", method: MethodAPIToken, lookupErr: errors.Join(service.ErrAPITokenInvalid, service.ErrAPITokenOwnerInvalid), wantStatus: http.StatusUnauthorized},
+	}
+	for _, method := range []Method{MethodOIDC, MethodHeader, MethodAPIToken} {
+		t.Run(string(method), func(t *testing.T) {
+			for _, test := range tests {
+				if test.method != "" && test.method != method {
+					continue
+				}
+				t.Run(test.name, func(t *testing.T) {
+					user := validUser
+					if test.alterUser != nil {
+						test.alterUser(&user)
+					}
+					req := httptest.NewRequest(http.MethodGet, "/", nil)
+					cfg := MiddlewareConfig{Mode: ModeOIDC, Sessions: sessions}
+					var resolver UserResolver = stubUserResolver{user: user, err: test.lookupErr}
+					switch method {
+					case MethodOIDC:
+						for _, cookie := range cookies {
+							req.AddCookie(cookie)
+						}
+					case MethodHeader:
+						cfg.Mode = ModeHeader
+						req.Header.Set("X-Coyote-User-Email", validUser.Email)
+					case MethodAPIToken:
+						resolver = nil
+						cfg.APITokens = stubAPITokenAuthenticator{
+							authenticated: service.AuthenticatedAPIToken{User: user, Token: domain.APIToken{ID: "token-1", UserID: userID}},
+							err:           test.lookupErr,
+						}
+						req.Header.Set("Authorization", "Bearer coyote_pat_fixture")
+					}
+					res := httptest.NewRecorder()
+					Middleware(cfg, resolver)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+						t.Fatal("downstream handler called after authentication failure")
+					})).ServeHTTP(res, req)
+					if res.Code != test.wantStatus {
+						t.Fatalf("expected status %d, got %d: %s", test.wantStatus, res.Code, res.Body.String())
+					}
+				})
+			}
+		})
+	}
+}
+
+type stubUserResolver struct {
+	user domain.User
+	err  error
+}
+
+func (resolver stubUserResolver) GetUser(context.Context, string) (domain.User, error) {
+	return resolver.user, resolver.err
+}
+
+func (resolver stubUserResolver) ResolveHeaderUser(context.Context, string, *string) (domain.User, error) {
+	return resolver.user, resolver.err
+}
+
+type stubAPITokenAuthenticator struct {
+	authenticated service.AuthenticatedAPIToken
+	err           error
+}
+
+func (authenticator stubAPITokenAuthenticator) AuthenticateAPIToken(context.Context, string) (service.AuthenticatedAPIToken, error) {
+	return authenticator.authenticated, authenticator.err
+}
+
 func TestCanViewProjectMembers(t *testing.T) {
 	lookup := stubProjectRoleLookup{
 		membership: domain.ProjectMembership{

@@ -53,20 +53,43 @@ func (h *BuildHandler) GetBuildSteps(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
-
 	jobs, err := h.buildService.GetJobsByBuildID(r.Context(), id)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
+	jobByStepID := make(map[string]domain.ExecutionJob, len(jobs))
+	for _, job := range jobs {
+		jobByStepID[job.StepID] = job
+	}
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		response := make([]patBuildStepResponse, 0, len(steps))
+		for _, step := range steps {
+			item := patBuildStepResponse{
+				ID: step.ID, BuildID: step.BuildID, StepIndex: step.StepIndex, GroupName: step.GroupName,
+				Name: step.Name, Status: string(step.Status), ExitCode: step.ExitCode,
+				StartedAt: formatOptionalTime(step.StartedAt), FinishedAt: formatOptionalTime(step.FinishedAt),
+			}
+			if job, linked := jobByStepID[step.ID]; linked && job.BuildID == id {
+				diagnostic, notices := toExecutionDiagnosticResponse(&job), toExecutionNotices(job.Diagnostic)
+				if diagnostic != nil || len(notices) > 0 {
+					item.Job = &patStepDiagnostics{Diagnostic: diagnostic, Notices: notices}
+				}
+			}
+			response = append(response, item)
+		}
+		sort.Slice(response, func(left, right int) bool { return response[left].StepIndex < response[right].StepIndex })
+		writeDataJSON(w, http.StatusOK, struct {
+			BuildID string                 `json:"build_id"`
+			Steps   []patBuildStepResponse `json:"steps"`
+		}{BuildID: id, Steps: response})
+		return
+	}
+
 	outputs, err := h.buildService.GetJobOutputsByBuildID(r.Context(), id)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
-	}
-	jobByStepID := map[string]domain.ExecutionJob{}
-	for _, job := range jobs {
-		jobByStepID[job.StepID] = job
 	}
 	outputsByJobID := map[string][]domain.ExecutionJobOutput{}
 	for _, output := range outputs {
@@ -277,6 +300,9 @@ func resolveRequestedBuildLogStep(steps []domain.BuildStep, request buildLogsReq
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/queue [post]
 func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	var req api.QueueBuildRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -291,7 +317,7 @@ func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, func(ctx context.Context, id string) (domain.Build, error) {
+	h.transitionBuild(w, r, auth.CanTriggerBuild, "", func(ctx context.Context, id string) (domain.Build, error) {
 		return h.buildService.QueueBuildWithTemplateAndCustomSteps(ctx, id, req.Template, customSteps)
 	})
 }
@@ -309,7 +335,9 @@ func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/start [post]
 func (h *BuildHandler) StartBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, h.buildService.StartBuild)
+	if requireInteractiveBuildAction(w, r) {
+		h.transitionBuild(w, r, auth.CanTriggerBuild, "", h.buildService.StartBuild)
+	}
 }
 
 // CompleteBuild godoc
@@ -325,7 +353,9 @@ func (h *BuildHandler) StartBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/complete [post]
 func (h *BuildHandler) CompleteBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, h.buildService.CompleteBuild)
+	if requireInteractiveBuildAction(w, r) {
+		h.transitionBuild(w, r, auth.CanTriggerBuild, "", h.buildService.CompleteBuild)
+	}
 }
 
 // FailBuild godoc
@@ -341,7 +371,9 @@ func (h *BuildHandler) CompleteBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/fail [post]
 func (h *BuildHandler) FailBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, h.buildService.FailBuild)
+	if requireInteractiveBuildAction(w, r) {
+		h.transitionBuild(w, r, auth.CanTriggerBuild, "", h.buildService.FailBuild)
+	}
 }
 
 // CancelBuild godoc
@@ -392,6 +424,9 @@ func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, c
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/jobs/{jobID}/retry [post]
 func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "jobID"))
 	if jobID == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "job id is required")
@@ -403,7 +438,7 @@ func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
-	if _, ok := h.authorizeBuildAction(w, r, job.BuildID, auth.CanTriggerBuild, domain.APITokenScopeBuildRun); !ok {
+	if _, ok := h.authorizeBuildAction(w, r, job.BuildID, auth.CanTriggerBuild, ""); !ok {
 		return
 	}
 

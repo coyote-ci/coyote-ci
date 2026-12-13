@@ -160,6 +160,7 @@ func patAuditActor(w http.ResponseWriter, r *http.Request, userID string) *domai
 
 func (h *APITokenHandler) rejectCrossOriginMutation(w http.ResponseWriter, r *http.Request) bool {
 	origins, sites := r.Header.Values("Origin"), r.Header.Values("Sec-Fetch-Site")
+	method, _ := auth.CurrentAuthMethod(r.Context())
 	expected := h.publicOrigin
 	if expected == "" {
 		scheme := "http"
@@ -169,8 +170,9 @@ func (h *APITokenHandler) rejectCrossOriginMutation(w http.ResponseWriter, r *ht
 		expected = scheme + "://" + r.Host
 	}
 	if len(origins) > 1 || len(sites) > 1 ||
+		(method == auth.MethodOIDC && len(origins) == 0 && len(sites) == 0) ||
 		(len(origins) == 1 && !strings.EqualFold(origins[0], expected)) ||
-		(len(sites) == 1 && sites[0] != "same-origin" && sites[0] != "none") {
+		(len(sites) == 1 && sites[0] != "same-origin") {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin request required")
 		return true
 	}
@@ -191,7 +193,7 @@ func (h *APITokenHandler) writeAPITokenError(w http.ResponseWriter, err error) {
 		writeErrorJSON(w, http.StatusNotFound, "not_found", err.Error())
 		return
 	}
-	if errors.Is(err, service.ErrAPITokenNameRequired) || errors.Is(err, service.ErrAPITokenExpirationInvalid) || errors.Is(err, domain.ErrUnknownAPITokenScope) {
+	if errors.Is(err, service.ErrAPITokenNameRequired) || errors.Is(err, service.ErrAPITokenExpirationInvalid) || errors.Is(err, domain.ErrUnknownAPITokenScope) || errors.Is(err, domain.ErrAPITokenScopesRequired) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}

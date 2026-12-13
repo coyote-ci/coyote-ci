@@ -175,6 +175,31 @@ func cloneIntPointer(value *int) *int {
 	return &copyValue
 }
 
+type patQueueEntryResponse struct {
+	BuildID     string  `json:"build_id"`
+	BuildNumber int64   `json:"build_number"`
+	ProjectID   string  `json:"project_id"`
+	ProjectName *string `json:"project_name,omitempty"`
+	ProjectSlug *string `json:"project_slug,omitempty"`
+	JobID       *string `json:"job_id,omitempty"`
+	JobName     *string `json:"job_name,omitempty"`
+	Priority    int     `json:"priority"`
+	Status      string  `json:"status"`
+	CreatedAt   string  `json:"created_at"`
+	QueuedAt    *string `json:"queued_at"`
+	StartedAt   *string `json:"started_at"`
+}
+
+func toPATQueueEntryResponse(entry domain.QueueEntry) patQueueEntryResponse {
+	build := entry.Build
+	return patQueueEntryResponse{
+		BuildID: build.ID, BuildNumber: build.BuildNumber, ProjectID: build.ProjectID,
+		ProjectName: entry.ProjectName, ProjectSlug: entry.ProjectSlug, JobID: build.JobID, JobName: entry.JobName,
+		Priority: domain.NormalizePriority(build.Priority), Status: string(build.Status), CreatedAt: build.CreatedAt.Format(time.RFC3339),
+		QueuedAt: formatOptionalTime(build.QueuedAt), StartedAt: formatOptionalTime(build.StartedAt),
+	}
+}
+
 func toQueueEntryResponse(entry domain.QueueEntry) api.QueueEntryResponse {
 	trigger := domain.NormalizeBuildTrigger(entry.Build.Trigger)
 	return api.QueueEntryResponse{
@@ -237,6 +262,24 @@ func buildTriggerCommitSHA(build domain.Build, trigger domain.BuildTrigger) *str
 		return build.Source.CommitSHA
 	}
 	return build.CommitSHA
+}
+
+type patBuildStepResponse struct {
+	ID         string              `json:"id"`
+	BuildID    string              `json:"build_id"`
+	StepIndex  int                 `json:"step_index"`
+	GroupName  *string             `json:"group_name,omitempty"`
+	Name       string              `json:"name"`
+	Status     string              `json:"status"`
+	StartedAt  *string             `json:"started_at"`
+	FinishedAt *string             `json:"finished_at"`
+	ExitCode   *int                `json:"exit_code"`
+	Job        *patStepDiagnostics `json:"job,omitempty"`
+}
+
+type patStepDiagnostics struct {
+	Diagnostic *api.ExecutionDiagnosticResponse `json:"diagnostic,omitempty"`
+	Notices    []api.ExecutionNoticeResponse    `json:"notices,omitempty"`
 }
 
 func toBuildStepResponse(step domain.BuildStep, job *domain.ExecutionJob, outputs []domain.ExecutionJobOutput) api.BuildStepResponse {

@@ -1,8 +1,11 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -11,8 +14,11 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
@@ -20,6 +26,42 @@ import (
 
 type recordingMachineAuthenticator struct {
 	calls int
+}
+
+func TestPATPolicyLogsUseRouteAndTrustedCorrelation(t *testing.T) {
+	var access, denials bytes.Buffer
+	originalAccess, originalSlog := middleware.DefaultLogger, slog.Default()
+	t.Cleanup(func() {
+		middleware.DefaultLogger = originalAccess
+		slog.SetDefault(originalSlog)
+	})
+	middleware.DefaultLogger = middleware.RequestLogger(&middleware.DefaultLogFormatter{Logger: log.New(&access, "", 0), NoColor: true})
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&denials, nil)))
+	router := NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
+		&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "test-secret")
+	request := httptest.NewRequest(http.MethodGet, "/api/builds/private-path?q=private-query", nil)
+	request.Header.Set("Authorization", "Bearer coyote_pat_private_token")
+	request.Header.Set(middleware.RequestIDHeader, "private-caller-id")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("expected unauthorized, got %d", response.Code)
+	}
+	for _, output := range []string{access.String(), denials.String()} {
+		for _, private := range []string{"private-path", "private-query", "private_token", "private-caller-id"} {
+			if strings.Contains(output, private) {
+				t.Errorf("logs disclosed fixture marker %s", private)
+			}
+		}
+		if !strings.Contains(output, "/api/builds/{buildID}") {
+			t.Fatal("log did not identify the route pattern")
+		}
+	}
+	pattern := regexp.MustCompile(`"request_id":"([^"]+)"`)
+	match := pattern.FindStringSubmatch(denials.String())
+	if len(match) != 2 || uuid.Validate(match[1]) != nil || !strings.Contains(access.String(), match[1]) {
+		t.Fatal("expected a trusted correlation UUID in both logs")
+	}
 }
 
 func (authenticator *recordingMachineAuthenticator) Authenticate(context.Context, string) (domain.ServiceAccountCredential, error) {
@@ -53,12 +95,12 @@ func TestMachineOperationRouteInventory(t *testing.T) {
 		t.Fatal("expected a router with operation policies")
 	}
 	actual := make(map[operationKey][]domain.APITokenScope)
-	for key, rules := range router.policies {
-		if router.allowsMachine(key) {
-			if len(rules) != 1 || rules[0].projectRole != domain.ProjectMemberRoleViewer {
-				t.Fatalf("unexpected rules for %+v: %+v", key, rules)
+	for key := range router.policies {
+		if rule, found := router.policies.rule(key, authorization.PrincipalKindServiceAccount, auth.CredentialMachine); found {
+			if rule.projectRole != domain.ProjectMemberRoleViewer {
+				t.Fatalf("unexpected machine rule for %+v: %+v", key, rule)
 			}
-			actual[key] = rules[0].scopes
+			actual[key] = rule.scopes
 		}
 	}
 	if !reflect.DeepEqual(actual, expected) {
@@ -95,13 +137,15 @@ func TestMachineOperationRouteInventory(t *testing.T) {
 		}
 	}
 	t.Run("human PAT operation coverage", func(t *testing.T) {
-		for key := range patRESTPolicies {
+		effectResolved := operationKey{http.MethodPost, "/api/jobs/{jobID}/version-tags"}
+		rule, declared := router.policies.rule(effectResolved, authorization.PrincipalKindHuman, auth.CredentialHumanPAT)
+		if !declared || !rule.resolveVersionEffects {
+			t.Fatal("version-tag writes must be declared effect-resolved")
+		}
+		for key := range router.policies {
 			if !seen[key] {
 				t.Errorf("PAT operation is not mounted: %+v", key)
 			}
-		}
-		if !seen[patEffectResolvedOperation] {
-			t.Errorf("effect-resolved PAT operation is not mounted: %+v", patEffectResolvedOperation)
 		}
 		for key := range workspaceBearerOperations {
 			if !seen[key] {
@@ -128,7 +172,7 @@ func TestMachineOperationRouteInventory(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		})))
 		for key := range seen {
-			if _, workspace := workspaceBearerOperations[key]; workspace || key == patEffectResolvedOperation {
+			if _, workspace := workspaceBearerOperations[key]; workspace {
 				continue
 			}
 			request := httptest.NewRequest(key.method, parameter.ReplaceAllString(key.pattern, "11111111-1111-4111-8111-111111111111"), nil)

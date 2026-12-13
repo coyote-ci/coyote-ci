@@ -24,7 +24,7 @@ func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 		humanMutation := strings.HasPrefix(r.URL.Path, "/api/users/") && (r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodDelete)
 		patMutation := (r.Method == nethttp.MethodPost && r.URL.Path == "/api/me/tokens") ||
 			(r.Method == nethttp.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/me/tokens/"))
-		if humanMutation || patMutation || serviceAccountAdminPath(r.URL.Path) {
+		if humanMutation || patMutation || serviceAccountAdminPath(r.URL.Path) || humanBearerAttempt(r) {
 			r = r.Clone(r.Context())
 			r.Header.Set(middleware.RequestIDHeader, uuid.NewString())
 		}
@@ -152,17 +152,15 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	}
 
 	r := chi.NewRouter()
-	policies := make(operationPolicies)
+	policies := newRESTOperationPolicies()
 	operations := &operationRouter{Mux: r, policies: policies, credentials: cfg.machineCredentials, authMiddleware: cfg.authMiddleware}
 
-	if cfg.serviceAccountHandler != nil || cfg.userHandler != nil || cfg.apiTokenHandler != nil {
-		r.Use(administrationRequestID)
-	}
+	r.Use(administrationRequestID)
 	r.Use(middleware.RequestID)
 	if cfg.serviceAccountHandler != nil {
 		r.Use(recordServiceAccountAdministration)
 	}
-	r.Use(middleware.Logger)
+	r.Use(operations.logAccess)
 	r.Use(middleware.Recoverer)
 	r.Use(operations.authenticate)
 	r.Use(operations.authorizePATDispatch)

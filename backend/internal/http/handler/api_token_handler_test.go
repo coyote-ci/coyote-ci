@@ -51,6 +51,9 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 
 	createReq := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"fixtures","expires_at":"`+expiresAt+`","scopes":["build:logs","build:read"]}`))
 	createReq = withUserAndAuthMethod(createReq, user, method)
+	if method == auth.MethodOIDC {
+		createReq.Header.Set("Origin", "http://example.com")
+	}
 	createRes := httptest.NewRecorder()
 	h.CreateMyToken(createRes, createReq)
 	if createRes.Code != http.StatusCreated {
@@ -97,6 +100,9 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 
 	revokeReq := addURLParam(httptest.NewRequest(http.MethodDelete, "/api/me/tokens/"+createBody.Data.ID, nil), "token_id", createBody.Data.ID)
 	revokeReq = withUserAndAuthMethod(revokeReq, user, method)
+	if method == auth.MethodOIDC {
+		revokeReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
 	revokeRes := httptest.NewRecorder()
 	h.RevokeMyToken(revokeRes, revokeReq)
 	if revokeRes.Code != http.StatusNoContent {
@@ -154,6 +160,21 @@ func TestAPITokenHandler_RejectsCrossOriginMutations(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestAPITokenHandler_OIDCRequiresOriginEvidence(t *testing.T) {
+	h := NewAPITokenHandler(nil)
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		request := httptest.NewRequest(method, "https://coyote.example/api/me/tokens", nil)
+		request = request.WithContext(auth.WithAuthMethod(request.Context(), auth.MethodOIDC))
+		if !h.rejectCrossOriginMutation(httptest.NewRecorder(), request) {
+			t.Errorf("%s accepted OIDC mutation without browser origin evidence", method)
+		}
+		request.Header.Set("Sec-Fetch-Site", "none")
+		if !h.rejectCrossOriginMutation(httptest.NewRecorder(), request) {
+			t.Errorf("%s accepted a navigation signal as same-origin evidence", method)
 		}
 	}
 }

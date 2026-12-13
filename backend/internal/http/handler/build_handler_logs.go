@@ -151,6 +151,18 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	_, pat := auth.CurrentAuthenticatedAPIToken(r.Context())
+	controller := http.NewResponseController(w)
+	const patIOTimeout = 2 * time.Second
+	setWriteDeadline := func() bool {
+		if !pat {
+			return true
+		}
+		deadlineErr := controller.SetWriteDeadline(time.Now().Add(patIOTimeout))
+		return deadlineErr == nil || errors.Is(deadlineErr, http.ErrNotSupported)
+	}
+	if pat {
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+	}
 	var recheck <-chan time.Time
 	if pat {
 		w.Header().Set("Cache-Control", "no-store")
@@ -163,6 +175,9 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 		recheck = patTicker.C
 	}
 
+	if !setWriteDeadline() {
+		return
+	}
 	writeSSEComment(w, "connected")
 	flusher.Flush()
 
@@ -185,7 +200,13 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 			default:
 			}
 		}
-		chunks, err := h.buildService.GetStepLogChunks(ctx, buildID, stepIndex, after, 500)
+		readCtx := ctx
+		cancelRead := func() {}
+		if pat {
+			readCtx, cancelRead = context.WithTimeout(ctx, patIOTimeout)
+		}
+		chunks, err := h.buildService.GetStepLogChunks(readCtx, buildID, stepIndex, after, 500)
+		cancelRead()
 		if err != nil {
 			if errors.Is(err, buildsvc.ErrBuildNotFound) {
 				return
@@ -198,7 +219,21 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 			return
 		}
 
+		if !setWriteDeadline() {
+			return
+		}
 		for _, chunk := range chunks {
+			if pat {
+				select {
+				case <-ctx.Done():
+					return
+				case <-recheck:
+					if !h.recheckPATStream(r, build.ProjectID) || !setWriteDeadline() {
+						return
+					}
+				default:
+				}
+			}
 			resp := toStepLogChunkResponse(chunk)
 			writeSSEEvent(w, "chunk", chunk.SequenceNo, resp)
 			after = chunk.SequenceNo
@@ -209,8 +244,10 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 		case <-ctx.Done():
 			return
 		case <-deadlineTimer.C:
-			writeSSEEvent(w, "timeout", 0, map[string]string{"message": "maximum stream duration exceeded"})
-			flusher.Flush()
+			if setWriteDeadline() {
+				writeSSEEvent(w, "timeout", 0, map[string]string{"message": "maximum stream duration exceeded"})
+				flusher.Flush()
+			}
 			return
 		case <-ticker.C:
 		case <-recheck:

@@ -23,17 +23,30 @@ type MachineCredentials interface {
 type operationKey struct{ method, pattern string }
 
 type credentialRule struct {
-	principal   authorization.PrincipalKind
-	credential  auth.CredentialKind
-	scopes      []domain.APITokenScope
-	projectRole domain.ProjectMemberRole
+	principal             authorization.PrincipalKind
+	credential            auth.CredentialKind
+	scopes                []domain.APITokenScope
+	projectRole           domain.ProjectMemberRole
+	resolveVersionEffects bool
 }
 
 type operationPolicies map[operationKey][]credentialRule
 
+func (policies operationPolicies) rule(key operationKey, principal authorization.PrincipalKind, credential auth.CredentialKind) (credentialRule, bool) {
+	for _, rule := range policies[key] {
+		if rule.principal == principal && rule.credential == credential {
+			return rule, true
+		}
+	}
+	return credentialRule{}, false
+}
+
 func (policies operationPolicies) registerRead(router chi.Router, parent, pattern string, handler nethttp.HandlerFunc, scopes ...domain.APITokenScope) {
 	key := operationKey{nethttp.MethodGet, parent + pattern}
-	policies[key] = []credentialRule{{authorization.PrincipalKindServiceAccount, auth.CredentialMachine, scopes, domain.ProjectMemberRoleViewer}}
+	policies[key] = append(policies[key], credentialRule{
+		principal: authorization.PrincipalKindServiceAccount, credential: auth.CredentialMachine,
+		scopes: scopes, projectRole: domain.ProjectMemberRoleViewer,
+	})
 	router.Method(nethttp.MethodGet, pattern, nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
 		if _, reserved := auth.MachineBearer(r); reserved {
 			principal, principalErr := auth.PrincipalFromContext(r.Context())
@@ -102,12 +115,8 @@ func (router *operationRouter) authenticate(next nethttp.Handler) nethttp.Handle
 }
 
 func (router *operationRouter) allowsMachine(key operationKey) bool {
-	for _, rule := range router.policies[key] {
-		if rule.principal == authorization.PrincipalKindServiceAccount && rule.credential == auth.CredentialMachine {
-			return true
-		}
-	}
-	return false
+	_, found := router.policies.rule(key, authorization.PrincipalKindServiceAccount, auth.CredentialMachine)
+	return found
 }
 
 func IsolateRESTCredentials(router nethttp.Handler, serverMux *nethttp.ServeMux) nethttp.Handler {

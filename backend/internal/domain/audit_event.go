@@ -86,9 +86,9 @@ func (event AuditEvent) ValidateMetadata() error {
 		}
 	case HumanPATIssueAuditMetadata:
 		if event.Operation == AuditHumanPATIssue && event.CredentialID != nil && event.Actor.PrincipalID == event.TargetPrincipalID &&
-			len(metadata.Scopes) <= len(APITokenScopes()) && (metadata.ExpiresAt == nil || metadata.ExpiresAt.After(event.OccurredAt)) {
+			len(metadata.Scopes) > 0 && len(metadata.Scopes) <= len(apiTokenScopeOrder) && (metadata.ExpiresAt == nil || metadata.ExpiresAt.After(event.OccurredAt)) {
 			for index, scope := range metadata.Scopes {
-				if _, valid := apiTokenScopeSet[scope]; !valid || (index > 0 && metadata.Scopes[index-1] >= scope) {
+				if !IsAPITokenScope(scope) || (index > 0 && metadata.Scopes[index-1] >= scope) {
 					return fmt.Errorf("invalid audit PAT scopes")
 				}
 			}

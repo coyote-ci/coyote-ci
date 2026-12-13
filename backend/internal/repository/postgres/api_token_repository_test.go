@@ -39,7 +39,7 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 		}
 	})
 	plaintext := service.APITokenPrefix + tokenID
-	token := domain.APIToken{ID: tokenID, UserID: userID, Name: "audit fixture", Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead},
+	token := domain.APIToken{ID: tokenID, UserID: userID, Name: "audit fixture", Scopes: domain.APITokenScopes(),
 		TokenHash: service.HashAPIToken(plaintext), TokenPrefix: "fixture", CreatedAt: now, UpdatedAt: now}
 	_, issueErr := repo.CreateAudited(ctx, token, broken)
 	requirePrincipalSQLState(t, issueErr, "23514")
@@ -97,7 +97,7 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 		t.Fatal("owner deletion must cascade to token")
 	}
 	var issuedCount, revokedCount, total int
-	if lookupErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE operation='human_pat.issue' AND metadata='{"scopes":["build:read"]}'::jsonb),
+	if lookupErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE operation='human_pat.issue' AND metadata='{"scopes":["artifact:read","build:cancel","build:logs","build:read","build:run","channel:promote","project:read","version:assign"]}'::jsonb),
 		COUNT(*) FILTER (WHERE operation='human_pat.revoke' AND metadata='{}'::jsonb), COUNT(*)
 		FROM audit_events WHERE actor_principal_id=$1 AND target_principal_id=$1 AND credential_id=$2 AND request_id=$3 AND outcome='success'`,
 		userID, tokenID, actor.RequestID).Scan(&issuedCount, &revokedCount, &total); lookupErr != nil || issuedCount != 1 || revokedCount != 1 || total != 2 {

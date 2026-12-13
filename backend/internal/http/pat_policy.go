@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	nethttp "net/http"
 	"path"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
@@ -18,41 +20,48 @@ import (
 
 type authorizedPATDispatchKey struct{}
 
-var patRESTPolicies = map[operationKey][]domain.APITokenScope{
-	{nethttp.MethodGet, "/api/me"}:                                                          nil,
-	{nethttp.MethodGet, "/api/info"}:                                                        nil,
-	{nethttp.MethodGet, "/api/projects/"}:                                                   {domain.APITokenScopeProjectRead},
-	{nethttp.MethodGet, "/api/projects/{id}"}:                                               {domain.APITokenScopeProjectRead},
-	{nethttp.MethodGet, "/api/projects/{id}/jobs"}:                                          {domain.APITokenScopeProjectRead},
-	{nethttp.MethodGet, "/api/jobs/"}:                                                       {domain.APITokenScopeProjectRead},
-	{nethttp.MethodGet, "/api/jobs/resolve"}:                                                {domain.APITokenScopeProjectRead},
-	{nethttp.MethodGet, "/api/jobs/{jobID}"}:                                                {domain.APITokenScopeProjectRead},
-	{nethttp.MethodGet, "/api/jobs/{jobID}/builds"}:                                         {domain.APITokenScopeBuildRead},
-	{nethttp.MethodGet, "/api/queue"}:                                                       {domain.APITokenScopeBuildRead},
-	{nethttp.MethodGet, "/api/builds/"}:                                                     {domain.APITokenScopeBuildRead},
-	{nethttp.MethodGet, "/api/builds/{buildID}"}:                                            {domain.APITokenScopeBuildRead},
-	{nethttp.MethodGet, "/api/builds/{buildID}/steps"}:                                      {domain.APITokenScopeBuildRead},
-	{nethttp.MethodGet, "/api/builds/{buildID}/artifact-triggers"}:                          {domain.APITokenScopeBuildRead},
-	{nethttp.MethodGet, "/api/builds/{buildID}/logs"}:                                       {domain.APITokenScopeBuildLogs},
-	{nethttp.MethodGet, "/api/builds/{buildID}/steps/{stepIndex}/logs"}:                     {domain.APITokenScopeBuildLogs},
-	{nethttp.MethodGet, "/api/builds/{buildID}/steps/{stepIndex}/logs/stream"}:              {domain.APITokenScopeBuildLogs},
-	{nethttp.MethodPost, "/api/jobs/{jobID}/run"}:                                           {domain.APITokenScopeBuildRun},
-	{nethttp.MethodPost, "/api/builds/{buildID}/rerun"}:                                     {domain.APITokenScopeBuildRun},
-	{nethttp.MethodPost, "/api/builds/{buildID}/cancel"}:                                    {domain.APITokenScopeBuildCancel},
-	{nethttp.MethodGet, "/api/artifacts"}:                                                   {domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/artifacts/catalog"}:                                           {domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/artifacts/{artifactID}"}:                                      {domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/artifacts/{artifactID}/version-tags"}:                         {domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/builds/{buildID}/artifacts"}:                                  {domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/builds/{buildID}/artifacts/{artifactID}/download"}:            {domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/jobs/{jobID}/version-tags"}:                                   {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/managed-image-versions/{managedImageVersionID}/version-tags"}: {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/builds/{buildID}/application-release"}:                        {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
-	{nethttp.MethodGet, "/api/application-releases/{releaseID}"}:                            {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
-	{nethttp.MethodPost, "/api/application-releases/{releaseID}/channels/stable"}:           {domain.APITokenScopeChannelPromote},
+func newRESTOperationPolicies() operationPolicies {
+	policies := make(operationPolicies)
+	for key, scopes := range map[operationKey][]domain.APITokenScope{
+		{nethttp.MethodGet, "/api/me"}:                                                          nil,
+		{nethttp.MethodGet, "/api/info"}:                                                        nil,
+		{nethttp.MethodGet, "/api/projects/"}:                                                   {domain.APITokenScopeProjectRead},
+		{nethttp.MethodGet, "/api/projects/{id}"}:                                               {domain.APITokenScopeProjectRead},
+		{nethttp.MethodGet, "/api/projects/{id}/jobs"}:                                          {domain.APITokenScopeProjectRead},
+		{nethttp.MethodGet, "/api/jobs/"}:                                                       {domain.APITokenScopeProjectRead},
+		{nethttp.MethodGet, "/api/jobs/resolve"}:                                                {domain.APITokenScopeProjectRead},
+		{nethttp.MethodGet, "/api/jobs/{jobID}"}:                                                {domain.APITokenScopeProjectRead},
+		{nethttp.MethodGet, "/api/jobs/{jobID}/builds"}:                                         {domain.APITokenScopeBuildRead},
+		{nethttp.MethodGet, "/api/queue"}:                                                       {domain.APITokenScopeBuildRead},
+		{nethttp.MethodGet, "/api/builds/"}:                                                     {domain.APITokenScopeBuildRead},
+		{nethttp.MethodGet, "/api/builds/{buildID}"}:                                            {domain.APITokenScopeBuildRead},
+		{nethttp.MethodGet, "/api/builds/{buildID}/steps"}:                                      {domain.APITokenScopeBuildRead},
+		{nethttp.MethodGet, "/api/builds/{buildID}/artifact-triggers"}:                          {domain.APITokenScopeBuildRead},
+		{nethttp.MethodGet, "/api/builds/{buildID}/logs"}:                                       {domain.APITokenScopeBuildLogs},
+		{nethttp.MethodGet, "/api/builds/{buildID}/steps/{stepIndex}/logs"}:                     {domain.APITokenScopeBuildLogs},
+		{nethttp.MethodGet, "/api/builds/{buildID}/steps/{stepIndex}/logs/stream"}:              {domain.APITokenScopeBuildLogs},
+		{nethttp.MethodPost, "/api/jobs/{jobID}/run"}:                                           {domain.APITokenScopeBuildRun},
+		{nethttp.MethodPost, "/api/builds/{buildID}/rerun"}:                                     {domain.APITokenScopeBuildRun},
+		{nethttp.MethodPost, "/api/builds/{buildID}/cancel"}:                                    {domain.APITokenScopeBuildCancel},
+		{nethttp.MethodGet, "/api/artifacts"}:                                                   {domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/artifacts/catalog"}:                                           {domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/artifacts/{artifactID}"}:                                      {domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/artifacts/{artifactID}/version-tags"}:                         {domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/builds/{buildID}/artifacts"}:                                  {domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/builds/{buildID}/artifacts/{artifactID}/download"}:            {domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/jobs/{jobID}/version-tags"}:                                   {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/managed-image-versions/{managedImageVersionID}/version-tags"}: {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/builds/{buildID}/application-release"}:                        {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
+		{nethttp.MethodGet, "/api/application-releases/{releaseID}"}:                            {domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead},
+		{nethttp.MethodPost, "/api/application-releases/{releaseID}/channels/stable"}:           {domain.APITokenScopeChannelPromote},
+	} {
+		policies[key] = []credentialRule{{principal: authorization.PrincipalKindHuman, credential: auth.CredentialHumanPAT, scopes: scopes}}
+	}
+	policies[operationKey{nethttp.MethodPost, "/api/jobs/{jobID}/version-tags"}] = []credentialRule{{
+		principal: authorization.PrincipalKindHuman, credential: auth.CredentialHumanPAT, resolveVersionEffects: true,
+	}}
+	return policies
 }
-
-var patEffectResolvedOperation = operationKey{nethttp.MethodPost, "/api/jobs/{jobID}/version-tags"}
 
 var workspaceBearerOperations = map[operationKey]struct{}{
 	{nethttp.MethodPost, "/api/internal/workspace-helper/prepare"}:                     {},
@@ -63,6 +72,47 @@ var workspaceBearerOperations = map[operationKey]struct{}{
 	{nethttp.MethodPost, "/api/internal/workspace-helper/cache/save"}:                  {},
 	{nethttp.MethodPost, "/api/internal/workspace-helper/artifacts/plan"}:              {},
 	{nethttp.MethodPost, "/api/internal/workspace-helper/artifacts/upload"}:            {},
+}
+
+func humanBearerAttempt(r *nethttp.Request) bool {
+	_, bearer := auth.BearerToken(r)
+	_, machine := auth.MachineBearer(r)
+	return bearer && !machine
+}
+
+func (router *operationRouter) patOperationKey(r *nethttp.Request) operationKey {
+	key := operationKey{r.Method, router.Find(chi.NewRouteContext(), r.Method, r.URL.Path)}
+	if key.method == nethttp.MethodGet {
+		switch key.pattern {
+		case "/api/projects", "/api/jobs", "/api/builds":
+			key.pattern += "/"
+		}
+	}
+	return key
+}
+
+func (router *operationRouter) logAccess(next nethttp.Handler) nethttp.Handler {
+	ordinary := middleware.Logger(next)
+	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if !humanBearerAttempt(r) {
+			ordinary.ServeHTTP(w, r)
+			return
+		}
+		logRequest := r.Clone(r.Context())
+		logRequest.Host = "[redacted]"
+		logRequest.RequestURI = router.patOperationKey(r).pattern
+		if logRequest.RequestURI == "" {
+			logRequest.RequestURI = "/[unmatched]"
+		}
+		middleware.Logger(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, logged *nethttp.Request) {
+			next.ServeHTTP(w, r.WithContext(logged.Context()))
+		})).ServeHTTP(w, logRequest)
+	})
+}
+
+func logPATDenial(ctx context.Context, operation, reason string, scope domain.APITokenScope) {
+	slog.WarnContext(ctx, "REST credential authorization rejected", "credential_kind", auth.CredentialHumanPAT,
+		"operation", operation, "reason", reason, "scope", scope, "request_id", middleware.GetReqID(ctx))
 }
 
 func (router *operationRouter) authorizePATDispatch(next nethttp.Handler) nethttp.Handler {
@@ -77,13 +127,14 @@ func (router *operationRouter) authorizePATDispatch(next nethttp.Handler) nethtt
 			writePATPolicyError(w, nethttp.StatusUnauthorized, "unauthorized", "invalid bearer route")
 			return
 		}
-		key := operationKey{r.Method, router.Find(chi.NewRouteContext(), r.Method, r.URL.Path)}
+		key := router.patOperationKey(r)
 		if _, workload := workspaceBearerOperations[key]; workload && token != "" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		if router.authMiddleware == nil || token == "" {
+			logPATDenial(r.Context(), key.pattern, "credential_unavailable", "")
 			writePATPolicyError(w, nethttp.StatusUnauthorized, "unauthorized", "invalid api token or api token auth is not configured")
 			return
 		}
@@ -91,21 +142,31 @@ func (router *operationRouter) authorizePATDispatch(next nethttp.Handler) nethtt
 			ctx := authenticated.Context()
 			principal, principalErr := auth.PrincipalFromContext(ctx)
 			if principalErr != nil || principal.APIToken == nil {
+				logPATDenial(ctx, key.pattern, "invalid_principal", "")
 				writePATPolicyError(w, nethttp.StatusUnauthorized, "unauthorized", "invalid api token")
 				return
 			}
-			scopes, declared := patRESTPolicies[key]
-			if !declared && key != patEffectResolvedOperation {
+			rule, declared := router.policies.rule(key, principal.Kind, auth.CredentialHumanPAT)
+			if !declared {
+				logPATDenial(ctx, key.pattern, "operation_not_allowed", "")
 				writePATPolicyError(w, nethttp.StatusForbidden, "forbidden", "api token is not permitted on this operation")
 				return
 			}
-			if scopeErr := (authorization.Authorizer{}).RequireCredentialScopes(principal, scopes...); scopeErr != nil {
+			if scopeErr := (authorization.Authorizer{}).RequireCredentialScopes(principal, rule.scopes...); scopeErr != nil {
 				var missing *authorization.MissingAPITokenScopeError
 				if errors.As(scopeErr, &missing) {
+					logPATDenial(ctx, key.pattern, "missing_token_scope", missing.Scope)
 					writePATPolicyError(w, nethttp.StatusForbidden, "missing_token_scope", "api token does not have the required scope: "+string(missing.Scope))
 				} else {
 					writePATPolicyError(w, nethttp.StatusForbidden, "forbidden", "api token is not permitted on this operation")
 				}
+				return
+			}
+			if rule.resolveVersionEffects &&
+				(authorization.Authorizer{}).RequireCredentialScopes(principal, domain.APITokenScopeVersionAssign) != nil &&
+				(authorization.Authorizer{}).RequireCredentialScopes(principal, domain.APITokenScopeChannelPromote) != nil {
+				logPATDenial(ctx, key.pattern, "missing_token_scope", "")
+				writePATPolicyError(w, nethttp.StatusForbidden, "missing_token_scope", "version-tag writes require version:assign or channel:promote, depending on the effect")
 				return
 			}
 			next.ServeHTTP(w, authenticated.WithContext(context.WithValue(ctx, authorizedPATDispatchKey{}, true)))

@@ -1822,6 +1822,19 @@ func TestMapCommandErrorExitCodes(t *testing.T) {
 	}
 }
 
+func TestMapCommandErrorMissingTokenScope(t *testing.T) {
+	for _, test := range []struct{ message, want string }{
+		{"api token does not have the required scope: build:logs", "required scope: build:logs"},
+		{"api token does not have the required scope: private text", "missing a required scope"},
+	} {
+		mapped := mapCommandError(&apiclient.Error{Kind: apiclient.ErrorKindAuthorization, Code: "missing_token_scope", Message: test.message})
+		var exitErr *ExitError
+		if !errors.As(mapped, &exitErr) || exitErr.Code != 5 || !strings.Contains(mapped.Error(), test.want) || !strings.Contains(mapped.Error(), "Issue a replacement") || strings.Contains(mapped.Error(), "private text") {
+			t.Fatalf("unexpected scope error: %v", mapped)
+		}
+	}
+}
+
 func TestRunUsesDefaultStderrAndExitErrorFallbacks(t *testing.T) {
 	code := Run(Dependencies{Stdout: io.Discard, ConfigStore: config.NewStore(filepath.Join(t.TempDir(), "config.json")), Args: []string{"context", "current"}})
 	if code != 3 {

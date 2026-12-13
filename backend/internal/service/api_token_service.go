@@ -89,7 +89,7 @@ func (s *APITokenService) CreateAPIToken(ctx context.Context, input CreateAPITok
 	if name == "" {
 		return CreatedAPIToken{}, ErrAPITokenNameRequired
 	}
-	scopes, err := domain.NormalizeAPITokenScopes(input.Scopes)
+	scopes, err := domain.NormalizeHumanAPITokenScopes(input.Scopes)
 	if err != nil {
 		return CreatedAPIToken{}, err
 	}

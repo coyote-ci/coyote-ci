@@ -43,11 +43,6 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	artifacts, err := h.buildService.GetBuildArtifacts(r.Context(), buildID)
-	if err != nil {
-		h.writeServiceError(w, err)
-		return
-	}
 	views, err := h.jobs.ListArtifactTriggerDeliveriesByProducerBuildID(r.Context(), buildID)
 	if err != nil {
 		if err == service.ErrJobArtifactTriggerDeliveryRepositoryNotConfigured {
@@ -55,6 +50,15 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 			return
 		}
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		h.writePATArtifactTriggerDiagnostics(w, r, build, views)
+		return
+	}
+	artifacts, err := h.buildService.GetBuildArtifacts(r.Context(), buildID)
+	if err != nil {
+		h.writeServiceError(w, err)
 		return
 	}
 
@@ -93,6 +97,48 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (h *BuildHandler) writePATArtifactTriggerDiagnostics(w http.ResponseWriter, r *http.Request, build domain.Build, views []service.ArtifactTriggerDeliveryView) {
+	type deliveryStatus struct {
+		ID     string `json:"delivery_id"`
+		Status string `json:"status"`
+	}
+	response := struct {
+		BuildID                  string                                          `json:"build_id"`
+		BuildTriggerKind         string                                          `json:"build_trigger_kind"`
+		RecursiveDispatchBlocked bool                                            `json:"recursive_dispatch_blocked"`
+		Summary                  api.BuildArtifactTriggerDeliverySummaryResponse `json:"summary"`
+		Deliveries               []deliveryStatus                                `json:"deliveries"`
+	}{BuildID: build.ID, BuildTriggerKind: string(build.Trigger.Kind), RecursiveDispatchBlocked: build.Trigger.Kind == domain.BuildTriggerKindArtifact, Deliveries: make([]deliveryStatus, 0, len(views))}
+	for _, view := range views {
+		delivery := view.Delivery
+		consumer, lookupErr := h.jobs.GetJob(r.Context(), delivery.ConsumerJobID)
+		if errors.Is(lookupErr, service.ErrJobNotFound) {
+			continue
+		}
+		if lookupErr != nil {
+			writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+			return
+		}
+		allowed, roleErr := projectAllowed(r.Context(), h.authMode, h.projectRoles, consumer.ProjectID, auth.CanReadProjectResources)
+		if roleErr != nil {
+			writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+			return
+		}
+		if !allowed {
+			continue
+		}
+		response.Deliveries = append(response.Deliveries, deliveryStatus{ID: delivery.ID, Status: string(delivery.Status)})
+		response.Summary.DeliveryCount++
+		switch delivery.Status {
+		case domain.ArtifactTriggerDeliveryStatusQueued:
+			response.Summary.QueuedCount++
+		case domain.ArtifactTriggerDeliveryStatusFailed:
+			response.Summary.FailedCount++
+		}
+	}
+	writeDataJSON(w, http.StatusOK, response)
+}
+
 // RetryArtifactTriggerDelivery godoc
 // @Summary Retry artifact trigger delivery
 // @Description Retries a failed artifact-trigger delivery by delivery id.
@@ -106,6 +152,9 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 // @Failure 500 {object} api.ErrorResponse
 // @Router /artifact-trigger-deliveries/{deliveryID}/retry [post]
 func (h *BuildHandler) RetryArtifactTriggerDelivery(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	deliveryID := strings.TrimSpace(chi.URLParam(r, "deliveryID"))
 	if deliveryID == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "delivery id is required")
@@ -121,9 +170,6 @@ func (h *BuildHandler) RetryArtifactTriggerDelivery(w http.ResponseWriter, r *ht
 		return
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, view.Delivery.ProducerProjectID, auth.CanTriggerBuild, "project owner or maintainer is required") {
-		return
-	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
 		return
 	}
 	retryResult, err := h.jobs.RetryArtifactTriggerDelivery(r.Context(), deliveryID)

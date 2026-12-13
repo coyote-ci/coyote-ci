@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -1385,8 +1387,8 @@ func newRBACTestRouter(t *testing.T, withVersionTags ...bool) rbacRouterFixture 
 			{"both-reads", "viewer-rbac", []string{"build:read", "artifact:read"}},
 			{"maintainer-reads", "maintainer-rbac", []string{"build:read", "artifact:read"}},
 			{"admin-reads", "admin-rbac", []string{"build:read", "artifact:read"}},
-			{"viewer-write", "viewer-rbac", []string{"build:run"}},
-			{"outsider-all", "outsider-rbac", []string{"build:read", "artifact:read", "build:run"}},
+			{"viewer-write", "viewer-rbac", []string{"version:assign"}},
+			{"outsider-all", "outsider-rbac", []string{"build:read", "artifact:read", "version:assign"}},
 		} {
 			created, tokenErr := apiTokenService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: token.owner, Name: token.name, Scopes: token.scopes})
 			if tokenErr != nil {
@@ -1687,10 +1689,51 @@ func TestNewRouter_APITokenCannotManageAPITokens(t *testing.T) {
 	}
 }
 
+func TestPATNativeCLIWorkflow(t *testing.T) {
+	binary := os.Getenv("COYOTE_PAT_TEST_CLI")
+	if binary == "" {
+		t.Skip("set COYOTE_PAT_TEST_CLI to a locally built Coyote CLI binary")
+	}
+	fixture := newRBACTestRouter(t, true)
+	server := httptest.NewServer(fixture.router)
+	t.Cleanup(server.Close)
+	home := t.TempDir()
+	for _, test := range []struct {
+		name, token, output string
+		args                []string
+		exit                int
+	}{
+		{"identity for legacy empty grant", "admin-rbac", "admin@example.com", []string{"auth", "status", "--json"}, 0},
+		{"project discovery", "viewer-rbac", fixture.projectID, []string{"project", "list", "--json"}, 0},
+		{"build status", "viewer-rbac", fixture.buildID, []string{"build", "status", fixture.buildID, "--json"}, 0},
+		{"logs are independent", "viewer-rbac", "required scope: build:logs", []string{"build", "logs", fixture.buildID, "--json"}, 5},
+		{"job lookup is insufficient to run", "viewer-rbac", "required scope: build:run", []string{"job", "run", fixture.versionTags.job.ID, "--ref", "main", "--yes", "--json"}, 5},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, binary, test.args...)
+			command.Env = []string{"HOME=" + home, "XDG_CONFIG_HOME=" + home, "COYOTE_SERVER=" + server.URL, "COYOTE_TOKEN=" + fixture.tokens[test.token]}
+			output, runErr := command.CombinedOutput()
+			var exitErr *exec.ExitError
+			status := 0
+			if runErr != nil {
+				if !errors.As(runErr, &exitErr) {
+					t.Fatalf("could not start local CLI: %v", runErr)
+				}
+				status = exitErr.ExitCode()
+			}
+			if status != test.exit || !strings.Contains(string(output), test.output) || bytes.Contains(output, []byte(fixture.tokens[test.token])) {
+				t.Fatalf("exit=%d (want %d), expected output marker present=%t", status, test.exit, strings.Contains(string(output), test.output))
+			}
+		})
+	}
+}
+
 func TestNewRouter_HeaderUserCanManageOwnAPITokens(t *testing.T) {
 	fixture := newRBACTestRouter(t)
 
-	createReq := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"header-managed"}`))
+	createReq := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"header-managed","scopes":["project:read"]}`))
 	createReq.Header.Set("X-Coyote-User-Email", "viewer@example.com")
 	createRes := httptest.NewRecorder()
 	fixture.router.ServeHTTP(createRes, createReq)

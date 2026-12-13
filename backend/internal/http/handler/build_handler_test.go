@@ -687,8 +687,9 @@ func TestBuildHandler_GetBuildSteps_IncludesLinkedJobMetadata(t *testing.T) {
 		StepID:           "step-1",
 		Name:             "test",
 		StepIndex:        0,
-		Status:           domain.ExecutionJobStatusRunning,
+		Status:           domain.ExecutionJobStatusFailed,
 		Image:            "golang:1.24",
+		Diagnostic:       &domain.ExecutionDiagnostic{Code: domain.DiagnosticCommandFailed},
 		WorkingDir:       "backend",
 		Command:          []string{"sh", "-c", "go test ./..."},
 		Environment:      map[string]string{},
@@ -731,6 +732,27 @@ func TestBuildHandler_GetBuildSteps_IncludesLinkedJobMetadata(t *testing.T) {
 	}
 	if !strings.Contains(body, url.QueryEscape("dist/**")) && !strings.Contains(body, "dist/**") {
 		t.Fatalf("expected declared output path in response, got %s", body)
+	}
+	patResponse := httptest.NewRecorder()
+	h.GetBuildSteps(patResponse, withScopedAPIToken(req, domain.User{ID: "human"}, domain.APITokenScopeBuildRead))
+	if patResponse.Code != http.StatusOK {
+		t.Fatalf("PAT response status=%d, want 200", patResponse.Code)
+	}
+	var payload struct {
+		Data struct {
+			Steps []map[string]json.RawMessage `json:"steps"`
+		} `json:"data"`
+	}
+	if decodeErr := json.NewDecoder(patResponse.Body).Decode(&payload); decodeErr != nil || len(payload.Data.Steps) != 1 {
+		t.Fatalf("expected a single projected step: %v", decodeErr)
+	}
+	step := payload.Data.Steps[0]
+	if len(step) != 9 || string(step["name"]) != `"test"` || string(step["status"]) != `"running"` {
+		t.Fatalf("unexpected PAT step fields: %v", step)
+	}
+	var jobFields map[string]json.RawMessage
+	if decodeErr := json.Unmarshal(step["job"], &jobFields); decodeErr != nil || len(jobFields) != 1 || !strings.Contains(string(jobFields["diagnostic"]), `"code":"command_failed"`) {
+		t.Fatalf("expected only sanitized PAT job diagnostics: %v", jobFields)
 	}
 }
 
@@ -1298,6 +1320,20 @@ func TestBuildHandler_ListQueue(t *testing.T) {
 	if _, ok := second["lease_expires_at"].(string); !ok {
 		t.Fatalf("expected lease_expires_at string, got %T", second["lease_expires_at"])
 	}
+	patResponse := httptest.NewRecorder()
+	h.ListQueue(patResponse, withScopedAPIToken(req, domain.User{ID: "human"}, domain.APITokenScopeBuildRead))
+	if patResponse.Code != http.StatusOK {
+		t.Fatalf("PAT response status=%d, want 200", patResponse.Code)
+	}
+	body := patResponse.Body.String()
+	for _, field := range []string{"worker_id", "lease_expires_at", "repository_url", "trigger_ref", "source_commit_sha", "trigger_commit_sha"} {
+		if strings.Contains(body, `"`+field+`"`) {
+			t.Errorf("PAT queue response exposed %s", field)
+		}
+	}
+	if !strings.Contains(body, `"priority":9`) || !strings.Contains(body, `"status":"running"`) {
+		t.Fatalf("PAT queue response omitted scheduling status: %s", body)
+	}
 }
 
 func TestBuildHandler_ListQueue_StatusAndProjectFilters(t *testing.T) {
@@ -1696,6 +1732,20 @@ func TestBuildHandler_GetBuildArtifactTriggers(t *testing.T) {
 	}
 	if _, ok := second["artifact_name"]; ok {
 		t.Fatalf("did not expect artifact_name for missing artifact metadata, got %+v", second)
+	}
+	patResponse := httptest.NewRecorder()
+	h.GetBuildArtifactTriggers(patResponse, withScopedAPIToken(req, domain.User{ID: "human"}, domain.APITokenScopeBuildRead))
+	if patResponse.Code != http.StatusOK {
+		t.Fatalf("PAT diagnostics status=%d, want 200", patResponse.Code)
+	}
+	body := patResponse.Body.String()
+	if !strings.Contains(body, `"delivery_count":1`) || !strings.Contains(body, `"delivery_id":"delivery-1"`) {
+		t.Fatal("PAT response omitted visible trigger delivery status")
+	}
+	for _, private := range []string{"delivery-2", "downstream_build_id", "consumer_job_name", "artifact_name", "artifact_path", "error_message"} {
+		if strings.Contains(body, private) {
+			t.Errorf("PAT diagnostics disclosed %s", private)
+		}
 	}
 }
 

@@ -132,7 +132,7 @@ func TestMiddleware_BearerTokenAuthenticatesAsOwner(t *testing.T) {
 	}
 
 	tokenService := service.NewAPITokenService(tokenRepo, userRepo)
-	created, err := tokenService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: user.ID, Name: "cli"})
+	created, err := tokenService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: user.ID, Name: "cli", Scopes: []string{"build:read"}})
 	if err != nil {
 		t.Fatalf("create token failed: %v", err)
 	}
@@ -156,8 +156,8 @@ func TestMiddleware_BearerTokenAuthenticatesAsOwner(t *testing.T) {
 			t.Fatalf("expected authenticated token in context")
 		}
 		principal := requireHumanPrincipal(t, r.Context(), user)
-		if principal.APIToken == nil || principal.APIToken.ID != created.Token.ID || len(principal.APIToken.Scopes) != 0 {
-			t.Fatalf("expected resolved, unscoped token identity, got %+v", principal.APIToken)
+		if principal.APIToken == nil || principal.APIToken.ID != created.Token.ID || len(principal.APIToken.Scopes) != 1 || principal.APIToken.Scopes[0] != domain.APITokenScopeBuildRead {
+			t.Fatalf("expected resolved token identity with build:read, got %+v", principal.APIToken)
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -178,8 +178,8 @@ func TestMiddleware_BearerTokenAuthenticatesAsOwner(t *testing.T) {
 	if token.ID != created.Token.ID {
 		t.Fatalf("expected token id %q, got %q", created.Token.ID, token.ID)
 	}
-	if len(token.Scopes) != 0 {
-		t.Fatalf("expected empty scopes by default, got %v", token.Scopes)
+	if len(token.Scopes) != 1 || token.Scopes[0] != domain.APITokenScopeBuildRead {
+		t.Fatalf("expected exactly build:read, got %v", token.Scopes)
 	}
 }
 

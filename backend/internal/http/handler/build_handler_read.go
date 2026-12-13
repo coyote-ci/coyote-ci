@@ -143,6 +143,16 @@ func (h *BuildHandler) ListQueue(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		responses := make([]patQueueEntryResponse, 0, len(entries))
+		for _, entry := range entries {
+			responses = append(responses, toPATQueueEntryResponse(entry))
+		}
+		writeDataJSON(w, http.StatusOK, struct {
+			Entries []patQueueEntryResponse `json:"entries"`
+		}{Entries: responses})
+		return
+	}
 
 	responses := make([]api.QueueEntryResponse, 0, len(entries))
 	for _, entry := range entries {
@@ -430,6 +440,16 @@ func (h *BuildHandler) authorizeBuildDownload(w http.ResponseWriter, r *http.Req
 	return build, true
 }
 
+func requireInteractiveBuildAction(w http.ResponseWriter, r *http.Request) bool {
+	credential, _ := auth.CurrentCredential(r.Context())
+	method, _ := auth.CurrentAuthMethod(r.Context())
+	if credential.Kind == auth.CredentialHumanPAT || credential.Kind == auth.CredentialMachine || method == auth.MethodAPIToken {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "this build operation requires interactive authorization")
+		return false
+	}
+	return true
+}
+
 func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Request, buildID string, check projectAuthorizer, scope domain.APITokenScope) (domain.Build, bool) {
 	build, err := h.buildService.GetBuild(r.Context(), buildID)
 	if err != nil {
@@ -439,7 +459,7 @@ func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Reque
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, build.ProjectID, check, "project owner or maintainer is required") {
 		return domain.Build{}, false
 	}
-	if !requireAPITokenScope(w, r, scope) {
+	if scope != "" && !requireAPITokenScope(w, r, scope) {
 		return domain.Build{}, false
 	}
 	return build, true

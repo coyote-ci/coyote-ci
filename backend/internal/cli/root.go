@@ -18,6 +18,7 @@ import (
 	cliconfig "github.com/coyote-ci/coyote-ci/backend/internal/cli/config"
 	"github.com/coyote-ci/coyote-ci/backend/internal/cli/credentials"
 	"github.com/coyote-ci/coyote-ci/backend/internal/cli/output"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	releases "github.com/coyote-ci/coyote-ci/backend/internal/release"
 	"github.com/coyote-ci/coyote-ci/backend/internal/versioninfo"
 )
@@ -645,6 +646,14 @@ func mapCommandError(err error) error {
 		case apiclient.ErrorKindAuthentication:
 			return &ExitError{Code: 4, Err: err}
 		case apiclient.ErrorKindAuthorization:
+			if apiErr.Code == "missing_token_scope" {
+				message := "API token is missing a required scope. Issue a replacement with the scopes needed for this command."
+				required, found := strings.CutPrefix(apiErr.Message, "api token does not have the required scope: ")
+				if found && domain.IsAPITokenScope(domain.APITokenScope(required)) {
+					message = fmt.Sprintf("api token does not have the required scope: %s. Issue a replacement with this scope and the other scopes needed for this command.", required)
+				}
+				return &ExitError{Code: 5, Err: errors.New(message)}
+			}
 			return &ExitError{Code: 5, Err: err}
 		case apiclient.ErrorKindNotFound:
 			return &ExitError{Code: 6, Err: err}

@@ -593,6 +593,24 @@ func TestBuildHandlerGetBuildFailsClosedWithoutAuthorizationConfiguration(t *tes
 	}
 }
 
+func TestBuildHandler_InteractiveActionsRejectPATBeforeDependencies(t *testing.T) {
+	handler := &BuildHandler{}
+	for name, action := range map[string]http.HandlerFunc{
+		"create": handler.CreateBuild, "pipeline": handler.CreatePipelineBuild, "repository": handler.CreateRepoBuild,
+		"queue": handler.QueueBuild, "start": handler.StartBuild, "complete": handler.CompleteBuild, "fail": handler.FailBuild,
+		"retry job": handler.RetryJob, "retry artifact trigger": handler.RetryArtifactTriggerDelivery,
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := withScopedAPIToken(httptest.NewRequest(http.MethodPost, "/", nil), domain.User{ID: "human"}, domain.APITokenScopeBuildRun)
+			response := httptest.NewRecorder()
+			action(response, request)
+			if response.Code != http.StatusForbidden {
+				t.Fatalf("status=%d, want forbidden", response.Code)
+			}
+		})
+	}
+}
+
 func TestBuildHandler_RetryJobAuthorizesSourceBuildBeforeMutation(t *testing.T) {
 	fixture := newHandlerAuthzFixture(t)
 	ctx := context.Background()
@@ -791,15 +809,15 @@ func TestScopedAPITokenRouteEnforcement(t *testing.T) {
 	retryWrongScopeRes := httptest.NewRecorder()
 	retryHandler.RetryArtifactTriggerDelivery(retryWrongScopeRes, retryWrongScopeReq)
 	if retryWrongScopeRes.Code != http.StatusForbidden {
-		t.Fatalf("expected missing build:run for artifact trigger retry status %d, got %d body=%s", http.StatusForbidden, retryWrongScopeRes.Code, retryWrongScopeRes.Body.String())
+		t.Fatalf("expected artifact-trigger retry to deny PAT with build:read: status=%d body=%s", retryWrongScopeRes.Code, retryWrongScopeRes.Body.String())
 	}
 
 	retryReq := addURLParam(httptest.NewRequest(http.MethodPost, "/artifact-trigger-deliveries/delivery-retry-1/retry", nil), "deliveryID", "delivery-retry-1")
 	retryReq = withScopedAPIToken(retryReq, fixture.maintainer, domain.APITokenScopeBuildRun)
 	retryRes := httptest.NewRecorder()
 	retryHandler.RetryArtifactTriggerDelivery(retryRes, retryReq)
-	if retryRes.Code != http.StatusOK {
-		t.Fatalf("expected build:run artifact trigger retry status %d, got %d body=%s", http.StatusOK, retryRes.Code, retryRes.Body.String())
+	if retryRes.Code != http.StatusForbidden {
+		t.Fatalf("expected artifact-trigger retry to deny PAT with build:run: status=%d body=%s", retryRes.Code, retryRes.Body.String())
 	}
 
 	queueReq := addBuildIDParam(httptest.NewRequest(http.MethodPost, "/builds/"+build.ID+"/queue", nil), build.ID)

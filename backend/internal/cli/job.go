@@ -157,6 +157,7 @@ func (a *app) newJobRunCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "run <job-id-or-name>",
 		Short: "Start a new build for a job",
+		Long:  "Start a new build for a saved job. A personal API token needs project:read for the job lookup and build:run to start the build.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			selector := strings.TrimSpace(args[0])

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,9 +17,14 @@ import (
 func TestApplicationReleaseHandler_Authorization(t *testing.T) {
 	fixture := newHandlerAuthzFixture(t)
 	jobID := "job-1"
+	artifactID := "artifact-1"
 	repo := &applicationReleaseHandlerRepository{release: domain.ApplicationRelease{
 		ID: "release-1", BuildID: "build-1", ProjectID: fixture.projectViewer.ID, JobID: &jobID,
 		ApplicationVersion: "1.2.3", Status: domain.ApplicationReleaseStatusComplete, CreatedAt: time.Now().UTC(),
+		FailureReason: "private release failure", Outputs: []domain.ApplicationReleaseOutput{
+			{ID: "output-1", Kind: domain.ApplicationReleaseOutputArtifact, OutputKey: "artifact:cli", FailureReason: "private output failure", ArtifactID: &artifactID, ExecutionJobID: &jobID},
+			{ID: "output-2", Kind: domain.ApplicationReleaseOutputImage, OutputKey: "image:server", DefinitionJSON: `{"target_image_reference":"registry.example/server"}`, ImmutableReference: "registry.example/server@sha256:abcd"},
+		},
 	}}
 	handler := NewApplicationReleaseHandler(releasesvc.NewService(repo))
 	handler.SetAuthorization(auth.ModeHeader, fixture.membershipService)
@@ -59,6 +65,16 @@ func TestApplicationReleaseHandler_Authorization(t *testing.T) {
 			}
 			if response.Code != testCase.want {
 				t.Fatalf("status=%d, want %d body=%s", response.Code, testCase.want, response.Body.String())
+			}
+			if testCase.token != nil && response.Code == http.StatusOK {
+				body := response.Body.String()
+				if strings.Contains(body, `"failure_reason"`) || strings.Contains(body, `"execution_job_id"`) {
+					t.Fatal("PAT release response exposed private fields")
+				}
+				hasEvidence := strings.Contains(body, `"artifact_id":"artifact-1"`) && strings.Contains(body, `"target_image_reference":"registry.example/server"`) && strings.Contains(body, `"immutable_reference":"registry.example/server@sha256:abcd"`)
+				if hasEvidence != (testCase.method == http.MethodGet) {
+					t.Fatalf("unexpected release evidence: %s", body)
+				}
 			}
 		})
 	}

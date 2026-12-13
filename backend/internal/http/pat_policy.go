@@ -60,6 +60,62 @@ func newRESTOperationPolicies() operationPolicies {
 	policies[operationKey{nethttp.MethodPost, "/api/jobs/{jobID}/version-tags"}] = []credentialRule{{
 		principal: authorization.PrincipalKindHuman, credential: auth.CredentialHumanPAT, resolveVersionEffects: true,
 	}}
+	for method, patterns := range map[string][]string{
+		nethttp.MethodGet: {
+			"/health", "/healthz", "/auth/login", "/auth/callback", "/api/health", "/api/healthz",
+			"/api/auth/config", "/api/public/projects", "/api/public/projects/{slug}",
+			"/api/public/projects/{slug}/builds", "/api/public/projects/{slug}/builds/{buildID}",
+			"/api/admin/service-accounts", "/api/admin/service-accounts/{id}", "/api/admin/service-accounts/{id}/credentials",
+			"/api/workers", "/api/me/tokens", "/api/users/", "/api/users/{id}",
+			"/api/me/slack-identity", "/api/me/notification-targets/email",
+			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",
+			"/api/settings/notifications/defaults", "/api/settings/integrations/slack",
+			"/api/notification-targets/", "/api/notification-subscriptions/",
+			"/api/settings/scm/github-apps/", "/api/settings/scm/github-apps/{registrationID}",
+			"/api/settings/scm/connections/", "/api/settings/scm/connections/{connectionID}",
+			"/api/settings/scm/repositories/", "/api/settings/scm/repositories/{repositoryID}",
+			"/api/projects/{id}/members", "/api/source-credentials/", "/api/source-credentials/{credentialID}",
+		},
+		nethttp.MethodPost: {
+			"/auth/logout", "/api/dev/notifications/sample-build", "/api/internal/workspace-helper/capabilities",
+			"/api/events/push", "/api/webhooks/github/apps/{registrationID}",
+			"/api/admin/service-accounts", "/api/admin/service-accounts/{id}/disable",
+			"/api/admin/service-accounts/{id}/reactivate", "/api/admin/service-accounts/{id}/credentials",
+			"/api/me/tokens", "/api/users/", "/api/me/slack-identity/resolve", "/api/me/slack-identity",
+			"/api/me/notification-targets/email", "/api/settings/integrations/slack/test",
+			"/api/notification-targets/", "/api/notification-subscriptions/", "/api/settings/scm/github-apps/",
+			"/api/settings/scm/connections/github-app-installations", "/api/settings/scm/connections/{connectionID}/test",
+			"/api/settings/scm/repositories/", "/api/settings/scm/repositories/{repositoryID}/refresh",
+			"/api/builds/", "/api/builds/pipeline", "/api/builds/repo", "/api/builds/jobs/{jobID}/retry", "/api/builds/{buildID}/queue",
+			"/api/builds/{buildID}/start", "/api/builds/{buildID}/complete", "/api/builds/{buildID}/fail",
+			"/api/artifact-trigger-deliveries/{deliveryID}/retry", "/api/jobs/", "/api/projects/", "/api/source-credentials/",
+		},
+		nethttp.MethodPut: {
+			"/api/admin/service-accounts/{id}/projects/{projectID}", "/api/me/notification-targets/email",
+			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",
+			"/api/settings/notifications/defaults", "/api/settings/integrations/slack", "/api/jobs/{jobID}",
+			"/api/projects/{id}/members/{user_id}", "/api/source-credentials/{credentialID}",
+		},
+		nethttp.MethodPatch: {
+			"/api/admin/service-accounts/{id}", "/api/users/{id}", "/api/me/slack-identity", "/api/settings/integrations/slack",
+			"/api/notification-targets/{targetID}", "/api/notification-subscriptions/{subscriptionID}",
+			"/api/settings/scm/connections/{connectionID}", "/api/projects/{id}", "/api/projects/{id}/members/{user_id}",
+		},
+		nethttp.MethodDelete: {
+			"/api/admin/service-accounts/{id}/projects/{projectID}", "/api/admin/service-accounts/{id}/credentials/{credentialID}",
+			"/api/me/tokens/{token_id}", "/api/users/{id}", "/api/me/slack-identity", "/api/settings/integrations/slack",
+			"/api/notification-targets/{targetID}", "/api/notification-subscriptions/{subscriptionID}",
+			"/api/projects/{id}", "/api/projects/{id}/members/{user_id}", "/api/source-credentials/{credentialID}",
+		},
+	} {
+		for _, pattern := range patterns {
+			key := operationKey{method, pattern}
+			if _, alreadyDeclared := policies[key]; alreadyDeclared {
+				panic("conflicting REST credential policy: " + method + " " + pattern)
+			}
+			policies[key] = nil
+		}
+	}
 	return policies
 }
 

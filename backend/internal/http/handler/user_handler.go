@@ -179,7 +179,7 @@ func (h *UserHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 
 // GetMe godoc
 // @Summary Get current user
-// @Description Returns the resolved request identity, or a synthetic disabled-mode user.
+// @Description Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic.
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.MeEnvelope
@@ -207,6 +207,9 @@ func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *UserHandler) canManageUsers(r *http.Request) bool {
+	if hasBearerIdentity(r.Context()) {
+		return false
+	}
 	principal, _ := auth.PrincipalFromContext(r.Context())
 	return auth.CanManageUsers(h.authMode, principal)
 }

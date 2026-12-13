@@ -162,6 +162,7 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
 		failure         error
 		loseScope       bool
 		loseRole        bool
+		changeOwner     bool
 		reconnectStatus int
 	}{
 		{name: "revoked", failure: errors.Join(service.ErrAPITokenInvalid, service.ErrAPITokenRevoked), reconnectStatus: http.StatusUnauthorized},
@@ -170,6 +171,7 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
 		{name: "verifier unavailable", failure: errors.New("private verifier failure"), reconnectStatus: http.StatusServiceUnavailable},
 		{name: "lost scope", loseScope: true, reconnectStatus: http.StatusForbidden},
 		{name: "lost project access", loseRole: true, reconnectStatus: http.StatusForbidden},
+		{name: "changed owner still has admin access", changeOwner: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
@@ -191,6 +193,9 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
 					if test.loseScope {
 						token.Scopes = nil
 					}
+					if test.changeOwner {
+						user.ID, user.PrincipalID, token.UserID = "different-owner", "different-owner", "different-owner"
+					}
 					return service.AuthenticatedAPIToken{User: user, Token: token}, test.failure
 				}
 				return service.AuthenticatedAPIToken{User: user, Token: token}, nil
@@ -205,6 +210,9 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
 			}
 			if response.Body.String() != ": connected\n\n" {
 				t.Fatal("expected silent stream closure after failed reauthorization")
+			}
+			if test.changeOwner {
+				return
 			}
 			reconnect := httptest.NewRecorder()
 			request.Header.Set("Last-Event-ID", "1")

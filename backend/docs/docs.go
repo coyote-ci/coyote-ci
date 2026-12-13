@@ -764,7 +764,7 @@ const docTemplate = `{
         },
         "/application-releases/{releaseID}": {
             "get": {
-                "description": "Returns a generic application release and its expected output publication state.",
+                "description": "Returns an application release and output state. Personal API tokens require build:read and artifact:read and receive no raw failure text or execution links.",
                 "produces": [
                     "application/json"
                 ],
@@ -794,6 +794,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
@@ -817,7 +823,7 @@ const docTemplate = `{
         },
         "/application-releases/{releaseID}/channels/stable": {
             "post": {
-                "description": "Moves the generic stable channel to a complete job-backed application release.",
+                "description": "Moves the stable channel to a complete job-backed application release. Personal API tokens require channel:promote and receive only the release summary.",
                 "produces": [
                     "application/json"
                 ],
@@ -843,6 +849,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -929,7 +941,7 @@ const docTemplate = `{
         },
         "/artifacts": {
             "get": {
-                "description": "Returns logical artifacts grouped with their available versions for artifact repository browsing.",
+                "description": "Returns logical artifacts grouped with their available versions. Personal API tokens require artifact:read and receive no storage locators or linked execution data.",
                 "produces": [
                     "application/json"
                 ],
@@ -1000,6 +1012,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1017,7 +1041,7 @@ const docTemplate = `{
         },
         "/artifacts/catalog": {
             "get": {
-                "description": "Returns persisted artifact metadata rows across builds for artifact catalog browsing. Use /artifacts for the grouped logical artifact browser.",
+                "description": "Returns persisted artifact metadata rows across builds. Use /artifacts for grouped browsing. Personal API tokens require artifact:read and receive no storage locators or linked execution data.",
                 "produces": [
                     "application/json"
                 ],
@@ -1082,6 +1106,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1099,7 +1135,7 @@ const docTemplate = `{
         },
         "/artifacts/{artifactID}": {
             "get": {
-                "description": "Returns one persisted artifact instance. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.",
+                "description": "Returns one persisted artifact instance. Personal API tokens require artifact:read and receive artifact metadata without storage locators, source provenance, or linked execution data. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.",
                 "produces": [
                     "application/json"
                 ],
@@ -1121,6 +1157,18 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.ArtifactDetailEnvelope"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
                     "404": {
@@ -1199,7 +1247,7 @@ const docTemplate = `{
         },
         "/builds": {
             "get": {
-                "description": "Lists builds sorted by newest first with optional pagination and project filters.",
+                "description": "Lists builds sorted by newest first with optional pagination and project filters. Personal API tokens require build:read and receive build metadata only.",
                 "produces": [
                     "application/json"
                 ],
@@ -1242,6 +1290,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -1452,7 +1512,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}": {
             "get": {
-                "description": "Returns build details by id. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.",
+                "description": "Returns build details by id. Personal API tokens require build:read and receive build metadata only. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.",
                 "produces": [
                     "application/json"
                 ],
@@ -1482,6 +1542,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1499,7 +1571,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/application-release": {
             "get": {
-                "description": "Returns the generic application release associated with a build.",
+                "description": "Returns the application release associated with a build. Personal API tokens require build:read and artifact:read and receive no raw failure text or execution links.",
                 "produces": [
                     "application/json"
                 ],
@@ -1529,6 +1601,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
@@ -1552,7 +1630,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/artifact-triggers": {
             "get": {
-                "description": "Returns persisted producer-side artifact trigger delivery records for a build.",
+                "description": "Returns persisted producer-side artifact trigger delivery records for a build. Personal API tokens require build:read and receive only minimal delivery status and counts for consumer projects the owner can read.",
                 "produces": [
                     "application/json"
                 ],
@@ -1582,6 +1660,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1599,7 +1689,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/artifacts": {
             "get": {
-                "description": "Returns persisted artifact metadata for a build.",
+                "description": "Returns persisted artifact metadata for a build. Personal API tokens require artifact:read and receive no storage locators or linked execution data.",
                 "produces": [
                     "application/json"
                 ],
@@ -1629,6 +1719,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1646,7 +1748,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/artifacts/{artifactID}/download": {
             "get": {
-                "description": "Streams stored artifact content for a build artifact. Service account bearers require artifact:read and an exact viewer grant on the build's project. The artifact must belong to the requested build.",
+                "description": "Streams stored artifact content for a build artifact. Personal API tokens require artifact:read and project access. Service account bearers require artifact:read and an exact viewer grant on the build's project. The artifact must belong to the requested build.",
                 "produces": [
                     "application/octet-stream"
                 ],
@@ -1683,6 +1785,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1700,7 +1814,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/cancel": {
             "post": {
-                "description": "Marks a queued or running build as canceled and terminalizes cancellable steps/jobs.",
+                "description": "Marks a queued or running build as canceled and terminalizes cancellable steps/jobs. Personal API tokens require build:cancel and receive build metadata only.",
                 "produces": [
                     "application/json"
                 ],
@@ -1726,6 +1840,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -1859,7 +1985,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/logs": {
             "get": {
-                "description": "Returns log lines for a build.",
+                "description": "Returns log lines for a build. Personal API tokens require build:logs.",
                 "produces": [
                     "application/json"
                 ],
@@ -1903,6 +2029,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -1988,7 +2126,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/rerun": {
             "post": {
-                "description": "Creates a new queued build using the source, trigger, job, and step context from an existing build.",
+                "description": "Creates a new queued build from an existing build. Personal API tokens require build:run, can replay only saved-job builds, and receive build metadata only.",
                 "produces": [
                     "application/json"
                 ],
@@ -2014,6 +2152,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -2094,7 +2244,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/steps": {
             "get": {
-                "description": "Returns steps for a build.",
+                "description": "Returns steps for a build. Personal API tokens require build:read and receive step metadata and sanitized diagnostics without commands, environment, or raw logs.",
                 "produces": [
                     "application/json"
                 ],
@@ -2124,6 +2274,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -2141,7 +2303,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/steps/{stepIndex}/logs": {
             "get": {
-                "description": "Returns persisted log chunks for a build step.",
+                "description": "Returns persisted log chunks for a build step. Personal API tokens require build:logs.",
                 "produces": [
                     "application/json"
                 ],
@@ -2190,6 +2352,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -2207,7 +2381,7 @@ const docTemplate = `{
         },
         "/builds/{buildID}/steps/{stepIndex}/logs/stream": {
             "get": {
-                "description": "Streams build step log chunks over SSE with cursor resume support.",
+                "description": "Streams build step log chunks over SSE with cursor resume support. Personal API tokens require build:logs. Failed stream reauthorization closes the connection without an error event.",
                 "produces": [
                     "text/event-stream"
                 ],
@@ -2246,6 +2420,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -2333,7 +2519,7 @@ const docTemplate = `{
         },
         "/info": {
             "get": {
-                "description": "Returns stable server metadata for remote clients.",
+                "description": "Returns stable server metadata for remote clients. Valid personal API tokens need no resource scope for this diagnostic.",
                 "produces": [
                     "application/json"
                 ],
@@ -2347,13 +2533,19 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/api.ServerInfoEnvelope"
                         }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
                     }
                 }
             }
         },
         "/jobs": {
             "get": {
-                "description": "Lists jobs with optional pagination.",
+                "description": "Lists jobs with optional pagination. Personal API tokens require project:read and receive saved-job metadata only.",
                 "produces": [
                     "application/json"
                 ],
@@ -2380,6 +2572,18 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.JobListEnvelope"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
                     "500": {
@@ -2437,7 +2641,7 @@ const docTemplate = `{
         },
         "/jobs/resolve": {
             "get": {
-                "description": "Returns job details by resolving an exact job name within a project.",
+                "description": "Resolves an exact job name within a project. Personal API tokens require project:read and receive saved-job metadata only.",
                 "produces": [
                     "application/json"
                 ],
@@ -2474,6 +2678,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -2497,7 +2713,7 @@ const docTemplate = `{
         },
         "/jobs/{jobID}": {
             "get": {
-                "description": "Returns job details by id. Service account bearers require build:read and an exact viewer grant on the job's project. They receive saved-job identity, state, and source location with a sanitized repository URL, without pipeline contents, SCM configuration, or trigger details.",
+                "description": "Returns job details by id. Personal API tokens require project:read and receive saved-job metadata only. Service account bearers require build:read and an exact viewer grant on the job's project. They receive saved-job identity, state, and source location with a sanitized repository URL, without pipeline contents, SCM configuration, or trigger details.",
                 "produces": [
                     "application/json"
                 ],
@@ -2523,6 +2739,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -2601,7 +2829,7 @@ const docTemplate = `{
         },
         "/jobs/{jobID}/builds": {
             "get": {
-                "description": "Returns builds triggered by a specific job, sorted newest first.",
+                "description": "Returns builds triggered by a specific job, sorted newest first. Personal API tokens require build:read and receive build metadata only.",
                 "produces": [
                     "application/json"
                 ],
@@ -2631,6 +2859,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
@@ -2642,7 +2882,7 @@ const docTemplate = `{
         },
         "/jobs/{jobID}/run": {
             "post": {
-                "description": "Triggers an immediate build for a job.",
+                "description": "Triggers an immediate build for a saved job. Personal API tokens require build:run and receive build metadata only.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2679,6 +2919,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -2770,7 +3022,7 @@ const docTemplate = `{
                 }
             },
             "post": {
-                "description": "Assigns immutable versions to artifacts or managed image versions, or assigns or moves artifact channels. Requires project maintainer, owner, or global admin; API tokens also require build:run.",
+                "description": "Assigns immutable versions to artifacts or managed image versions, or assigns or moves artifact channels. Requires project maintainer, owner, or global admin. Personal API tokens require version:assign for immutable versions or channel:promote for channels, based on the resolved kind.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2847,7 +3099,7 @@ const docTemplate = `{
         },
         "/managed-image-versions/{managedImageVersionID}/version-tags": {
             "get": {
-                "description": "Returns immutable version tags for one managed image version. Requires project viewer access or higher, or global admin; API tokens also require build:read.",
+                "description": "Returns immutable version tags for one managed image version. Requires project viewer access or higher, or global admin; personal API tokens also require build:read and artifact:read.",
                 "produces": [
                     "application/json"
                 ],
@@ -2906,7 +3158,7 @@ const docTemplate = `{
         },
         "/me": {
             "get": {
-                "description": "Returns the resolved request identity, or a synthetic disabled-mode user.",
+                "description": "Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic.",
                 "produces": [
                     "application/json"
                 ],
@@ -3467,7 +3719,7 @@ const docTemplate = `{
         },
         "/me/tokens": {
             "get": {
-                "description": "Lists API token metadata for the authenticated user.",
+                "description": "Lists API token metadata for the interactive user. Bearer credentials cannot manage personal API tokens.",
                 "produces": [
                     "application/json"
                 ],
@@ -3503,7 +3755,7 @@ const docTemplate = `{
                 }
             },
             "post": {
-                "description": "Creates a user-owned API token and returns the raw token only once.",
+                "description": "Creates a user-owned API token with an explicit nonempty scope list. Requires interactive authorization and same-origin evidence for OIDC cookie requests. Returns the raw token only once.",
                 "consumes": [
                     "application/json"
                 ],
@@ -3530,6 +3782,12 @@ const docTemplate = `{
                         "description": "Created",
                         "schema": {
                             "$ref": "#/definitions/api.APITokenEnvelope"
+                        },
+                        "headers": {
+                            "Cache-Control": {
+                                "type": "string",
+                                "description": "no-store"
+                            }
                         }
                     },
                     "400": {
@@ -3561,7 +3819,7 @@ const docTemplate = `{
         },
         "/me/tokens/{token_id}": {
             "delete": {
-                "description": "Revokes one API token owned by the authenticated user.",
+                "description": "Revokes one API token owned by the interactive user. OIDC cookie requests require same-origin evidence.",
                 "tags": [
                     "users"
                 ],
@@ -3608,7 +3866,7 @@ const docTemplate = `{
         },
         "/projects": {
             "get": {
-                "description": "Lists projects.",
+                "description": "Lists projects. Personal API tokens require project:read and are limited to projects the owner can read.",
                 "produces": [
                     "application/json"
                 ],
@@ -3621,6 +3879,18 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.ProjectListEnvelope"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
                     "500": {
@@ -3684,7 +3954,7 @@ const docTemplate = `{
         },
         "/projects/{id}": {
             "get": {
-                "description": "Returns one project. Service account bearers require build:read and an exact viewer grant on the resolved project.",
+                "description": "Returns one project. Personal API tokens require project:read and project access. Service account bearers require build:read and an exact viewer grant on the resolved project.",
                 "produces": [
                     "application/json"
                 ],
@@ -3706,6 +3976,18 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.ProjectEnvelope"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
                     "404": {
@@ -3827,7 +4109,7 @@ const docTemplate = `{
         },
         "/projects/{id}/jobs": {
             "get": {
-                "description": "Lists jobs for one project.",
+                "description": "Lists jobs for one project. Personal API tokens require project:read and receive saved-job metadata only.",
                 "produces": [
                     "application/json"
                 ],
@@ -3849,6 +4131,18 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.JobListEnvelope"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
                     "404": {
@@ -4244,7 +4538,7 @@ const docTemplate = `{
         },
         "/queue": {
             "get": {
-                "description": "Returns queued and running builds with project and job context.",
+                "description": "Returns queued and running builds with project and job context. Personal API tokens require build:read and receive no worker or lease data.",
                 "produces": [
                     "application/json"
                 ],
@@ -4281,6 +4575,18 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }

@@ -16,7 +16,9 @@ import (
 
 // GetBuildArtifactTriggers godoc
 // @Summary List build artifact trigger deliveries
-// @Description Returns persisted producer-side artifact trigger delivery records for a build.
+// @Description Returns persisted producer-side artifact trigger delivery records for a build. Personal API tokens require build:read and receive only minimal delivery status and counts for consumer projects the owner can read.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"

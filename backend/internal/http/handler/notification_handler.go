@@ -78,6 +78,9 @@ func (h *NotificationHandler) HasSampleSender() bool {
 }
 
 func (h *NotificationHandler) SendSampleBuildFailure(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return
+	}
 	if h == nil || h.notifications == nil {
 		writeErrorJSON(w, http.StatusNotFound, "not_found", "notification endpoint is not available")
 		return
@@ -151,6 +154,9 @@ func (h *NotificationHandler) writeNotificationError(w http.ResponseWriter, err 
 }
 
 func (h *NotificationHandler) currentRequestUser(r *http.Request) (domain.User, bool) {
+	if hasBearerIdentity(r.Context()) {
+		return domain.User{}, false
+	}
 	if user, ok := auth.CurrentUser(r.Context()); ok {
 		return user, true
 	}

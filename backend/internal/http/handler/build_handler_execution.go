@@ -26,7 +26,9 @@ const (
 
 // GetBuildSteps godoc
 // @Summary Get build steps
-// @Description Returns steps for a build.
+// @Description Returns steps for a build. Personal API tokens require build:read and receive step metadata and sanitized diagnostics without commands, environment, or raw logs.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -118,7 +120,9 @@ func (h *BuildHandler) GetBuildSteps(w http.ResponseWriter, r *http.Request) {
 
 // GetBuildLogs godoc
 // @Summary Get build logs
-// @Description Returns log lines for a build.
+// @Description Returns log lines for a build. Personal API tokens require build:logs.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -378,7 +382,9 @@ func (h *BuildHandler) FailBuild(w http.ResponseWriter, r *http.Request) {
 
 // CancelBuild godoc
 // @Summary Cancel build
-// @Description Marks a queued or running build as canceled and terminalizes cancellable steps/jobs.
+// @Description Marks a queued or running build as canceled and terminalizes cancellable steps/jobs. Personal API tokens require build:cancel and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -468,7 +474,9 @@ func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
 
 // RerunBuild godoc
 // @Summary Rerun build
-// @Description Creates a new queued build using the source, trigger, job, and step context from an existing build.
+// @Description Creates a new queued build from an existing build. Personal API tokens require build:run, can replay only saved-job builds, and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"

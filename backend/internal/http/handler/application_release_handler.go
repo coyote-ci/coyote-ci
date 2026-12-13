@@ -30,7 +30,8 @@ func (h *ApplicationReleaseHandler) SetAuthorization(mode auth.Mode, roles auth.
 
 // Get godoc
 // @Summary Get application release
-// @Description Returns a generic application release and its expected output publication state.
+// @Description Returns an application release and output state. Personal API tokens require build:read and artifact:read and receive no raw failure text or execution links.
+// @Failure 401 {object} api.ErrorResponse
 // @Tags application-releases
 // @Produce json
 // @Param releaseID path string true "Application release ID"
@@ -50,7 +51,8 @@ func (h *ApplicationReleaseHandler) Get(w http.ResponseWriter, r *http.Request) 
 
 // GetByBuild godoc
 // @Summary Get application release for build
-// @Description Returns the generic application release associated with a build.
+// @Description Returns the application release associated with a build. Personal API tokens require build:read and artifact:read and receive no raw failure text or execution links.
+// @Failure 401 {object} api.ErrorResponse
 // @Tags application-releases
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -88,7 +90,8 @@ func (h *ApplicationReleaseHandler) GetByBuild(w http.ResponseWriter, r *http.Re
 
 // PromoteStable godoc
 // @Summary Promote application release to stable
-// @Description Moves the generic stable channel to a complete job-backed application release.
+// @Description Moves the stable channel to a complete job-backed application release. Personal API tokens require channel:promote and receive only the release summary.
+// @Failure 401 {object} api.ErrorResponse
 // @Tags application-releases
 // @Produce json
 // @Param releaseID path string true "Application release ID"

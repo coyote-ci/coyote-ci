@@ -152,7 +152,15 @@ func TestMachineOperationRouteInventory(t *testing.T) {
 				t.Errorf("independent bearer operation is not mounted: %+v", key)
 			}
 		}
+		for key := range seen {
+			_, declared := router.policies[key]
+			_, workload := workspaceBearerOperations[key]
+			if declared == workload {
+				t.Errorf("mounted route must belong to exactly one credential policy: %+v", key)
+			}
+		}
 		authCalls := 0
+		var scopes []domain.APITokenScope
 		router.authMiddleware = func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				authCalls++
@@ -165,7 +173,7 @@ func TestMachineOperationRouteInventory(t *testing.T) {
 					t.Fatal(identityErr)
 				}
 				ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
-				next.ServeHTTP(w, r.WithContext(auth.WithAuthenticatedAPIToken(ctx, "pat-id", nil)))
+				next.ServeHTTP(w, r.WithContext(auth.WithAuthenticatedAPIToken(ctx, "pat-id", scopes)))
 			})
 		}
 		guard := router.authorizePATDispatch(router.authenticateInteractive(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -186,6 +194,29 @@ func TestMachineOperationRouteInventory(t *testing.T) {
 			}
 			if response.Code != want || authCalls != before+1 {
 				t.Errorf("%s %s: status=%d want=%d, auth calls=%d want=1", key.method, key.pattern, response.Code, want, authCalls-before)
+			}
+		}
+		scopes = domain.APITokenScopes()
+		for _, collection := range []string{"/api/projects", "/api/jobs", "/api/builds"} {
+			for _, alias := range []string{collection, collection + "/"} {
+				request := httptest.NewRequest(http.MethodGet, alias, nil)
+				request.Header.Set("Authorization", "Bearer coyote_test")
+				response := httptest.NewRecorder()
+				guard.ServeHTTP(response, request)
+				if response.Code != http.StatusNoContent {
+					t.Errorf("%s: expected allowed alias, got %d", alias, response.Code)
+				}
+			}
+		}
+		withoutOptionalRoutes := NewRouter(&handler.BuildHandler{}, nil, &handler.JobHandler{}, nil, nil, nil,
+			&handler.EventHandler{}, "test-secret", WithAuthMiddleware(router.authMiddleware))
+		for _, absent := range []string{"/api/info", "/api/me", "/api/projects", "/api/artifacts", "/api/builds/build-1/application-release"} {
+			request := httptest.NewRequest(http.MethodGet, absent, nil)
+			request.Header.Set("Authorization", "Bearer coyote_test")
+			response := httptest.NewRecorder()
+			withoutOptionalRoutes.ServeHTTP(response, request)
+			if response.Code != http.StatusForbidden {
+				t.Errorf("%s: expected absent route to fail closed, got %d", absent, response.Code)
 			}
 		}
 	})

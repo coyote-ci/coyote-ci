@@ -18,6 +18,9 @@ func NewWorkerHandler(workers *workersvc.VisibilityService) *WorkerHandler {
 }
 
 func (h *WorkerHandler) ListWorkers(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return
+	}
 	workers, err := h.workers.ListWorkers(r.Context())
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")

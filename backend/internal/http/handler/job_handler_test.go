@@ -111,8 +111,15 @@ func TestJobHandler_CreateListGetUpdateRunNow(t *testing.T) {
 			{request: listReq, handle: h.ListJobs, list: true},
 			{request: getReq, handle: h.GetJob},
 		} {
+			denied := httptest.NewRecorder()
+			buildReadCtx := auth.WithAuthenticatedAPIToken(endpoint.request.Context(), "pat-id", []domain.APITokenScope{domain.APITokenScopeBuildRead})
+			endpoint.handle(denied, endpoint.request.WithContext(buildReadCtx))
+			if denied.Code != http.StatusForbidden {
+				t.Fatalf("PAT discovery with build:read only: status = %d", denied.Code)
+			}
+
 			response := httptest.NewRecorder()
-			ctx := auth.WithAuthenticatedAPIToken(endpoint.request.Context(), "pat-id", []domain.APITokenScope{domain.APITokenScopeBuildRead})
+			ctx := auth.WithAuthenticatedAPIToken(endpoint.request.Context(), "pat-id", []domain.APITokenScope{domain.APITokenScopeProjectRead})
 			endpoint.handle(response, endpoint.request.WithContext(ctx))
 			if response.Code != http.StatusOK {
 				t.Fatalf("PAT discovery status = %d", response.Code)

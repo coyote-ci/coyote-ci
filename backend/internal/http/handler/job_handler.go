@@ -49,6 +49,9 @@ func (h *JobHandler) SetAuthorization(mode auth.Mode, projectRoles auth.ProjectR
 // @Failure 500 {object} api.ErrorResponse
 // @Router /jobs [post]
 func (h *JobHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return
+	}
 	var req api.CreateJobRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -98,7 +101,9 @@ func (h *JobHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
 
 // ListJobs godoc
 // @Summary List jobs
-// @Description Lists jobs with optional pagination.
+// @Description Lists jobs with optional pagination. Personal API tokens require project:read and receive saved-job metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags jobs
 // @Produce json
 // @Param limit query int false "Max results (default 50, max 200)"
@@ -141,7 +146,9 @@ func (h *JobHandler) ListJobs(w http.ResponseWriter, r *http.Request) {
 
 // GetJob godoc
 // @Summary Get job
-// @Description Returns job details by id. Service account bearers require build:read and an exact viewer grant on the job's project. They receive saved-job identity, state, and source location with a sanitized repository URL, without pipeline contents, SCM configuration, or trigger details.
+// @Description Returns job details by id. Personal API tokens require project:read and receive saved-job metadata only. Service account bearers require build:read and an exact viewer grant on the job's project. They receive saved-job identity, state, and source location with a sanitized repository URL, without pipeline contents, SCM configuration, or trigger details.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags jobs
 // @Produce json
 // @Param jobID path string true "Job ID"
@@ -195,7 +202,9 @@ func (h *JobHandler) GetJob(w http.ResponseWriter, r *http.Request) {
 
 // ResolveJob godoc
 // @Summary Resolve job by project and name
-// @Description Returns job details by resolving an exact job name within a project.
+// @Description Resolves an exact job name within a project. Personal API tokens require project:read and receive saved-job metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags jobs
 // @Produce json
 // @Param project query string true "Project ID or slug"
@@ -270,6 +279,9 @@ func (h *JobHandler) ResolveJob(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /jobs/{jobID} [put]
 func (h *JobHandler) UpdateJob(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return
+	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "jobID"))
 	if jobID == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "job id is required")
@@ -326,7 +338,9 @@ func (h *JobHandler) UpdateJob(w http.ResponseWriter, r *http.Request) {
 
 // RunNow godoc
 // @Summary Run job now
-// @Description Triggers an immediate build for a job.
+// @Description Triggers an immediate build for a saved job. Personal API tokens require build:run and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags jobs
 // @Accept json
 // @Produce json
@@ -372,7 +386,9 @@ func (h *JobHandler) RunNow(w http.ResponseWriter, r *http.Request) {
 
 // ListJobBuilds godoc
 // @Summary List builds for a job
-// @Description Returns builds triggered by a specific job, sorted newest first.
+// @Description Returns builds triggered by a specific job, sorted newest first. Personal API tokens require build:read and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags jobs
 // @Produce json
 // @Param jobID path string true "Job ID"

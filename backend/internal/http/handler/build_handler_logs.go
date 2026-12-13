@@ -19,7 +19,9 @@ import (
 
 // GetBuildStepLogs godoc
 // @Summary Get build step logs
-// @Description Returns persisted log chunks for a build step.
+// @Description Returns persisted log chunks for a build step. Personal API tokens require build:logs.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -104,7 +106,9 @@ func (h *BuildHandler) GetBuildStepLogs(w http.ResponseWriter, r *http.Request) 
 
 // StreamBuildStepLogs godoc
 // @Summary Stream build step logs
-// @Description Streams build step log chunks over SSE with cursor resume support.
+// @Description Streams build step log chunks over SSE with cursor resume support. Personal API tokens require build:logs. Failed stream reauthorization closes the connection without an error event.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce text/event-stream
 // @Param buildID path string true "Build ID"

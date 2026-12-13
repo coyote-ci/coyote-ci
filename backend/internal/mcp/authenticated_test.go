@@ -446,6 +446,35 @@ func TestMCPOperationPolicyDeniesMalformedCredential(t *testing.T) {
 	}
 }
 
+func TestMCPProtocolOperationPolicyInventory(t *testing.T) {
+	ctx, identityErr := auth.WithValidatedHuman(t.Context(), domain.User{
+		ID: "user-1", PrincipalID: "user-1", PrincipalKind: domain.PrincipalKindHuman,
+		PrincipalStatus: domain.PrincipalStatusActive, GlobalRole: domain.GlobalRoleUser,
+	}, "user-1")
+	if identityErr != nil {
+		t.Fatal(identityErr)
+	}
+	ctx = auth.WithAuthenticatedAPIToken(auth.WithAuthMethod(ctx, auth.MethodAPIToken), "legacy-token", nil)
+	dispatches := 0
+	guard := authorizeCredentialOperation(func(context.Context, string, sdkmcp.Request) (sdkmcp.Result, error) {
+		dispatches++
+		return nil, nil
+	})
+	for _, method := range []string{"initialize", "notifications/initialized", "ping", "tools/list"} {
+		if _, policyErr := guard(ctx, method, nil); policyErr != nil {
+			t.Errorf("%s: expected protocol access for a valid empty-scope PAT, got %v", method, policyErr)
+		}
+	}
+	for _, method := range []string{"resources/list", "resources/read", "resources/templates/list", "resources/subscribe", "resources/unsubscribe", "prompts/list", "prompts/get", "completion/complete", "logging/setLevel", "undeclared"} {
+		if _, policyErr := guard(ctx, method, nil); !errors.Is(policyErr, authorization.ErrForbidden) {
+			t.Errorf("%s: expected forbidden, got %v", method, policyErr)
+		}
+	}
+	if dispatches != 4 {
+		t.Fatalf("expected four protocol dispatches, got %d", dispatches)
+	}
+}
+
 func TestAuthenticatedMCPToolPolicyInventory(t *testing.T) {
 	fixture := newAuthenticatedMCPFixture(t)
 	handler, handlerErr := NewAuthenticatedHandler(testConfig(), nil, testImplementation(), Dependencies{

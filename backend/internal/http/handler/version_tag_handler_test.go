@@ -112,6 +112,32 @@ func TestVersionTagHandler_PATRequiresScopeForResolvedEffect(t *testing.T) {
 	}
 }
 
+func TestVersionTagHandler_ManagedImageReadRequiresBothPATScopes(t *testing.T) {
+	repo := repositorymemory.NewVersionTagRepository()
+	repo.SeedManagedImages(domain.ManagedImage{ID: "image-1", ProjectID: "project-1", Name: "go"})
+	repo.SeedManagedImageVersions(domain.ManagedImageVersion{ID: versionTagTestImageVersionID, ManagedImageID: "image-1"})
+	h := newDisabledVersionTagHandler(t, versiontagsvc.NewService(repo), repo, domain.Build{ProjectID: "project-1"})
+	for _, test := range []struct {
+		name   string
+		scopes []domain.APITokenScope
+		status int
+	}{
+		{"build only", []domain.APITokenScope{domain.APITokenScopeBuildRead}, http.StatusForbidden},
+		{"artifact only", []domain.APITokenScope{domain.APITokenScopeArtifactRead}, http.StatusForbidden},
+		{"both", []domain.APITokenScope{domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead}, http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := addURLParam(httptest.NewRequest(http.MethodGet, "/managed-image-versions/"+versionTagTestImageVersionID+"/version-tags", nil), "managedImageVersionID", versionTagTestImageVersionID)
+			request = withScopedAPIToken(request, domain.User{ID: "user-1"}, test.scopes...)
+			response := httptest.NewRecorder()
+			h.ListManagedImageVersionTags(response, request)
+			if response.Code != test.status {
+				t.Fatalf("status=%d want=%d: %s", response.Code, test.status, response.Body.String())
+			}
+		})
+	}
+}
+
 func TestVersionTagHandler_CreateConflict(t *testing.T) {
 	repo := repositorymemory.NewVersionTagRepository()
 	jobID := versionTagTestJobID

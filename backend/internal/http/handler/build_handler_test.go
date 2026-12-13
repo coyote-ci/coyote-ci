@@ -1733,16 +1733,29 @@ func TestBuildHandler_GetBuildArtifactTriggers(t *testing.T) {
 	if _, ok := second["artifact_name"]; ok {
 		t.Fatalf("did not expect artifact_name for missing artifact metadata, got %+v", second)
 	}
+	if _, createErr := jobRepo.Create(t.Context(), domain.Job{ID: "private-job", ProjectID: "private-project", Name: "private consumer"}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	if _, createErr := deliveryRepo.Create(t.Context(), domain.ArtifactTriggerDelivery{
+		ID: "private-delivery", ArtifactID: "artifact-1", ConsumerJobID: "private-job", ProducerBuildID: "build-1",
+		ProducerProjectID: "project-1", ProducerJobID: "job-upstream", ArtifactPath: "dist/app.tgz",
+		Status: domain.ArtifactTriggerDeliveryStatusFailed, CreatedAt: now, UpdatedAt: now,
+	}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	h.SetAuthorization(auth.ModeOIDC, &stubProjectRoleLookup{membership: domain.ProjectMembership{
+		PrincipalID: "human", ProjectID: "project-1", Role: domain.ProjectMemberRoleViewer,
+	}})
 	patResponse := httptest.NewRecorder()
 	h.GetBuildArtifactTriggers(patResponse, withScopedAPIToken(req, domain.User{ID: "human"}, domain.APITokenScopeBuildRead))
 	if patResponse.Code != http.StatusOK {
 		t.Fatalf("PAT diagnostics status=%d, want 200", patResponse.Code)
 	}
 	body := patResponse.Body.String()
-	if !strings.Contains(body, `"delivery_count":1`) || !strings.Contains(body, `"delivery_id":"delivery-1"`) {
+	if !strings.Contains(body, `"delivery_count":1`) || !strings.Contains(body, `"failed_count":0`) || !strings.Contains(body, `"delivery_id":"delivery-1"`) {
 		t.Fatal("PAT response omitted visible trigger delivery status")
 	}
-	for _, private := range []string{"delivery-2", "downstream_build_id", "consumer_job_name", "artifact_name", "artifact_path", "error_message"} {
+	for _, private := range []string{"delivery-2", "private-delivery", "private-project", "private-job", "downstream_build_id", "consumer_job_name", "artifact_name", "artifact_path", "error_message"} {
 		if strings.Contains(body, private) {
 			t.Errorf("PAT diagnostics disclosed %s", private)
 		}

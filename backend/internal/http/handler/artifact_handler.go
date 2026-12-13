@@ -51,7 +51,9 @@ func (h *ArtifactHandler) SetAuthorization(mode auth.Mode, projectRoles auth.Pro
 
 // ListArtifactCatalog godoc
 // @Summary List persisted artifact instances
-// @Description Returns persisted artifact metadata rows across builds for artifact catalog browsing. Use /artifacts for the grouped logical artifact browser.
+// @Description Returns persisted artifact metadata rows across builds. Use /artifacts for grouped browsing. Personal API tokens require artifact:read and receive no storage locators or linked execution data.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags artifacts
 // @Produce json
 // @Param q query string false "Search artifacts by path, name, artifact id, build id, build number, or job id"
@@ -138,7 +140,9 @@ func (h *ArtifactHandler) ListArtifactCatalog(w http.ResponseWriter, r *http.Req
 
 // GetArtifact godoc
 // @Summary Get artifact detail
-// @Description Returns one persisted artifact instance. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.
+// @Description Returns one persisted artifact instance. Personal API tokens require artifact:read and receive artifact metadata without storage locators, source provenance, or linked execution data. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags artifacts
 // @Produce json
 // @Param artifactID path string true "Artifact ID"
@@ -204,7 +208,9 @@ func (h *ArtifactHandler) GetArtifact(w http.ResponseWriter, r *http.Request) {
 
 // ListArtifacts godoc
 // @Summary List logical artifacts
-// @Description Returns logical artifacts grouped with their available versions for artifact repository browsing.
+// @Description Returns logical artifacts grouped with their available versions. Personal API tokens require artifact:read and receive no storage locators or linked execution data.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags artifacts
 // @Produce json
 // @Param q query string false "Search artifacts by path, project, job, version label, or channel"

@@ -36,7 +36,7 @@ func (h *APITokenHandler) WithPublicOrigin(publicURL string) *APITokenHandler {
 
 // ListMyTokens godoc
 // @Summary List my API tokens
-// @Description Lists API token metadata for the authenticated user.
+// @Description Lists API token metadata for the interactive user. Bearer credentials cannot manage personal API tokens.
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.APITokenListEnvelope
@@ -67,12 +67,13 @@ func (h *APITokenHandler) ListMyTokens(w http.ResponseWriter, r *http.Request) {
 
 // CreateMyToken godoc
 // @Summary Create my API token
-// @Description Creates a user-owned API token and returns the raw token only once.
+// @Description Creates a user-owned API token with an explicit nonempty scope list. Requires interactive authorization and same-origin evidence for OIDC cookie requests. Returns the raw token only once.
 // @Tags users
 // @Accept json
 // @Produce json
 // @Param request body api.CreateAPITokenRequest true "API token create request"
 // @Success 201 {object} api.APITokenEnvelope
+// @Header 201 {string} Cache-Control "no-store"
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 401 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
@@ -118,7 +119,7 @@ func (h *APITokenHandler) CreateMyToken(w http.ResponseWriter, r *http.Request) 
 
 // RevokeMyToken godoc
 // @Summary Revoke my API token
-// @Description Revokes one API token owned by the authenticated user.
+// @Description Revokes one API token owned by the interactive user. OIDC cookie requests require same-origin evidence.
 // @Tags users
 // @Param token_id path string true "API token ID"
 // @Success 204
@@ -180,12 +181,7 @@ func (h *APITokenHandler) rejectCrossOriginMutation(w http.ResponseWriter, r *ht
 }
 
 func rejectAPITokenManagement(w http.ResponseWriter, r *http.Request) bool {
-	method, ok := auth.CurrentAuthMethod(r.Context())
-	if ok && method == auth.MethodAPIToken {
-		writeErrorJSON(w, http.StatusForbidden, "forbidden", "api tokens cannot manage api tokens")
-		return true
-	}
-	return false
+	return !requireInteractiveAuthorization(w, r, "api tokens cannot manage api tokens")
 }
 
 func (h *APITokenHandler) writeAPITokenError(w http.ResponseWriter, err error) {

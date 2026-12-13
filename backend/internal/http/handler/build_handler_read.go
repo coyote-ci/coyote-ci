@@ -19,7 +19,9 @@ import (
 
 // ListBuilds godoc
 // @Summary List builds
-// @Description Lists builds sorted by newest first with optional pagination and project filters.
+// @Description Lists builds sorted by newest first with optional pagination and project filters. Personal API tokens require build:read and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param limit query int false "Max results (default 50, max 200)"
@@ -102,7 +104,9 @@ func writeBuildActionResponse(w http.ResponseWriter, r *http.Request, status int
 
 // ListQueue godoc
 // @Summary List queue
-// @Description Returns queued and running builds with project and job context.
+// @Description Returns queued and running builds with project and job context. Personal API tokens require build:read and receive no worker or lease data.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags queue
 // @Produce json
 // @Param project_id query string false "Project ID filter"
@@ -164,7 +168,9 @@ func (h *BuildHandler) ListQueue(w http.ResponseWriter, r *http.Request) {
 
 // GetBuild godoc
 // @Summary Get build
-// @Description Returns build details by id. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.
+// @Description Returns build details by id. Personal API tokens require build:read and receive build metadata only. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -441,13 +447,7 @@ func (h *BuildHandler) authorizeBuildDownload(w http.ResponseWriter, r *http.Req
 }
 
 func requireInteractiveBuildAction(w http.ResponseWriter, r *http.Request) bool {
-	credential, _ := auth.CurrentCredential(r.Context())
-	method, _ := auth.CurrentAuthMethod(r.Context())
-	if credential.Kind == auth.CredentialHumanPAT || credential.Kind == auth.CredentialMachine || method == auth.MethodAPIToken {
-		writeErrorJSON(w, http.StatusForbidden, "forbidden", "this build operation requires interactive authorization")
-		return false
-	}
-	return true
+	return requireInteractiveAuthorization(w, r, "this build operation requires interactive authorization")
 }
 
 func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Request, buildID string, check projectAuthorizer, scope domain.APITokenScope) (domain.Build, bool) {

@@ -92,7 +92,7 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, status, "unauthorized", message)
 		return
 	}
-	user, resolveErr := h.users.ResolveOIDCUser(r.Context(), identity.Email, identity.DisplayName)
+	user, resolveErr := h.users.ResolveOIDCUser(r.Context(), identity.Issuer, identity.Subject, identity.Email, identity.DisplayName)
 	if resolveErr != nil {
 		status := http.StatusInternalServerError
 		code := "internal_error"
@@ -109,7 +109,7 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, status, code, message)
 		return
 	}
-	if sessionErr := h.sessions.CreateSession(w, user.ID); sessionErr != nil {
+	if sessionErr := h.sessions.CreateSession(w, user.ID, user.AuthGeneration); sessionErr != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "unable to create session")
 		return
 	}

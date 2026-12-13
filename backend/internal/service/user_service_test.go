@@ -78,14 +78,13 @@ func TestUserService_CreateListGetUpdateDelete(t *testing.T) {
 	}
 
 	updated, err := service.UpdateUser(context.Background(), created.ID, UpdateUserInput{
-		Email:       strPtr("owner@example.com"),
 		DisplayName: OptionalStringPatch{Set: true, Value: strPtr("Owner")},
 		GlobalRole:  strPtr("user"),
 	})
 	if err != nil {
 		t.Fatalf("update user failed: %v", err)
 	}
-	if updated.Email != "owner@example.com" || updated.GlobalRole != domain.GlobalRoleUser {
+	if updated.Email != created.Email || updated.GlobalRole != domain.GlobalRoleUser {
 		t.Fatalf("unexpected updated user: %+v", updated)
 	}
 
@@ -105,7 +104,7 @@ func TestUserService_LastActiveHumanAdministratorConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, updateErr := users.UpdateUser(t.Context(), admin.ID, UpdateUserInput{GlobalRole: strPtr("user"), Email: strPtr("changed@example.test")}); !errors.Is(updateErr, repository.ErrLastActiveHumanAdministrator) {
+	if _, updateErr := users.UpdateUser(t.Context(), admin.ID, UpdateUserInput{GlobalRole: strPtr("user")}); !errors.Is(updateErr, repository.ErrLastActiveHumanAdministrator) {
 		t.Fatalf("demotion sentinel: %v", updateErr)
 	}
 	if deleteErr := users.DeleteUser(t.Context(), admin.ID, nil); !errors.Is(deleteErr, repository.ErrLastActiveHumanAdministrator) {
@@ -133,7 +132,7 @@ func TestUserService_ResolveOIDCUserRequiresPreauthorizedUser(t *testing.T) {
 	userRepo := memory.NewUserRepository()
 	service := NewUserService(userRepo)
 
-	_, err := service.ResolveOIDCUser(context.Background(), "unknown@example.com", nil)
+	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "unknown@example.com", nil)
 	if !errors.Is(err, ErrUserNotPreauthorized) {
 		t.Fatalf("expected ErrUserNotPreauthorized, got %v", err)
 	}
@@ -154,7 +153,7 @@ func TestUserService_ResolveOIDCUserUpdatesDisplayNameWithoutDemoting(t *testing
 	}
 	displayName := "Updated User"
 
-	resolved, err := service.ResolveOIDCUser(context.Background(), "USER@example.com", &displayName)
+	resolved, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "USER@example.com", &displayName)
 	if err != nil {
 		t.Fatalf("resolve oidc user failed: %v", err)
 	}
@@ -172,7 +171,7 @@ func TestUserService_ResolveOIDCUserUpdatesDisplayNameWithoutDemoting(t *testing
 func TestUserService_ResolveOIDCUserRequiresEmail(t *testing.T) {
 	service := NewUserService(memory.NewUserRepository())
 
-	_, err := service.ResolveOIDCUser(context.Background(), " ", nil)
+	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", " ", nil)
 	if !errors.Is(err, ErrUserEmailRequired) {
 		t.Fatalf("expected ErrUserEmailRequired, got %v", err)
 	}

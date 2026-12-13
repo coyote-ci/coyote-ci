@@ -39,7 +39,7 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 	t.Helper()
 	ctx := context.Background()
 	userRepo := memory.NewUserRepository()
-	tokenRepo := memory.NewAPITokenRepository()
+	tokenRepo := memory.NewAPITokenRepository(userRepo)
 	userService := service.NewUserService(userRepo)
 	user, err := userService.CreateUser(ctx, service.CreateUserInput{Email: "dev@example.com"})
 	if err != nil {
@@ -193,7 +193,8 @@ func TestAPITokenHandler_PublicOriginThroughReverseProxy(t *testing.T) {
 }
 
 func TestAPITokenHandler_APITokenAuthCannotManageTokens(t *testing.T) {
-	h := NewAPITokenHandler(service.NewAPITokenService(memory.NewAPITokenRepository(), memory.NewUserRepository()))
+	userRepo := memory.NewUserRepository()
+	h := NewAPITokenHandler(service.NewAPITokenService(memory.NewAPITokenRepository(userRepo), userRepo))
 	user := domain.User{ID: "user-1", Email: "dev@example.com", GlobalRole: domain.GlobalRoleUser}
 	tests := []struct {
 		name   string
@@ -235,7 +236,7 @@ func TestAPITokenHandler_MapsServiceErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create user failed: %v", err)
 	}
-	tokenService := service.NewAPITokenService(memory.NewAPITokenRepository(), userRepo)
+	tokenService := service.NewAPITokenService(memory.NewAPITokenRepository(userRepo), userRepo)
 	h := NewAPITokenHandler(tokenService)
 
 	missingUserReq := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"missing"}`))
@@ -273,7 +274,8 @@ func TestAPITokenHandler_MapsServiceErrors(t *testing.T) {
 }
 
 func TestAPITokenHandler_RequiresAuthenticatedUser(t *testing.T) {
-	h := NewAPITokenHandler(service.NewAPITokenService(memory.NewAPITokenRepository(), memory.NewUserRepository()))
+	userRepo := memory.NewUserRepository()
+	h := NewAPITokenHandler(service.NewAPITokenService(memory.NewAPITokenRepository(userRepo), userRepo))
 	res := httptest.NewRecorder()
 	h.ListMyTokens(res, httptest.NewRequest(http.MethodGet, "/api/me/tokens", nil))
 	if res.Code != http.StatusUnauthorized {
@@ -283,7 +285,8 @@ func TestAPITokenHandler_RequiresAuthenticatedUser(t *testing.T) {
 
 func TestAPITokenHandler_RejectsInvalidExpiresAt(t *testing.T) {
 	user := domain.User{ID: "user-1", Email: "dev@example.com", GlobalRole: domain.GlobalRoleUser}
-	h := NewAPITokenHandler(service.NewAPITokenService(memory.NewAPITokenRepository(), memory.NewUserRepository()))
+	userRepo := memory.NewUserRepository()
+	h := NewAPITokenHandler(service.NewAPITokenService(memory.NewAPITokenRepository(userRepo), userRepo))
 	req := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"bad","expires_at":"soon"}`))
 	req = req.WithContext(withTestUser(req.Context(), user))
 	res := httptest.NewRecorder()
@@ -305,6 +308,10 @@ func (errorListAPITokenRepository) ListByUserID(context.Context, string) ([]doma
 
 func (errorListAPITokenRepository) GetByHash(context.Context, string) (domain.APIToken, error) {
 	return domain.APIToken{}, repository.ErrAPITokenNotFound
+}
+
+func (errorListAPITokenRepository) GetByHashWithOwner(context.Context, string) (domain.APIToken, domain.User, error) {
+	return domain.APIToken{}, domain.User{}, repository.ErrAPITokenNotFound
 }
 
 func (errorListAPITokenRepository) RevokeByID(context.Context, string, string, time.Time) error {

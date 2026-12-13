@@ -155,20 +155,22 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	_, pat := auth.CurrentAuthenticatedAPIToken(r.Context())
+	method, _ := auth.CurrentAuthMethod(r.Context())
+	reauthorize := pat || method == auth.MethodOIDC || method == auth.MethodHeader
 	controller := http.NewResponseController(w)
 	const patIOTimeout = 2 * time.Second
 	setWriteDeadline := func() bool {
-		if !pat {
+		if !reauthorize {
 			return true
 		}
 		deadlineErr := controller.SetWriteDeadline(time.Now().Add(patIOTimeout))
 		return deadlineErr == nil || errors.Is(deadlineErr, http.ErrNotSupported)
 	}
-	if pat {
+	if reauthorize {
 		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 	}
 	var recheck <-chan time.Time
-	if pat {
+	if reauthorize {
 		w.Header().Set("Cache-Control", "no-store")
 		interval := h.patStreamRecheckInterval
 		if interval <= 0 {
@@ -193,12 +195,12 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 	defer ticker.Stop()
 
 	for {
-		if pat {
+		if reauthorize {
 			select {
 			case <-ctx.Done():
 				return
 			case <-recheck:
-				if !h.recheckPATStream(r, build.ProjectID) {
+				if !h.recheckHumanStream(r, build.ProjectID, pat) {
 					return
 				}
 			default:
@@ -206,7 +208,7 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 		}
 		readCtx := ctx
 		cancelRead := func() {}
-		if pat {
+		if reauthorize {
 			readCtx, cancelRead = context.WithTimeout(ctx, patIOTimeout)
 		}
 		chunks, err := h.buildService.GetStepLogChunks(readCtx, buildID, stepIndex, after, 500)
@@ -215,7 +217,7 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 			if errors.Is(err, buildsvc.ErrBuildNotFound) {
 				return
 			}
-			if pat {
+			if reauthorize {
 				return
 			}
 			writeSSEEvent(w, "error", 0, map[string]string{"message": err.Error()})
@@ -227,12 +229,12 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		for _, chunk := range chunks {
-			if pat {
+			if reauthorize {
 				select {
 				case <-ctx.Done():
 					return
 				case <-recheck:
-					if !h.recheckPATStream(r, build.ProjectID) || !setWriteDeadline() {
+					if !h.recheckHumanStream(r, build.ProjectID, pat) || !setWriteDeadline() {
 						return
 					}
 				default:
@@ -255,19 +257,24 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 			return
 		case <-ticker.C:
 		case <-recheck:
-			if !h.recheckPATStream(r, build.ProjectID) {
+			if !h.recheckHumanStream(r, build.ProjectID, pat) {
 				return
 			}
 		}
 	}
 }
 
-func (h *BuildHandler) recheckPATStream(request *http.Request, projectID string) bool {
+func (h *BuildHandler) recheckHumanStream(request *http.Request, projectID string, pat bool) bool {
 	ctx, cancel := context.WithTimeout(request.Context(), 2*time.Second)
 	defer cancel()
-	principal, principalErr := auth.RecheckAPIToken(ctx, request)
 	authorizer := authorization.NewAuthorizer(false, h.projectRoles)
-	return principalErr == nil && authorizer.RequireCredentialScopes(principal, domain.APITokenScopeBuildLogs) == nil &&
+	if pat {
+		principal, principalErr := auth.RecheckAPIToken(ctx, request)
+		return principalErr == nil && authorizer.RequireCredentialScopes(principal, domain.APITokenScopeBuildLogs) == nil &&
+			authorizer.RequireProjectRole(ctx, principal, projectID, domain.ProjectMemberRoleViewer) == nil
+	}
+	principal, principalErr := auth.RecheckHumanSession(ctx, request)
+	return principalErr == nil &&
 		authorizer.RequireProjectRole(ctx, principal, projectID, domain.ProjectMemberRoleViewer) == nil
 }
 

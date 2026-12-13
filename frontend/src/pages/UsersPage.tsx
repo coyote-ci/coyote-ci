@@ -45,12 +45,13 @@ export function UsersPage() {
   });
 
   const updateMutation = useMutation({
-    mutationFn: ({ user, input }: { user: User; input: Partial<User> }) =>
-      updateUser(user.id, {
-        email: input.email,
-        display_name: input.display_name,
-        global_role: input.global_role,
-      }),
+    mutationFn: ({
+      user,
+      input,
+    }: {
+      user: User;
+      input: Parameters<typeof updateUser>[1];
+    }) => updateUser(user.id, input),
     onMutate: () => setErrorMessage(null),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["users"] });
@@ -180,7 +181,12 @@ export function UsersPage() {
                 <UserRow
                   key={user.id}
                   user={user}
-                  onSave={(input) => updateMutation.mutate({ user, input })}
+                  onSave={(input, onSaved) =>
+                    updateMutation.mutate(
+                      { user, input },
+                      { onSuccess: onSaved },
+                    )
+                  }
                   onDelete={() => deleteMutation.mutate(user.id)}
                   disabled={
                     updateMutation.isPending || deleteMutation.isPending
@@ -202,28 +208,33 @@ function UserRow({
   disabled,
 }: {
   user: User;
-  onSave: (input: Partial<User>) => void;
+  onSave: (
+    input: Parameters<typeof updateUser>[1],
+    onSaved: () => void,
+  ) => void;
   onDelete: () => void;
   disabled: boolean;
 }) {
-  const [email, setEmail] = useState(user.email);
-  const [displayName, setDisplayName] = useState(user.display_name ?? "");
-  const [globalRole, setGlobalRole] = useState<GlobalRole>(user.global_role);
+  const [displayName, setDisplayName] = useState<string>();
+  const [globalRole, setGlobalRole] = useState<GlobalRole>();
+  const patch: Parameters<typeof updateUser>[1] = {};
+  if (
+    displayName !== undefined &&
+    (displayName.trim() || null) !== (user.display_name ?? null)
+  ) {
+    patch.display_name = displayName.trim() || null;
+  }
+  if (globalRole !== undefined && globalRole !== user.global_role) {
+    patch.global_role = globalRole;
+  }
 
   return (
     <tr>
-      <td>
-        <input
-          aria-label={`Email for ${user.email}`}
-          value={email}
-          onChange={(event) => setEmail(event.target.value)}
-          disabled={disabled}
-        />
-      </td>
+      <td>{user.email}</td>
       <td>
         <input
           aria-label={`Display name for ${user.email}`}
-          value={displayName}
+          value={displayName ?? user.display_name ?? ""}
           onChange={(event) => setDisplayName(event.target.value)}
           disabled={disabled}
         />
@@ -231,7 +242,7 @@ function UserRow({
       <td>
         <select
           aria-label={`Global role for ${user.email}`}
-          value={globalRole}
+          value={globalRole ?? user.global_role}
           onChange={(event) => setGlobalRole(event.target.value as GlobalRole)}
           disabled={disabled}
         >
@@ -246,13 +257,12 @@ function UserRow({
             type="button"
             className="table-action-button"
             onClick={() =>
-              onSave({
-                email: email.trim(),
-                display_name: displayName.trim() || null,
-                global_role: globalRole,
+              onSave(patch, () => {
+                setDisplayName(undefined);
+                setGlobalRole(undefined);
               })
             }
-            disabled={disabled}
+            disabled={disabled || Object.keys(patch).length === 0}
           >
             Save
           </button>

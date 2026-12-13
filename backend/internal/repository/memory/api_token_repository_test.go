@@ -11,7 +11,7 @@ import (
 )
 
 func TestNewAPITokenRepository(t *testing.T) {
-	repo := NewAPITokenRepository()
+	repo := NewAPITokenRepository(NewUserRepository())
 	if repo == nil {
 		t.Fatal("expected repository, got nil")
 		return
@@ -23,7 +23,7 @@ func TestNewAPITokenRepository(t *testing.T) {
 
 func TestAPITokenRepository_CreateListGetRevokeAndTouch(t *testing.T) {
 	ctx := context.Background()
-	repo := NewAPITokenRepository()
+	repo := NewAPITokenRepository(NewUserRepository())
 	now := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
 	expiresAt := now.Add(time.Hour)
 
@@ -133,7 +133,7 @@ func TestAPITokenRepository_CreateListGetRevokeAndTouch(t *testing.T) {
 
 func TestAPITokenRepository_NotFound(t *testing.T) {
 	ctx := context.Background()
-	repo := NewAPITokenRepository()
+	repo := NewAPITokenRepository(NewUserRepository())
 	now := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
 
 	if _, err := repo.GetByHash(ctx, "missing"); !errors.Is(err, repository.ErrAPITokenNotFound) {

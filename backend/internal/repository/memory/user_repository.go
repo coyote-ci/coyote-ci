@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -15,11 +16,47 @@ import (
 type UserRepository struct {
 	mu          sync.RWMutex
 	users       map[string]domain.User
+	bindings    map[string][2]string
 	memberships *ProjectMembershipRepository
 }
 
 func NewUserRepository() *UserRepository {
-	return &UserRepository{users: map[string]domain.User{}}
+	return &UserRepository{users: map[string]domain.User{}, bindings: map[string][2]string{}}
+}
+
+func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
+	if issuer == "" || subject == "" || email == "" {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	binding := [2]string{issuer, subject}
+	var user domain.User
+	for id, candidate := range r.users {
+		if r.bindings[id] == binding {
+			user = candidate
+			break
+		}
+		if candidate.Email == email {
+			user = candidate
+		}
+	}
+	if user.ID == "" {
+		return domain.User{}, repository.ErrUserNotFound
+	}
+	if user.PrincipalStatus != domain.PrincipalStatusActive {
+		return domain.User{}, repository.ErrInactiveHumanIdentity
+	}
+	if existing, bound := r.bindings[user.ID]; bound && existing != binding {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	r.bindings[user.ID] = binding
+	if name != nil && (user.DisplayName == nil || *user.DisplayName != *name) {
+		user.DisplayName = name
+		user.UpdatedAt = now
+		r.users[user.ID] = user
+	}
+	return user, nil
 }
 
 func (r *UserRepository) Create(_ context.Context, user domain.User) (domain.User, error) {
@@ -41,6 +78,7 @@ func (r *UserRepository) Create(_ context.Context, user domain.User) (domain.Use
 	user.PrincipalID = user.ID
 	user.PrincipalKind = domain.PrincipalKindHuman
 	user.PrincipalStatus = domain.PrincipalStatusActive
+	user.AuthGeneration = 1
 	if !user.HasValidHumanPrincipal() {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
@@ -102,12 +140,6 @@ func (r *UserRepository) Update(_ context.Context, id string, patch repository.U
 	if patch.ExpectedEmail != nil && user.Email != *patch.ExpectedEmail {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
-	if patch.Email != nil {
-		if r.emailExistsLocked(*patch.Email, id) {
-			return domain.User{}, repository.ErrUserEmailConflict
-		}
-		user.Email = *patch.Email
-	}
 	if patch.SetDisplayName {
 		user.DisplayName = patch.DisplayName
 	}
@@ -138,6 +170,7 @@ func (r *UserRepository) Delete(_ context.Context, id string, _ *domain.AuditAct
 		return repository.ErrLastActiveHumanAdministrator
 	}
 	delete(r.users, id)
+	delete(r.bindings, id)
 	memberships := r.memberships
 	r.mu.Unlock()
 

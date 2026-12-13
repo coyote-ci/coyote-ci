@@ -7,7 +7,6 @@ type CreateUserRequest struct {
 }
 
 type UpdateUserRequest struct {
-	Email       *string     `json:"email,omitempty"`
 	DisplayName StringPatch `json:"display_name,omitempty"`
 	GlobalRole  *string     `json:"global_role,omitempty"`
 }

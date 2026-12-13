@@ -22,7 +22,9 @@ func NewAPITokenRepository(db *sql.DB) *APITokenRepository {
 }
 
 func (r *APITokenRepository) Create(ctx context.Context, token domain.APIToken) (domain.APIToken, error) {
-	return insertAPIToken(ctx, r.db, token)
+	return serviceAccountTransaction(ctx, r.db, func(tx *sql.Tx) (domain.APIToken, error) {
+		return insertAPIToken(ctx, tx, token)
+	})
 }
 
 func (r *APITokenRepository) CreateAudited(ctx context.Context, token domain.APIToken, actor domain.AuditActor) (domain.APIToken, error) {
@@ -39,9 +41,14 @@ func (r *APITokenRepository) CreateAudited(ctx context.Context, token domain.API
 	})
 }
 
-func insertAPIToken(ctx context.Context, executor interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, token domain.APIToken) (domain.APIToken, error) {
+func insertAPIToken(ctx context.Context, tx *sql.Tx, token domain.APIToken) (domain.APIToken, error) {
+	owner, lockErr := lockHumanPrincipal(ctx, tx, token.UserID)
+	if lockErr != nil {
+		return domain.APIToken{}, lockErr
+	}
+	if owner.status != domain.PrincipalStatusActive {
+		return domain.APIToken{}, repository.ErrInactiveHumanIdentity
+	}
 	const query = `
 		INSERT INTO api_tokens (id, user_id, name, scopes, token_hash, token_prefix, expires_at, last_used_at, revoked_at, created_at, updated_at)
 		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)
@@ -52,7 +59,7 @@ func insertAPIToken(ctx context.Context, executor interface {
 		return domain.APIToken{}, err
 	}
 
-	created, err := scanAPIToken(executor.QueryRowContext(ctx, query,
+	created, err := scanAPIToken(tx.QueryRowContext(ctx, query,
 		token.ID,
 		token.UserID,
 		token.Name,
@@ -118,6 +125,27 @@ func (r *APITokenRepository) GetByHash(ctx context.Context, tokenHash string) (d
 		return domain.APIToken{}, err
 	}
 	return token, nil
+}
+
+func (r *APITokenRepository) GetByHashWithOwner(ctx context.Context, tokenHash string) (domain.APIToken, domain.User, error) {
+	const query = `SELECT t.id, t.user_id, t.name, t.scopes, t.token_hash, t.token_prefix,
+		t.expires_at, t.last_used_at, t.revoked_at, t.created_at, t.updated_at, ` + humanUserColumns + `
+		FROM api_tokens t JOIN users u ON u.id = t.user_id LEFT JOIN principals p ON p.id = u.id
+		WHERE t.token_hash = $1`
+	var user domain.User
+	var name sql.NullString
+	token, err := scanAPIToken(r.db.QueryRowContext(ctx, query, tokenHash), &user.ID, &user.Email, &name, &user.CreatedAt, &user.UpdatedAt,
+		&user.PrincipalID, &user.PrincipalKind, &user.GlobalRole, &user.PrincipalStatus, &user.AuthGeneration)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.APIToken{}, domain.User{}, repository.ErrAPITokenNotFound
+	}
+	if err != nil {
+		return domain.APIToken{}, domain.User{}, err
+	}
+	if name.Valid {
+		user.DisplayName = &name.String
+	}
+	return token, user, nil
 }
 
 func (r *APITokenRepository) RevokeByID(ctx context.Context, userID string, tokenID string, revokedAt time.Time) error {
@@ -189,13 +217,13 @@ func (r *APITokenRepository) TouchLastUsed(ctx context.Context, tokenID string, 
 	return nil
 }
 
-func scanAPIToken(scanner rowScanner) (domain.APIToken, error) {
+func scanAPIToken(scanner rowScanner, extra ...any) (domain.APIToken, error) {
 	var token domain.APIToken
 	var scopesJSON []byte
 	var expiresAt sql.NullTime
 	var lastUsedAt sql.NullTime
 	var revokedAt sql.NullTime
-	err := scanner.Scan(
+	err := scanner.Scan(append([]any{
 		&token.ID,
 		&token.UserID,
 		&token.Name,
@@ -207,7 +235,7 @@ func scanAPIToken(scanner rowScanner) (domain.APIToken, error) {
 		&revokedAt,
 		&token.CreatedAt,
 		&token.UpdatedAt,
-	)
+	}, extra...)...)
 	if err != nil {
 		return domain.APIToken{}, err
 	}

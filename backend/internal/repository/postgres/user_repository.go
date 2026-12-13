@@ -20,9 +20,74 @@ func NewUserRepository(db *sql.DB) *UserRepository {
 	return &UserRepository{db: db}
 }
 
-const selectHumanUser = `SELECT u.id, u.email, u.display_name, u.created_at, u.updated_at,
-	COALESCE(p.human_profile_id::text, ''), COALESCE(p.kind, ''), COALESCE(p.global_role, ''), COALESCE(p.status, '')
-	FROM users u LEFT JOIN principals p ON p.id = u.id`
+const humanUserColumns = `u.id, u.email, u.display_name, u.created_at, u.updated_at,
+	COALESCE(p.human_profile_id::text, ''), COALESCE(p.kind, ''), COALESCE(p.global_role, ''), COALESCE(p.status, ''), u.auth_generation`
+
+const selectHumanUser = `SELECT ` + humanUserColumns + ` FROM users u LEFT JOIN principals p ON p.id = u.id`
+
+func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
+	if issuer == "" || subject == "" || email == "" {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	tx, err := r.beginUserMutation(ctx, false)
+	if err != nil {
+		return domain.User{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id string
+	lookupErr := tx.QueryRowContext(ctx, `SELECT id FROM users
+		WHERE (oidc_issuer = $1 AND oidc_subject = $2) OR email = $3
+		ORDER BY (oidc_issuer = $1 AND oidc_subject = $2) DESC NULLS LAST LIMIT 1`, issuer, subject, email).Scan(&id)
+	if errors.Is(lookupErr, sql.ErrNoRows) {
+		return domain.User{}, repository.ErrUserNotFound
+	}
+	if lookupErr != nil {
+		return domain.User{}, lookupErr
+	}
+	principal, lockErr := lockHumanPrincipal(ctx, tx, id)
+	if lockErr != nil {
+		return domain.User{}, lockErr
+	}
+	if principal.status != domain.PrincipalStatusActive {
+		return domain.User{}, repository.ErrInactiveHumanIdentity
+	}
+	var boundIssuer, boundSubject sql.NullString
+	var currentEmail string
+	if readErr := tx.QueryRowContext(ctx, `SELECT email, oidc_issuer, oidc_subject FROM users WHERE id = $1`, id).
+		Scan(&currentEmail, &boundIssuer, &boundSubject); readErr != nil {
+		return domain.User{}, readErr
+	}
+	if boundIssuer.Valid {
+		if boundIssuer.String != issuer || boundSubject.String != subject {
+			return domain.User{}, repository.ErrInvalidHumanIdentity
+		}
+	} else {
+		if currentEmail != email {
+			return domain.User{}, repository.ErrInvalidHumanIdentity
+		}
+		if _, bindErr := tx.ExecContext(ctx, `UPDATE users SET oidc_issuer = $2, oidc_subject = $3 WHERE id = $1`, id, issuer, subject); bindErr != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(bindErr, &pgErr) && pgErr.ConstraintName == "users_oidc_binding_key" {
+				return domain.User{}, repository.ErrInvalidHumanIdentity
+			}
+			return domain.User{}, bindErr
+		}
+	}
+	if name != nil {
+		if _, syncErr := tx.ExecContext(ctx, `UPDATE users SET display_name = $2, updated_at = $3
+			WHERE id = $1 AND display_name IS DISTINCT FROM $2`, id, name, now); syncErr != nil {
+			return domain.User{}, syncErr
+		}
+	}
+	user, readErr := scanUser(tx.QueryRowContext(ctx, selectHumanUser+` WHERE u.id = $1`, id))
+	if readErr != nil {
+		return domain.User{}, readErr
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.User{}, commitErr
+	}
+	return user, nil
+}
 
 func (r *UserRepository) Create(ctx context.Context, user domain.User) (domain.User, error) {
 	tx, err := r.beginUserMutation(ctx, user.GlobalRole == domain.GlobalRoleAdmin)
@@ -100,10 +165,10 @@ func (r *UserRepository) Update(ctx context.Context, id string, patch repository
 		}
 	}
 	var updatedID string
-	profileErr := tx.QueryRowContext(ctx, `UPDATE users SET email = COALESCE($2, email),
-		display_name = CASE WHEN $3 THEN $4 ELSE display_name END, updated_at = $5
-		WHERE id = $1 AND ($6::text IS NULL OR email = $6) RETURNING id`,
-		id, patch.Email, patch.SetDisplayName, patch.DisplayName, patch.UpdatedAt, patch.ExpectedEmail).Scan(&updatedID)
+	profileErr := tx.QueryRowContext(ctx, `UPDATE users
+		SET display_name = CASE WHEN $2 THEN $3 ELSE display_name END, updated_at = $4
+		WHERE id = $1 AND ($5::text IS NULL OR email = $5) RETURNING id`,
+		id, patch.SetDisplayName, patch.DisplayName, patch.UpdatedAt, patch.ExpectedEmail).Scan(&updatedID)
 	if errors.Is(profileErr, sql.ErrNoRows) {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
@@ -222,7 +287,7 @@ func scanUser(scanner rowScanner) (domain.User, error) {
 	var user domain.User
 	var displayName sql.NullString
 	err := scanner.Scan(&user.ID, &user.Email, &displayName, &user.CreatedAt, &user.UpdatedAt,
-		&user.PrincipalID, &user.PrincipalKind, &user.GlobalRole, &user.PrincipalStatus)
+		&user.PrincipalID, &user.PrincipalKind, &user.GlobalRole, &user.PrincipalStatus, &user.AuthGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.User{}, repository.ErrUserNotFound
 	}

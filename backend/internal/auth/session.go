@@ -21,9 +21,9 @@ const (
 )
 
 type SessionManager interface {
-	CreateSession(w http.ResponseWriter, userID string) error
+	CreateSession(w http.ResponseWriter, userID string, generation int64) error
 	ClearSession(w http.ResponseWriter)
-	UserID(r *http.Request) (string, error)
+	Session(r *http.Request) (Session, error)
 	CreateAuthRequest(w http.ResponseWriter, state string, nonce string) error
 	VerifyAuthRequest(w http.ResponseWriter, r *http.Request, receivedState string) (string, error)
 }
@@ -47,9 +47,10 @@ type CookieSessionManager struct {
 	authRequestTTL time.Duration
 }
 
-type sessionPayload struct {
-	UserID    string `json:"user_id"`
-	ExpiresAt int64  `json:"expires_at"`
+type Session struct {
+	UserID     string `json:"user_id"`
+	ExpiresAt  int64  `json:"expires_at"`
+	Generation int64  `json:"generation"`
 }
 
 type authRequestPayload struct {
@@ -104,14 +105,15 @@ func ParseSameSite(value string) (http.SameSite, error) {
 	}
 }
 
-func (m *CookieSessionManager) CreateSession(w http.ResponseWriter, userID string) error {
+func (m *CookieSessionManager) CreateSession(w http.ResponseWriter, userID string, generation int64) error {
 	trimmedID := strings.TrimSpace(userID)
-	if trimmedID == "" {
+	if trimmedID == "" || generation <= 0 {
 		return ErrSessionInvalid
 	}
-	value, encodeErr := m.encode(sessionPayload{
-		UserID:    trimmedID,
-		ExpiresAt: m.now().UTC().Add(m.sessionTTL).Unix(),
+	value, encodeErr := m.encode(Session{
+		UserID:     trimmedID,
+		ExpiresAt:  m.now().UTC().Add(m.sessionTTL).Unix(),
+		Generation: generation,
 	})
 	if encodeErr != nil {
 		return encodeErr
@@ -124,19 +126,19 @@ func (m *CookieSessionManager) ClearSession(w http.ResponseWriter) {
 	http.SetCookie(w, m.expiredCookie(m.cookieName, "/"))
 }
 
-func (m *CookieSessionManager) UserID(r *http.Request) (string, error) {
+func (m *CookieSessionManager) Session(r *http.Request) (Session, error) {
 	cookie, cookieErr := r.Cookie(m.cookieName)
 	if cookieErr != nil {
-		return "", ErrSessionNotFound
+		return Session{}, ErrSessionNotFound
 	}
-	var payload sessionPayload
+	var payload Session
 	if decodeErr := m.decode(cookie.Value, &payload); decodeErr != nil {
-		return "", decodeErr
+		return Session{}, decodeErr
 	}
-	if strings.TrimSpace(payload.UserID) == "" || payload.ExpiresAt <= m.now().UTC().Unix() {
-		return "", ErrSessionInvalid
+	if strings.TrimSpace(payload.UserID) == "" || payload.Generation <= 0 || payload.ExpiresAt <= m.now().UTC().Unix() {
+		return Session{}, ErrSessionInvalid
 	}
-	return payload.UserID, nil
+	return payload, nil
 }
 
 func (m *CookieSessionManager) CreateAuthRequest(w http.ResponseWriter, state string, nonce string) error {

@@ -68,7 +68,6 @@ export interface CreateUserRequest {
 }
 
 export interface UpdateUserRequest {
-  email?: string;
   display_name?: string | null;
   global_role?: GlobalRole;
 }

@@ -2318,8 +2318,6 @@ definitions:
     properties:
       display_name:
         $ref: '#/definitions/api.StringPatch'
-      email:
-        type: string
       global_role:
         type: string
     type: object
@@ -6167,7 +6165,8 @@ paths:
     patch:
       consumes:
       - application/json
-      description: Updates user metadata and global role.
+      description: Updates display name and global role. The provisioning email cannot
+        be changed.
       parameters:
       - description: User ID
         in: path
@@ -6200,7 +6199,7 @@ paths:
           schema:
             $ref: '#/definitions/api.ErrorResponse'
         "409":
-          description: Email conflict or last active human administrator
+          description: Last active human administrator
           schema:
             $ref: '#/definitions/api.ErrorResponse'
         "500":

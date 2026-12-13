@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
@@ -26,6 +27,12 @@ type principalContextKey struct{}
 type authMethodContextKey struct{}
 type credentialContextKey struct{}
 type patRecheckContextKey struct{}
+type humanRecheckContextKey struct{}
+
+type humanRecheck struct {
+	resolver UserResolver
+	session  Session
+}
 type machineUseContextKey struct{}
 
 type Method string
@@ -136,24 +143,25 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 					return
 				}
 
-				userID, sessionErr := cfg.Sessions.UserID(r)
+				session, sessionErr := cfg.Sessions.Session(r)
 				if sessionErr != nil {
 					writeUnauthorized(w, "authentication required")
 					return
 				}
 
-				user, resolveErr := resolver.GetUser(r.Context(), userID)
+				user, resolveErr := resolver.GetUser(r.Context(), session.UserID)
 				if resolveErr != nil {
 					writeIdentityError(w, resolveErr, "unable to resolve session user")
 					return
 				}
 
-				ctx, identityErr := WithValidatedHuman(r.Context(), user, userID)
-				if identityErr != nil {
+				ctx, identityErr := WithValidatedHuman(r.Context(), user, session.UserID)
+				if identityErr != nil || session.Generation <= 0 || user.AuthGeneration != session.Generation {
 					writeUnauthorized(w, "unable to resolve session user")
 					return
 				}
 				ctx = WithAuthMethod(ctx, MethodOIDC)
+				ctx = context.WithValue(ctx, humanRecheckContextKey{}, humanRecheck{resolver: resolver, session: session})
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
@@ -180,6 +188,7 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 				return
 			}
 			ctx = WithAuthMethod(ctx, MethodHeader)
+			ctx = context.WithValue(ctx, humanRecheckContextKey{}, humanRecheck{resolver: resolver, session: Session{UserID: user.ID, Generation: user.AuthGeneration}})
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -367,6 +376,26 @@ func RecheckAPIToken(ctx context.Context, request *http.Request) (authorization.
 	}
 	trusted = WithAuthMethod(trusted, MethodAPIToken)
 	return PrincipalFromContext(WithAuthenticatedAPIToken(trusted, current.Token.ID, current.Token.Scopes))
+}
+
+func RecheckHumanSession(ctx context.Context, request *http.Request) (authorization.Principal, error) {
+	snapshot, ok := request.Context().Value(humanRecheckContextKey{}).(humanRecheck)
+	if !ok || snapshot.session.Generation <= 0 ||
+		(snapshot.session.ExpiresAt != 0 && snapshot.session.ExpiresAt <= time.Now().Unix()) {
+		return authorization.Principal{}, ErrSessionInvalid
+	}
+	user, err := snapshot.resolver.GetUser(ctx, snapshot.session.UserID)
+	if err != nil {
+		return authorization.Principal{}, err
+	}
+	if user.AuthGeneration != snapshot.session.Generation {
+		return authorization.Principal{}, ErrSessionInvalid
+	}
+	verified, err := WithValidatedHuman(ctx, user, snapshot.session.UserID)
+	if err != nil {
+		return authorization.Principal{}, err
+	}
+	return PrincipalFromContext(verified)
 }
 
 func DisabledModeUser() domain.User {

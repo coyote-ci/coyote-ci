@@ -37,6 +37,7 @@ type User struct {
 	PrincipalID     string
 	PrincipalKind   PrincipalKind
 	PrincipalStatus PrincipalStatus
+	AuthGeneration  int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }

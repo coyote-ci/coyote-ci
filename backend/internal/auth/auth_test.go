@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -124,7 +125,7 @@ func TestMiddleware_DisabledModePreservesRequest(t *testing.T) {
 func TestMiddleware_BearerTokenAuthenticatesAsOwner(t *testing.T) {
 	ctx := context.Background()
 	userRepo := memory.NewUserRepository()
-	tokenRepo := memory.NewAPITokenRepository()
+	tokenRepo := memory.NewAPITokenRepository(userRepo)
 	userService := service.NewUserService(userRepo)
 	user, err := userService.CreateUser(ctx, service.CreateUserInput{Email: "dev@example.com"})
 	if err != nil {
@@ -250,7 +251,8 @@ func TestPrincipalFromContextRejectsIncompleteAuthentication(t *testing.T) {
 
 func TestMiddleware_InvalidBearerTokenReturnsUnauthorized(t *testing.T) {
 	userService := service.NewUserService(memory.NewUserRepository())
-	tokenService := service.NewAPITokenService(memory.NewAPITokenRepository(), memory.NewUserRepository())
+	userRepo := memory.NewUserRepository()
+	tokenService := service.NewAPITokenService(memory.NewAPITokenRepository(userRepo), userRepo)
 	middleware := Middleware(MiddlewareConfig{Mode: ModeHeader, APITokens: tokenService}, userService)
 	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -313,7 +315,7 @@ func TestMiddleware_OIDCModeLoadsSessionUser(t *testing.T) {
 		t.Fatalf("create session manager failed: %v", err)
 	}
 	loginRes := httptest.NewRecorder()
-	if err := sessions.CreateSession(loginRes, created.ID); err != nil {
+	if err := sessions.CreateSession(loginRes, created.ID, created.AuthGeneration); err != nil {
 		t.Fatalf("create session failed: %v", err)
 	}
 
@@ -356,7 +358,7 @@ func TestMiddleware_RejectsIdentityAndAuthenticationFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	login := httptest.NewRecorder()
-	if sessionErr := sessions.CreateSession(login, userID); sessionErr != nil {
+	if sessionErr := sessions.CreateSession(login, userID, 1); sessionErr != nil {
 		t.Fatal(sessionErr)
 	}
 	cookies := login.Result().Cookies()
@@ -374,6 +376,7 @@ func TestMiddleware_RejectsIdentityAndAuthenticationFailures(t *testing.T) {
 		{name: "unsupported principal kind", alterUser: func(user *domain.User) { user.PrincipalKind = "unsupported" }, wantStatus: http.StatusUnauthorized},
 		{name: "dependency outage", lookupErr: outage, wantStatus: http.StatusServiceUnavailable},
 		{name: "session and resolved user IDs differ", method: MethodOIDC, alterUser: func(user *domain.User) { user.ID, user.PrincipalID = "another-user", "another-user" }, wantStatus: http.StatusUnauthorized},
+		{name: "session generation differs", method: MethodOIDC, alterUser: func(user *domain.User) { user.AuthGeneration = 2 }, wantStatus: http.StatusUnauthorized},
 		{name: "token owner and resolved user IDs differ", method: MethodAPIToken, alterUser: func(user *domain.User) { user.ID, user.PrincipalID = "another-user", "another-user" }, wantStatus: http.StatusUnauthorized},
 		{name: "resolver rejects malformed identity", method: MethodOIDC, lookupErr: repository.ErrInvalidHumanIdentity, wantStatus: http.StatusUnauthorized},
 		{name: "resolver rejects inactive identity", method: MethodHeader, lookupErr: repository.ErrInactiveHumanIdentity, wantStatus: http.StatusUnauthorized},
@@ -461,6 +464,62 @@ func TestMachineBearerReservedHeaders(t *testing.T) {
 type stubUserResolver struct {
 	user domain.User
 	err  error
+}
+
+func TestHumanStreamRecheckUsesOriginalAuthentication(t *testing.T) {
+	for _, mode := range []Mode{ModeOIDC, ModeHeader} {
+		t.Run(string(mode), func(t *testing.T) {
+			const userID = "human"
+			resolver := &stubUserResolver{user: domain.User{ID: userID, Email: "human@example.test", PrincipalID: userID,
+				PrincipalKind: domain.PrincipalKindHuman, PrincipalStatus: domain.PrincipalStatusActive, GlobalRole: domain.GlobalRoleUser, AuthGeneration: 1}}
+			sessions, err := NewCookieSessionManager(CookieSessionConfig{Secret: "test-secret"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			if mode == ModeOIDC {
+				response := httptest.NewRecorder()
+				if createErr := sessions.CreateSession(response, userID, 1); createErr != nil {
+					t.Fatal(createErr)
+				}
+				request.AddCookie(response.Result().Cookies()[0])
+			} else {
+				request.Header.Set("X-Coyote-User-Email", resolver.user.Email)
+			}
+			var authenticated *http.Request
+			Middleware(MiddlewareConfig{Mode: mode, Sessions: sessions}, resolver)(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+				authenticated = req
+			})).ServeHTTP(httptest.NewRecorder(), request)
+			if authenticated == nil {
+				t.Fatal("failed to establish authenticated request")
+			}
+			if _, checkErr := RecheckHumanSession(t.Context(), authenticated); checkErr != nil {
+				t.Fatal(checkErr)
+			}
+			if mode == ModeOIDC {
+				expired := humanRecheck{resolver: resolver, session: Session{UserID: userID, Generation: 1, ExpiresAt: time.Now().Add(-time.Minute).Unix()}}
+				expiredRequest := authenticated.WithContext(context.WithValue(authenticated.Context(), humanRecheckContextKey{}, expired))
+				if _, checkErr := RecheckHumanSession(t.Context(), expiredRequest); !errors.Is(checkErr, ErrSessionInvalid) {
+					t.Fatalf("expired session accepted: %v", checkErr)
+				}
+			}
+			outage := errors.New("identity store unavailable")
+			resolver.err = outage
+			if _, checkErr := RecheckHumanSession(t.Context(), authenticated); !errors.Is(checkErr, outage) {
+				t.Fatalf("identity outage ignored: %v", checkErr)
+			}
+			resolver.err = nil
+			resolver.user.PrincipalStatus = domain.PrincipalStatusInactive
+			if _, checkErr := RecheckHumanSession(t.Context(), authenticated); !errors.Is(checkErr, repository.ErrInactiveHumanIdentity) {
+				t.Fatalf("inactive snapshot accepted: %v", checkErr)
+			}
+			resolver.user.PrincipalStatus = domain.PrincipalStatusActive
+			resolver.user.AuthGeneration++
+			if _, checkErr := RecheckHumanSession(t.Context(), authenticated); !errors.Is(checkErr, ErrSessionInvalid) {
+				t.Fatalf("prior generation accepted: %v", checkErr)
+			}
+		})
+	}
 }
 
 func (resolver stubUserResolver) GetUser(context.Context, string) (domain.User, error) {

@@ -21,6 +21,8 @@ type OIDCConfig struct {
 }
 
 type OIDCIdentity struct {
+	Issuer      string
+	Subject     string
 	Email       string
 	DisplayName *string
 }
@@ -114,7 +116,15 @@ func (a *CoreOSOIDCAuthenticator) Exchange(ctx context.Context, code string, non
 	if claimsErr := idToken.Claims(&claims); claimsErr != nil {
 		return OIDCIdentity{}, claimsErr
 	}
-	return identityFromOIDCClaims(claims)
+	identity, identityErr := identityFromOIDCClaims(claims)
+	if identityErr != nil {
+		return OIDCIdentity{}, identityErr
+	}
+	if strings.TrimSpace(idToken.Issuer) == "" || strings.TrimSpace(idToken.Subject) == "" {
+		return OIDCIdentity{}, errors.New("oidc issuer and subject are required")
+	}
+	identity.Issuer, identity.Subject = idToken.Issuer, idToken.Subject
+	return identity, nil
 }
 
 func identityFromOIDCClaims(claims oidcClaims) (OIDCIdentity, error) {

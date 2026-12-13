@@ -29,7 +29,14 @@ func NewAPITokenHandler(tokens *service.APITokenService) *APITokenHandler {
 
 func (h *APITokenHandler) WithPublicOrigin(publicURL string) *APITokenHandler {
 	if parsed, parseErr := url.Parse(publicURL); parseErr == nil && parsed.User == nil && parsed.Host != "" && (parsed.Scheme == "http" || parsed.Scheme == "https") {
-		h.publicOrigin = parsed.Scheme + "://" + parsed.Host
+		host := parsed.Host
+		if (parsed.Scheme == "https" && parsed.Port() == "443") || (parsed.Scheme == "http" && parsed.Port() == "80") {
+			host = parsed.Hostname()
+			if strings.HasPrefix(parsed.Host, "[") {
+				host = "[" + host + "]"
+			}
+		}
+		h.publicOrigin = parsed.Scheme + "://" + host
 	}
 	return h
 }

@@ -15,8 +15,9 @@ import (
 var ErrJobArtifactTriggerDeliveryRepositoryNotConfigured = errors.New("job artifact trigger delivery repository not configured")
 
 type ArtifactTriggerDeliveryView struct {
-	Delivery        domain.ArtifactTriggerDelivery
-	ConsumerJobName *string
+	Delivery          domain.ArtifactTriggerDelivery
+	ConsumerJobName   *string
+	ConsumerProjectID *string
 }
 
 type RetryArtifactTriggerDeliveryResult struct {
@@ -50,29 +51,35 @@ func (s *JobService) ListArtifactTriggerDeliveriesByProducerBuildID(ctx context.
 		return []ArtifactTriggerDeliveryView{}, nil
 	}
 
-	jobNames := map[string]*string{}
+	consumers := make(map[string]ArtifactTriggerDeliveryView)
 	if s.jobRepo != nil {
 		jobIDs := make([]string, 0, len(deliveries))
+		seen := make(map[string]struct{}, len(deliveries))
 		for _, delivery := range deliveries {
-			jobIDs = append(jobIDs, delivery.ConsumerJobID)
+			if _, exists := seen[delivery.ConsumerJobID]; !exists {
+				seen[delivery.ConsumerJobID] = struct{}{}
+				jobIDs = append(jobIDs, delivery.ConsumerJobID)
+			}
 		}
-		jobs, jobErr := s.jobRepo.GetByIDs(ctx, jobIDs)
+		jobs, jobErr := s.GetJobsByIDs(ctx, jobIDs)
 		if jobErr != nil {
 			return nil, jobErr
 		}
 		for _, job := range jobs {
-			name := strings.TrimSpace(job.Name)
-			if name == "" {
-				continue
+			projectID := strings.TrimSpace(job.ProjectID)
+			consumer := ArtifactTriggerDeliveryView{ConsumerProjectID: &projectID}
+			if name := strings.TrimSpace(job.Name); name != "" {
+				consumer.ConsumerJobName = &name
 			}
-			value := name
-			jobNames[job.ID] = &value
+			consumers[job.ID] = consumer
 		}
 	}
 
 	views := make([]ArtifactTriggerDeliveryView, 0, len(deliveries))
 	for _, delivery := range deliveries {
-		views = append(views, ArtifactTriggerDeliveryView{Delivery: delivery, ConsumerJobName: jobNames[delivery.ConsumerJobID]})
+		view := consumers[delivery.ConsumerJobID]
+		view.Delivery = delivery
+		views = append(views, view)
 	}
 	return views, nil
 }

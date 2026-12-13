@@ -1672,6 +1672,24 @@ func TestBuildHandler_GetBuildReturnsInternalErrorWhenSCMVisibilityLookupFails(t
 	}
 }
 
+type trackingArtifactTriggerJobRepo struct {
+	*repositorymemory.JobRepository
+	singleCalls int
+	batchCalls  int
+	batchIDs    []string
+}
+
+func (r *trackingArtifactTriggerJobRepo) GetByID(ctx context.Context, id string) (domain.Job, error) {
+	r.singleCalls++
+	return r.JobRepository.GetByID(ctx, id)
+}
+
+func (r *trackingArtifactTriggerJobRepo) GetByIDs(ctx context.Context, ids []string) ([]domain.Job, error) {
+	r.batchCalls++
+	r.batchIDs = ids
+	return r.JobRepository.GetByIDs(ctx, ids)
+}
+
 func TestBuildHandler_GetBuildArtifactTriggers(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	buildRepo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusSuccess, CreatedAt: now, Trigger: domain.BuildTrigger{Kind: domain.BuildTriggerKindManual}}}
@@ -1680,7 +1698,7 @@ func TestBuildHandler_GetBuildArtifactTriggers(t *testing.T) {
 	}}
 	buildService := buildsvc.NewBuildService(buildRepo, nil, nil)
 	buildService.SetArtifactPersistence(artifactRepo, nil, "")
-	jobRepo := repositorymemory.NewJobRepository()
+	jobRepo := &trackingArtifactTriggerJobRepo{JobRepository: repositorymemory.NewJobRepository()}
 	deliveryRepo := repositorymemory.NewArtifactTriggerDeliveryRepository()
 	jobService := service.NewJobService(jobRepo, buildService).WithArtifactTriggerDeliveryRepository(deliveryRepo)
 	if _, createDownstreamJobErr := jobRepo.Create(context.Background(), domain.Job{ID: "job-downstream", ProjectID: "project-1", Name: "downstream", RepositoryURL: "https://github.com/example/repo.git", DefaultRef: "main", PipelineYAML: "version: 1", Enabled: true, CreatedAt: now, UpdatedAt: now}); createDownstreamJobErr != nil {
@@ -1743,16 +1761,32 @@ func TestBuildHandler_GetBuildArtifactTriggers(t *testing.T) {
 	}); createErr != nil {
 		t.Fatal(createErr)
 	}
-	h.SetAuthorization(auth.ModeOIDC, &stubProjectRoleLookup{membership: domain.ProjectMembership{
-		PrincipalID: "human", ProjectID: "project-1", Role: domain.ProjectMemberRoleViewer,
-	}})
+	if _, createErr := deliveryRepo.Create(t.Context(), domain.ArtifactTriggerDelivery{
+		ID: "repeated-consumer-delivery", ArtifactID: "artifact-2", ConsumerJobID: "job-downstream", ProducerBuildID: "build-1",
+		ProducerProjectID: "project-1", ProducerJobID: "job-upstream", ArtifactPath: "dist/other.tgz",
+		Status: domain.ArtifactTriggerDeliveryStatusFailed, CreatedAt: now.Add(2 * time.Second), UpdatedAt: now.Add(2 * time.Second),
+	}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	lookup := &stubProjectRoleLookup{batched: true, membershipsByProject: map[string]domain.ProjectMembership{
+		"project-1": {PrincipalID: "human", ProjectID: "project-1", Role: domain.ProjectMemberRoleViewer},
+	}}
+	h.SetAuthorization(auth.ModeOIDC, lookup)
+	jobRepo.singleCalls, jobRepo.batchCalls = 0, 0
 	patResponse := httptest.NewRecorder()
 	h.GetBuildArtifactTriggers(patResponse, withScopedAPIToken(req, domain.User{ID: "human"}, domain.APITokenScopeBuildRead))
 	if patResponse.Code != http.StatusOK {
-		t.Fatalf("PAT diagnostics status=%d, want 200", patResponse.Code)
+		t.Fatalf("PAT diagnostics status=%d, want 200: %s", patResponse.Code, patResponse.Body.String())
+	}
+	if jobRepo.singleCalls != 0 || jobRepo.batchCalls != 1 || len(jobRepo.batchIDs) != 3 {
+		t.Fatalf("consumer lookups: single=%d batch=%d IDs=%v, want one batch of three distinct IDs", jobRepo.singleCalls, jobRepo.batchCalls, jobRepo.batchIDs)
+	}
+	if lookup.getCalls != 1 || lookup.listCalls != 1 {
+		t.Fatalf("membership lookups: single=%d batch=%d, want one producer check and one consumer batch", lookup.getCalls, lookup.listCalls)
 	}
 	body := patResponse.Body.String()
-	if !strings.Contains(body, `"delivery_count":1`) || !strings.Contains(body, `"failed_count":0`) || !strings.Contains(body, `"delivery_id":"delivery-1"`) {
+	if !strings.Contains(body, `"delivery_count":2`) || !strings.Contains(body, `"queued_count":1`) || !strings.Contains(body, `"failed_count":1`) ||
+		!strings.Contains(body, `"delivery_id":"delivery-1"`) || !strings.Contains(body, `"delivery_id":"repeated-consumer-delivery"`) {
 		t.Fatal("PAT response omitted visible trigger delivery status")
 	}
 	for _, private := range []string{"delivery-2", "private-delivery", "private-project", "private-job", "downstream_build_id", "consumer_job_name", "artifact_name", "artifact_path", "error_message"} {

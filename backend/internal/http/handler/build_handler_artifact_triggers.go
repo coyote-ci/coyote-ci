@@ -111,24 +111,25 @@ func (h *BuildHandler) writePATArtifactTriggerDiagnostics(w http.ResponseWriter,
 		Summary                  api.BuildArtifactTriggerDeliverySummaryResponse `json:"summary"`
 		Deliveries               []deliveryStatus                                `json:"deliveries"`
 	}{BuildID: build.ID, BuildTriggerKind: string(build.Trigger.Kind), RecursiveDispatchBlocked: build.Trigger.Kind == domain.BuildTriggerKindArtifact, Deliveries: make([]deliveryStatus, 0, len(views))}
+	projectIDs := make([]string, 0, len(views))
 	for _, view := range views {
+		if view.ConsumerProjectID != nil {
+			projectIDs = append(projectIDs, *view.ConsumerProjectID)
+		}
+	}
+	allowedProjects, roleErr := allowedProjectsForUser(r.Context(), h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	if roleErr != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	for _, view := range views {
+		if view.ConsumerProjectID == nil {
+			continue
+		}
+		if _, allowed := allowedProjects[*view.ConsumerProjectID]; allowedProjects != nil && !allowed {
+			continue
+		}
 		delivery := view.Delivery
-		consumer, lookupErr := h.jobs.GetJob(r.Context(), delivery.ConsumerJobID)
-		if errors.Is(lookupErr, service.ErrJobNotFound) {
-			continue
-		}
-		if lookupErr != nil {
-			writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
-			return
-		}
-		allowed, roleErr := projectAllowed(r.Context(), h.authMode, h.projectRoles, consumer.ProjectID, auth.CanReadProjectResources)
-		if roleErr != nil {
-			writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
-			return
-		}
-		if !allowed {
-			continue
-		}
 		response.Deliveries = append(response.Deliveries, deliveryStatus{ID: delivery.ID, Status: string(delivery.Status)})
 		response.Summary.DeliveryCount++
 		switch delivery.Status {

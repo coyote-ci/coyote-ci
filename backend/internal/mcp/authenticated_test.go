@@ -137,11 +137,11 @@ func TestAuthenticatedMCPHandlerAuthenticationFailureDiagnostics(t *testing.T) {
 
 	repositoryFailure := errors.New("database query failed for coyote_pat_do_not_log_this_value")
 	repositoryFailureService := service.NewAPITokenService(failingGetByHashAPITokenRepository{
-		APITokenRepository: repositorymemory.NewAPITokenRepository(),
+		APITokenRepository: repositorymemory.NewAPITokenRepository(repositorymemory.NewUserRepository()),
 		err:                repositoryFailure,
 	}, repositorymemory.NewUserRepository())
 
-	ownerTokenRepo := repositorymemory.NewAPITokenRepository()
+	ownerTokenRepo := repositorymemory.NewAPITokenRepository(repositorymemory.NewUserRepository())
 	now := time.Now().UTC()
 	_, createErr := ownerTokenRepo.Create(context.Background(), domain.APIToken{
 		ID:        "token-owner-missing",
@@ -253,14 +253,14 @@ func TestPATAuthenticationMapsAuthenticationFailuresSafely(t *testing.T) {
 	const sensitiveToken = "coyote_pat_do_not_log_this_value"
 	repositoryFailure := errors.New("database query failed for coyote_pat_do_not_log_this_value")
 	tokenRepo := failingGetByHashAPITokenRepository{
-		APITokenRepository: repositorymemory.NewAPITokenRepository(),
+		APITokenRepository: repositorymemory.NewAPITokenRepository(repositorymemory.NewUserRepository()),
 		err:                repositoryFailure,
 	}
 	repositoryFailureService := service.NewAPITokenService(tokenRepo, repositorymemory.NewUserRepository())
 
-	ownerTokenRepo := repositorymemory.NewAPITokenRepository()
+	ownerTokenRepo := repositorymemory.NewAPITokenRepository(repositorymemory.NewUserRepository())
 	now := time.Now().UTC()
-	_, createErr := ownerTokenRepo.Create(context.Background(), domain.APIToken{
+	ownerToken, createErr := ownerTokenRepo.Create(context.Background(), domain.APIToken{
 		ID:        "token-owner-missing",
 		UserID:    "owner-missing",
 		Name:      "owner-missing",
@@ -272,7 +272,12 @@ func TestPATAuthenticationMapsAuthenticationFailuresSafely(t *testing.T) {
 		t.Fatalf("create owner lookup token fixture: %v", createErr)
 	}
 	ownerFailureService := service.NewAPITokenService(ownerTokenRepo, repositorymemory.NewUserRepository())
-	ownerOutageService := service.NewAPITokenService(ownerTokenRepo, failingTokenOwnerRepository{err: repositoryFailure})
+	outageOwners := failingTokenOwnerRepository{err: repositoryFailure}
+	outageTokens := repositorymemory.NewAPITokenRepository(outageOwners)
+	if _, seedErr := outageTokens.Create(t.Context(), ownerToken); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	ownerOutageService := service.NewAPITokenService(outageTokens, outageOwners)
 
 	tests := []struct {
 		name       string
@@ -770,7 +775,7 @@ func newAuthenticatedMCPFixture(t *testing.T) authenticatedMCPFixture {
 	projectRepo := repositorymemory.NewProjectRepository(jobRepo)
 	userRepo := repositorymemory.NewUserRepository()
 	membershipRepo := repositorymemory.NewProjectMembershipRepository(projectRepo, userRepo)
-	tokenRepo := repositorymemory.NewAPITokenRepository()
+	tokenRepo := repositorymemory.NewAPITokenRepository(userRepo)
 	buildRepo := repositorymemory.NewBuildRepository()
 	if _, projectErr := projectRepo.Create(ctx, domain.Project{ID: "project-1", Name: "Project", Slug: "project", CreatedAt: now, UpdatedAt: now}); projectErr != nil {
 		t.Fatalf("create project failed: %v", projectErr)
@@ -930,8 +935,8 @@ type failingGetByHashAPITokenRepository struct {
 	err error
 }
 
-func (r failingGetByHashAPITokenRepository) GetByHash(context.Context, string) (domain.APIToken, error) {
-	return domain.APIToken{}, r.err
+func (r failingGetByHashAPITokenRepository) GetByHashWithOwner(context.Context, string) (domain.APIToken, domain.User, error) {
+	return domain.APIToken{}, domain.User{}, r.err
 }
 
 func (t authorizationRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {

@@ -129,6 +129,14 @@ changes, drain work and stop every database consumer before invoking Helm; zero
 replicas in the same upgrade take effect only after its pre-upgrade hook. V3
 `compatibility.maintenance` describes support lifecycle, not downtime permission.
 
+### Migration 68: durable human authentication cutover
+
+Migration 68 initializes a positive `users.auth_generation` to 1 and adds an initially empty, unique OIDC issuer/subject pair. It does not rewrite principal IDs, roles, memberships, or PATs and cannot infer bindings from email. New binaries require schema 68. Older binaries can ignore the binding, accept generation-less cookies, or change provisioning emails even after the additive DDL; they must not serve or write concurrently with the new binaries.
+
+On existing installations, schedule maintenance, drain authenticated traffic including open log streams, and stop old API/MCP processes and any other identity writers. Verify a coordinated backup, then acknowledge maintenance and run the pinned schema-68 migrator. Online approval alone does not permit this cutover. Start only schema-68-aware replicas. Require users to sign in again; the provider may reuse its own SSO session. Before reopening normal access, verify expected administrator identities and their verified provider accounts against preauthorized emails, then have the intended administrators complete and verify their first login. Test a trusted-header installation through its trusted proxy and confirm existing PAT and machine consumers still work.
+
+Do not roll back merely by restarting older readers or writers. Prefer a forward fix. If recovery requires restoring the pre-upgrade database and matching binaries, stop the installation first and account for discarded bindings and writes; rotate the Coyote session signing secret before serving OIDC traffic so old cookies cannot regain authority. A provider's SSO session is independent of the Coyote cookie.
+
 ### Migration 65: shared principal maintenance cutover
 
 Migration 65 removes `users.global_role` and renames `project_memberships.user_id`.

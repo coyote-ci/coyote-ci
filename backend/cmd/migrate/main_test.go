@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -273,12 +276,12 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 		t.Fatal(sessionErr)
 	}
 	sessionResponse := httptest.NewRecorder()
-	if createErr := sessions.CreateSession(sessionResponse, viewerID); createErr != nil {
+	if createErr := sessions.CreateSession(sessionResponse, viewerID, 1); createErr != nil {
 		t.Fatal(createErr)
 	}
 	cookies := sessionResponse.Result().Cookies()
 	if len(cookies) != 1 {
-		t.Fatalf("expected a legacy session cookie, got %d", len(cookies))
+		t.Fatalf("expected a session cookie fixture, got %d", len(cookies))
 	}
 	execSQL(`INSERT INTO projects (id,name,slug,created_at,updated_at) VALUES ($1,'Project','project',$2,$3)`, projectID, created, updated)
 	execSQL(`INSERT INTO project_memberships (project_id,user_id,role,created_at,updated_at)
@@ -359,6 +362,9 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 	if read(principalRows) != principalsBefore || read(pairedUsers) != usersBefore || read(migratedGrants) != grantsBefore ||
 		read(tokens) != tokensBefore || read(events) != eventsBefore || read(builds) != buildsBefore || read(humanLinks) != linksBefore {
 		t.Fatal("migration 66 changed human identity, credentials, grants, or attribution")
+	}
+	if _, upErr := provider.UpTo(ctx, 68); upErr != nil {
+		t.Fatal(upErr)
 	}
 	users := postgres.NewUserRepository(db)
 	middleware := auth.Middleware(auth.MiddlewareConfig{
@@ -444,14 +450,8 @@ func TestPostgresMachineCredentialMigration67(t *testing.T) {
 				if _, seedErr := provider.UpTo(ctx, source); seedErr != nil {
 					t.Fatal(seedErr)
 				}
-				if _, createErr := users.Create(ctx, domain.User{ID: human, Email: "schema67@example.test", GlobalRole: domain.GlobalRoleAdmin}); createErr != nil {
-					t.Fatal(createErr)
-				}
-				pat, tokenErr := tokens.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: human, Name: "before schema 67", Scopes: []string{"artifact:read"}})
-				if tokenErr != nil {
-					t.Fatal(tokenErr)
-				}
-				existingPAT = pat.PlaintextToken
+				existingPAT = service.APITokenPrefix + "migration-67"
+				seedLegacyHumanAuthentication(t, ctx, db, human, "schema67@example.test", existingPAT)
 				if source == 66 {
 					accounts := postgres.NewServiceAccountRepository(db)
 					actor := domain.AuditActor{PrincipalID: human, RequestID: "before-schema-67"}
@@ -491,11 +491,139 @@ func TestPostgresMachineCredentialMigration67(t *testing.T) {
 				t.Fatal("migration 67 changed schema-66 account, grant, audit, or PAT rows")
 			}
 			if source != 0 {
+				if _, upErr := provider.UpTo(ctx, 68); upErr != nil {
+					t.Fatal(upErr)
+				}
 				if authenticated, authErr := tokens.AuthenticateAPIToken(ctx, existingPAT); authErr != nil || authenticated.User.ID != human {
 					t.Fatalf("existing PAT stopped authenticating after migration: %v", authErr)
 				}
 			}
 		})
+	}
+}
+
+func seedLegacyHumanAuthentication(t *testing.T, ctx context.Context, db *sql.DB, id, email, plaintext string) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO principals(id,kind,global_role,status,created_at,updated_at)
+		VALUES($1,'human','admin','active',now(),now())`, id); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO users(id,email,created_at,updated_at) VALUES($1,$2,now(),now())`, id, email); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO api_tokens(id,user_id,name,scopes,token_hash,token_prefix,created_at,updated_at)
+		VALUES($1,$1,'legacy','["artifact:read"]',$2,'coyote_pat_fixture',now(),now())`, id, service.HashAPIToken(plaintext)); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+}
+
+func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	db := migrationDatabase(t)
+	files := os.DirFS("../../db/migrations")
+	provider, err := newProvider(db, files, "", policy{guard: true, online: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 67); upErr != nil {
+		t.Fatal(upErr)
+	}
+	const first = "00000000-0000-4000-8000-000000000068"
+	const second = "00000000-0000-4000-8000-000000000069"
+	const pat = service.APITokenPrefix + "migration-68"
+	seedLegacyHumanAuthentication(t, ctx, db, first, "first@example.test", pat)
+	seedLegacyHumanAuthentication(t, ctx, db, second, "second@example.test", service.APITokenPrefix+"second")
+	const machine = "00000000-0000-4000-8000-000000000070"
+	const project = "00000000-0000-0000-0000-000000000001"
+	if _, grantErr := db.ExecContext(ctx, `INSERT INTO project_memberships (project_id, principal_id, role, created_at, updated_at)
+		VALUES ($1,$2,'viewer',now(),now())`, project, second); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	actor := domain.AuditActor{PrincipalID: first, RequestID: "before-schema-68"}
+	now := time.Now().UTC()
+	accounts := postgres.NewServiceAccountRepository(db)
+	if _, createErr := accounts.Create(ctx, domain.ServiceAccount{ID: machine, Slug: "schema-68-machine", DisplayName: "Existing machine", CreatedAt: now}, actor); createErr != nil {
+		t.Fatal(createErr)
+	}
+	if _, grantErr := accounts.GrantViewer(ctx, machine, project, actor, now); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	credentials := service.NewServiceAccountCredentialService(accounts, true, time.Hour, 2*time.Hour)
+	credential, err := credentials.Issue(ctx, machine, "existing", []string{"build:read"}, nil, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string {
+		t.Helper()
+		var data string
+		if readErr := db.QueryRowContext(ctx, `SELECT jsonb_build_array(
+			(SELECT jsonb_agg(to_jsonb(row) ORDER BY id) FROM principals row),
+			(SELECT jsonb_agg(to_jsonb(row) - ARRAY['auth_generation','oidc_issuer','oidc_subject'] ORDER BY id) FROM users row),
+			(SELECT jsonb_agg(to_jsonb(row) ORDER BY project_id,principal_id) FROM project_memberships row),
+			(SELECT jsonb_agg(to_jsonb(row) ORDER BY id) FROM api_tokens row),
+			(SELECT jsonb_agg(to_jsonb(row) ORDER BY id) FROM service_accounts row),
+			(SELECT jsonb_agg(to_jsonb(row) ORDER BY id) FROM service_account_credentials row))`).Scan(&data); readErr != nil {
+			t.Fatal(readErr)
+		}
+		return data
+	}
+	before := snapshot()
+	if _, upErr := provider.UpTo(ctx, 68); upErr == nil || !strings.Contains(upErr.Error(), "68 requires an acknowledged maintenance window") {
+		t.Fatalf("expected maintenance refusal: %v", upErr)
+	}
+	provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 68); upErr != nil {
+		t.Fatal(upErr)
+	}
+	if snapshot() != before {
+		t.Fatal("schema 68 changed an existing principal, profile, grant, or credential")
+	}
+	if authenticated, authErr := credentials.Authenticate(ctx, credential.Secret); authErr != nil || authenticated.ID != credential.Credential.ID {
+		t.Fatalf("existing machine credential no longer authenticates: %v", authErr)
+	}
+	var initialized int
+	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE auth_generation=1 AND oidc_issuer IS NULL AND oidc_subject IS NULL`).Scan(&initialized); readErr != nil || initialized != 2 {
+		t.Fatalf("unbound generation backfill: %d, %v", initialized, readErr)
+	}
+	users := postgres.NewUserRepository(db)
+	if provisioned, createErr := service.NewUserService(users).CreateUser(ctx, service.CreateUserInput{Email: "new@example.test"}); createErr != nil || provisioned.AuthGeneration != 1 {
+		t.Fatalf("new human generation=%d: %v", provisioned.AuthGeneration, createErr)
+	}
+	tokens := service.NewAPITokenService(postgres.NewAPITokenRepository(db), users)
+	if authenticated, authErr := tokens.AuthenticateAPIToken(ctx, pat); authErr != nil || authenticated.User.ID != first || authenticated.User.GlobalRole != domain.GlobalRoleAdmin || authenticated.User.Email != "first@example.test" {
+		t.Fatalf("existing credential and user: %+v, %v", authenticated.User, authErr)
+	}
+	if _, bindErr := db.ExecContext(ctx, `UPDATE users SET oidc_issuer='https://issuer.example', oidc_subject='subject' WHERE id=$1`, first); bindErr != nil {
+		t.Fatal(bindErr)
+	}
+	for _, test := range []struct{ query, state string }{
+		{`UPDATE users SET auth_generation=0 WHERE id=$1`, "23514"},
+		{`UPDATE users SET auth_generation=-1 WHERE id=$1`, "23514"},
+		{`UPDATE users SET oidc_issuer='https://issuer.example' WHERE id=$1`, "23514"},
+		{`UPDATE users SET oidc_subject='subject' WHERE id=$1`, "23514"},
+		{`UPDATE users SET oidc_issuer='', oidc_subject='subject' WHERE id=$1`, "23514"},
+		{`UPDATE users SET oidc_issuer='https://issuer.example', oidc_subject='' WHERE id=$1`, "23514"},
+		{`UPDATE users SET oidc_issuer='https://issuer.example', oidc_subject='subject' WHERE id=$1`, "23505"},
+	} {
+		var pgErr *pgconn.PgError
+		if _, invalidErr := db.ExecContext(ctx, test.query, second); !errors.As(invalidErr, &pgErr) || pgErr.Code != test.state {
+			t.Fatalf("expected SQLSTATE %s for %s: %v", test.state, test.query, invalidErr)
+		}
+	}
+	if downErr := migrate(ctx, provider, "down", io.Discard); downErr == nil || !strings.Contains(downErr.Error(), "cannot be reversed automatically") {
+		t.Fatalf("expected forward-only migration: %v", downErr)
 	}
 }
 

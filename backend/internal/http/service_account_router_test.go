@@ -291,12 +291,12 @@ func newServiceAccountRouterFixture(t *testing.T) serviceAccountRouterFixture {
 	}
 	cookie := func(userID string) *http.Cookie {
 		response := httptest.NewRecorder()
-		if sessionErr := sessions.CreateSession(response, userID); sessionErr != nil {
+		if sessionErr := sessions.CreateSession(response, userID, 1); sessionErr != nil {
 			t.Fatal(sessionErr)
 		}
 		return response.Result().Cookies()[0]
 	}
-	tokens := service.NewAPITokenService(repositorymemory.NewAPITokenRepository(), userRepo)
+	tokens := service.NewAPITokenService(repositorymemory.NewAPITokenRepository(userRepo), userRepo)
 	pat, err := tokens.CreateAPIToken(t.Context(), service.CreateAPITokenInput{UserID: admin.ID, Name: "Read PAT", Scopes: []string{"build:read"}})
 	if err != nil {
 		t.Fatal(err)

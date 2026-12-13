@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { UsersPage } from "./UsersPage";
 import {
@@ -29,11 +35,12 @@ function renderPage() {
     },
   });
 
-  return render(
+  render(
     <QueryClientProvider client={queryClient}>
       <UsersPage />
     </QueryClientProvider>,
   );
+  return queryClient;
 }
 
 describe("UsersPage", () => {
@@ -73,7 +80,7 @@ describe("UsersPage", () => {
     await waitFor(() => {
       expect(screen.getByText("Users")).toBeTruthy();
       expect(screen.getByRole("table", { name: "User accounts" })).toBeTruthy();
-      expect(screen.getByDisplayValue("admin@example.com")).toBeTruthy();
+      expect(screen.getByText("admin@example.com")).toBeTruthy();
       expect(screen.getByDisplayValue("Admin")).toBeTruthy();
     });
   });
@@ -82,7 +89,7 @@ describe("UsersPage", () => {
     renderPage();
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue("admin@example.com")).toBeTruthy();
+      expect(screen.getByText("admin@example.com")).toBeTruthy();
     });
 
     fireEvent.change(screen.getByLabelText("Email"), {
@@ -110,8 +117,6 @@ describe("UsersPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => {
       expect(mockedUpdateUser).toHaveBeenCalledWith("user-1", {
-        email: "admin@example.com",
-        display_name: "Admin",
         global_role: "user",
       });
     });
@@ -119,6 +124,40 @@ describe("UsersPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     await waitFor(() => {
       expect(mockedDeleteUser).toHaveBeenCalledWith("user-1");
+    });
+  });
+
+  it("keeps a profile draft without sending a role changed by another admin", async () => {
+    const queryClient = renderPage();
+    const displayName = await screen.findByLabelText(
+      "Display name for admin@example.com",
+    );
+    expect(screen.queryByDisplayValue("admin@example.com")).toBeNull();
+    fireEvent.change(displayName, { target: { value: "Renamed" } });
+
+    const refreshed = {
+      id: "user-1",
+      email: "admin@example.com",
+      display_name: "Admin",
+      global_role: "user" as const,
+    };
+    mockedListUsers.mockResolvedValue([refreshed]);
+    act(() => queryClient.setQueryData(["users"], [refreshed]));
+    await waitFor(() => {
+      expect(
+        (
+          screen.getByLabelText(
+            "Global role for admin@example.com",
+          ) as HTMLSelectElement
+        ).value,
+      ).toBe("user");
+    });
+    expect(screen.getByDisplayValue("Renamed")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(mockedUpdateUser).toHaveBeenCalledExactlyOnceWith("user-1", {
+        display_name: "Renamed",
+      });
     });
   });
 
@@ -162,7 +201,7 @@ describe("UsersPage", () => {
     renderPage();
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue("admin@example.com")).toBeTruthy();
+      expect(screen.getByText("admin@example.com")).toBeTruthy();
     });
 
     fireEvent.change(screen.getByLabelText("Email"), {
@@ -176,9 +215,18 @@ describe("UsersPage", () => {
       ).toBeTruthy();
     });
 
+    fireEvent.change(
+      screen.getByLabelText("Display name for admin@example.com"),
+      {
+        target: { value: "New name" },
+      },
+    );
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
+      expect(mockedUpdateUser).toHaveBeenCalledWith("user-1", {
+        display_name: "New name",
+      });
       expect(
         screen.getByText(
           "Coyote is configured for external authentication. Sign in through the configured gateway or proxy, then retry.",

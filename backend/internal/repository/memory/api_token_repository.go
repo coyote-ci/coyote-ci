@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -12,13 +13,18 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
+type apiTokenOwnerReader interface {
+	GetByID(context.Context, string) (domain.User, error)
+}
+
 type APITokenRepository struct {
 	mu     sync.RWMutex
 	tokens map[string]domain.APIToken
+	owners apiTokenOwnerReader
 }
 
-func NewAPITokenRepository() *APITokenRepository {
-	return &APITokenRepository{tokens: map[string]domain.APIToken{}}
+func NewAPITokenRepository(owners apiTokenOwnerReader) *APITokenRepository {
+	return &APITokenRepository{tokens: map[string]domain.APIToken{}, owners: owners}
 }
 
 func (r *APITokenRepository) Create(_ context.Context, token domain.APIToken) (domain.APIToken, error) {
@@ -62,6 +68,21 @@ func (r *APITokenRepository) GetByHash(_ context.Context, tokenHash string) (dom
 		}
 	}
 	return domain.APIToken{}, repository.ErrAPITokenNotFound
+}
+
+func (r *APITokenRepository) GetByHashWithOwner(ctx context.Context, tokenHash string) (domain.APIToken, domain.User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, token := range r.tokens {
+		if token.TokenHash == tokenHash {
+			user, err := r.owners.GetByID(ctx, token.UserID)
+			if err != nil {
+				return cloneAPIToken(token), domain.User{}, errors.Join(repository.ErrAPITokenOwnerLookup, err)
+			}
+			return cloneAPIToken(token), user, nil
+		}
+	}
+	return domain.APIToken{}, domain.User{}, repository.ErrAPITokenNotFound
 }
 
 func (r *APITokenRepository) RevokeByID(_ context.Context, userID string, tokenID string, revokedAt time.Time) error {

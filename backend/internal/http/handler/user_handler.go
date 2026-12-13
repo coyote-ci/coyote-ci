@@ -116,7 +116,7 @@ func (h *UserHandler) GetUser(w http.ResponseWriter, r *http.Request) {
 
 // UpdateUser godoc
 // @Summary Update user
-// @Description Updates user metadata and global role.
+// @Description Updates display name and global role. The provisioning email cannot be changed.
 // @Tags users
 // @Accept json
 // @Produce json
@@ -126,7 +126,7 @@ func (h *UserHandler) GetUser(w http.ResponseWriter, r *http.Request) {
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
-// @Failure 409 {object} api.ErrorResponse "Email conflict or last active human administrator"
+// @Failure 409 {object} api.ErrorResponse "Last active human administrator"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /users/{id} [patch]
 func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
@@ -136,12 +136,13 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req api.UpdateUserRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
 	user, err := h.users.UpdateUser(r.Context(), strings.TrimSpace(chi.URLParam(r, "id")), service.UpdateUserInput{
-		Email:       req.Email,
 		DisplayName: service.OptionalStringPatch{Set: req.DisplayName.Set, Value: req.DisplayName.Value},
 		GlobalRole:  req.GlobalRole,
 		AuditActor:  h.administratorAuditActor(w, r),

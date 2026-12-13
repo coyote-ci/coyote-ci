@@ -5513,7 +5513,7 @@ const docTemplate = `{
                 }
             },
             "patch": {
-                "description": "Updates user metadata and global role.",
+                "description": "Updates display name and global role. The provisioning email cannot be changed.",
                 "consumes": [
                     "application/json"
                 ],
@@ -5568,7 +5568,7 @@ const docTemplate = `{
                         }
                     },
                     "409": {
-                        "description": "Email conflict or last active human administrator",
+                        "description": "Last active human administrator",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -9185,9 +9185,6 @@ const docTemplate = `{
             "properties": {
                 "display_name": {
                     "$ref": "#/definitions/api.StringPatch"
-                },
-                "email": {
-                    "type": "string"
                 },
                 "global_role": {
                     "type": "string"

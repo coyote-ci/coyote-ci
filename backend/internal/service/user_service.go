@@ -33,7 +33,6 @@ type CreateUserInput struct {
 }
 
 type UpdateUserInput struct {
-	Email       *string
 	DisplayName OptionalStringPatch
 	GlobalRole  *string
 	AuditActor  *domain.AuditActor
@@ -79,13 +78,6 @@ func (s *UserService) UpdateUser(ctx context.Context, id string, input UpdateUse
 	}
 
 	patch := repository.UserPatch{SetDisplayName: input.DisplayName.Set, UpdatedAt: s.now().UTC(), AuditActor: input.AuditActor}
-	if input.Email != nil {
-		email := NormalizeEmail(*input.Email)
-		if email == "" {
-			return domain.User{}, ErrUserEmailRequired
-		}
-		patch.Email = &email
-	}
 	if input.DisplayName.Set {
 		patch.DisplayName = normalizeStringPtr(input.DisplayName.Value)
 	}
@@ -109,11 +101,22 @@ func (s *UserService) DeleteUser(ctx context.Context, id string, actor *domain.A
 }
 
 func (s *UserService) ResolveHeaderUser(ctx context.Context, email string, displayName *string) (domain.User, error) {
-	return s.resolveExternalUser(ctx, email, displayName, false)
+	return s.resolveHeaderUser(ctx, email)
 }
 
-func (s *UserService) ResolveOIDCUser(ctx context.Context, email string, displayName *string) (domain.User, error) {
-	return s.resolveExternalUser(ctx, email, displayName, true)
+func (s *UserService) ResolveOIDCUser(ctx context.Context, issuer, subject, email string, displayName *string) (domain.User, error) {
+	email = NormalizeEmail(email)
+	if email == "" {
+		return domain.User{}, ErrUserEmailRequired
+	}
+	if strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	user, err := s.users.ResolveOIDC(ctx, issuer, subject, email, normalizeStringPtr(displayName), s.now().UTC())
+	if errors.Is(err, repository.ErrUserNotFound) {
+		return domain.User{}, ErrUserNotPreauthorized
+	}
+	return user, err
 }
 
 func (s *UserService) BootstrapAdmins(ctx context.Context, emails map[string]struct{}) error {
@@ -165,7 +168,7 @@ func (s *UserService) BootstrapAdmins(ctx context.Context, emails map[string]str
 	return nil
 }
 
-func (s *UserService) resolveExternalUser(ctx context.Context, email string, displayName *string, updateDisplayName bool) (domain.User, error) {
+func (s *UserService) resolveHeaderUser(ctx context.Context, email string) (domain.User, error) {
 	normalizedEmail := NormalizeEmail(email)
 	if normalizedEmail == "" {
 		return domain.User{}, ErrUserEmailRequired
@@ -185,21 +188,6 @@ func (s *UserService) resolveExternalUser(ctx context.Context, email string, dis
 		return domain.User{}, identityErr
 	}
 
-	if updateDisplayName && displayName != nil {
-		normalizedName := normalizeStringPtr(displayName)
-		if normalizedName != nil && (user.DisplayName == nil || *user.DisplayName != *normalizedName) {
-			updated, updateErr := s.users.Update(ctx, user.ID, repository.UserPatch{
-				ExpectedEmail: &normalizedEmail, SetDisplayName: true, DisplayName: normalizedName, UpdatedAt: s.now().UTC(), RequireActive: true,
-			})
-			if updateErr != nil {
-				return domain.User{}, updateErr
-			}
-			if identityErr := ValidateHumanIdentity(updated, user.ID); identityErr != nil {
-				return domain.User{}, identityErr
-			}
-			return updated, nil
-		}
-	}
 	return user, nil
 }
 

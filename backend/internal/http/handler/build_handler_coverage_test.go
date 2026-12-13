@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -225,6 +226,140 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
 			}
 		})
 	}
+}
+
+type streamHumanResolver struct {
+	initial domain.User
+	lookup  func(context.Context, string) (domain.User, error)
+}
+
+func (resolver streamHumanResolver) ResolveHeaderUser(context.Context, string, *string) (domain.User, error) {
+	return resolver.initial, nil
+}
+
+func (resolver streamHumanResolver) GetUser(ctx context.Context, id string) (domain.User, error) {
+	return resolver.lookup(ctx, id)
+}
+
+func TestBuildHandlerStreamBuildStepLogs_RechecksInteractiveHuman(t *testing.T) {
+	for _, mode := range []auth.Mode{auth.ModeOIDC, auth.ModeHeader} {
+		for _, failure := range []string{"generation", "project access", "outage", "disconnect"} {
+			t.Run(string(mode)+"/"+failure, func(t *testing.T) {
+				repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
+				handler := NewBuildHandler(buildsvc.NewBuildService(repo, nil, logs.NewMemorySink()))
+				handler.SetAuthorization(mode, &stubProjectRoleLookup{})
+				handler.patStreamRecheckInterval = time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				human := domain.User{ID: "operator", PrincipalID: "operator", PrincipalKind: domain.PrincipalKindHuman,
+					PrincipalStatus: domain.PrincipalStatusActive, Email: "operator@example.test", GlobalRole: domain.GlobalRoleAdmin, AuthGeneration: 1}
+				checks := 0
+				var validationCtx context.Context
+				resolver := streamHumanResolver{initial: human, lookup: func(lookupCtx context.Context, id string) (domain.User, error) {
+					if id != human.ID {
+						t.Fatalf("unexpected identity %q", id)
+					}
+					checks++
+					if _, bounded := lookupCtx.Deadline(); !bounded {
+						t.Fatal("identity lookup has no deadline")
+					}
+					if checks == 1 {
+						return human, nil
+					}
+					validationCtx = lookupCtx
+					current := human
+					switch failure {
+					case "generation":
+						current.AuthGeneration++
+					case "project access":
+						current.GlobalRole = domain.GlobalRoleUser
+					case "outage":
+						return domain.User{}, errors.New("private identity store outage")
+					}
+					return current, nil
+				}}
+				request := addStepIndexParam(addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
+				request = request.WithContext(context.WithValue(ctx, chi.RouteCtxKey, chi.RouteContext(request.Context())))
+				config := auth.MiddlewareConfig{Mode: mode}
+				if mode == auth.ModeOIDC {
+					sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "fixture"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					cookie := httptest.NewRecorder()
+					if createErr := sessions.CreateSession(cookie, human.ID, human.AuthGeneration); createErr != nil {
+						t.Fatal(createErr)
+					}
+					request.AddCookie(cookie.Result().Cookies()[0])
+					config.Sessions = sessions
+				} else {
+					request.Header.Set("X-Coyote-User-Email", human.Email)
+				}
+				response := httptest.NewRecorder()
+				var writer http.ResponseWriter = response
+				if failure == "disconnect" {
+					writer = cancelOnStreamFlush{ResponseRecorder: response, cancel: cancel}
+				}
+				serve := auth.Middleware(config, resolver)(http.HandlerFunc(handler.StreamBuildStepLogs))
+				serve.ServeHTTP(writer, request)
+				if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" || response.Body.String() != ": connected\n\n" {
+					t.Fatalf("unexpected stream response: %d %q", response.Code, response.Body.String())
+				}
+				if failure == "disconnect" {
+					if ctx.Err() != context.Canceled || validationCtx != nil {
+						t.Fatal("stream continued validating after disconnect")
+					}
+					return
+				}
+				if ctx.Err() != nil || validationCtx == nil || validationCtx.Err() != context.Canceled {
+					t.Fatal("stream did not exit promptly and release the validation context")
+				}
+				if mode == auth.ModeOIDC && failure == "generation" {
+					reconnect := httptest.NewRecorder()
+					serve.ServeHTTP(reconnect, request)
+					if reconnect.Code != http.StatusUnauthorized {
+						t.Fatalf("old cookie reconnected with status %d", reconnect.Code)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestBuildHandlerStreamBuildStepLogs_ExpiresOriginalOIDCCookie(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
+		handler := NewBuildHandler(buildsvc.NewBuildService(repo, nil, logs.NewMemorySink()))
+		handler.SetAuthorization(auth.ModeOIDC, &stubProjectRoleLookup{})
+		handler.patStreamRecheckInterval = time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		offset := 2*time.Second - 24*time.Hour
+		sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "fixture", Now: func() time.Time { return time.Now().Add(offset) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookie := httptest.NewRecorder()
+		if createErr := sessions.CreateSession(cookie, "operator", 1); createErr != nil {
+			t.Fatal(createErr)
+		}
+		offset = 0
+		request := addStepIndexParam(addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
+		request = request.WithContext(context.WithValue(ctx, chi.RouteCtxKey, chi.RouteContext(request.Context())))
+		request.AddCookie(cookie.Result().Cookies()[0])
+		checked := 0
+		resolver := streamHumanResolver{lookup: func(context.Context, string) (domain.User, error) {
+			checked++
+			return domain.User{ID: "operator", PrincipalID: "operator", PrincipalKind: domain.PrincipalKindHuman,
+				PrincipalStatus: domain.PrincipalStatusActive, GlobalRole: domain.GlobalRoleAdmin, AuthGeneration: 1}, nil
+		}}
+		response := httptest.NewRecorder()
+		auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeOIDC, Sessions: sessions}, resolver)(http.HandlerFunc(handler.StreamBuildStepLogs)).ServeHTTP(response, request)
+		if checked != 2 || time.Since(start) != 2*time.Second || response.Body.String() != ": connected\n\n" {
+			t.Fatalf("stream did not retain the original cookie deadline: checks=%d elapsed=%s body=%q", checked, time.Since(start), response.Body.String())
+		}
+	})
 }
 
 type cancelOnStreamFlush struct {

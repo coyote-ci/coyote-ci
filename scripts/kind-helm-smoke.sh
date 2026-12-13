@@ -192,7 +192,7 @@ COMMIT;
 EOF
 }
 
-if [[ "$schema_target" == 67 ]]; then
+if [[ "$schema_target" == 67 || "$schema_target" == 68 ]]; then
   kubectl -n "$namespace" apply -f - <<EOF
 apiVersion: v1
 kind: Pod
@@ -208,6 +208,7 @@ spec:
       args:
         - mkdir /tmp/schema66; cp /migrations/*.sql /tmp/schema66/;
           rm /tmp/schema66/00067_service_account_credentials.sql;
+          rm -f /tmp/schema66/00068_durable_human_authentication.sql;
           exec /usr/local/bin/migrate -dir /tmp/schema66 -target 66 -connect-wait 30s up
       env:
         - name: DATABASE_URL
@@ -270,7 +271,7 @@ kubectl -n "$namespace" get deployments -o json | jq -e '.items | length == 2 an
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker -o jsonpath='{.spec.replicas}')" == 0 ]]
 kubectl -n "$namespace" get configmap coyote-control-plane -o json | jq -e '(.metadata.annotations["coyote-ci/release-version"] // "") == ""' >/dev/null
 [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == "$schema_target" ]]
-if [[ "$schema_target" == 67 ]]; then
+if [[ "$schema_target" == 67 || "$schema_target" == 68 ]]; then
   jq -e 'any(.status.conditions[]; .type == "Complete" and .status == "True") and
     any(.spec.template.spec.containers[].env[]; .name == "MIGRATION_MAINTENANCE_ACKNOWLEDGED" and .value == "true")' \
     "$work_dir/initial-migration.json" >/dev/null
@@ -330,7 +331,7 @@ worker_uid="$(kubectl -n portable-execution get deployment coyote-kubernetes-wor
 [[ "$(kubectl auth can-i get pods -n "$namespace" --as=system:serviceaccount:portable-execution:coyote-workspace-helper)" == no ]]
 [[ "$(kubectl auth can-i get pods -n portable-execution --as="system:serviceaccount:$namespace:coyote-server")" == yes ]]
 
-if [[ "$schema_target" != 67 ]]; then
+if [[ "$schema_target" != 67 && "$schema_target" != 68 ]]; then
   seed_human_artifact
 fi
 kubectl -n "$namespace" exec -i deployment/coyote-server -c server -- sh -ec \

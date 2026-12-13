@@ -10,7 +10,6 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -77,6 +76,24 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 	if _, updateErr := db.ExecContext(ctx, `UPDATE api_tokens SET scopes='["build:read"]'::jsonb WHERE id=$1`, tokenID); updateErr != nil {
 		t.Fatal(updateErr)
 	}
+	if _, updateErr := db.ExecContext(ctx, `UPDATE principals SET global_role='admin' WHERE id=$1`, userID); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if authenticated, authErr := tokens.AuthenticateAPIToken(ctx, plaintext); authErr != nil || authenticated.User.GlobalRole != domain.GlobalRoleAdmin {
+		t.Fatalf("PAT did not project the current owner role: %v", authErr)
+	}
+	if _, updateErr := db.ExecContext(ctx, `UPDATE api_tokens SET expires_at=now()-interval '1 second' WHERE id=$1`, tokenID); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if _, authErr := tokens.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, service.ErrAPITokenExpired) {
+		t.Fatalf("expired persisted token: %v", authErr)
+	}
+	if _, updateErr := db.ExecContext(ctx, `UPDATE api_tokens SET expires_at=NULL WHERE id=$1`, tokenID); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if _, updateErr := db.ExecContext(ctx, `UPDATE principals SET global_role='user' WHERE id=$1`, userID); updateErr != nil {
+		t.Fatal(updateErr)
+	}
 	requirePrincipalSQLState(t, repo.RevokeAudited(ctx, userID, tokenID, now.Add(time.Second), broken), "23514")
 	if persisted, lookupErr := repo.GetByHash(ctx, token.TokenHash); lookupErr != nil || persisted.RevokedAt != nil {
 		t.Fatal("failed audit must roll back revocation")
@@ -90,11 +107,17 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 			t.Fatal(revokeErr)
 		}
 	}
+	if _, authErr := tokens.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, service.ErrAPITokenRevoked) {
+		t.Fatalf("revoked persisted token: %v", authErr)
+	}
 	if deleteErr := users.Delete(ctx, userID, nil); deleteErr != nil {
 		t.Fatal(deleteErr)
 	}
 	if _, lookupErr := repo.GetByHash(ctx, token.TokenHash); !errors.Is(lookupErr, repository.ErrAPITokenNotFound) {
 		t.Fatal("owner deletion must cascade to token")
+	}
+	if _, authErr := tokens.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, service.ErrAPITokenInvalid) {
+		t.Fatalf("deleted owner left an authenticating credential: %v", authErr)
 	}
 	var issuedCount, revokedCount, total int
 	if lookupErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE operation='human_pat.issue' AND metadata='{"scopes":["artifact:read","build:cancel","build:logs","build:read","build:run","channel:promote","project:read","version:assign"]}'::jsonb),
@@ -116,6 +139,146 @@ func TestNewAPITokenRepository(t *testing.T) {
 	}
 }
 
+func TestAPITokenIssuanceLocksPrincipalPostgres(t *testing.T) {
+	for _, audited := range []bool{false, true} {
+		name := "plain"
+		if audited {
+			name = "audited"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, ctx := principalTestDB(t)
+			owner := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+			issuer, issuerPID := administratorTestConnection(t, ctx)
+			if _, isolationErr := issuer.ExecContext(ctx, `SET default_transaction_isolation TO 'read committed'`); isolationErr != nil {
+				t.Fatal(isolationErr)
+			}
+			blocker, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = blocker.Rollback() }()
+			var blockerPID int
+			if readErr := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); readErr != nil {
+				t.Fatal(readErr)
+			}
+			if _, lockErr := lockHumanPrincipal(ctx, blocker, owner.ID); lockErr != nil {
+				t.Fatal(lockErr)
+			}
+			now := time.Now().UTC()
+			tokenID := uuid.NewString()
+			token := domain.APIToken{ID: tokenID, UserID: owner.ID, Name: "lock fixture", Scopes: domain.APITokenScopes(),
+				TokenHash: service.HashAPIToken(tokenID), TokenPrefix: "fixture", CreatedAt: now, UpdatedAt: now}
+			result := make(chan error, 1)
+			go func() {
+				repo := NewAPITokenRepository(issuer)
+				var issueErr error
+				if audited {
+					_, issueErr = repo.CreateAudited(ctx, token, domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()})
+				} else {
+					_, issueErr = repo.Create(ctx, token)
+				}
+				result <- issueErr
+			}()
+			poll := time.NewTicker(10 * time.Millisecond)
+			defer poll.Stop()
+			for {
+				var waiting bool
+				if readErr := db.QueryRowContext(ctx, `SELECT $2::int = ANY(pg_blocking_pids($1))`, issuerPID, blockerPID).Scan(&waiting); readErr != nil {
+					t.Fatal(readErr)
+				}
+				if waiting {
+					break
+				}
+				select {
+				case issueErr := <-result:
+					t.Fatalf("issuance did not wait for the principal: %v", issueErr)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-poll.C:
+				}
+			}
+			if _, statusErr := blocker.ExecContext(ctx, `UPDATE principals SET status='inactive' WHERE id=$1`, owner.ID); statusErr != nil {
+				t.Fatal(statusErr)
+			}
+			if commitErr := blocker.Commit(); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			if issueErr := <-result; !errors.Is(issueErr, repository.ErrInactiveHumanIdentity) {
+				t.Fatalf("issuance did not see the committed inactive owner: %v", issueErr)
+			}
+			if _, readErr := NewAPITokenRepository(db).GetByHash(ctx, token.TokenHash); !errors.Is(readErr, repository.ErrAPITokenNotFound) {
+				t.Fatalf("inactive issuance persisted a token: %v", readErr)
+			}
+		})
+	}
+}
+
+func TestAPITokenIssuanceBeforeDeactivationPostgres(t *testing.T) {
+	for _, audited := range []bool{false, true} {
+		name := "plain"
+		if audited {
+			name = "audited"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, ctx := principalTestDB(t)
+			owner := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+			issuer, issuerPID := humanAuthTestConnection(t, ctx)
+			mutator, mutatorPID := humanAuthTestConnection(t, ctx)
+			gate, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = gate.Rollback() }()
+			var gatePID int
+			if readErr := gate.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&gatePID); readErr != nil {
+				t.Fatal(readErr)
+			}
+			if _, lockErr := gate.ExecContext(ctx, `LOCK TABLE api_tokens IN SHARE MODE`); lockErr != nil {
+				t.Fatal(lockErr)
+			}
+			id, now := uuid.NewString(), time.Now().UTC()
+			plaintext := service.APITokenPrefix + id
+			token := domain.APIToken{ID: id, UserID: owner.ID, Name: "lock fixture", Scopes: domain.APITokenScopes(),
+				TokenHash: service.HashAPIToken(plaintext), TokenPrefix: "fixture", CreatedAt: now, UpdatedAt: now}
+			issued := make(chan error, 1)
+			go func() {
+				repo := NewAPITokenRepository(issuer)
+				if audited {
+					_, issueErr := repo.CreateAudited(ctx, token, domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()})
+					issued <- issueErr
+					return
+				}
+				_, issueErr := repo.Create(ctx, token)
+				issued <- issueErr
+			}()
+			waitForHumanAuthBlock(t, ctx, db, issuerPID, gatePID)
+			deactivated := make(chan error, 1)
+			go func() {
+				_, mutationErr := mutator.ExecContext(ctx, `UPDATE principals SET status='inactive' WHERE id=$1`, owner.ID)
+				deactivated <- mutationErr
+			}()
+			waitForHumanAuthBlock(t, ctx, db, mutatorPID, issuerPID)
+			if commitErr := gate.Commit(); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			if issueErr := <-issued; issueErr != nil {
+				t.Fatal(issueErr)
+			}
+			if mutationErr := <-deactivated; mutationErr != nil {
+				t.Fatal(mutationErr)
+			}
+			repo := NewAPITokenRepository(db)
+			stored, human, readErr := repo.GetByHashWithOwner(ctx, token.TokenHash)
+			if readErr != nil || stored.ID != id || human.ID != owner.ID || human.PrincipalStatus != domain.PrincipalStatusInactive {
+				t.Fatalf("unexpected persisted token/owner snapshot: %v", readErr)
+			}
+			if _, authErr := service.NewAPITokenService(repo, NewUserRepository(db)).AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, service.ErrAPITokenOwnerInvalid) {
+				t.Fatalf("inactive owner authenticated: %v", authErr)
+			}
+		})
+	}
+}
+
 func TestAPITokenRepository_Create(t *testing.T) {
 	now := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
 	expiresAt := now.Add(time.Hour)
@@ -127,13 +290,14 @@ func TestAPITokenRepository_Create(t *testing.T) {
 		name      string
 		queryErr  error
 		expectErr error
+		inactive  bool
 	}{
 		{name: "success"},
 		{
 			name:      "missing user",
-			queryErr:  &pgconn.PgError{ConstraintName: "api_tokens_user_id_fkey"},
 			expectErr: repository.ErrUserNotFound,
 		},
+		{name: "inactive user", inactive: true, expectErr: repository.ErrInactiveHumanIdentity},
 		{
 			name:      "query error",
 			queryErr:  insertErr,
@@ -165,12 +329,26 @@ func TestAPITokenRepository_Create(t *testing.T) {
 				UpdatedAt:   now,
 			}
 
-			expect := mock.ExpectQuery("INSERT INTO api_tokens").
-				WithArgs(token.ID, token.UserID, token.Name, `["build:read","build:logs"]`, token.TokenHash, token.TokenPrefix, token.ExpiresAt, token.LastUsedAt, token.RevokedAt, token.CreatedAt, token.UpdatedAt)
-			if tc.queryErr != nil {
-				expect.WillReturnError(tc.queryErr)
+			mock.ExpectBegin()
+			ownerRows := sqlmock.NewRows([]string{"id", "global_role", "status"})
+			if tc.inactive {
+				ownerRows.AddRow(token.UserID, "user", "inactive")
+			} else if !errors.Is(tc.expectErr, repository.ErrUserNotFound) {
+				ownerRows.AddRow(token.UserID, "user", "active")
+			}
+			mock.ExpectQuery("FOR UPDATE OF p").WithArgs(token.UserID).WillReturnRows(ownerRows)
+			if tc.expectErr != nil && tc.queryErr == nil {
+				mock.ExpectRollback()
 			} else {
-				expect.WillReturnRows(apiTokenRows().AddRow(token.ID, token.UserID, token.Name, []byte(`["build:read","build:logs"]`), token.TokenHash, token.TokenPrefix, expiresAt, lastUsedAt, revokedAt, now, now))
+				expect := mock.ExpectQuery("INSERT INTO api_tokens").
+					WithArgs(token.ID, token.UserID, token.Name, `["build:read","build:logs"]`, token.TokenHash, token.TokenPrefix, token.ExpiresAt, token.LastUsedAt, token.RevokedAt, token.CreatedAt, token.UpdatedAt)
+				if tc.queryErr != nil {
+					expect.WillReturnError(tc.queryErr)
+					mock.ExpectRollback()
+				} else {
+					expect.WillReturnRows(apiTokenRows().AddRow(token.ID, token.UserID, token.Name, []byte(`["build:read","build:logs"]`), token.TokenHash, token.TokenPrefix, expiresAt, lastUsedAt, revokedAt, now, now))
+					mock.ExpectCommit()
+				}
 			}
 
 			created, err := repo.Create(context.Background(), token)

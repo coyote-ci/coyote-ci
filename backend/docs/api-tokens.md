@@ -49,6 +49,8 @@ Create request:
 
 Each grant is independent. A request must satisfy every required scope and the owner's current permissions. No scope permits administration, ad hoc build creation, worker lifecycle reporting, artifact-trigger retries, or release publication. See [service account credentials](service-account-credentials.md) for the independent machine policy.
 
+From schema 68, PostgreSQL authenticates a PAT from one credential-and-owner snapshot. Both issuance paths lock the active human principal before inserting the credential; audited issuance commits the token and audit row together before returning plaintext. Existing grants and credentials are unchanged by the upgrade.
+
 ## Common Workflows
 
 | Workflow | Minimum PAT scopes |

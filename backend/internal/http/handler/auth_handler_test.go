@@ -7,8 +7,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
@@ -34,11 +37,11 @@ func (f *fakeOIDCAuthenticator) Exchange(_ context.Context, _ string, nonce stri
 	if nonce != f.lastNonce {
 		return auth.OIDCIdentity{}, errors.New("nonce mismatch")
 	}
-	return auth.OIDCIdentity{Email: f.email, DisplayName: f.displayName}, nil
+	return auth.OIDCIdentity{Issuer: "https://issuer.example", Subject: "subject", Email: f.email, DisplayName: f.displayName}, nil
 }
 
 func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
-	userService := service.NewUserService(memory.NewUserRepository())
+	userService := service.NewUserService(callbackSnapshotRepository{UserRepository: memory.NewUserRepository()})
 	sessions := newTestSessionManager(t)
 	displayName := "Admin User"
 	fakeOIDC := &fakeOIDCAuthenticator{email: "ADMIN@example.com", displayName: &displayName}
@@ -82,13 +85,28 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 	for _, cookie := range callbackRes.Result().Cookies() {
 		sessionReq.AddCookie(cookie)
 	}
-	userID, sessionErr := sessions.UserID(sessionReq)
+	session, sessionErr := sessions.Session(sessionReq)
+	userID := session.UserID
 	if sessionErr != nil {
 		t.Fatalf("expected session cookie, got %v", sessionErr)
 	}
-	if userID != created.ID {
-		t.Fatalf("expected session user %q, got %q", created.ID, userID)
+	if userID != created.ID || session.Generation != 7 {
+		t.Fatalf("expected committed identity snapshot for %q, got %+v", created.ID, session)
 	}
+}
+
+type callbackSnapshotRepository struct{ repository.UserRepository }
+
+func (repo callbackSnapshotRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
+	user, err := repo.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now)
+	user.AuthGeneration = 7
+	return user, err
+}
+
+func (repo callbackSnapshotRepository) GetByID(ctx context.Context, id string) (domain.User, error) {
+	user, err := repo.UserRepository.GetByID(ctx, id)
+	user.AuthGeneration = 8
+	return user, err
 }
 
 func TestAuthHandler_CallbackRejectsUnknownUserWithoutSession(t *testing.T) {
@@ -318,14 +336,14 @@ type stubSessionManager struct {
 	clearCalled          bool
 }
 
-func (s stubSessionManager) CreateSession(_ http.ResponseWriter, _ string) error {
+func (s stubSessionManager) CreateSession(_ http.ResponseWriter, _ string, _ int64) error {
 	return s.createSessionErr
 }
 
 func (s stubSessionManager) ClearSession(_ http.ResponseWriter) {}
 
-func (s stubSessionManager) UserID(_ *http.Request) (string, error) {
-	return "", auth.ErrSessionNotFound
+func (s stubSessionManager) Session(_ *http.Request) (auth.Session, error) {
+	return auth.Session{}, auth.ErrSessionNotFound
 }
 
 func (s stubSessionManager) CreateAuthRequest(_ http.ResponseWriter, _ string, _ string) error {

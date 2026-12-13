@@ -548,7 +548,7 @@ func TestNewRouter_OIDCModeMeRouteRequiresSession(t *testing.T) {
 func TestNewRouter_OIDCModeMeRouteUsesSession(t *testing.T) {
 	r, sessions := newOIDCTestRouter(t)
 	loginRes := httptest.NewRecorder()
-	if err := sessions.CreateSession(loginRes, "user-1"); err != nil {
+	if err := sessions.CreateSession(loginRes, "user-1", 1); err != nil {
 		t.Fatalf("create session failed: %v", err)
 	}
 
@@ -699,6 +699,37 @@ func TestNewRouter_HeaderModeUsersRouteForbiddenForNonAdmin(t *testing.T) {
 	}
 }
 
+func TestNewRouter_UserPatchRejectsEmail(t *testing.T) {
+	repo := repositorymemory.NewUserRepository()
+	users := service.NewUserService(repo)
+	admin, err := users.CreateUser(t.Context(), service.CreateUserInput{Email: "admin@example.test", GlobalRole: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := NewRouter(nil, nil, nil, nil, nil, nil, nil, "", WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeHeader}, users)),
+		WithUserHandler(handler.NewUserHandler(users, auth.ModeHeader)))
+	for _, test := range []struct {
+		body string
+		want int
+	}{
+		{`{"email":"changed@example.test","display_name":"Rejected"}`, http.StatusBadRequest},
+		{`{"email":null}`, http.StatusBadRequest},
+		{`{"display_name":"Accepted"}`, http.StatusOK},
+	} {
+		request := httptest.NewRequest(http.MethodPatch, "/api/users/"+admin.ID, strings.NewReader(test.body))
+		request.Header.Set("X-Coyote-User-Email", admin.Email)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != test.want {
+			t.Fatalf("PATCH %s: got %d, want %d: %s", test.body, response.Code, test.want, response.Body)
+		}
+	}
+	updated, readErr := users.GetUser(t.Context(), admin.ID)
+	if readErr != nil || updated.Email != admin.Email || updated.GlobalRole != admin.GlobalRole || updated.DisplayName == nil || *updated.DisplayName != "Accepted" {
+		t.Fatalf("unexpected profile: %+v, %v", updated, readErr)
+	}
+}
+
 type userAdministrationAuditSpy struct {
 	repository.UserRepository
 	actor *domain.AuditActor
@@ -725,7 +756,7 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 			t.Run(authCase.name+"/"+method, func(t *testing.T) {
 				repo := &userAdministrationAuditSpy{UserRepository: repositorymemory.NewUserRepository()}
 				users := service.NewUserService(repo)
-				tokens := service.NewAPITokenService(repositorymemory.NewAPITokenRepository(), repo)
+				tokens := service.NewAPITokenService(repositorymemory.NewAPITokenRepository(repo), repo)
 				admin, err := users.CreateUser(t.Context(), service.CreateUserInput{Email: "first@example.test", GlobalRole: "admin"})
 				if err != nil {
 					t.Fatal(err)
@@ -739,7 +770,7 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 				switch authCase.name {
 				case "OIDC":
 					response := httptest.NewRecorder()
-					if sessionErr := sessions.CreateSession(response, admin.ID); sessionErr != nil {
+					if sessionErr := sessions.CreateSession(response, admin.ID, admin.AuthGeneration); sessionErr != nil {
 						t.Fatal(sessionErr)
 					}
 					cookie = response.Result().Cookies()[0]
@@ -1320,7 +1351,7 @@ func newRBACTestRouter(t *testing.T, withVersionTags ...bool) rbacRouterFixture 
 	membershipService := service.NewProjectMembershipService(projectRepo, membershipRepo)
 	projectService := service.NewProjectService(projectRepo)
 	userService := service.NewUserService(userRepo)
-	apiTokenRepo := repositorymemory.NewAPITokenRepository()
+	apiTokenRepo := repositorymemory.NewAPITokenRepository(userRepo)
 	apiTokenService := service.NewAPITokenService(apiTokenRepo, userRepo)
 	buildSvc := buildsvc.NewBuildService(buildRepo, nil, nil)
 	jobSvc := service.NewJobService(jobRepo, buildSvc).WithProjectRepository(projectRepo)

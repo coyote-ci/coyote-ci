@@ -16,7 +16,6 @@ var ErrLastActiveHumanAdministrator = errors.New("cannot remove the last active 
 var ErrProjectMembershipNotFound = errors.New("project membership not found")
 
 type UserPatch struct {
-	Email          *string
 	ExpectedEmail  *string
 	SetDisplayName bool
 	DisplayName    *string
@@ -27,6 +26,7 @@ type UserPatch struct {
 }
 
 type UserRepository interface {
+	ResolveOIDC(context.Context, string, string, string, *string, time.Time) (domain.User, error)
 	Create(ctx context.Context, user domain.User) (domain.User, error)
 	GetByID(ctx context.Context, id string) (domain.User, error)
 	GetByEmail(ctx context.Context, email string) (domain.User, error)

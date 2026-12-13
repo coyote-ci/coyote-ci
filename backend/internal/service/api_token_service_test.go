@@ -15,7 +15,7 @@ import (
 func TestAPITokenService_CreateStoresHashAndReturnsPlaintextOnce(t *testing.T) {
 	ctx := context.Background()
 	userRepo := memory.NewUserRepository()
-	tokenRepo := memory.NewAPITokenRepository()
+	tokenRepo := memory.NewAPITokenRepository(userRepo)
 	userService := NewUserService(userRepo)
 	user, err := userService.CreateUser(ctx, CreateUserInput{Email: "dev@example.com"})
 	if err != nil {
@@ -62,7 +62,7 @@ func TestAPITokenService_AuthenticateAndRejectInvalidStates(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
 	userRepo := memory.NewUserRepository()
-	tokenRepo := memory.NewAPITokenRepository()
+	tokenRepo := memory.NewAPITokenRepository(userRepo)
 	userService := NewUserService(userRepo)
 	user, err := userService.CreateUser(ctx, CreateUserInput{Email: "dev@example.com"})
 	if err != nil {
@@ -136,7 +136,7 @@ func TestAPITokenService_RevokedAndExpiredTokensAreRejected(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
 	userRepo := memory.NewUserRepository()
-	tokenRepo := memory.NewAPITokenRepository()
+	tokenRepo := memory.NewAPITokenRepository(userRepo)
 	userService := NewUserService(userRepo)
 	user, err := userService.CreateUser(ctx, CreateUserInput{Email: "dev@example.com"})
 	if err != nil {
@@ -179,7 +179,8 @@ func TestAPITokenService_RevokedAndExpiredTokensAreRejected(t *testing.T) {
 }
 
 func TestAPITokenService_RevokeMissingToken(t *testing.T) {
-	tokenService := NewAPITokenService(memory.NewAPITokenRepository(), memory.NewUserRepository())
+	userRepo := memory.NewUserRepository()
+	tokenService := NewAPITokenService(memory.NewAPITokenRepository(userRepo), userRepo)
 	if err := tokenService.RevokeAPIToken(context.Background(), "user-1", "missing"); !errors.Is(err, repository.ErrAPITokenNotFound) {
 		t.Fatalf("expected ErrAPITokenNotFound, got %v", err)
 	}
@@ -193,7 +194,7 @@ func TestAPITokenService_ValidationAndDependencyErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create user failed: %v", err)
 	}
-	tokenService := NewAPITokenService(memory.NewAPITokenRepository(), userRepo)
+	tokenService := NewAPITokenService(memory.NewAPITokenRepository(userRepo), userRepo)
 
 	if _, createErr := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{Name: "missing-user"}); !errors.Is(createErr, repository.ErrUserNotFound) {
 		t.Fatalf("expected missing user id error, got %v", createErr)
@@ -253,11 +254,12 @@ func TestAPITokenService_AuthenticateDependencyErrors(t *testing.T) {
 	now := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
 	plaintext := APITokenPrefix + "abcdefghijklmnopqrstuvwxyz"
 
-	missingUserTokenRepo := memory.NewAPITokenRepository()
+	missingUsers := memory.NewUserRepository()
+	missingUserTokenRepo := memory.NewAPITokenRepository(missingUsers)
 	if _, err := missingUserTokenRepo.Create(ctx, domain.APIToken{ID: "token-1", UserID: "missing-user", Name: "cli", TokenHash: HashAPIToken(plaintext), CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("create token fixture failed: %v", err)
 	}
-	missingUserService := NewAPITokenService(missingUserTokenRepo, memory.NewUserRepository())
+	missingUserService := NewAPITokenService(missingUserTokenRepo, missingUsers)
 	if _, authErr := missingUserService.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, ErrAPITokenInvalid) || !errors.Is(authErr, ErrAPITokenOwnerInvalid) {
 		t.Fatalf("expected missing owner error, got %v", authErr)
 	}
@@ -268,7 +270,7 @@ func TestAPITokenService_AuthenticateDependencyErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create user failed: %v", err)
 	}
-	tokenService := NewAPITokenService(touchErrorAPITokenRepository{token: domain.APIToken{ID: "token-1", UserID: user.ID, Name: "cli", TokenHash: HashAPIToken(plaintext), CreatedAt: now, UpdatedAt: now}, err: errors.New("touch failed")}, userRepo)
+	tokenService := NewAPITokenService(touchErrorAPITokenRepository{token: domain.APIToken{ID: "token-1", UserID: user.ID, Name: "cli", TokenHash: HashAPIToken(plaintext), CreatedAt: now, UpdatedAt: now}, owner: user, err: errors.New("touch failed")}, userRepo)
 	authenticated, authErr := tokenService.AuthenticateAPIToken(ctx, plaintext)
 	if authErr != nil {
 		t.Fatalf("expected touch failure to be ignored, got %v", authErr)
@@ -279,7 +281,7 @@ func TestAPITokenService_AuthenticateDependencyErrors(t *testing.T) {
 
 	repositoryFailure := errors.New("repository unavailable")
 	failingRepositoryService := NewAPITokenService(getByHashErrorAPITokenRepository{
-		APITokenRepository: memory.NewAPITokenRepository(),
+		APITokenRepository: memory.NewAPITokenRepository(userRepo),
 		err:                repositoryFailure,
 	}, userRepo)
 	if _, authErr := failingRepositoryService.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, ErrAPITokenRepositoryFailure) || !errors.Is(authErr, repositoryFailure) {
@@ -291,11 +293,7 @@ func TestAPITokenService_DeniedPrincipalDoesNotTouchToken(t *testing.T) {
 	ctx := context.Background()
 	const ownerID = "owner"
 	plaintext := APITokenPrefix + "principal-validation-fixture"
-	tokens := memory.NewAPITokenRepository()
 	now := time.Now().UTC()
-	if _, createErr := tokens.Create(ctx, domain.APIToken{ID: "token", UserID: ownerID, TokenHash: HashAPIToken(plaintext), CreatedAt: now, UpdatedAt: now}); createErr != nil {
-		t.Fatal(createErr)
-	}
 	unavailable := errors.New("storage unavailable")
 	for _, test := range []struct {
 		name      string
@@ -317,7 +315,12 @@ func TestAPITokenService_DeniedPrincipalDoesNotTouchToken(t *testing.T) {
 			if test.alter != nil {
 				test.alter(&owner)
 			}
-			_, authErr := NewAPITokenService(tokens, tokenOwnerLookup{owner: owner, err: test.lookupErr}).AuthenticateAPIToken(ctx, plaintext)
+			owners := tokenOwnerLookup{owner: owner, err: test.lookupErr}
+			tokens := memory.NewAPITokenRepository(owners)
+			if _, createErr := tokens.Create(ctx, domain.APIToken{ID: "token", UserID: ownerID, TokenHash: HashAPIToken(plaintext), CreatedAt: now, UpdatedAt: now}); createErr != nil {
+				t.Fatal(createErr)
+			}
+			_, authErr := NewAPITokenService(tokens, owners).AuthenticateAPIToken(ctx, plaintext)
 			if test.lookupErr == unavailable {
 				if !errors.Is(authErr, ErrAPITokenOwnerResolutionFailure) || !errors.Is(authErr, unavailable) || errors.Is(authErr, ErrAPITokenInvalid) {
 					t.Fatalf("expected owner resolution failure, got %v", authErr)
@@ -348,12 +351,13 @@ type getByHashErrorAPITokenRepository struct {
 	err error
 }
 
-func (r getByHashErrorAPITokenRepository) GetByHash(context.Context, string) (domain.APIToken, error) {
-	return domain.APIToken{}, r.err
+func (r getByHashErrorAPITokenRepository) GetByHashWithOwner(context.Context, string) (domain.APIToken, domain.User, error) {
+	return domain.APIToken{}, domain.User{}, r.err
 }
 
 type touchErrorAPITokenRepository struct {
 	token domain.APIToken
+	owner domain.User
 	err   error
 }
 
@@ -370,6 +374,14 @@ func (r touchErrorAPITokenRepository) GetByHash(_ context.Context, tokenHash str
 		return domain.APIToken{}, repository.ErrAPITokenNotFound
 	}
 	return r.token, nil
+}
+
+func (r touchErrorAPITokenRepository) GetByHashWithOwner(ctx context.Context, tokenHash string) (domain.APIToken, domain.User, error) {
+	token, err := r.GetByHash(ctx, tokenHash)
+	if err != nil {
+		return domain.APIToken{}, domain.User{}, err
+	}
+	return token, r.owner, nil
 }
 
 func (r touchErrorAPITokenRepository) RevokeByID(context.Context, string, string, time.Time) error {

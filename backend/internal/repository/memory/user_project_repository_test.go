@@ -54,19 +54,13 @@ func TestUserRepository_CRUDConflictAndOrdering(t *testing.T) {
 		t.Fatalf("expected users ordered by created_at then id, got %+v", users)
 	}
 
-	alice.Email = "alice-updated@example.com"
-	updated, updateErr := repo.Update(ctx, alice.ID, repository.UserPatch{Email: &alice.Email})
+	name := "Updated Alice"
+	updated, updateErr := repo.Update(ctx, alice.ID, repository.UserPatch{SetDisplayName: true, DisplayName: &name})
 	if updateErr != nil {
 		t.Fatalf("update alice: %v", updateErr)
 	}
-	if updated.Email != "alice-updated@example.com" {
-		t.Fatalf("expected updated email, got %q", updated.Email)
-	}
-
-	bob.Email = "alice-updated@example.com"
-	_, updateConflictErr := repo.Update(ctx, bob.ID, repository.UserPatch{Email: &bob.Email})
-	if !errors.Is(updateConflictErr, repository.ErrUserEmailConflict) {
-		t.Fatalf("expected update email conflict, got %v", updateConflictErr)
+	if updated.Email != alice.Email || updated.DisplayName == nil || *updated.DisplayName != name {
+		t.Fatalf("unexpected profile: %+v", updated)
 	}
 
 	deleteErr := repo.Delete(ctx, generated.ID, nil)

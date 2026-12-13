@@ -80,7 +80,7 @@ func TestCookieSessionManager_CreateAndReadSession(t *testing.T) {
 	manager.sameSite = http.SameSiteStrictMode
 
 	response := httptest.NewRecorder()
-	if err := manager.CreateSession(response, " user-1 "); err != nil {
+	if err := manager.CreateSession(response, " user-1 ", 7); err != nil {
 		t.Fatalf("create session failed: %v", err)
 	}
 
@@ -107,12 +107,12 @@ func TestCookieSessionManager_CreateAndReadSession(t *testing.T) {
 
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 	request.AddCookie(cookie)
-	userID, err := manager.UserID(request)
+	session, err := manager.Session(request)
 	if err != nil {
 		t.Fatalf("user id failed: %v", err)
 	}
-	if userID != "user-1" {
-		t.Fatalf("expected trimmed user id, got %q", userID)
+	if session.UserID != "user-1" || session.Generation != 7 {
+		t.Fatalf("unexpected session: %+v", session)
 	}
 
 	clearResponse := httptest.NewRecorder()
@@ -130,13 +130,13 @@ func TestCookieSessionManager_UserIDRejectsInvalidSessions(t *testing.T) {
 	now := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
 	manager := newCookieSessionManagerForTest(t, now)
 
-	_, err := manager.UserID(httptest.NewRequest(http.MethodGet, "/", nil))
+	_, err := manager.Session(httptest.NewRequest(http.MethodGet, "/", nil))
 	if !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("expected ErrSessionNotFound, got %v", err)
 	}
 
 	response := httptest.NewRecorder()
-	createErr := manager.CreateSession(response, "user-1")
+	createErr := manager.CreateSession(response, "user-1", 1)
 	if createErr != nil {
 		t.Fatalf("create session failed: %v", createErr)
 	}
@@ -144,35 +144,50 @@ func TestCookieSessionManager_UserIDRejectsInvalidSessions(t *testing.T) {
 	tampered := *response.Result().Cookies()[0]
 	tampered.Value += "tampered"
 	tamperedRequest.AddCookie(&tampered)
-	_, err = manager.UserID(tamperedRequest)
+	_, err = manager.Session(tamperedRequest)
 	if !errors.Is(err, ErrSessionInvalid) {
 		t.Fatalf("expected ErrSessionInvalid for tampered cookie, got %v", err)
 	}
 
-	expiredValue, err := manager.encode(sessionPayload{UserID: "user-1", ExpiresAt: now.Add(-time.Minute).Unix()})
+	expiredValue, err := manager.encode(Session{UserID: "user-1", Generation: 1, ExpiresAt: now.Add(-time.Minute).Unix()})
 	if err != nil {
 		t.Fatalf("encode expired session failed: %v", err)
 	}
 	expiredRequest := httptest.NewRequest(http.MethodGet, "/", nil)
 	expiredRequest.AddCookie(&http.Cookie{Name: manager.cookieName, Value: expiredValue})
-	_, err = manager.UserID(expiredRequest)
+	_, err = manager.Session(expiredRequest)
 	if !errors.Is(err, ErrSessionInvalid) {
 		t.Fatalf("expected ErrSessionInvalid for expired cookie, got %v", err)
 	}
 
-	emptyValue, err := manager.encode(sessionPayload{UserID: " ", ExpiresAt: now.Add(time.Hour).Unix()})
+	emptyValue, err := manager.encode(Session{UserID: " ", Generation: 1, ExpiresAt: now.Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatalf("encode empty session failed: %v", err)
 	}
 	emptyRequest := httptest.NewRequest(http.MethodGet, "/", nil)
 	emptyRequest.AddCookie(&http.Cookie{Name: manager.cookieName, Value: emptyValue})
-	_, err = manager.UserID(emptyRequest)
+	_, err = manager.Session(emptyRequest)
 	if !errors.Is(err, ErrSessionInvalid) {
 		t.Fatalf("expected ErrSessionInvalid for empty user id, got %v", err)
 	}
 
-	if err := manager.CreateSession(httptest.NewRecorder(), " "); !errors.Is(err, ErrSessionInvalid) {
-		t.Fatalf("expected ErrSessionInvalid for blank create session id, got %v", err)
+	if createErr := manager.CreateSession(httptest.NewRecorder(), " ", 1); !errors.Is(createErr, ErrSessionInvalid) {
+		t.Fatalf("expected ErrSessionInvalid for blank create session id, got %v", createErr)
+	}
+	for _, generation := range []any{nil, 0, -1, 1.5, "1"} {
+		payload := map[string]any{"user_id": "user-1", "expires_at": now.Add(time.Hour).Unix()}
+		if generation != nil {
+			payload["generation"] = generation
+		}
+		value, encodeErr := manager.encode(payload)
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		request.AddCookie(&http.Cookie{Name: manager.cookieName, Value: value})
+		if _, readErr := manager.Session(request); !errors.Is(readErr, ErrSessionInvalid) {
+			t.Fatalf("generation %v: %v", generation, readErr)
+		}
 	}
 }
 

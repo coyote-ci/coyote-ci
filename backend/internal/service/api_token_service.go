@@ -165,8 +165,8 @@ func (s *APITokenService) AuthenticateAPIToken(ctx context.Context, plaintext st
 	if !strings.HasPrefix(trimmed, APITokenPrefix) {
 		return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenInvalidFormat)
 	}
-	token, err := s.tokens.GetByHash(ctx, HashAPIToken(trimmed))
-	if err != nil {
+	token, user, err := s.tokens.GetByHashWithOwner(ctx, HashAPIToken(trimmed))
+	if err != nil && !errors.Is(err, repository.ErrAPITokenOwnerLookup) {
 		if errors.Is(err, repository.ErrAPITokenNotFound) {
 			return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenNotFound)
 		}
@@ -187,7 +187,6 @@ func (s *APITokenService) AuthenticateAPIToken(ctx context.Context, plaintext st
 	if token.ExpiresAt != nil && !token.ExpiresAt.After(now) {
 		return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenExpired)
 	}
-	user, err := s.users.GetByID(ctx, token.UserID)
 	if err != nil {
 		if IsHumanIdentityRejection(err) {
 			return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenOwnerInvalid)

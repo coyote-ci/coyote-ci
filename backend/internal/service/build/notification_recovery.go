@@ -75,6 +75,25 @@ func deliveryMetricsOrNoop(metrics observability.NotificationDeliveryMetrics) ob
 }
 
 func (s *BuildNotificationService) executeClaimedDelivery(ctx context.Context, delivery domain.NotificationDelivery, destination notificationDestination, content notificationContent, recoveryReason string) (notificationExecutionOutcome, error) {
+	if delivery.DestinationKind == domain.NotificationDestinationKindPersonalEmail || delivery.DestinationKind == domain.NotificationDestinationKindSlackIdentity {
+		if delivery.RecipientUserID != nil && s.userRepo != nil {
+			user, lookupErr := s.userRepo.GetByID(ctx, *delivery.RecipientUserID)
+			if lookupErr != nil && !errors.Is(lookupErr, repository.ErrUserNotFound) {
+				return notificationExecutionOutcomeNone, lookupErr
+			}
+			if lookupErr != nil || user.PrincipalStatus != domain.PrincipalStatusActive {
+				failure := permanentNotificationExecutionFailure("inactive_human_recipient", "private notification recipient is not active", nil)
+				return s.markDeliveryFailed(ctx, delivery, failure, s.now().UTC(), recoveryReason)
+			}
+		}
+		allowed, checkErr := s.deliveryRepo.CanDispatchPrivateDelivery(ctx, delivery)
+		if checkErr != nil {
+			return notificationExecutionOutcomeNone, checkErr
+		}
+		if !allowed {
+			return notificationExecutionOutcomeLostClaim, nil
+		}
+	}
 	sendErr := s.sendDestination(ctx, destination, content.subject, content.body, content.slackText, content.personalSlackText)
 	attemptedAt := s.now().UTC()
 	if sendErr != nil {

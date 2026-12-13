@@ -77,6 +77,7 @@ type NotificationDeliveryRecordFailureInput struct {
 
 type NotificationDeliveryRepository interface {
 	AcquireForDelivery(ctx context.Context, input NotificationDeliveryClaimInput) (NotificationDeliveryClaimResult, error)
+	CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery) (bool, error)
 	ListRecoverable(ctx context.Context, input NotificationDeliveryRecoverableScanInput) ([]domain.NotificationDelivery, error)
 	MarkSent(ctx context.Context, input NotificationDeliveryMarkSentInput) (NotificationDeliveryUpdateResult, error)
 	RecordRetryableFailure(ctx context.Context, input NotificationDeliveryRecordFailureInput) (NotificationDeliveryUpdateResult, error)

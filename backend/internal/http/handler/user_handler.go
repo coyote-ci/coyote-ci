@@ -1,14 +1,15 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
@@ -18,12 +19,20 @@ import (
 )
 
 type UserHandler struct {
-	users    *service.UserService
-	authMode auth.Mode
+	users        *service.UserService
+	memberships  *service.ProjectMembershipService
+	authMode     auth.Mode
+	publicOrigin string
 }
 
 func NewUserHandler(users *service.UserService, authMode auth.Mode) *UserHandler {
 	return &UserHandler{users: users, authMode: authMode}
+}
+
+func (h *UserHandler) WithAdministration(memberships *service.ProjectMembershipService, publicURL string) *UserHandler {
+	h.memberships = memberships
+	h.publicOrigin = browserPublicOrigin(publicURL)
+	return h
 }
 
 // ListUsers godoc
@@ -31,7 +40,9 @@ func NewUserHandler(users *service.UserService, authMode auth.Mode) *UserHandler
 // @Description Lists Coyote users.
 // @Tags users
 // @Produce json
+// @Param status query string false "Human principal status" Enums(active, inactive)
 // @Success 200 {object} api.UserListEnvelope
+// @Failure 400 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse
 // @Router /users [get]
@@ -41,6 +52,14 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var status domain.PrincipalStatus
+	if values, supplied := r.URL.Query()["status"]; supplied {
+		if len(values) != 1 || (values[0] != string(domain.PrincipalStatusActive) && values[0] != string(domain.PrincipalStatusInactive)) {
+			writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "status must be active or inactive")
+			return
+		}
+		status = domain.PrincipalStatus(values[0])
+	}
 	users, err := h.users.ListUsers(r.Context())
 	if err != nil {
 		h.writeUserError(w, err)
@@ -48,7 +67,9 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	responses := make([]api.UserResponse, 0, len(users))
 	for _, user := range users {
-		responses = append(responses, toUserResponse(user))
+		if status == "" || user.PrincipalStatus == status {
+			responses = append(responses, toUserResponse(user))
+		}
 	}
 	writeDataJSON(w, http.StatusOK, api.UserListResponse{Users: responses})
 }
@@ -71,16 +92,19 @@ func (h *UserHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "global admin is required")
 		return
 	}
+	if rejectCrossOriginMutation(w, r, h.publicOrigin) {
+		return
+	}
 
-	var req api.CreateUserRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	req, ok := decodeStrictJSONRequest[api.CreateUserRequest](w, r)
+	if !ok {
 		return
 	}
 	user, err := h.users.CreateUser(r.Context(), service.CreateUserInput{
 		Email:       req.Email,
 		DisplayName: req.DisplayName,
 		GlobalRole:  req.GlobalRole,
+		AuditActor:  h.administratorAuditActor(w, r),
 	})
 	if err != nil {
 		h.writeUserError(w, err)
@@ -134,12 +158,12 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "global admin is required")
 		return
 	}
+	if rejectCrossOriginMutation(w, r, h.publicOrigin) {
+		return
+	}
 
-	var req api.UpdateUserRequest
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	req, ok := decodeStrictJSONRequest[api.UpdateUserRequest](w, r)
+	if !ok {
 		return
 	}
 	user, err := h.users.UpdateUser(r.Context(), strings.TrimSpace(chi.URLParam(r, "id")), service.UpdateUserInput{
@@ -154,28 +178,93 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	writeDataJSON(w, http.StatusOK, toUserResponse(user))
 }
 
-// DeleteUser godoc
-// @Summary Delete user
-// @Description Deletes a user and cascades project memberships in durable storage.
+// @Summary Disable a human user
+// @Description Disables access and revokes personal credentials without deleting the user. Requires an authenticated human administrator and a same-origin browser request.
 // @Tags users
+// @Produce json
 // @Param id path string true "User ID"
-// @Success 204
-// @Failure 403 {object} api.ErrorResponse
-// @Failure 404 {object} api.ErrorResponse
-// @Failure 409 {object} api.ErrorResponse "Last active human administrator"
-// @Failure 500 {object} api.ErrorResponse
-// @Router /users/{id} [delete]
-func (h *UserHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
-	if !h.canManageUsers(r) {
-		writeErrorJSON(w, http.StatusForbidden, "forbidden", "global admin is required")
+// @Success 200 {object} api.UserEnvelope
+// @Failure 400,401,403,404,409,500 {object} api.ErrorResponse
+// @Router /users/{id}/disable [post]
+func (h *UserHandler) DisableUser(w http.ResponseWriter, r *http.Request) {
+	h.setHumanStatus(w, r, domain.PrincipalStatusInactive)
+}
+
+// @Summary Reactivate a human user
+// @Description Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request.
+// @Tags users
+// @Produce json
+// @Param id path string true "User ID"
+// @Success 200 {object} api.UserEnvelope
+// @Failure 400,401,403,404,500 {object} api.ErrorResponse
+// @Router /users/{id}/reactivate [post]
+func (h *UserHandler) ReactivateUser(w http.ResponseWriter, r *http.Request) {
+	h.setHumanStatus(w, r, domain.PrincipalStatusActive)
+}
+
+func (h *UserHandler) setHumanStatus(w http.ResponseWriter, r *http.Request, status domain.PrincipalStatus) {
+	if !h.requireHumanAdministrator(w, r) || rejectCrossOriginMutation(w, r, h.publicOrigin) {
 		return
 	}
-
-	if err := h.users.DeleteUser(r.Context(), strings.TrimSpace(chi.URLParam(r, "id")), h.administratorAuditActor(w, r)); err != nil {
+	if r.Body != nil {
+		var body [1]byte
+		if _, readErr := io.ReadFull(r.Body, body[:]); readErr != io.EOF {
+			writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "request body is not supported")
+			return
+		}
+	}
+	user, err := h.users.SetHumanStatus(r.Context(), chi.URLParam(r, "id"), status, *h.administratorAuditActor(w, r))
+	if err != nil {
 		h.writeUserError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeDataJSON(w, http.StatusOK, toUserResponse(user))
+}
+
+// @Summary List a human user's retained project memberships
+// @Tags users
+// @Produce json
+// @Param id path string true "User ID"
+// @Success 200 {object} api.ProjectMembershipListEnvelope
+// @Failure 401,403,404,500 {object} api.ErrorResponse
+// @Router /users/{id}/memberships [get]
+func (h *UserHandler) ListMemberships(w http.ResponseWriter, r *http.Request) {
+	if !h.requireHumanAdministrator(w, r) {
+		return
+	}
+	user, err := h.users.GetUser(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		h.writeUserError(w, err)
+		return
+	}
+	members, err := h.memberships.ListProjectMembershipsByPrincipal(r.Context(), user.PrincipalID)
+	if err != nil {
+		h.writeUserError(w, err)
+		return
+	}
+	responses := make([]api.ProjectMembershipResponse, 0, len(members))
+	for _, member := range members {
+		responses = append(responses, toProjectMembershipResponse(member))
+	}
+	writeDataJSON(w, http.StatusOK, api.ProjectMembershipListResponse{Members: responses})
+}
+
+func (h *UserHandler) requireHumanAdministrator(w http.ResponseWriter, r *http.Request) bool {
+	principal, principalErr := auth.PrincipalFromContext(r.Context())
+	if h.authMode == auth.ModeDisabled || hasBearerIdentity(r.Context()) {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "active human administrator required")
+		return false
+	}
+	if principalErr != nil || uuid.Validate(principal.ID) != nil {
+		writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return false
+	}
+	method, _ := auth.CurrentAuthMethod(r.Context())
+	if !principal.IsGlobalAdmin() || (method != auth.MethodOIDC && method != auth.MethodHeader) {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "active human administrator required")
+		return false
+	}
+	return true
 }
 
 // GetMe godoc
@@ -251,6 +340,7 @@ func toUserResponse(user domain.User) api.UserResponse {
 		Email:       user.Email,
 		DisplayName: user.DisplayName,
 		GlobalRole:  string(user.GlobalRole),
+		Status:      string(user.PrincipalStatus),
 		CreatedAt:   formatUserTime(user.CreatedAt),
 		UpdatedAt:   formatUserTime(user.UpdatedAt),
 	}

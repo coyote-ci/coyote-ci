@@ -16,6 +16,7 @@ type UserResponse struct {
 	Email       string  `json:"email"`
 	DisplayName *string `json:"display_name,omitempty"`
 	GlobalRole  string  `json:"global_role"`
+	Status      string  `json:"status,omitempty" enums:"active,inactive"`
 	CreatedAt   string  `json:"created_at,omitempty"`
 	UpdatedAt   string  `json:"updated_at,omitempty"`
 }

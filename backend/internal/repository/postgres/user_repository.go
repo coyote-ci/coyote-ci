@@ -90,6 +90,14 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 }
 
 func (r *UserRepository) Create(ctx context.Context, user domain.User) (domain.User, error) {
+	return r.create(ctx, user, nil)
+}
+
+func (r *UserRepository) CreateAudited(ctx context.Context, user domain.User, actor domain.AuditActor) (domain.User, error) {
+	return r.create(ctx, user, &actor)
+}
+
+func (r *UserRepository) create(ctx context.Context, user domain.User, actor *domain.AuditActor) (domain.User, error) {
 	tx, err := r.beginUserMutation(ctx, user.GlobalRole == domain.GlobalRoleAdmin)
 	if err != nil {
 		return domain.User{}, err
@@ -106,6 +114,11 @@ func (r *UserRepository) Create(ctx context.Context, user domain.User) (domain.U
 	created, err := scanUser(tx.QueryRowContext(ctx, selectHumanUser+` WHERE u.id = $1`, user.ID))
 	if err != nil {
 		return domain.User{}, err
+	}
+	if actor != nil {
+		if auditErr := appendHumanAdministratorAudit(ctx, tx, *actor, created.PrincipalID, domain.AuditHumanUserProvision); auditErr != nil {
+			return domain.User{}, auditErr
+		}
 	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return domain.User{}, commitErr
@@ -164,6 +177,12 @@ func (r *UserRepository) Update(ctx context.Context, id string, patch repository
 			return domain.User{}, roleErr
 		}
 	}
+	var nameChanged bool
+	if patch.SetDisplayName && patch.AuditActor != nil {
+		if readErr := tx.QueryRowContext(ctx, `SELECT display_name IS DISTINCT FROM $2::text FROM users WHERE id = $1`, id, patch.DisplayName).Scan(&nameChanged); readErr != nil {
+			return domain.User{}, readErr
+		}
+	}
 	var updatedID string
 	profileErr := tx.QueryRowContext(ctx, `UPDATE users
 		SET display_name = CASE WHEN $2 THEN $3 ELSE display_name END, updated_at = $4
@@ -193,36 +212,80 @@ func (r *UserRepository) Update(ctx context.Context, id string, patch repository
 			return domain.User{}, auditErr
 		}
 	}
+	if nameChanged {
+		if auditErr := appendHumanAdministratorAudit(ctx, tx, *patch.AuditActor, updated.PrincipalID, domain.AuditHumanUserProfileUpdate); auditErr != nil {
+			return domain.User{}, auditErr
+		}
+	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return domain.User{}, commitErr
 	}
 	return updated, nil
 }
 
-func (r *UserRepository) Delete(ctx context.Context, id string, actor *domain.AuditActor) error {
+func (r *UserRepository) SetHumanStatus(ctx context.Context, id string, status domain.PrincipalStatus, actor domain.AuditActor, now time.Time) (domain.User, error) {
+	if status != domain.PrincipalStatusActive && status != domain.PrincipalStatusInactive {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
 	tx, err := r.beginUserMutation(ctx, true)
 	if err != nil {
-		return err
+		return domain.User{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	principal, lockErr := lockHumanPrincipal(ctx, tx, id)
 	if lockErr != nil {
-		return lockErr
+		return domain.User{}, lockErr
 	}
-	if _, deleteErr := tx.ExecContext(ctx, `DELETE FROM principals WHERE id = $1`, principal.id); deleteErr != nil {
-		return deleteErr
+	current, readErr := scanUser(tx.QueryRowContext(ctx, selectHumanUser+` WHERE u.id = $1`, id))
+	if readErr != nil {
+		return domain.User{}, readErr
 	}
-	if principal.isActiveAdministrator() {
-		if populationErr := requireActiveHumanAdministrator(ctx, tx); populationErr != nil {
-			return populationErr
+	if principal.status == status {
+		return current, tx.Commit()
+	}
+	if _, updateErr := tx.ExecContext(ctx, `UPDATE principals SET status = $2, updated_at = $3 WHERE id = $1`, id, status, now); updateErr != nil {
+		return domain.User{}, updateErr
+	}
+	event := domain.AuditEvent{
+		Actor: actor, TargetPrincipalID: id, Operation: domain.AuditHumanUserReactivate,
+		Outcome: "success", OccurredAt: now,
+	}
+	if status == domain.PrincipalStatusInactive {
+		if principal.isActiveAdministrator() {
+			if guardErr := requireActiveHumanAdministrator(ctx, tx); guardErr != nil {
+				return domain.User{}, guardErr
+			}
 		}
-	}
-	if actor != nil && principal.role == domain.GlobalRoleAdmin {
-		if auditErr := appendHumanAdministratorAudit(ctx, tx, *actor, principal.id, domain.AuditHumanUserDeleteAdmin); auditErr != nil {
-			return auditErr
+		if _, generationErr := tx.ExecContext(ctx, `UPDATE users SET auth_generation = auth_generation + 1, updated_at = $2 WHERE id = $1`, id, now); generationErr != nil {
+			return domain.User{}, generationErr
 		}
+		result, revokeErr := tx.ExecContext(ctx, `UPDATE api_tokens SET revoked_at = $2, updated_at = $2 WHERE user_id = $1 AND revoked_at IS NULL`, id, now)
+		if revokeErr != nil {
+			return domain.User{}, revokeErr
+		}
+		count, countErr := result.RowsAffected()
+		if countErr != nil {
+			return domain.User{}, countErr
+		}
+		if cancelErr := suppressPrivateNotificationDeliveries(ctx, tx, current, now); cancelErr != nil {
+			return domain.User{}, cancelErr
+		}
+		event.Operation = domain.AuditHumanUserDisable
+		event.Metadata = domain.HumanUserDisableAuditMetadata{RevokedCredentialCount: count}
+	} else if _, updateErr := tx.ExecContext(ctx, `UPDATE users SET updated_at = $2 WHERE id = $1`, id, now); updateErr != nil {
+		return domain.User{}, updateErr
 	}
-	return tx.Commit()
+	if auditErr := appendAuditEvent(ctx, tx, event); auditErr != nil {
+		return domain.User{}, auditErr
+	}
+	updated, readErr := scanUser(tx.QueryRowContext(ctx, selectHumanUser+` WHERE u.id = $1`, id))
+	if readErr != nil {
+		return domain.User{}, readErr
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.User{}, commitErr
+	}
+	return updated, nil
 }
 
 func appendHumanAdministratorAudit(ctx context.Context, tx *sql.Tx, actor domain.AuditActor, targetID string, operation domain.AuditOperation) error {

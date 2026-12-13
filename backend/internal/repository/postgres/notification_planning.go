@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -40,7 +41,7 @@ func (r *NotificationDeliveryRepository) ListUnplannedBuildIDs(ctx context.Conte
 }
 
 func (r *NotificationDeliveryRepository) CommitNotificationPlan(ctx context.Context, buildID string, status domain.BuildStatus, deliveries []domain.NotificationDelivery) (bool, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return false, err
 	}
@@ -53,9 +54,28 @@ func (r *NotificationDeliveryRepository) CommitNotificationPlan(ctx context.Cont
 	if err != nil {
 		return false, err
 	}
+	eligible := make(map[string]bool)
+	var recipients []string
 	for _, delivery := range deliveries {
 		if validationErr := repository.ValidatePlannedNotification(buildID, status, delivery); validationErr != nil {
 			return false, validationErr
+		}
+		if delivery.DestinationKind != domain.NotificationDestinationKindSharedTarget && delivery.RecipientUserID != nil && !eligible[*delivery.RecipientUserID] {
+			eligible[*delivery.RecipientUserID] = true
+			recipients = append(recipients, *delivery.RecipientUserID)
+		}
+	}
+	sort.Strings(recipients)
+	for _, id := range recipients {
+		principal, lockErr := lockHumanPrincipal(ctx, tx, id)
+		if lockErr != nil && !errors.Is(lockErr, repository.ErrUserNotFound) {
+			return false, lockErr
+		}
+		eligible[id] = lockErr == nil && principal.status == domain.PrincipalStatusActive
+	}
+	for _, delivery := range deliveries {
+		if delivery.DestinationKind != domain.NotificationDestinationKindSharedTarget && (delivery.RecipientUserID == nil || !eligible[*delivery.RecipientUserID]) {
+			continue
 		}
 		_, insertErr := tx.ExecContext(ctx, `INSERT INTO notification_deliveries (
 			id, build_id, event_type, transport, destination_kind, destination_key,

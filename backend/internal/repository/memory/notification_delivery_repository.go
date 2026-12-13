@@ -29,6 +29,18 @@ func NewNotificationDeliveryRepository() *NotificationDeliveryRepository {
 	}
 }
 
+func (r *NotificationDeliveryRepository) CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if delivery.ClaimedAt == nil || delivery.ClaimedBy == nil {
+		return false, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return notificationDeliveryClaimMatches(r.deliveries[delivery.ID], *delivery.ClaimedBy, *delivery.ClaimedAt), nil
+}
+
 func (r *NotificationDeliveryRepository) Create(ctx context.Context, delivery domain.NotificationDelivery) (domain.NotificationDelivery, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.NotificationDelivery{}, err

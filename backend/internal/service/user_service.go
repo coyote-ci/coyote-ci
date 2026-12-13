@@ -30,6 +30,7 @@ type CreateUserInput struct {
 	Email       string
 	DisplayName *string
 	GlobalRole  string
+	AuditActor  *domain.AuditActor
 }
 
 type UpdateUserInput struct {
@@ -49,14 +50,18 @@ func (s *UserService) CreateUser(ctx context.Context, input CreateUserInput) (do
 	}
 
 	now := s.now().UTC()
-	return s.users.Create(ctx, domain.User{
+	user := domain.User{
 		ID:          uuid.NewString(),
 		Email:       email,
 		DisplayName: normalizeStringPtr(input.DisplayName),
 		GlobalRole:  role,
 		CreatedAt:   now,
 		UpdatedAt:   now,
-	})
+	}
+	if input.AuditActor != nil {
+		return s.users.CreateAudited(ctx, user, *input.AuditActor)
+	}
+	return s.users.Create(ctx, user)
 }
 
 func (s *UserService) ListUsers(ctx context.Context) ([]domain.User, error) {
@@ -92,12 +97,11 @@ func (s *UserService) UpdateUser(ctx context.Context, id string, input UpdateUse
 	return s.users.Update(ctx, trimmedID, patch)
 }
 
-func (s *UserService) DeleteUser(ctx context.Context, id string, actor *domain.AuditActor) error {
-	trimmed := strings.TrimSpace(id)
-	if trimmed == "" {
-		return repository.ErrUserNotFound
+func (s *UserService) SetHumanStatus(ctx context.Context, id string, status domain.PrincipalStatus, actor domain.AuditActor) (domain.User, error) {
+	if uuid.Validate(id) != nil {
+		return domain.User{}, repository.ErrUserNotFound
 	}
-	return s.users.Delete(ctx, trimmed, actor)
+	return s.users.SetHumanStatus(ctx, id, status, actor, s.now().UTC())
 }
 
 func (s *UserService) ResolveHeaderUser(ctx context.Context, email string, displayName *string) (domain.User, error) {

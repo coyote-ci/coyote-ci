@@ -28,6 +28,11 @@ func NewAPITokenHandler(tokens *service.APITokenService) *APITokenHandler {
 }
 
 func (h *APITokenHandler) WithPublicOrigin(publicURL string) *APITokenHandler {
+	h.publicOrigin = browserPublicOrigin(publicURL)
+	return h
+}
+
+func browserPublicOrigin(publicURL string) string {
 	if parsed, parseErr := url.Parse(publicURL); parseErr == nil && parsed.User == nil && parsed.Host != "" && (parsed.Scheme == "http" || parsed.Scheme == "https") {
 		host := parsed.Host
 		if (parsed.Scheme == "https" && parsed.Port() == "443") || (parsed.Scheme == "http" && parsed.Port() == "80") {
@@ -36,9 +41,9 @@ func (h *APITokenHandler) WithPublicOrigin(publicURL string) *APITokenHandler {
 				host = "[" + host + "]"
 			}
 		}
-		h.publicOrigin = parsed.Scheme + "://" + host
+		return parsed.Scheme + "://" + host
 	}
-	return h
+	return ""
 }
 
 // ListMyTokens godoc
@@ -167,9 +172,13 @@ func patAuditActor(w http.ResponseWriter, r *http.Request, userID string) *domai
 }
 
 func (h *APITokenHandler) rejectCrossOriginMutation(w http.ResponseWriter, r *http.Request) bool {
+	return rejectCrossOriginMutation(w, r, h.publicOrigin)
+}
+
+func rejectCrossOriginMutation(w http.ResponseWriter, r *http.Request, publicOrigin string) bool {
 	origins, sites := r.Header.Values("Origin"), r.Header.Values("Sec-Fetch-Site")
 	method, _ := auth.CurrentAuthMethod(r.Context())
-	expected := h.publicOrigin
+	expected := publicOrigin
 	if expected == "" {
 		scheme := "http"
 		if r.TLS != nil {

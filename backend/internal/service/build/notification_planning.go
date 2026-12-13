@@ -70,6 +70,18 @@ func (s *BuildNotificationService) resolveTerminalDestinations(ctx context.Conte
 				if destinationErr != nil {
 					return nil, destinationErr
 				}
+				if destination.recipientUserID != nil && s.userRepo != nil {
+					user, lookupErr := s.userRepo.GetByID(ctx, *destination.recipientUserID)
+					if errors.Is(lookupErr, repository.ErrUserNotFound) {
+						continue
+					}
+					if lookupErr != nil {
+						return nil, lookupErr
+					}
+					if user.PrincipalStatus != domain.PrincipalStatusActive {
+						continue
+					}
+				}
 				if destination.recipient == "" && destination.emailRecipient == "" && destination.webhookURL == "" {
 					continue
 				}
@@ -106,6 +118,9 @@ func (s *BuildNotificationService) resolveCommitAuthorDestinations(ctx context.C
 			return nil, nil
 		}
 		return nil, err
+	}
+	if user.PrincipalStatus != domain.PrincipalStatusActive {
+		return nil, nil
 	}
 
 	preference, err := s.preferenceRepo.GetByUserID(ctx, user.ID)

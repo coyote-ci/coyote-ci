@@ -182,6 +182,10 @@ func (h *ProjectMembershipHandler) canManageProjectMembers(w http.ResponseWriter
 }
 
 func (h *ProjectMembershipHandler) writeMembershipError(w http.ResponseWriter, err error) {
+	if errors.Is(err, repository.ErrInactiveHumanIdentity) {
+		writeErrorJSON(w, http.StatusConflict, "conflict", "cannot assign membership to an inactive human")
+		return
+	}
 	if errors.Is(err, repository.ErrProjectNotFound) || errors.Is(err, repository.ErrUserNotFound) || errors.Is(err, repository.ErrProjectMembershipNotFound) {
 		writeErrorJSON(w, http.StatusNotFound, "not_found", err.Error())
 		return

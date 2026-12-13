@@ -6524,6 +6524,9 @@ const docTemplate = `{
         },
         "api.CreateAPITokenRequest": {
             "type": "object",
+            "required": [
+                "scopes"
+            ],
             "properties": {
                 "expires_at": {
                     "type": "string"
@@ -6533,8 +6536,19 @@ const docTemplate = `{
                 },
                 "scopes": {
                     "type": "array",
+                    "minItems": 1,
                     "items": {
-                        "type": "string"
+                        "type": "string",
+                        "enum": [
+                            "project:read",
+                            "build:read",
+                            "build:logs",
+                            "build:run",
+                            "build:cancel",
+                            "artifact:read",
+                            "version:assign",
+                            "channel:promote"
+                        ]
                     }
                 }
             }

@@ -270,7 +270,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 }
 
-func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *testing.T) {
+func TestProjectAndJobDiscoveryHandlers_RequireProjectReadScopeForAPITokens(t *testing.T) {
 	fixture := newHandlerAuthzFixture(t)
 	job, err := fixture.jobService.CreateJob(context.Background(), service.CreateJobInput{
 		ProjectID:     fixture.projectViewer.ID,
@@ -288,7 +288,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	jobHandler := NewJobHandler(fixture.jobService)
 	jobHandler.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
-	listProjectsReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeBuildRead)
+	listProjectsReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeProjectRead)
 	listProjectsRes := httptest.NewRecorder()
 	projectHandler.ListProjects(listProjectsRes, listProjectsReq)
 	if listProjectsRes.Code != http.StatusOK {
@@ -296,7 +296,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	getProjectReq := addURLParam(httptest.NewRequest(http.MethodGet, "/projects/platform", nil), "id", fixture.projectViewer.Slug)
-	getProjectReq = withScopedAPIToken(getProjectReq, fixture.viewer, domain.APITokenScopeBuildRead)
+	getProjectReq = withScopedAPIToken(getProjectReq, fixture.viewer, domain.APITokenScopeProjectRead)
 	getProjectRes := httptest.NewRecorder()
 	projectHandler.GetProject(getProjectRes, getProjectReq)
 	if getProjectRes.Code != http.StatusOK {
@@ -304,7 +304,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	listJobsReq := addURLParam(httptest.NewRequest(http.MethodGet, "/projects/platform/jobs", nil), "id", fixture.projectViewer.Slug)
-	listJobsReq = withScopedAPIToken(listJobsReq, fixture.viewer, domain.APITokenScopeBuildRead)
+	listJobsReq = withScopedAPIToken(listJobsReq, fixture.viewer, domain.APITokenScopeProjectRead)
 	listJobsRes := httptest.NewRecorder()
 	projectHandler.ListProjectJobs(listJobsRes, listJobsReq)
 	if listJobsRes.Code != http.StatusOK {
@@ -312,21 +312,21 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	getJobReq := addURLParam(httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID, nil), "jobID", job.ID)
-	getJobReq = withScopedAPIToken(getJobReq, fixture.viewer, domain.APITokenScopeBuildRead)
+	getJobReq = withScopedAPIToken(getJobReq, fixture.viewer, domain.APITokenScopeProjectRead)
 	getJobRes := httptest.NewRecorder()
 	jobHandler.GetJob(getJobRes, getJobReq)
 	if getJobRes.Code != http.StatusOK {
 		t.Fatalf("expected scoped job get status %d, got %d body=%s", http.StatusOK, getJobRes.Code, getJobRes.Body.String())
 	}
 
-	resolveJobReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/jobs/resolve?project="+fixture.projectViewer.Slug+"&name="+job.Name, nil), fixture.viewer, domain.APITokenScopeBuildRead)
+	resolveJobReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/jobs/resolve?project="+fixture.projectViewer.Slug+"&name="+job.Name, nil), fixture.viewer, domain.APITokenScopeProjectRead)
 	resolveJobRes := httptest.NewRecorder()
 	jobHandler.ResolveJob(resolveJobRes, resolveJobReq)
 	if resolveJobRes.Code != http.StatusOK {
 		t.Fatalf("expected scoped job resolve status %d, got %d body=%s", http.StatusOK, resolveJobRes.Code, resolveJobRes.Body.String())
 	}
 
-	missingScopeReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeBuildLogs)
+	missingScopeReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeBuildRead)
 	missingScopeRes := httptest.NewRecorder()
 	projectHandler.ListProjects(missingScopeRes, missingScopeReq)
 	if missingScopeRes.Code != http.StatusForbidden {
@@ -349,7 +349,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	outsiderReq := addURLParam(httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID, nil), "jobID", job.ID)
-	outsiderReq = withScopedAPIToken(outsiderReq, fixture.outsider, domain.APITokenScopeBuildRead)
+	outsiderReq = withScopedAPIToken(outsiderReq, fixture.outsider, domain.APITokenScopeProjectRead)
 	outsiderRes := httptest.NewRecorder()
 	jobHandler.GetJob(outsiderRes, outsiderReq)
 	if outsiderRes.Code != http.StatusForbidden {

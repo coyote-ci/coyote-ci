@@ -150,6 +150,61 @@ func TestBuildHandlerStreamBuildStepLogs_ReplaysFromLastEventID(t *testing.T) {
 	}
 }
 
+type streamTokenAuthenticator func(context.Context, string) (service.AuthenticatedAPIToken, error)
+
+func (verify streamTokenAuthenticator) AuthenticateAPIToken(ctx context.Context, token string) (service.AuthenticatedAPIToken, error) {
+	return verify(ctx, token)
+}
+
+func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		failure   error
+		loseScope bool
+		loseRole  bool
+	}{
+		{name: "revoked", failure: service.ErrAPITokenRevoked},
+		{name: "expired", failure: service.ErrAPITokenExpired},
+		{name: "owner unavailable", failure: service.ErrAPITokenOwnerResolutionFailure},
+		{name: "lost scope", loseScope: true},
+		{name: "lost project access", loseRole: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
+			h := NewBuildHandler(buildsvc.NewBuildService(repo, nil, logs.NewMemorySink()))
+			h.SetAuthorization(auth.ModeHeader, &stubProjectRoleLookup{})
+			h.patStreamRecheckInterval = time.Millisecond
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			checks := 0
+			verifier := streamTokenAuthenticator(func(context.Context, string) (service.AuthenticatedAPIToken, error) {
+				checks++
+				user := domain.User{ID: "operator", PrincipalID: "operator", PrincipalKind: domain.PrincipalKindHuman,
+					PrincipalStatus: domain.PrincipalStatusActive, Email: "operator@example.test", GlobalRole: domain.GlobalRoleAdmin}
+				token := domain.APIToken{ID: "token", UserID: user.ID, Scopes: []domain.APITokenScope{domain.APITokenScopeBuildLogs}}
+				if checks > 1 {
+					if test.loseRole {
+						user.GlobalRole = domain.GlobalRoleUser
+					}
+					if test.loseScope {
+						token.Scopes = nil
+					}
+					return service.AuthenticatedAPIToken{User: user, Token: token}, test.failure
+				}
+				return service.AuthenticatedAPIToken{User: user, Token: token}, nil
+			})
+			handler := auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeHeader, APITokens: verifier}, nil)(http.HandlerFunc(h.StreamBuildStepLogs))
+			request := addStepIndexParam(addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
+			request.Header.Set("Authorization", "Bearer coyote_pat_fixture")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request.WithContext(context.WithValue(ctx, chi.RouteCtxKey, chi.RouteContext(request.Context()))))
+			if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" || checks != 2 || ctx.Err() != nil {
+				t.Fatalf("expected stream to open and close after recheck: status=%d checks=%d deadline=%v", response.Code, checks, ctx.Err())
+			}
+		})
+	}
+}
+
 func TestBuildHandlerStreamBuildStepLogs_RequiresFlusher(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning, CreatedAt: now}}

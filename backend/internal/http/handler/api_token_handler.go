@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
@@ -17,11 +19,19 @@ import (
 )
 
 type APITokenHandler struct {
-	tokens *service.APITokenService
+	tokens       *service.APITokenService
+	publicOrigin string
 }
 
 func NewAPITokenHandler(tokens *service.APITokenService) *APITokenHandler {
 	return &APITokenHandler{tokens: tokens}
+}
+
+func (h *APITokenHandler) WithPublicOrigin(publicURL string) *APITokenHandler {
+	if parsed, parseErr := url.Parse(publicURL); parseErr == nil && parsed.User == nil && parsed.Host != "" && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+		h.publicOrigin = parsed.Scheme + "://" + parsed.Host
+	}
+	return h
 }
 
 // ListMyTokens godoc
@@ -77,6 +87,9 @@ func (h *APITokenHandler) CreateMyToken(w http.ResponseWriter, r *http.Request) 
 	if rejectAPITokenManagement(w, r) {
 		return
 	}
+	if h.rejectCrossOriginMutation(w, r) {
+		return
+	}
 	var req api.CreateAPITokenRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -88,10 +101,11 @@ func (h *APITokenHandler) CreateMyToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	created, err := h.tokens.CreateAPIToken(r.Context(), service.CreateAPITokenInput{
-		UserID:    user.ID,
-		Name:      req.Name,
-		ExpiresAt: expiresAt,
-		Scopes:    req.Scopes,
+		UserID:     user.ID,
+		Name:       req.Name,
+		ExpiresAt:  expiresAt,
+		Scopes:     req.Scopes,
+		AuditActor: patAuditActor(w, r, user.ID),
 	})
 	if err != nil {
 		h.writeAPITokenError(w, err)
@@ -122,11 +136,45 @@ func (h *APITokenHandler) RevokeMyToken(w http.ResponseWriter, r *http.Request) 
 	if rejectAPITokenManagement(w, r) {
 		return
 	}
-	if err := h.tokens.RevokeAPIToken(r.Context(), user.ID, strings.TrimSpace(chi.URLParam(r, "token_id"))); err != nil {
+	if h.rejectCrossOriginMutation(w, r) {
+		return
+	}
+	if err := h.tokens.RevokeAPIToken(r.Context(), user.ID, strings.TrimSpace(chi.URLParam(r, "token_id")), patAuditActor(w, r, user.ID)); err != nil {
 		h.writeAPITokenError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func patAuditActor(w http.ResponseWriter, r *http.Request, userID string) *domain.AuditActor {
+	method, _ := auth.CurrentAuthMethod(r.Context())
+	if method != auth.MethodHeader && method != auth.MethodOIDC {
+		return nil
+	}
+	requestID := middleware.GetReqID(r.Context())
+	if requestID != "" {
+		w.Header().Set("X-Request-ID", requestID)
+	}
+	return &domain.AuditActor{PrincipalID: userID, RequestID: requestID}
+}
+
+func (h *APITokenHandler) rejectCrossOriginMutation(w http.ResponseWriter, r *http.Request) bool {
+	origins, sites := r.Header.Values("Origin"), r.Header.Values("Sec-Fetch-Site")
+	expected := h.publicOrigin
+	if expected == "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		expected = scheme + "://" + r.Host
+	}
+	if len(origins) > 1 || len(sites) > 1 ||
+		(len(origins) == 1 && !strings.EqualFold(origins[0], expected)) ||
+		(len(sites) == 1 && sites[0] != "same-origin" && sites[0] != "none") {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin request required")
+		return true
+	}
+	return false
 }
 
 func rejectAPITokenManagement(w http.ResponseWriter, r *http.Request) bool {

@@ -20,6 +20,8 @@ See the [local development guide](../docs/contributing/local-development.md) for
 
 Recommended local setup keeps `VITE_API_BASE_PATH=/api` and uses the Vite proxy.
 
+Personal tokens are issued from `/settings/api-tokens` with an explicit scope selection. Presets populate the form only when selected; no scope is enabled by default. The plaintext is shown once and is not placed in the query cache or browser storage. See the [scope and workflow matrix](../backend/docs/api-tokens.md#scope-grants).
+
 ## Commands
 
 ```bash

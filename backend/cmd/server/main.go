@@ -258,7 +258,7 @@ func main() {
 	applicationReleaseService.WithArtifactVersioner(buildService)
 	projectService := service.NewProjectService(projectRepo)
 	userService := service.NewUserService(userRepo)
-	apiTokenService := service.NewAPITokenService(apiTokenRepo, userRepo)
+	apiTokenService := service.NewAuditedAPITokenService(apiTokenRepo, userRepo)
 	projectMembershipService := service.NewProjectMembershipService(projectRepo, projectMembershipRepo)
 	jobService := service.NewJobService(jobRepo, buildService).
 		WithProjectRepository(projectRepo).
@@ -316,7 +316,7 @@ func main() {
 	credentialService := service.NewServiceAccountCredentialService(serviceAccountRepo, machineCredentials.Enabled, machineCredentials.DefaultLifetime, machineCredentials.MaxLifetime)
 	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, credentialService, authMode, cfg.OIDCRedirectURL)
 	serverInfoHandler := handler.NewServerInfoHandler()
-	apiTokenHandler := handler.NewAPITokenHandler(apiTokenService)
+	apiTokenHandler := handler.NewAPITokenHandler(apiTokenService).WithPublicOrigin(cfg.PublicURL)
 	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode)
 	versionTagHandler := handler.NewVersionTagHandler(versionTagService, jobService, artifactService, versionTagRepo)
 	versionTagHandler.SetAuthorization(authMode, projectMembershipService)
@@ -445,7 +445,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run(ctx)
-	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateMachineCredentials(router, mux)}
+	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateRESTCredentials(router, mux)}
 	var wg sync.WaitGroup
 	wg.Go(func() { jobService.RunArtifactTriggerRecovery(ctx, 10*time.Second) })
 	wg.Add(1)

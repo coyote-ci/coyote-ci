@@ -15,12 +15,14 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	artifactsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/artifact"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
@@ -430,6 +432,45 @@ func TestAuthenticatedMCPGetBuildToolReturnsSafeErrors(t *testing.T) {
 				t.Fatalf("expected safe tool error %q, got %+v", tc.want, result)
 			}
 		})
+	}
+}
+
+func TestMCPOperationPolicyDeniesMalformedCredential(t *testing.T) {
+	ctx := auth.WithAuthenticatedAPIToken(context.Background(), "pat-id", []domain.APITokenScope{domain.APITokenScopeBuildRead})
+	guard := authorizeCredentialOperation(func(context.Context, string, sdkmcp.Request) (sdkmcp.Result, error) {
+		t.Fatal("malformed authenticated context reached MCP dispatch")
+		return nil, nil
+	})
+	if _, policyErr := guard(ctx, "tools/list", nil); !errors.Is(policyErr, authorization.ErrForbidden) {
+		t.Fatalf("expected forbidden, got %v", policyErr)
+	}
+}
+
+func TestAuthenticatedMCPToolPolicyInventory(t *testing.T) {
+	fixture := newAuthenticatedMCPFixture(t)
+	handler, handlerErr := NewAuthenticatedHandler(testConfig(), nil, testImplementation(), Dependencies{
+		APITokens: fixture.apiTokens, BuildReader: fixture.reader, ArtifactReader: &artifactsvc.AuthorizedReader{},
+	})
+	if handlerErr != nil {
+		t.Fatal(handlerErr)
+	}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	ctx := context.Background()
+	session := connectMCPClient(t, server.URL+Path, fixture.tokens["missing_scope"])
+	defer func() { _ = session.Close() }()
+	tools, listErr := session.ListTools(ctx, nil)
+	if listErr != nil || len(tools.Tools) != len(toolCredentialPolicies) {
+		t.Fatalf("unexpected tool inventory: %v (%v)", tools, listErr)
+	}
+	for _, tool := range tools.Tools {
+		if len(toolCredentialPolicies[tool.Name]) == 0 {
+			t.Errorf("tool %q has no explicit scope policy", tool.Name)
+		}
+	}
+	result, callErr := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "undeclared"})
+	if callErr != nil || !result.IsError || toolResultText(result) != "forbidden" {
+		t.Fatalf("undeclared operation did not fail closed: %v (%v)", result, callErr)
 	}
 }
 

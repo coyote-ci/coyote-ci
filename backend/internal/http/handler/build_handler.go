@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"time"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
@@ -9,13 +11,14 @@ import (
 )
 
 type BuildHandler struct {
-	buildService *buildsvc.BuildService
-	versionTags  *versiontagsvc.Service
-	projects     *service.ProjectService
-	jobs         *service.JobService
-	authMode     auth.Mode
-	projectRoles auth.ProjectRoleLookup
-	buildReader  *buildsvc.AuthorizedReader
+	buildService             *buildsvc.BuildService
+	versionTags              *versiontagsvc.Service
+	projects                 *service.ProjectService
+	jobs                     *service.JobService
+	authMode                 auth.Mode
+	projectRoles             auth.ProjectRoleLookup
+	buildReader              *buildsvc.AuthorizedReader
+	patStreamRecheckInterval time.Duration
 }
 
 func NewBuildHandler(buildService *buildsvc.BuildService) *BuildHandler {

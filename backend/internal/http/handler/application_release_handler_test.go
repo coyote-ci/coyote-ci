@@ -33,12 +33,15 @@ func TestApplicationReleaseHandler_Authorization(t *testing.T) {
 		{"reader can inspect", http.MethodGet, fixture.viewer, nil, http.StatusOK},
 		{"outsider cannot inspect", http.MethodGet, fixture.outsider, nil, http.StatusForbidden},
 		{"reader token requires build read", http.MethodGet, fixture.viewer, []domain.APITokenScope{domain.APITokenScopeBuildLogs}, http.StatusForbidden},
-		{"reader token with build read can inspect", http.MethodGet, fixture.viewer, []domain.APITokenScope{domain.APITokenScopeBuildRead}, http.StatusOK},
+		{"reader token with only build read cannot inspect", http.MethodGet, fixture.viewer, []domain.APITokenScope{domain.APITokenScopeBuildRead}, http.StatusForbidden},
+		{"reader token with only artifact read cannot inspect", http.MethodGet, fixture.viewer, []domain.APITokenScope{domain.APITokenScopeArtifactRead}, http.StatusForbidden},
+		{"reader token with both scopes can inspect", http.MethodGet, fixture.viewer, []domain.APITokenScope{domain.APITokenScopeBuildRead, domain.APITokenScopeArtifactRead}, http.StatusOK},
 		{"owner can promote", http.MethodPost, fixture.owner, nil, http.StatusOK},
 		{"maintainer can promote", http.MethodPost, fixture.maintainer, nil, http.StatusOK},
 		{"viewer cannot promote", http.MethodPost, fixture.viewer, nil, http.StatusForbidden},
-		{"maintainer token requires build run", http.MethodPost, fixture.maintainer, []domain.APITokenScope{domain.APITokenScopeBuildRead}, http.StatusForbidden},
-		{"maintainer token with build run can promote", http.MethodPost, fixture.maintainer, []domain.APITokenScope{domain.APITokenScopeBuildRun}, http.StatusOK},
+		{"maintainer token with build run cannot promote", http.MethodPost, fixture.maintainer, []domain.APITokenScope{domain.APITokenScopeBuildRun}, http.StatusForbidden},
+		{"maintainer token with channel promote can promote", http.MethodPost, fixture.maintainer, []domain.APITokenScope{domain.APITokenScopeChannelPromote}, http.StatusOK},
+		{"viewer token with channel promote cannot promote", http.MethodPost, fixture.viewer, []domain.APITokenScope{domain.APITokenScopeChannelPromote}, http.StatusForbidden},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {

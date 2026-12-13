@@ -61,6 +61,53 @@ func TestToBuildResponse_MapsApplicationVersion(t *testing.T) {
 	}
 }
 
+func TestToPATBuildResponse_ExposesOnlyMetadata(t *testing.T) {
+	private := "private-configuration"
+	jobID, commit := "saved-job-1", "source-commit"
+	build := domain.Build{
+		ID: "build-1", ProjectID: "project-1", JobID: &jobID, Status: domain.BuildStatusQueued,
+		PipelineConfigYAML: &private, SourceAuthorEmail: &private, ErrorMessage: &private,
+		RegisteredRepositoryID: &private, RerunOfBuildID: &private, SourceSHA: &commit,
+		Trigger: domain.BuildTrigger{PullRequest: &domain.PullRequestSnapshot{URL: private}},
+	}
+	payload, marshalErr := json.Marshal(toPATBuildResponse(build))
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	var fields map[string]any
+	if decodeErr := json.Unmarshal(payload, &fields); decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if fields["id"] != build.ID || fields["job_id"] != jobID || fields["project_id"] != build.ProjectID || fields["source_sha"] != commit {
+		t.Fatalf("missing PAT build metadata: %s", payload)
+	}
+	for _, key := range []string{"pipeline_config_yaml", "source_author_email", "error_message", "registered_repository_id", "rerun_of_build_id", "pull_request"} {
+		if _, exposed := fields[key]; exposed {
+			t.Errorf("PAT payload contains %s", key)
+		}
+	}
+	if strings.Contains(string(payload), private) {
+		t.Fatal("private build data appeared elsewhere in the PAT projection")
+	}
+}
+
+func TestToPATBuildArtifactResponse_PreservesDownloadIntegrityMetadata(t *testing.T) {
+	stepID, checksum := "private-step", "test-sha256"
+	artifact := domain.BuildArtifact{ID: "artifact-1", BuildID: "build-1", StepID: &stepID, ChecksumSHA256: &checksum, SizeBytes: 42}
+	payload, marshalErr := json.Marshal(toPATBuildArtifactResponse(artifact))
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	if strings.Contains(string(payload), "step_id") || strings.Contains(string(payload), stepID) {
+		t.Fatal("PAT artifact exposes a linked build step")
+	}
+	for _, field := range []string{`"checksum_sha256":"test-sha256"`, `"size_bytes":42`, `"download_url_path":"/builds/build-1/artifacts/artifact-1/download"`} {
+		if !strings.Contains(string(payload), field) {
+			t.Errorf("PAT artifact is missing %s", field)
+		}
+	}
+}
+
 func TestToExecutionJobResponseResourceVisibility(t *testing.T) {
 	resources := domain.ExecutionResources{Profile: "large", CPUMillis: 4000, MemoryMiB: 8192}
 	spec := domain.ExecutionJobSpec{Version: 2, ExecutionKind: domain.ExecutionKindShell, Resources: &resources}

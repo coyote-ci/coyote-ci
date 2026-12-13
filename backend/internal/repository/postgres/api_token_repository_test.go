@@ -4,17 +4,106 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 var apiTokenMockColumns = []string{"id", "user_id", "name", "scopes", "token_hash", "token_prefix", "expires_at", "last_used_at", "revoked_at", "created_at", "updated_at"}
+
+func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
+	db, ctx := principalTestDB(t)
+	users := NewUserRepository(db)
+	repo := NewAPITokenRepository(db)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	userID, tokenID := uuid.NewString(), uuid.NewString()
+	actor := domain.AuditActor{PrincipalID: userID, RequestID: uuid.NewString()}
+	broken := domain.AuditActor{PrincipalID: userID}
+	if _, createErr := users.Create(ctx, domain.User{ID: userID, Email: userID + "@example.test", GlobalRole: domain.GlobalRoleUser, CreatedAt: now, UpdatedAt: now}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	t.Cleanup(func() {
+		if deleteErr := users.Delete(context.Background(), userID, nil); deleteErr != nil && !errors.Is(deleteErr, repository.ErrUserNotFound) {
+			t.Error(deleteErr)
+		}
+		if _, cleanupErr := db.Exec(`DELETE FROM audit_events WHERE target_principal_id=$1`, userID); cleanupErr != nil {
+			t.Error(cleanupErr)
+		}
+	})
+	plaintext := service.APITokenPrefix + tokenID
+	token := domain.APIToken{ID: tokenID, UserID: userID, Name: "audit fixture", Scopes: []domain.APITokenScope{domain.APITokenScopeBuildRead},
+		TokenHash: service.HashAPIToken(plaintext), TokenPrefix: "fixture", CreatedAt: now, UpdatedAt: now}
+	_, issueErr := repo.CreateAudited(ctx, token, broken)
+	requirePrincipalSQLState(t, issueErr, "23514")
+	if _, lookupErr := repo.GetByHash(ctx, token.TokenHash); !errors.Is(lookupErr, repository.ErrAPITokenNotFound) {
+		t.Fatal("failed audit must roll back issuance")
+	}
+	if _, createErr := repo.CreateAudited(ctx, token, actor); createErr != nil {
+		t.Fatal(createErr)
+	}
+	tokens := service.NewAPITokenService(repo, users)
+	for _, test := range []struct {
+		stored string
+		want   []domain.APITokenScope
+		valid  bool
+	}{
+		{stored: `[]`, valid: true},
+		{stored: `["build:run","build:read"]`, valid: true, want: []domain.APITokenScope{domain.APITokenScopeBuildRun, domain.APITokenScopeBuildRead}},
+		{stored: `["build:read","unknown"]`},
+		{stored: `[" build:read "]`},
+		{stored: `[""]`},
+		{stored: `null`},
+	} {
+		if _, updateErr := db.ExecContext(ctx, `UPDATE api_tokens SET scopes=$2::jsonb WHERE id=$1`, tokenID, test.stored); updateErr != nil {
+			t.Fatal(updateErr)
+		}
+		authenticated, authErr := tokens.AuthenticateAPIToken(ctx, plaintext)
+		if test.valid {
+			if authErr != nil || !slices.Equal(authenticated.Token.Scopes, test.want) {
+				t.Fatalf("recognized legacy set was changed: %v", authErr)
+			}
+		} else if !errors.Is(authErr, service.ErrAPITokenScopesInvalid) {
+			t.Fatalf("malformed stored scopes did not fail closed: %v", authErr)
+		}
+	}
+	if _, updateErr := db.ExecContext(ctx, `UPDATE api_tokens SET scopes='["build:read"]'::jsonb WHERE id=$1`, tokenID); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	requirePrincipalSQLState(t, repo.RevokeAudited(ctx, userID, tokenID, now.Add(time.Second), broken), "23514")
+	if persisted, lookupErr := repo.GetByHash(ctx, token.TokenHash); lookupErr != nil || persisted.RevokedAt != nil {
+		t.Fatal("failed audit must roll back revocation")
+	}
+	completed := make(chan error, 2)
+	for range 2 {
+		go func() { completed <- repo.RevokeAudited(ctx, userID, tokenID, now.Add(time.Second), actor) }()
+	}
+	for range 2 {
+		if revokeErr := <-completed; revokeErr != nil {
+			t.Fatal(revokeErr)
+		}
+	}
+	if deleteErr := users.Delete(ctx, userID, nil); deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	if _, lookupErr := repo.GetByHash(ctx, token.TokenHash); !errors.Is(lookupErr, repository.ErrAPITokenNotFound) {
+		t.Fatal("owner deletion must cascade to token")
+	}
+	var issuedCount, revokedCount, total int
+	if lookupErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE operation='human_pat.issue' AND metadata='{"scopes":["build:read"]}'::jsonb),
+		COUNT(*) FILTER (WHERE operation='human_pat.revoke' AND metadata='{}'::jsonb), COUNT(*)
+		FROM audit_events WHERE actor_principal_id=$1 AND target_principal_id=$1 AND credential_id=$2 AND request_id=$3 AND outcome='success'`,
+		userID, tokenID, actor.RequestID).Scan(&issuedCount, &revokedCount, &total); lookupErr != nil || issuedCount != 1 || revokedCount != 1 || total != 2 {
+		t.Fatalf("expected one surviving event per operation, got issue=%d revoke=%d total=%d: %v", issuedCount, revokedCount, total, lookupErr)
+	}
+}
 
 func TestNewAPITokenRepository(t *testing.T) {
 	repo := NewAPITokenRepository(&sql.DB{})
@@ -93,7 +182,7 @@ func TestAPITokenRepository_Create(t *testing.T) {
 				t.Fatalf("expected no error, got %v", err)
 			} else if created.ID != token.ID || created.ExpiresAt == nil || created.LastUsedAt == nil || created.RevokedAt == nil {
 				t.Fatalf("unexpected created token: %+v", created)
-			} else if len(created.Scopes) != 2 || created.Scopes[0] != domain.APITokenScopeBuildLogs || created.Scopes[1] != domain.APITokenScopeBuildRead {
+			} else if !slices.Equal(created.Scopes, token.Scopes) {
 				t.Fatalf("expected persisted scopes, got %+v", created.Scopes)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {

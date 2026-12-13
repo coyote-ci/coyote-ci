@@ -783,8 +783,20 @@ definitions:
         type: string
       scopes:
         items:
+          enum:
+          - project:read
+          - build:read
+          - build:logs
+          - build:run
+          - build:cancel
+          - artifact:read
+          - version:assign
+          - channel:promote
           type: string
+        minItems: 1
         type: array
+    required:
+    - scopes
     type: object
   api.CreateBuildRequest:
     properties:

@@ -59,6 +59,9 @@ func (h *BuildHandler) ListBuilds(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	if writePATBuildList(w, r, builds) {
+		return
+	}
 	projectLookup, err := h.projectLookup(r.Context(), builds)
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
@@ -73,6 +76,28 @@ func (h *BuildHandler) ListBuilds(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeDataJSON(w, http.StatusOK, api.BuildListResponse{Builds: responses})
+}
+
+func writePATBuildList(w http.ResponseWriter, r *http.Request, builds []domain.Build) bool {
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); !isPAT {
+		return false
+	}
+	responses := make([]patBuildResponse, 0, len(builds))
+	for _, build := range builds {
+		responses = append(responses, toPATBuildResponse(build))
+	}
+	writeDataJSON(w, http.StatusOK, struct {
+		Builds []patBuildResponse `json:"builds"`
+	}{Builds: responses})
+	return true
+}
+
+func writeBuildActionResponse(w http.ResponseWriter, r *http.Request, status int, build domain.Build) {
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		writeDataJSON(w, status, toPATBuildResponse(build))
+		return
+	}
+	writeDataJSON(w, status, toBuildResponse(build))
 }
 
 // ListQueue godoc
@@ -182,6 +207,10 @@ func (h *BuildHandler) GetBuild(w http.ResponseWriter, r *http.Request) {
 		}
 		auth.RecordMachineCredentialUse(r.Context())
 		writeDataJSON(w, http.StatusOK, response)
+		return
+	}
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		writeDataJSON(w, http.StatusOK, toPATBuildResponse(build))
 		return
 	}
 
@@ -401,7 +430,7 @@ func (h *BuildHandler) authorizeBuildDownload(w http.ResponseWriter, r *http.Req
 	return build, true
 }
 
-func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Request, buildID string, check projectAuthorizer) (domain.Build, bool) {
+func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Request, buildID string, check projectAuthorizer, scope domain.APITokenScope) (domain.Build, bool) {
 	build, err := h.buildService.GetBuild(r.Context(), buildID)
 	if err != nil {
 		h.writeServiceError(w, err)
@@ -410,7 +439,7 @@ func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Reque
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, build.ProjectID, check, "project owner or maintainer is required") {
 		return domain.Build{}, false
 	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
+	if !requireAPITokenScope(w, r, scope) {
 		return domain.Build{}, false
 	}
 	return build, true

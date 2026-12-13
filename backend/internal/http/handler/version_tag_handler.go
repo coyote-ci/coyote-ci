@@ -135,9 +135,6 @@ func (h *VersionTagHandler) CreateJobVersionTags(w http.ResponseWriter, r *http.
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "job id is required")
 		return
 	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
-		return
-	}
 	var req api.VersionTagCreateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -149,6 +146,27 @@ func (h *VersionTagHandler) CreateJobVersionTags(w http.ResponseWriter, r *http.
 	}
 	if !h.validateTargets(w, r, job, req) {
 		return
+	}
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		kind, kindErr := versiontagsvc.ResolveKind(req.Kind, req.Version)
+		if kindErr != nil {
+			h.writeServiceError(w, kindErr)
+			return
+		}
+		switch kind {
+		case domain.VersionTagKindVersion:
+			if !requireAPITokenScope(w, r, domain.APITokenScopeVersionAssign) {
+				return
+			}
+		case domain.VersionTagKindChannel:
+			if !requireAPITokenScope(w, r, domain.APITokenScopeChannelPromote) {
+				return
+			}
+		default:
+			writeErrorJSON(w, http.StatusForbidden, "forbidden", "version effect is not permitted")
+			return
+		}
+		req.Kind = string(kind)
 	}
 	tags, err := h.service.CreateVersionTags(r.Context(), jobID, versiontagsvc.CreateVersionTagsInput{
 		Kind:                   req.Kind,

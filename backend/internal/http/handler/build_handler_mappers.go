@@ -10,6 +10,36 @@ import (
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
+type patBuildResponse struct {
+	ID                 string  `json:"id"`
+	BuildNumber        int64   `json:"build_number"`
+	ProjectID          string  `json:"project_id"`
+	JobID              *string `json:"job_id,omitempty"`
+	Status             string  `json:"status"`
+	Priority           int     `json:"priority"`
+	CreatedAt          string  `json:"created_at"`
+	QueuedAt           *string `json:"queued_at"`
+	StartedAt          *string `json:"started_at"`
+	FinishedAt         *string `json:"finished_at"`
+	CurrentStepIndex   int     `json:"current_step_index"`
+	AttemptNumber      int     `json:"attempt_number"`
+	ApplicationVersion *string `json:"application_version"`
+	SourceRef          *string `json:"source_ref,omitempty"`
+	SourceSHA          *string `json:"source_sha,omitempty"`
+	SourceCommitSHA    *string `json:"source_commit_sha,omitempty"`
+}
+
+func toPATBuildResponse(build domain.Build) patBuildResponse {
+	full := toBuildResponse(build)
+	return patBuildResponse{
+		ID: full.ID, BuildNumber: full.BuildNumber, ProjectID: full.ProjectID, JobID: full.JobID,
+		Status: full.Status, Priority: full.Priority, CreatedAt: full.CreatedAt, QueuedAt: full.QueuedAt,
+		StartedAt: full.StartedAt, FinishedAt: full.FinishedAt, CurrentStepIndex: full.CurrentStepIndex,
+		AttemptNumber: full.AttemptNumber, ApplicationVersion: full.ApplicationVersion,
+		SourceRef: full.SourceRef, SourceSHA: full.SourceSHA, SourceCommitSHA: full.SourceCommitSHA,
+	}
+}
+
 func toBuildResponse(build domain.Build, project ...*domain.Project) api.BuildResponse {
 	build = domain.NormalizeBuildMetadata(build)
 	trigger := build.Trigger
@@ -331,6 +361,31 @@ func toImageExecutionResponse(requestedRef *string, resolvedRef *string, sourceK
 		SourceKind:            kind,
 		ManagedImageID:        managedImageID,
 		ManagedImageVersionID: managedImageVersionID,
+	}
+}
+
+type patBuildArtifactResponse struct {
+	ID              string                   `json:"id"`
+	BuildID         string                   `json:"build_id"`
+	Name            string                   `json:"name,omitempty"`
+	Path            string                   `json:"path"`
+	ArtifactType    string                   `json:"artifact_type,omitempty"`
+	SizeBytes       int64                    `json:"size_bytes"`
+	ContentType     *string                  `json:"content_type"`
+	ChecksumSHA256  *string                  `json:"checksum_sha256"`
+	StorageProvider string                   `json:"storage_provider"`
+	DownloadURLPath string                   `json:"download_url_path"`
+	VersionTags     []api.VersionTagResponse `json:"version_tags,omitempty"`
+	CreatedAt       string                   `json:"created_at"`
+}
+
+func toPATBuildArtifactResponse(item domain.BuildArtifact) patBuildArtifactResponse {
+	full := toBuildArtifactResponse(item)
+	return patBuildArtifactResponse{
+		ID: full.ID, BuildID: full.BuildID, Name: full.Name, Path: full.Path, ArtifactType: full.ArtifactType,
+		SizeBytes: full.SizeBytes, ContentType: full.ContentType, ChecksumSHA256: full.ChecksumSHA256,
+		StorageProvider: full.StorageProvider, DownloadURLPath: full.DownloadURLPath, VersionTags: full.VersionTags,
+		CreatedAt: full.CreatedAt,
 	}
 }
 

@@ -60,6 +60,17 @@ func (h *BuildHandler) GetBuildArtifacts(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		responses := make([]patBuildArtifactResponse, 0, len(artifacts))
+		for _, item := range artifacts {
+			responses = append(responses, toPATBuildArtifactResponse(item))
+		}
+		writeDataJSON(w, http.StatusOK, struct {
+			BuildID   string                     `json:"build_id"`
+			Artifacts []patBuildArtifactResponse `json:"artifacts"`
+		}{BuildID: buildID, Artifacts: responses})
+		return
+	}
 	resp := make([]api.BuildArtifactResponse, 0, len(artifacts))
 	for _, item := range artifacts {
 		resp = append(resp, toBuildArtifactResponse(item))

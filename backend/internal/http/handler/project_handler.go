@@ -43,7 +43,7 @@ func (h *ProjectHandler) SetAuthorization(mode auth.Mode, projectRoles auth.Proj
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects [get]
 func (h *ProjectHandler) ListProjects(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	projects, err := h.projects.ListProjects(r.Context())
@@ -112,7 +112,7 @@ func (h *ProjectHandler) CreateProject(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects/{id} [get]
 func (h *ProjectHandler) GetProject(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	selector := strings.TrimSpace(chi.URLParam(r, "id"))
@@ -200,7 +200,7 @@ func (h *ProjectHandler) DeleteProject(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects/{id}/jobs [get]
 func (h *ProjectHandler) ListProjectJobs(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	project, err := h.resolveProjectSelector(r.Context(), strings.TrimSpace(chi.URLParam(r, "id")))
@@ -214,6 +214,9 @@ func (h *ProjectHandler) ListProjectJobs(w http.ResponseWriter, r *http.Request)
 	jobs, err := h.jobs.ListJobsByProject(r.Context(), project.ID)
 	if err != nil {
 		h.writeProjectError(w, err)
+		return
+	}
+	if writePATJobList(w, r, jobs) {
 		return
 	}
 

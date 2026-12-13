@@ -788,7 +788,10 @@ describe("API client - types", () => {
       .mockResolvedValueOnce({ ok: true } as Response);
 
     const tokens = await listAPITokens();
-    const created = await createAPIToken({ name: "cli" });
+    const created = await createAPIToken({
+      name: "cli",
+      scopes: ["build:read"],
+    });
     await revokeAPIToken("token-1");
 
     expect(tokens).toHaveLength(1);
@@ -800,7 +803,7 @@ describe("API client - types", () => {
       credentials: "include",
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "cli" }),
+      body: JSON.stringify({ name: "cli", scopes: ["build:read"] }),
     });
     expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/me/tokens/token-1", {
       credentials: "include",

@@ -291,7 +291,7 @@ func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	h.transitionBuild(w, r, auth.CanTriggerBuild, func(ctx context.Context, id string) (domain.Build, error) {
+	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, func(ctx context.Context, id string) (domain.Build, error) {
 		return h.buildService.QueueBuildWithTemplateAndCustomSteps(ctx, id, req.Template, customSteps)
 	})
 }
@@ -309,7 +309,7 @@ func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/start [post]
 func (h *BuildHandler) StartBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, h.buildService.StartBuild)
+	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, h.buildService.StartBuild)
 }
 
 // CompleteBuild godoc
@@ -325,7 +325,7 @@ func (h *BuildHandler) StartBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/complete [post]
 func (h *BuildHandler) CompleteBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, h.buildService.CompleteBuild)
+	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, h.buildService.CompleteBuild)
 }
 
 // FailBuild godoc
@@ -341,7 +341,7 @@ func (h *BuildHandler) CompleteBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/fail [post]
 func (h *BuildHandler) FailBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, h.buildService.FailBuild)
+	h.transitionBuild(w, r, auth.CanTriggerBuild, domain.APITokenScopeBuildRun, h.buildService.FailBuild)
 }
 
 // CancelBuild godoc
@@ -357,16 +357,16 @@ func (h *BuildHandler) FailBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/cancel [post]
 func (h *BuildHandler) CancelBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanCancelBuild, h.buildService.CancelBuild)
+	h.transitionBuild(w, r, auth.CanCancelBuild, domain.APITokenScopeBuildCancel, h.buildService.CancelBuild)
 }
 
-func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, check projectAuthorizer, transition func(ctx context.Context, id string) (domain.Build, error)) {
+func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, check projectAuthorizer, scope domain.APITokenScope, transition func(ctx context.Context, id string) (domain.Build, error)) {
 	id := chi.URLParam(r, "buildID")
 	if id == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "build id is required")
 		return
 	}
-	if _, ok := h.authorizeBuildAction(w, r, id, check); !ok {
+	if _, ok := h.authorizeBuildAction(w, r, id, check, scope); !ok {
 		return
 	}
 
@@ -376,7 +376,7 @@ func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 
-	writeDataJSON(w, http.StatusOK, toBuildResponse(build))
+	writeBuildActionResponse(w, r, http.StatusOK, build)
 }
 
 // RetryJob godoc
@@ -403,7 +403,7 @@ func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
-	if _, ok := h.authorizeBuildAction(w, r, job.BuildID, auth.CanTriggerBuild); !ok {
+	if _, ok := h.authorizeBuildAction(w, r, job.BuildID, auth.CanTriggerBuild, domain.APITokenScopeBuildRun); !ok {
 		return
 	}
 
@@ -450,7 +450,12 @@ func (h *BuildHandler) RerunBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, ok := h.authorizeBuildAction(w, r, buildID, auth.CanTriggerBuild); !ok {
+	source, ok := h.authorizeBuildAction(w, r, buildID, auth.CanTriggerBuild, domain.APITokenScopeBuildRun)
+	if !ok {
+		return
+	}
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT && (source.JobID == nil || strings.TrimSpace(*source.JobID) == "") {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "api tokens can only replay saved-job builds")
 		return
 	}
 
@@ -460,5 +465,5 @@ func (h *BuildHandler) RerunBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeDataJSON(w, http.StatusOK, toBuildResponse(build))
+	writeBuildActionResponse(w, r, http.StatusOK, build)
 }

@@ -92,10 +92,32 @@ func TestMiddleware_DisabledModePreservesRequest(t *testing.T) {
 
 	res := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer coyote_pat_ignored_in_disabled_mode")
 	handler.ServeHTTP(res, req)
 	if !called || res.Code != http.StatusNoContent {
 		t.Fatalf("expected request to pass through, called=%v status=%d", called, res.Code)
+	}
+
+	for _, test := range []struct {
+		name    string
+		headers []string
+	}{
+		{"malformed bearer", []string{"Bearer"}},
+		{"unverified PAT", []string{"Bearer coyote_pat_test"}},
+		{"duplicate headers", []string{"Basic fixture", "Bearer coyote_pat_test"}},
+		{"joined headers", []string{"Basic fixture, Bearer coyote_pat_test"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			called = false
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			for _, header := range test.headers {
+				request.Header.Add("Authorization", header)
+			}
+			handler.ServeHTTP(response, request)
+			if called || response.Code != http.StatusUnauthorized {
+				t.Fatalf("expected bearer attempt to be rejected, called=%v status=%d", called, response.Code)
+			}
+		})
 	}
 }
 

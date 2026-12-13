@@ -22,6 +22,26 @@ func NewAPITokenRepository(db *sql.DB) *APITokenRepository {
 }
 
 func (r *APITokenRepository) Create(ctx context.Context, token domain.APIToken) (domain.APIToken, error) {
+	return insertAPIToken(ctx, r.db, token)
+}
+
+func (r *APITokenRepository) CreateAudited(ctx context.Context, token domain.APIToken, actor domain.AuditActor) (domain.APIToken, error) {
+	return serviceAccountTransaction(ctx, r.db, func(tx *sql.Tx) (domain.APIToken, error) {
+		created, createErr := insertAPIToken(ctx, tx, token)
+		if createErr != nil {
+			return domain.APIToken{}, createErr
+		}
+		return created, appendAuditEvent(ctx, tx, domain.AuditEvent{
+			Actor: actor, TargetPrincipalID: created.UserID, Operation: domain.AuditHumanPATIssue,
+			Outcome: "success", OccurredAt: created.CreatedAt, CredentialID: &created.ID,
+			Metadata: domain.HumanPATIssueAuditMetadata{Scopes: created.Scopes, ExpiresAt: created.ExpiresAt},
+		})
+	})
+}
+
+func insertAPIToken(ctx context.Context, executor interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, token domain.APIToken) (domain.APIToken, error) {
 	const query = `
 		INSERT INTO api_tokens (id, user_id, name, scopes, token_hash, token_prefix, expires_at, last_used_at, revoked_at, created_at, updated_at)
 		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)
@@ -32,7 +52,7 @@ func (r *APITokenRepository) Create(ctx context.Context, token domain.APIToken) 
 		return domain.APIToken{}, err
 	}
 
-	created, err := scanAPIToken(r.db.QueryRowContext(ctx, query,
+	created, err := scanAPIToken(executor.QueryRowContext(ctx, query,
 		token.ID,
 		token.UserID,
 		token.Name,
@@ -121,6 +141,33 @@ func (r *APITokenRepository) RevokeByID(ctx context.Context, userID string, toke
 	return nil
 }
 
+func (r *APITokenRepository) RevokeAudited(ctx context.Context, userID string, tokenID string, revokedAt time.Time, actor domain.AuditActor) error {
+	_, err := serviceAccountTransaction(ctx, r.db, func(tx *sql.Tx) (bool, error) {
+		const query = `UPDATE api_tokens SET revoked_at = $3, updated_at = $3
+			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING revoked_at`
+		var occurredAt time.Time
+		updateErr := tx.QueryRowContext(ctx, query, tokenID, userID, revokedAt).Scan(&occurredAt)
+		if errors.Is(updateErr, sql.ErrNoRows) {
+			var exists bool
+			if lookupErr := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM api_tokens WHERE id = $1 AND user_id = $2)`, tokenID, userID).Scan(&exists); lookupErr != nil {
+				return false, lookupErr
+			}
+			if !exists {
+				return false, repository.ErrAPITokenNotFound
+			}
+			return false, nil
+		}
+		if updateErr != nil {
+			return false, updateErr
+		}
+		return true, appendAuditEvent(ctx, tx, domain.AuditEvent{
+			Actor: actor, TargetPrincipalID: userID, Operation: domain.AuditHumanPATRevoke,
+			Outcome: "success", OccurredAt: occurredAt, CredentialID: &tokenID,
+		})
+	})
+	return err
+}
+
 func (r *APITokenRepository) TouchLastUsed(ctx context.Context, tokenID string, lastUsedAt time.Time) error {
 	const query = `
 		UPDATE api_tokens
@@ -201,9 +248,17 @@ func unmarshalAPITokenScopes(raw []byte) ([]domain.APITokenScope, error) {
 	if len(raw) == 0 {
 		return []domain.APITokenScope{}, nil
 	}
-	var values []string
+	var values []domain.APITokenScope
 	if err := json.Unmarshal(raw, &values); err != nil {
-		return nil, err
+		return nil, domain.ErrUnknownAPITokenScope
 	}
-	return domain.NormalizeAPITokenScopes(values)
+	if values == nil {
+		return nil, domain.ErrUnknownAPITokenScope
+	}
+	for _, scope := range values {
+		if !domain.IsAPITokenScope(scope) {
+			return nil, domain.ErrUnknownAPITokenScope
+		}
+	}
+	return values, nil
 }

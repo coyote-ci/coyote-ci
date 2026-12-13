@@ -22,7 +22,9 @@ const maxRequestBodySize = 1 << 20 // 1 MiB
 func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
 		humanMutation := strings.HasPrefix(r.URL.Path, "/api/users/") && (r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodDelete)
-		if humanMutation || serviceAccountAdminPath(r.URL.Path) {
+		patMutation := (r.Method == nethttp.MethodPost && r.URL.Path == "/api/me/tokens") ||
+			(r.Method == nethttp.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/me/tokens/"))
+		if humanMutation || patMutation || serviceAccountAdminPath(r.URL.Path) {
 			r = r.Clone(r.Context())
 			r.Header.Set(middleware.RequestIDHeader, uuid.NewString())
 		}
@@ -151,9 +153,9 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 
 	r := chi.NewRouter()
 	policies := make(operationPolicies)
-	operations := &operationRouter{Mux: r, policies: policies, credentials: cfg.machineCredentials}
+	operations := &operationRouter{Mux: r, policies: policies, credentials: cfg.machineCredentials, authMiddleware: cfg.authMiddleware}
 
-	if cfg.serviceAccountHandler != nil || cfg.userHandler != nil {
+	if cfg.serviceAccountHandler != nil || cfg.userHandler != nil || cfg.apiTokenHandler != nil {
 		r.Use(administrationRequestID)
 	}
 	r.Use(middleware.RequestID)
@@ -163,6 +165,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(operations.authenticate)
+	r.Use(operations.authorizePATDispatch)
 	r.Use(limitRequestBody(maxRequestBodySize))
 
 	// Keep bare health endpoints for simple infra probes.
@@ -180,7 +183,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 		if cfg.serverInfoHandler != nil {
 			r.Group(func(r chi.Router) {
 				if cfg.authMiddleware != nil {
-					r.Use(cfg.authMiddleware)
+					r.Use(operations.authenticateInteractive)
 				}
 				r.Get("/info", cfg.serverInfoHandler.GetInfo)
 			})
@@ -225,7 +228,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 		if accounts := cfg.serviceAccountHandler; accounts != nil {
 			r.Group(func(r chi.Router) {
 				if cfg.authMiddleware != nil {
-					r.Use(cfg.authMiddleware)
+					r.Use(operations.authenticateInteractive)
 				}
 				r.Use(accounts.RequireAdministrator)
 				r.Post("/admin/service-accounts", accounts.Create)
@@ -244,7 +247,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 
 		r.Group(func(r chi.Router) {
 			if cfg.authMiddleware != nil {
-				r.Use(cfg.authMiddleware)
+				r.Use(operations.authenticateInteractive)
 			}
 
 			r.Get("/queue", buildHandler.ListQueue)

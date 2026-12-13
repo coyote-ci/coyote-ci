@@ -79,7 +79,8 @@ func (h *ApplicationReleaseHandler) GetByBuild(w http.ResponseWriter, r *http.Re
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
-	if !authorizeProject(w, r, h.authMode, h.projectRoles, release.ProjectID, auth.CanReadProjectResources, "project membership is required") || !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !authorizeProject(w, r, h.authMode, h.projectRoles, release.ProjectID, auth.CanReadProjectResources, "project membership is required") ||
+		!requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) || !requireAPITokenScope(w, r, domain.APITokenScopeArtifactRead) {
 		return
 	}
 	writeDataJSON(w, http.StatusOK, applicationReleaseResponse(release))
@@ -147,9 +148,12 @@ func (h *ApplicationReleaseHandler) loadAuthorized(w http.ResponseWriter, r *htt
 	message := "project membership is required"
 	scope := domain.APITokenScopeBuildRead
 	if manage {
-		check, message, scope = auth.CanManageProjectJobs, "project owner or maintainer is required", domain.APITokenScopeBuildRun
+		check, message, scope = auth.CanManageProjectJobs, "project owner or maintainer is required", domain.APITokenScopeChannelPromote
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, release.ProjectID, check, message) || !requireAPITokenScope(w, r, scope) {
+		return domain.ApplicationRelease{}, false
+	}
+	if !manage && !requireAPITokenScope(w, r, domain.APITokenScopeArtifactRead) {
 		return domain.ApplicationRelease{}, false
 	}
 	return release, true

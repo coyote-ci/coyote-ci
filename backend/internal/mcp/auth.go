@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
-	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
@@ -22,6 +22,7 @@ const (
 	apiTokenAuthenticationFailureTokenRevoked  apiTokenAuthenticationFailure = "token_revoked"
 	apiTokenAuthenticationFailureTokenExpired  apiTokenAuthenticationFailure = "token_expired"
 	apiTokenAuthenticationFailureOwnerInvalid  apiTokenAuthenticationFailure = "token_owner_invalid"
+	apiTokenAuthenticationFailureScopesInvalid apiTokenAuthenticationFailure = "token_scopes_invalid"
 	apiTokenAuthenticationFailureRepository    apiTokenAuthenticationFailure = "token_repository_failure"
 	apiTokenAuthenticationFailureOwner         apiTokenAuthenticationFailure = "token_owner_resolution_failure"
 	apiTokenAuthenticationFailureUnexpected    apiTokenAuthenticationFailure = "unexpected_internal_failure"
@@ -30,8 +31,8 @@ const (
 func withPATAuthentication(tokens *service.APITokenService) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			token, ok := bearerToken(r)
-			if !ok {
+			token, attempted := auth.BearerToken(r)
+			if !attempted || !strings.HasPrefix(token, service.APITokenPrefix) {
 				log.Printf("MCP API token authentication failed: reason=missing_or_malformed_bearer")
 				http.Error(w, "authentication required", http.StatusUnauthorized)
 				return
@@ -44,7 +45,7 @@ func withPATAuthentication(tokens *service.APITokenService) func(http.Handler) h
 				case apiTokenAuthenticationFailureInvalidFormat,
 					apiTokenAuthenticationFailureTokenNotFound,
 					apiTokenAuthenticationFailureTokenRevoked,
-					apiTokenAuthenticationFailureTokenExpired, apiTokenAuthenticationFailureOwnerInvalid:
+					apiTokenAuthenticationFailureTokenExpired, apiTokenAuthenticationFailureOwnerInvalid, apiTokenAuthenticationFailureScopesInvalid:
 					http.Error(w, "invalid api token", http.StatusUnauthorized)
 				case apiTokenAuthenticationFailureRepository,
 					apiTokenAuthenticationFailureOwner:
@@ -55,12 +56,14 @@ func withPATAuthentication(tokens *service.APITokenService) func(http.Handler) h
 				return
 			}
 
-			principal := authorization.NewHumanPrincipal(authenticated.User.PrincipalID, authenticated.User.GlobalRole)
-			principal.APIToken = &authorization.APITokenIdentity{
-				ID:     authenticated.Token.ID,
-				Scopes: domain.CloneAPITokenScopes(authenticated.Token.Scopes),
+			ctx, identityErr := auth.WithValidatedHuman(r.Context(), authenticated.User, authenticated.Token.UserID)
+			if identityErr != nil || strings.TrimSpace(authenticated.Token.ID) == "" {
+				http.Error(w, "invalid api token", http.StatusUnauthorized)
+				return
 			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, principal)))
+			ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
+			ctx = auth.WithAuthenticatedAPIToken(ctx, authenticated.Token.ID, authenticated.Token.Scopes)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
@@ -77,6 +80,8 @@ func classifyAPITokenAuthenticationFailure(err error) apiTokenAuthenticationFail
 		return apiTokenAuthenticationFailureTokenExpired
 	case errors.Is(err, service.ErrAPITokenOwnerInvalid):
 		return apiTokenAuthenticationFailureOwnerInvalid
+	case errors.Is(err, service.ErrAPITokenScopesInvalid):
+		return apiTokenAuthenticationFailureScopesInvalid
 	case errors.Is(err, service.ErrAPITokenRepositoryFailure):
 		return apiTokenAuthenticationFailureRepository
 	case errors.Is(err, service.ErrAPITokenOwnerResolutionFailure):
@@ -88,23 +93,19 @@ func classifyAPITokenAuthenticationFailure(err error) apiTokenAuthenticationFail
 
 func withDisabledAuthentication(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, attempted := auth.BearerToken(r); attempted {
+			http.Error(w, "api token auth is not configured", http.StatusUnauthorized)
+			return
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, authorization.Principal{})))
 	})
 }
 
 func currentPrincipal(ctx context.Context) (authorization.Principal, bool) {
+	if _, found := auth.CurrentCredential(ctx); found {
+		principal, principalErr := auth.PrincipalFromContext(ctx)
+		return principal, principalErr == nil
+	}
 	principal, ok := ctx.Value(principalContextKey{}).(authorization.Principal)
 	return principal, ok
-}
-
-func bearerToken(r *http.Request) (string, bool) {
-	authorizationHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-	if authorizationHeader == "" {
-		return "", false
-	}
-	parts := strings.Fields(authorizationHeader)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || !strings.HasPrefix(parts[1], service.APITokenPrefix) {
-		return "", false
-	}
-	return parts[1], true
 }

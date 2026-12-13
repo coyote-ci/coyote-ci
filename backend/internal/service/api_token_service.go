@@ -32,23 +32,38 @@ var ErrAPITokenExpired = errors.New("api token is expired")
 var ErrAPITokenRepositoryFailure = errors.New("api token repository failure")
 var ErrAPITokenOwnerResolutionFailure = errors.New("api token owner resolution failure")
 var ErrAPITokenOwnerInvalid = errors.New("api token owner is not an active human principal")
+var ErrAPITokenScopesInvalid = errors.New("api token contains invalid stored scopes")
 
 type APITokenService struct {
 	tokens repository.APITokenRepository
+	audit  AuditedAPITokenRepository
 	users  repository.UserRepository
 	now    func() time.Time
 	random io.Reader
+}
+
+type AuditedAPITokenRepository interface {
+	repository.APITokenRepository
+	CreateAudited(context.Context, domain.APIToken, domain.AuditActor) (domain.APIToken, error)
+	RevokeAudited(context.Context, string, string, time.Time, domain.AuditActor) error
 }
 
 func NewAPITokenService(tokens repository.APITokenRepository, users repository.UserRepository) *APITokenService {
 	return &APITokenService{tokens: tokens, users: users, now: time.Now, random: rand.Reader}
 }
 
+func NewAuditedAPITokenService(tokens AuditedAPITokenRepository, users repository.UserRepository) *APITokenService {
+	service := NewAPITokenService(tokens, users)
+	service.audit = tokens
+	return service
+}
+
 type CreateAPITokenInput struct {
-	UserID    string
-	Name      string
-	ExpiresAt *time.Time
-	Scopes    []string
+	UserID     string
+	Name       string
+	ExpiresAt  *time.Time
+	Scopes     []string
+	AuditActor *domain.AuditActor
 }
 
 type CreatedAPIToken struct {
@@ -92,7 +107,7 @@ func (s *APITokenService) CreateAPIToken(ctx context.Context, input CreateAPITok
 	if tokenErr != nil {
 		return CreatedAPIToken{}, tokenErr
 	}
-	created, err := s.tokens.Create(ctx, domain.APIToken{
+	token := domain.APIToken{
 		ID:          uuid.NewString(),
 		UserID:      userID,
 		Name:        name,
@@ -102,7 +117,16 @@ func (s *APITokenService) CreateAPIToken(ctx context.Context, input CreateAPITok
 		ExpiresAt:   expiresAt,
 		CreatedAt:   now,
 		UpdatedAt:   now,
-	})
+	}
+	var created domain.APIToken
+	if s.audit != nil {
+		if !validPATActor(input.AuditActor, userID) {
+			return CreatedAPIToken{}, errors.New("PAT audit actor unavailable")
+		}
+		created, err = s.audit.CreateAudited(ctx, token, *input.AuditActor)
+	} else {
+		created, err = s.tokens.Create(ctx, token)
+	}
 	if err != nil {
 		return CreatedAPIToken{}, err
 	}
@@ -117,13 +141,23 @@ func (s *APITokenService) ListAPITokens(ctx context.Context, userID string) ([]d
 	return s.tokens.ListByUserID(ctx, trimmedUserID)
 }
 
-func (s *APITokenService) RevokeAPIToken(ctx context.Context, userID string, tokenID string) error {
+func (s *APITokenService) RevokeAPIToken(ctx context.Context, userID string, tokenID string, auditActor ...*domain.AuditActor) error {
 	trimmedUserID := strings.TrimSpace(userID)
 	trimmedTokenID := strings.TrimSpace(tokenID)
 	if trimmedUserID == "" || trimmedTokenID == "" {
 		return repository.ErrAPITokenNotFound
 	}
+	if s.audit != nil {
+		if len(auditActor) != 1 || !validPATActor(auditActor[0], trimmedUserID) {
+			return errors.New("PAT audit actor unavailable")
+		}
+		return s.audit.RevokeAudited(ctx, trimmedUserID, trimmedTokenID, s.now().UTC(), *auditActor[0])
+	}
 	return s.tokens.RevokeByID(ctx, trimmedUserID, trimmedTokenID, s.now().UTC())
+}
+
+func validPATActor(actor *domain.AuditActor, userID string) bool {
+	return actor != nil && actor.PrincipalID == userID && uuid.Validate(actor.PrincipalID) == nil && uuid.Validate(actor.RequestID) == nil
 }
 
 func (s *APITokenService) AuthenticateAPIToken(ctx context.Context, plaintext string) (AuthenticatedAPIToken, error) {
@@ -136,7 +170,15 @@ func (s *APITokenService) AuthenticateAPIToken(ctx context.Context, plaintext st
 		if errors.Is(err, repository.ErrAPITokenNotFound) {
 			return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenNotFound)
 		}
+		if errors.Is(err, domain.ErrUnknownAPITokenScope) {
+			return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenScopesInvalid)
+		}
 		return AuthenticatedAPIToken{}, fmt.Errorf("%w: %w", ErrAPITokenRepositoryFailure, err)
+	}
+	for _, scope := range token.Scopes {
+		if !domain.IsAPITokenScope(scope) {
+			return AuthenticatedAPIToken{}, invalidAPITokenError(ErrAPITokenScopesInvalid)
+		}
 	}
 	now := s.now().UTC()
 	if token.RevokedAt != nil {

@@ -107,7 +107,7 @@ func (h *JobHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /jobs [get]
 func (h *JobHandler) ListJobs(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	limit := parseQueryInt(r, "limit", 0)
@@ -124,6 +124,9 @@ func (h *JobHandler) ListJobs(w http.ResponseWriter, r *http.Request) {
 	jobs, err = h.filterJobsForRead(r.Context(), jobs)
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	if writePATJobList(w, r, jobs) {
 		return
 	}
 
@@ -148,7 +151,7 @@ func (h *JobHandler) ListJobs(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /jobs/{jobID} [get]
 func (h *JobHandler) GetJob(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "jobID"))
@@ -178,6 +181,10 @@ func (h *JobHandler) GetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		writeDataJSON(w, http.StatusOK, toPATJobResponse(job))
+		return
+	}
 	response, err := jobResponseWithRegisteredRepository(r.Context(), h.jobService, job)
 	if err != nil {
 		h.writeJobServiceError(w, err)
@@ -200,7 +207,7 @@ func (h *JobHandler) GetJob(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /jobs/resolve [get]
 func (h *JobHandler) ResolveJob(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	projectSelector := strings.TrimSpace(r.URL.Query().Get("project"))
@@ -237,6 +244,10 @@ func (h *JobHandler) ResolveJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		writeDataJSON(w, http.StatusOK, toPATJobResponse(job))
+		return
+	}
 	response, err := jobResponseWithRegisteredRepository(r.Context(), h.jobService, job)
 	if err != nil {
 		h.writeJobServiceError(w, err)
@@ -356,7 +367,7 @@ func (h *JobHandler) RunNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeDataJSON(w, http.StatusCreated, toBuildResponse(build))
+	writeBuildActionResponse(w, r, http.StatusCreated, build)
 }
 
 // ListJobBuilds godoc
@@ -390,6 +401,9 @@ func (h *JobHandler) ListJobBuilds(w http.ResponseWriter, r *http.Request) {
 	builds, err := h.jobService.ListBuildsByJobID(r.Context(), jobID)
 	if err != nil {
 		h.writeJobServiceError(w, err)
+		return
+	}
+	if writePATBuildList(w, r, builds) {
 		return
 	}
 
@@ -501,6 +515,36 @@ func isBadRequestError(err error) bool {
 		errors.Is(err, service.ErrPushEventRepositoryURLRequired) ||
 		errors.Is(err, service.ErrPushEventRefRequired) ||
 		errors.Is(err, service.ErrPushEventCommitSHARequired)
+}
+
+type patJobResponse struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	Name      string `json:"name"`
+	Enabled   bool   `json:"enabled"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+func toPATJobResponse(job domain.Job) patJobResponse {
+	return patJobResponse{
+		ID: job.ID, ProjectID: job.ProjectID, Name: job.Name, Enabled: job.Enabled,
+		CreatedAt: job.CreatedAt.Format(time.RFC3339), UpdatedAt: job.UpdatedAt.Format(time.RFC3339),
+	}
+}
+
+func writePATJobList(w http.ResponseWriter, r *http.Request, jobs []domain.Job) bool {
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); !isPAT {
+		return false
+	}
+	responses := make([]patJobResponse, 0, len(jobs))
+	for _, job := range jobs {
+		responses = append(responses, toPATJobResponse(job))
+	}
+	writeDataJSON(w, http.StatusOK, struct {
+		Jobs []patJobResponse `json:"jobs"`
+	}{Jobs: responses})
+	return true
 }
 
 func jobResponsesWithRegisteredRepositories(ctx context.Context, jobService *service.JobService, jobs []domain.Job) ([]api.JobResponse, error) {

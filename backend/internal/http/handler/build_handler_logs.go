@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -10,6 +11,8 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
@@ -118,7 +121,8 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "build id is required")
 		return
 	}
-	if _, ok := h.authorizeBuildRead(w, r, buildID); !ok {
+	build, ok := h.authorizeBuildRead(w, r, buildID)
+	if !ok {
 		return
 	}
 	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildLogs) {
@@ -146,6 +150,18 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	_, pat := auth.CurrentAuthenticatedAPIToken(r.Context())
+	var recheck <-chan time.Time
+	if pat {
+		w.Header().Set("Cache-Control", "no-store")
+		interval := h.patStreamRecheckInterval
+		if interval <= 0 {
+			interval = 15 * time.Second
+		}
+		patTicker := time.NewTicker(interval)
+		defer patTicker.Stop()
+		recheck = patTicker.C
+	}
 
 	writeSSEComment(w, "connected")
 	flusher.Flush()
@@ -158,9 +174,23 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 	defer ticker.Stop()
 
 	for {
+		if pat {
+			select {
+			case <-ctx.Done():
+				return
+			case <-recheck:
+				if !h.recheckPATStream(r, build.ProjectID) {
+					return
+				}
+			default:
+			}
+		}
 		chunks, err := h.buildService.GetStepLogChunks(ctx, buildID, stepIndex, after, 500)
 		if err != nil {
 			if errors.Is(err, buildsvc.ErrBuildNotFound) {
+				return
+			}
+			if pat {
 				return
 			}
 			writeSSEEvent(w, "error", 0, map[string]string{"message": err.Error()})
@@ -183,8 +213,21 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 			flusher.Flush()
 			return
 		case <-ticker.C:
+		case <-recheck:
+			if !h.recheckPATStream(r, build.ProjectID) {
+				return
+			}
 		}
 	}
+}
+
+func (h *BuildHandler) recheckPATStream(request *http.Request, projectID string) bool {
+	ctx, cancel := context.WithTimeout(request.Context(), 2*time.Second)
+	defer cancel()
+	principal, principalErr := auth.RecheckAPIToken(ctx, request)
+	authorizer := authorization.NewAuthorizer(false, h.projectRoles)
+	return principalErr == nil && authorizer.RequireCredentialScopes(principal, domain.APITokenScopeBuildLogs) == nil &&
+		authorizer.RequireProjectRole(ctx, principal, projectID, domain.ProjectMemberRoleViewer) == nil
 }
 
 func parseStepIndex(w http.ResponseWriter, r *http.Request) (int, bool) {

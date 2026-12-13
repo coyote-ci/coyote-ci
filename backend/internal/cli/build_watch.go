@@ -52,6 +52,7 @@ func (a *app) newBuildWatchCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "watch <build-id>",
 		Short: "Watch a build until it reaches a terminal state",
+		Long:  "Watch a build until it reaches a terminal state. A personal API token needs build:read for build and step status, and build:logs for live logs.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolved, err := a.resolveTarget()
@@ -303,7 +304,7 @@ func (e *buildWatchEmitter) writeHuman(event buildWatchEvent) error {
 		_, err := fmt.Fprintln(e.writer)
 		return err
 	case "logs_unavailable":
-		_, err := fmt.Fprintln(e.writer, "Live logs unavailable for this token; continuing with status-only watch.")
+		_, err := fmt.Fprintln(e.writer, "Live logs unavailable for this token; continuing with status-only watch. Add build:logs when issuing a replacement token to stream logs.")
 		return err
 	case "terminal":
 		_, err := fmt.Fprintf(e.writer, "Build %s completed with status %s (exit %d)\n", event.BuildID, event.Status, valueOrZero(event.ExitCode))

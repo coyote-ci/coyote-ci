@@ -270,7 +270,7 @@ func TestJobHandler_HeaderModeAuthorizationAndFiltering(t *testing.T) {
 	}
 }
 
-func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *testing.T) {
+func TestProjectAndJobDiscoveryHandlers_RequireProjectReadScopeForAPITokens(t *testing.T) {
 	fixture := newHandlerAuthzFixture(t)
 	job, err := fixture.jobService.CreateJob(context.Background(), service.CreateJobInput{
 		ProjectID:     fixture.projectViewer.ID,
@@ -288,7 +288,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	jobHandler := NewJobHandler(fixture.jobService)
 	jobHandler.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
-	listProjectsReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeBuildRead)
+	listProjectsReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeProjectRead)
 	listProjectsRes := httptest.NewRecorder()
 	projectHandler.ListProjects(listProjectsRes, listProjectsReq)
 	if listProjectsRes.Code != http.StatusOK {
@@ -296,7 +296,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	getProjectReq := addURLParam(httptest.NewRequest(http.MethodGet, "/projects/platform", nil), "id", fixture.projectViewer.Slug)
-	getProjectReq = withScopedAPIToken(getProjectReq, fixture.viewer, domain.APITokenScopeBuildRead)
+	getProjectReq = withScopedAPIToken(getProjectReq, fixture.viewer, domain.APITokenScopeProjectRead)
 	getProjectRes := httptest.NewRecorder()
 	projectHandler.GetProject(getProjectRes, getProjectReq)
 	if getProjectRes.Code != http.StatusOK {
@@ -304,7 +304,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	listJobsReq := addURLParam(httptest.NewRequest(http.MethodGet, "/projects/platform/jobs", nil), "id", fixture.projectViewer.Slug)
-	listJobsReq = withScopedAPIToken(listJobsReq, fixture.viewer, domain.APITokenScopeBuildRead)
+	listJobsReq = withScopedAPIToken(listJobsReq, fixture.viewer, domain.APITokenScopeProjectRead)
 	listJobsRes := httptest.NewRecorder()
 	projectHandler.ListProjectJobs(listJobsRes, listJobsReq)
 	if listJobsRes.Code != http.StatusOK {
@@ -312,21 +312,21 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	getJobReq := addURLParam(httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID, nil), "jobID", job.ID)
-	getJobReq = withScopedAPIToken(getJobReq, fixture.viewer, domain.APITokenScopeBuildRead)
+	getJobReq = withScopedAPIToken(getJobReq, fixture.viewer, domain.APITokenScopeProjectRead)
 	getJobRes := httptest.NewRecorder()
 	jobHandler.GetJob(getJobRes, getJobReq)
 	if getJobRes.Code != http.StatusOK {
 		t.Fatalf("expected scoped job get status %d, got %d body=%s", http.StatusOK, getJobRes.Code, getJobRes.Body.String())
 	}
 
-	resolveJobReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/jobs/resolve?project="+fixture.projectViewer.Slug+"&name="+job.Name, nil), fixture.viewer, domain.APITokenScopeBuildRead)
+	resolveJobReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/jobs/resolve?project="+fixture.projectViewer.Slug+"&name="+job.Name, nil), fixture.viewer, domain.APITokenScopeProjectRead)
 	resolveJobRes := httptest.NewRecorder()
 	jobHandler.ResolveJob(resolveJobRes, resolveJobReq)
 	if resolveJobRes.Code != http.StatusOK {
 		t.Fatalf("expected scoped job resolve status %d, got %d body=%s", http.StatusOK, resolveJobRes.Code, resolveJobRes.Body.String())
 	}
 
-	missingScopeReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeBuildLogs)
+	missingScopeReq := withScopedAPIToken(httptest.NewRequest(http.MethodGet, "/projects", nil), fixture.viewer, domain.APITokenScopeBuildRead)
 	missingScopeRes := httptest.NewRecorder()
 	projectHandler.ListProjects(missingScopeRes, missingScopeReq)
 	if missingScopeRes.Code != http.StatusForbidden {
@@ -349,7 +349,7 @@ func TestProjectAndJobDiscoveryHandlers_RequireBuildReadScopeForAPITokens(t *tes
 	}
 
 	outsiderReq := addURLParam(httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID, nil), "jobID", job.ID)
-	outsiderReq = withScopedAPIToken(outsiderReq, fixture.outsider, domain.APITokenScopeBuildRead)
+	outsiderReq = withScopedAPIToken(outsiderReq, fixture.outsider, domain.APITokenScopeProjectRead)
 	outsiderRes := httptest.NewRecorder()
 	jobHandler.GetJob(outsiderRes, outsiderReq)
 	if outsiderRes.Code != http.StatusForbidden {
@@ -593,6 +593,24 @@ func TestBuildHandlerGetBuildFailsClosedWithoutAuthorizationConfiguration(t *tes
 	}
 }
 
+func TestBuildHandler_InteractiveActionsRejectPATBeforeDependencies(t *testing.T) {
+	handler := &BuildHandler{}
+	for name, action := range map[string]http.HandlerFunc{
+		"create": handler.CreateBuild, "pipeline": handler.CreatePipelineBuild, "repository": handler.CreateRepoBuild,
+		"queue": handler.QueueBuild, "start": handler.StartBuild, "complete": handler.CompleteBuild, "fail": handler.FailBuild,
+		"retry job": handler.RetryJob, "retry artifact trigger": handler.RetryArtifactTriggerDelivery,
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := withScopedAPIToken(httptest.NewRequest(http.MethodPost, "/", nil), domain.User{ID: "human"}, domain.APITokenScopeBuildRun)
+			response := httptest.NewRecorder()
+			action(response, request)
+			if response.Code != http.StatusForbidden {
+				t.Fatalf("status=%d, want forbidden", response.Code)
+			}
+		})
+	}
+}
+
 func TestBuildHandler_RetryJobAuthorizesSourceBuildBeforeMutation(t *testing.T) {
 	fixture := newHandlerAuthzFixture(t)
 	ctx := context.Background()
@@ -791,15 +809,15 @@ func TestScopedAPITokenRouteEnforcement(t *testing.T) {
 	retryWrongScopeRes := httptest.NewRecorder()
 	retryHandler.RetryArtifactTriggerDelivery(retryWrongScopeRes, retryWrongScopeReq)
 	if retryWrongScopeRes.Code != http.StatusForbidden {
-		t.Fatalf("expected missing build:run for artifact trigger retry status %d, got %d body=%s", http.StatusForbidden, retryWrongScopeRes.Code, retryWrongScopeRes.Body.String())
+		t.Fatalf("expected artifact-trigger retry to deny PAT with build:read: status=%d body=%s", retryWrongScopeRes.Code, retryWrongScopeRes.Body.String())
 	}
 
 	retryReq := addURLParam(httptest.NewRequest(http.MethodPost, "/artifact-trigger-deliveries/delivery-retry-1/retry", nil), "deliveryID", "delivery-retry-1")
 	retryReq = withScopedAPIToken(retryReq, fixture.maintainer, domain.APITokenScopeBuildRun)
 	retryRes := httptest.NewRecorder()
 	retryHandler.RetryArtifactTriggerDelivery(retryRes, retryReq)
-	if retryRes.Code != http.StatusOK {
-		t.Fatalf("expected build:run artifact trigger retry status %d, got %d body=%s", http.StatusOK, retryRes.Code, retryRes.Body.String())
+	if retryRes.Code != http.StatusForbidden {
+		t.Fatalf("expected artifact-trigger retry to deny PAT with build:run: status=%d body=%s", retryRes.Code, retryRes.Body.String())
 	}
 
 	queueReq := addBuildIDParam(httptest.NewRequest(http.MethodPost, "/builds/"+build.ID+"/queue", nil), build.ID)

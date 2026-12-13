@@ -19,7 +19,9 @@ import (
 
 // ListBuilds godoc
 // @Summary List builds
-// @Description Lists builds sorted by newest first with optional pagination and project filters.
+// @Description Lists builds sorted by newest first with optional pagination and project filters. Personal API tokens require build:read and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param limit query int false "Max results (default 50, max 200)"
@@ -59,6 +61,9 @@ func (h *BuildHandler) ListBuilds(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	if writePATBuildList(w, r, builds) {
+		return
+	}
 	projectLookup, err := h.projectLookup(r.Context(), builds)
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
@@ -75,9 +80,33 @@ func (h *BuildHandler) ListBuilds(w http.ResponseWriter, r *http.Request) {
 	writeDataJSON(w, http.StatusOK, api.BuildListResponse{Builds: responses})
 }
 
+func writePATBuildList(w http.ResponseWriter, r *http.Request, builds []domain.Build) bool {
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); !isPAT {
+		return false
+	}
+	responses := make([]patBuildResponse, 0, len(builds))
+	for _, build := range builds {
+		responses = append(responses, toPATBuildResponse(build))
+	}
+	writeDataJSON(w, http.StatusOK, struct {
+		Builds []patBuildResponse `json:"builds"`
+	}{Builds: responses})
+	return true
+}
+
+func writeBuildActionResponse(w http.ResponseWriter, r *http.Request, status int, build domain.Build) {
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		writeDataJSON(w, status, toPATBuildResponse(build))
+		return
+	}
+	writeDataJSON(w, status, toBuildResponse(build))
+}
+
 // ListQueue godoc
 // @Summary List queue
-// @Description Returns queued and running builds with project and job context.
+// @Description Returns queued and running builds with project and job context. Personal API tokens require build:read and receive no worker or lease data.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags queue
 // @Produce json
 // @Param project_id query string false "Project ID filter"
@@ -118,6 +147,16 @@ func (h *BuildHandler) ListQueue(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		responses := make([]patQueueEntryResponse, 0, len(entries))
+		for _, entry := range entries {
+			responses = append(responses, toPATQueueEntryResponse(entry))
+		}
+		writeDataJSON(w, http.StatusOK, struct {
+			Entries []patQueueEntryResponse `json:"entries"`
+		}{Entries: responses})
+		return
+	}
 
 	responses := make([]api.QueueEntryResponse, 0, len(entries))
 	for _, entry := range entries {
@@ -129,7 +168,9 @@ func (h *BuildHandler) ListQueue(w http.ResponseWriter, r *http.Request) {
 
 // GetBuild godoc
 // @Summary Get build
-// @Description Returns build details by id. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.
+// @Description Returns build details by id. Personal API tokens require build:read and receive build metadata only. Service account bearers require build:read and an exact viewer grant on the build's project. They receive build state, timing, and minimal source provenance with a sanitized repository URL, without steps, pipeline contents, execution details, or upstream provenance.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -182,6 +223,10 @@ func (h *BuildHandler) GetBuild(w http.ResponseWriter, r *http.Request) {
 		}
 		auth.RecordMachineCredentialUse(r.Context())
 		writeDataJSON(w, http.StatusOK, response)
+		return
+	}
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		writeDataJSON(w, http.StatusOK, toPATBuildResponse(build))
 		return
 	}
 
@@ -401,7 +446,11 @@ func (h *BuildHandler) authorizeBuildDownload(w http.ResponseWriter, r *http.Req
 	return build, true
 }
 
-func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Request, buildID string, check projectAuthorizer) (domain.Build, bool) {
+func requireInteractiveBuildAction(w http.ResponseWriter, r *http.Request) bool {
+	return requireInteractiveAuthorization(w, r, "this build operation requires interactive authorization")
+}
+
+func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Request, buildID string, check projectAuthorizer, scope domain.APITokenScope) (domain.Build, bool) {
 	build, err := h.buildService.GetBuild(r.Context(), buildID)
 	if err != nil {
 		h.writeServiceError(w, err)
@@ -410,7 +459,7 @@ func (h *BuildHandler) authorizeBuildAction(w http.ResponseWriter, r *http.Reque
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, build.ProjectID, check, "project owner or maintainer is required") {
 		return domain.Build{}, false
 	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
+	if scope != "" && !requireAPITokenScope(w, r, scope) {
 		return domain.Build{}, false
 	}
 	return build, true

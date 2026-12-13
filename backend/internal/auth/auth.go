@@ -25,6 +25,7 @@ type contextKey struct{}
 type principalContextKey struct{}
 type authMethodContextKey struct{}
 type credentialContextKey struct{}
+type patRecheckContextKey struct{}
 type machineUseContextKey struct{}
 
 type Method string
@@ -90,6 +91,10 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 				return
 			}
 			if mode == ModeDisabled {
+				if _, attempted := bearerToken(r); attempted {
+					writeUnauthorized(w, "api token auth is not configured")
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -120,6 +125,7 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 				}
 				ctx = WithAuthMethod(ctx, MethodAPIToken)
 				ctx = WithAuthenticatedAPIToken(ctx, authenticated.Token.ID, authenticated.Token.Scopes)
+				ctx = context.WithValue(ctx, patRecheckContextKey{}, cfg.APITokens)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
@@ -324,18 +330,43 @@ func PrincipalFromContext(ctx context.Context) (authorization.Principal, error) 
 }
 
 func bearerToken(r *http.Request) (string, bool) {
-	authorization := strings.TrimSpace(r.Header.Get("Authorization"))
-	if authorization == "" {
-		return "", false
+	headers := r.Header.Values("Authorization")
+	for _, header := range headers {
+		for value := range strings.SplitSeq(header, ",") {
+			parts := strings.Fields(value)
+			if len(parts) == 0 || !strings.EqualFold(parts[0], "Bearer") {
+				continue
+			}
+			if len(headers) != 1 || value != header || len(parts) != 2 {
+				return "", true
+			}
+			return parts[1], true
+		}
 	}
-	parts := strings.Fields(authorization)
-	if len(parts) == 0 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", false
+	return "", false
+}
+
+func BearerToken(request *http.Request) (string, bool) {
+	return bearerToken(request)
+}
+
+func RecheckAPIToken(ctx context.Context, request *http.Request) (authorization.Principal, error) {
+	previous, principalErr := PrincipalFromContext(request.Context())
+	authenticator, configured := request.Context().Value(patRecheckContextKey{}).(APITokenAuthenticator)
+	token, _ := bearerToken(request)
+	if principalErr != nil || previous.APIToken == nil || !configured || token == "" {
+		return authorization.Principal{}, authorization.ErrUnauthenticated
 	}
-	if len(parts) != 2 {
-		return "", true
+	current, authErr := authenticator.AuthenticateAPIToken(ctx, token)
+	if authErr != nil || current.Token.ID != previous.APIToken.ID || current.Token.UserID != previous.ID {
+		return authorization.Principal{}, authorization.ErrUnauthenticated
 	}
-	return parts[1], true
+	trusted, identityErr := WithValidatedHuman(ctx, current.User, current.Token.UserID)
+	if identityErr != nil {
+		return authorization.Principal{}, identityErr
+	}
+	trusted = WithAuthMethod(trusted, MethodAPIToken)
+	return PrincipalFromContext(WithAuthenticatedAPIToken(trusted, current.Token.ID, current.Token.Scopes))
 }
 
 func DisabledModeUser() domain.User {

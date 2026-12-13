@@ -18,7 +18,9 @@ import (
 
 // GetBuildArtifacts godoc
 // @Summary List build artifacts
-// @Description Returns persisted artifact metadata for a build.
+// @Description Returns persisted artifact metadata for a build. Personal API tokens require artifact:read and receive no storage locators or linked execution data.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -60,6 +62,17 @@ func (h *BuildHandler) GetBuildArtifacts(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		responses := make([]patBuildArtifactResponse, 0, len(artifacts))
+		for _, item := range artifacts {
+			responses = append(responses, toPATBuildArtifactResponse(item))
+		}
+		writeDataJSON(w, http.StatusOK, struct {
+			BuildID   string                     `json:"build_id"`
+			Artifacts []patBuildArtifactResponse `json:"artifacts"`
+		}{BuildID: buildID, Artifacts: responses})
+		return
+	}
 	resp := make([]api.BuildArtifactResponse, 0, len(artifacts))
 	for _, item := range artifacts {
 		resp = append(resp, toBuildArtifactResponse(item))
@@ -73,7 +86,9 @@ func (h *BuildHandler) GetBuildArtifacts(w http.ResponseWriter, r *http.Request)
 
 // DownloadBuildArtifact godoc
 // @Summary Download build artifact
-// @Description Streams stored artifact content for a build artifact. Service account bearers require artifact:read and an exact viewer grant on the build's project. The artifact must belong to the requested build.
+// @Description Streams stored artifact content for a build artifact. Personal API tokens require artifact:read and project access. Service account bearers require artifact:read and an exact viewer grant on the build's project. The artifact must belong to the requested build.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce application/octet-stream
 // @Param buildID path string true "Build ID"

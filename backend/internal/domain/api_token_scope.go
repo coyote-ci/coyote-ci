@@ -3,26 +3,38 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
 
-var ErrUnknownAPITokenScope = errors.New("unknown api token scope")
+var (
+	ErrUnknownAPITokenScope   = errors.New("unknown api token scope")
+	ErrAPITokenScopesRequired = errors.New("at least one api token scope is required")
+)
 
 type APITokenScope string
 
 const (
-	APITokenScopeBuildRead    APITokenScope = "build:read"
-	APITokenScopeBuildLogs    APITokenScope = "build:logs"
-	APITokenScopeBuildRun     APITokenScope = "build:run"
-	APITokenScopeArtifactRead APITokenScope = "artifact:read"
+	APITokenScopeBuildRead      APITokenScope = "build:read"
+	APITokenScopeBuildLogs      APITokenScope = "build:logs"
+	APITokenScopeBuildRun       APITokenScope = "build:run"
+	APITokenScopeArtifactRead   APITokenScope = "artifact:read"
+	APITokenScopeProjectRead    APITokenScope = "project:read"
+	APITokenScopeBuildCancel    APITokenScope = "build:cancel"
+	APITokenScopeVersionAssign  APITokenScope = "version:assign"
+	APITokenScopeChannelPromote APITokenScope = "channel:promote"
 )
 
 var apiTokenScopeOrder = []APITokenScope{
 	APITokenScopeArtifactRead,
+	APITokenScopeBuildCancel,
 	APITokenScopeBuildLogs,
 	APITokenScopeBuildRead,
 	APITokenScopeBuildRun,
+	APITokenScopeChannelPromote,
+	APITokenScopeProjectRead,
+	APITokenScopeVersionAssign,
 }
 
 var apiTokenScopeSet = map[APITokenScope]struct{}{
@@ -36,6 +48,31 @@ func APITokenScopes() []APITokenScope {
 	out := make([]APITokenScope, len(apiTokenScopeOrder))
 	copy(out, apiTokenScopeOrder)
 	return out
+}
+
+func IsAPITokenScope(scope APITokenScope) bool {
+	return slices.Contains(apiTokenScopeOrder, scope)
+}
+
+func NormalizeHumanAPITokenScopes(values []string) ([]APITokenScope, error) {
+	if len(values) == 0 {
+		return nil, ErrAPITokenScopesRequired
+	}
+	requested := make(map[APITokenScope]struct{}, len(apiTokenScopeOrder))
+	for _, value := range values {
+		scope := APITokenScope(value)
+		if !IsAPITokenScope(scope) {
+			return nil, ErrUnknownAPITokenScope
+		}
+		requested[scope] = struct{}{}
+	}
+	scopes := make([]APITokenScope, 0, len(requested))
+	for _, scope := range apiTokenScopeOrder {
+		if _, included := requested[scope]; included {
+			scopes = append(scopes, scope)
+		}
+	}
+	return scopes, nil
 }
 
 func NormalizeAPITokenScopes(values []string) ([]APITokenScope, error) {

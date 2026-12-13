@@ -11,7 +11,6 @@ import (
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
-	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
@@ -28,6 +27,9 @@ import (
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds [post]
 func (h *BuildHandler) CreateBuild(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	var req api.CreateBuildRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -38,9 +40,6 @@ func (h *BuildHandler) CreateBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, projectID, auth.CanTriggerBuild, "project owner or maintainer is required") {
-		return
-	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
 		return
 	}
 
@@ -108,6 +107,9 @@ func toCreateBuildSourceInput(sourceInput *api.BuildSourceInput) *buildsvc.Creat
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/pipeline [post]
 func (h *BuildHandler) CreatePipelineBuild(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	var req api.CreatePipelineBuildRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -118,9 +120,6 @@ func (h *BuildHandler) CreatePipelineBuild(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, projectID, auth.CanTriggerBuild, "project owner or maintainer is required") {
-		return
-	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
 		return
 	}
 
@@ -162,6 +161,9 @@ func (h *BuildHandler) CreatePipelineBuild(w http.ResponseWriter, r *http.Reques
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/repo [post]
 func (h *BuildHandler) CreateRepoBuild(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	var req api.CreateRepoBuildRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -172,9 +174,6 @@ func (h *BuildHandler) CreateRepoBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, projectID, auth.CanTriggerBuild, "project owner or maintainer is required") {
-		return
-	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
 		return
 	}
 

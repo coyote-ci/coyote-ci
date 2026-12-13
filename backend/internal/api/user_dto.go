@@ -35,7 +35,7 @@ type MeResponse struct {
 type CreateAPITokenRequest struct {
 	Name      string   `json:"name"`
 	ExpiresAt *string  `json:"expires_at,omitempty"`
-	Scopes    []string `json:"scopes,omitempty"`
+	Scopes    []string `json:"scopes" binding:"required,min=1" enums:"project:read,build:read,build:logs,build:run,build:cancel,artifact:read,version:assign,channel:promote"`
 }
 
 type APITokenResponse struct {

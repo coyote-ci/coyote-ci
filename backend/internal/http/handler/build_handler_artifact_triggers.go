@@ -16,7 +16,9 @@ import (
 
 // GetBuildArtifactTriggers godoc
 // @Summary List build artifact trigger deliveries
-// @Description Returns persisted producer-side artifact trigger delivery records for a build.
+// @Description Returns persisted producer-side artifact trigger delivery records for a build. Personal API tokens require build:read and receive only minimal delivery status and counts for consumer projects the owner can read.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -43,11 +45,6 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	artifacts, err := h.buildService.GetBuildArtifacts(r.Context(), buildID)
-	if err != nil {
-		h.writeServiceError(w, err)
-		return
-	}
 	views, err := h.jobs.ListArtifactTriggerDeliveriesByProducerBuildID(r.Context(), buildID)
 	if err != nil {
 		if err == service.ErrJobArtifactTriggerDeliveryRepositoryNotConfigured {
@@ -55,6 +52,15 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 			return
 		}
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		h.writePATArtifactTriggerDiagnostics(w, r, build, views)
+		return
+	}
+	artifacts, err := h.buildService.GetBuildArtifacts(r.Context(), buildID)
+	if err != nil {
+		h.writeServiceError(w, err)
 		return
 	}
 
@@ -93,6 +99,49 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (h *BuildHandler) writePATArtifactTriggerDiagnostics(w http.ResponseWriter, r *http.Request, build domain.Build, views []service.ArtifactTriggerDeliveryView) {
+	type deliveryStatus struct {
+		ID     string `json:"delivery_id"`
+		Status string `json:"status"`
+	}
+	response := struct {
+		BuildID                  string                                          `json:"build_id"`
+		BuildTriggerKind         string                                          `json:"build_trigger_kind"`
+		RecursiveDispatchBlocked bool                                            `json:"recursive_dispatch_blocked"`
+		Summary                  api.BuildArtifactTriggerDeliverySummaryResponse `json:"summary"`
+		Deliveries               []deliveryStatus                                `json:"deliveries"`
+	}{BuildID: build.ID, BuildTriggerKind: string(build.Trigger.Kind), RecursiveDispatchBlocked: build.Trigger.Kind == domain.BuildTriggerKindArtifact, Deliveries: make([]deliveryStatus, 0, len(views))}
+	projectIDs := make([]string, 0, len(views))
+	for _, view := range views {
+		if view.ConsumerProjectID != nil {
+			projectIDs = append(projectIDs, *view.ConsumerProjectID)
+		}
+	}
+	allowedProjects, roleErr := allowedProjectsForUser(r.Context(), h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	if roleErr != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	for _, view := range views {
+		if view.ConsumerProjectID == nil {
+			continue
+		}
+		if _, allowed := allowedProjects[*view.ConsumerProjectID]; allowedProjects != nil && !allowed {
+			continue
+		}
+		delivery := view.Delivery
+		response.Deliveries = append(response.Deliveries, deliveryStatus{ID: delivery.ID, Status: string(delivery.Status)})
+		response.Summary.DeliveryCount++
+		switch delivery.Status {
+		case domain.ArtifactTriggerDeliveryStatusQueued:
+			response.Summary.QueuedCount++
+		case domain.ArtifactTriggerDeliveryStatusFailed:
+			response.Summary.FailedCount++
+		}
+	}
+	writeDataJSON(w, http.StatusOK, response)
+}
+
 // RetryArtifactTriggerDelivery godoc
 // @Summary Retry artifact trigger delivery
 // @Description Retries a failed artifact-trigger delivery by delivery id.
@@ -106,6 +155,9 @@ func (h *BuildHandler) GetBuildArtifactTriggers(w http.ResponseWriter, r *http.R
 // @Failure 500 {object} api.ErrorResponse
 // @Router /artifact-trigger-deliveries/{deliveryID}/retry [post]
 func (h *BuildHandler) RetryArtifactTriggerDelivery(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	deliveryID := strings.TrimSpace(chi.URLParam(r, "deliveryID"))
 	if deliveryID == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "delivery id is required")
@@ -121,9 +173,6 @@ func (h *BuildHandler) RetryArtifactTriggerDelivery(w http.ResponseWriter, r *ht
 		return
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, view.Delivery.ProducerProjectID, auth.CanTriggerBuild, "project owner or maintainer is required") {
-		return
-	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
 		return
 	}
 	retryResult, err := h.jobs.RetryArtifactTriggerDelivery(r.Context(), deliveryID)

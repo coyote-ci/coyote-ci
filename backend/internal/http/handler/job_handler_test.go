@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
@@ -101,6 +102,45 @@ func TestJobHandler_CreateListGetUpdateRunNow(t *testing.T) {
 	if getRes.Code != http.StatusOK {
 		t.Fatalf("expected get status %d, got %d", http.StatusOK, getRes.Code)
 	}
+	t.Run("PAT discovery returns only saved-job metadata", func(t *testing.T) {
+		for _, endpoint := range []struct {
+			request *http.Request
+			handle  http.HandlerFunc
+			list    bool
+		}{
+			{request: listReq, handle: h.ListJobs, list: true},
+			{request: getReq, handle: h.GetJob},
+		} {
+			denied := httptest.NewRecorder()
+			buildReadCtx := auth.WithAuthenticatedAPIToken(endpoint.request.Context(), "pat-id", []domain.APITokenScope{domain.APITokenScopeBuildRead})
+			endpoint.handle(denied, endpoint.request.WithContext(buildReadCtx))
+			if denied.Code != http.StatusForbidden {
+				t.Fatalf("PAT discovery with build:read only: status = %d", denied.Code)
+			}
+
+			response := httptest.NewRecorder()
+			ctx := auth.WithAuthenticatedAPIToken(endpoint.request.Context(), "pat-id", []domain.APITokenScope{domain.APITokenScopeProjectRead})
+			endpoint.handle(response, endpoint.request.WithContext(ctx))
+			if response.Code != http.StatusOK {
+				t.Fatalf("PAT discovery status = %d", response.Code)
+			}
+			metadata := decodeDataMap(t, response)
+			if endpoint.list {
+				items, listOK := metadata["jobs"].([]any)
+				if !listOK || len(items) != 1 {
+					t.Fatalf("unexpected PAT jobs list: %v", metadata)
+				}
+				item, itemOK := items[0].(map[string]any)
+				if !itemOK {
+					t.Fatalf("unexpected PAT jobs list item: %v", items[0])
+				}
+				metadata = item
+			}
+			if len(metadata) != 6 || metadata["id"] != jobID || metadata["project_id"] != "project-1" || metadata["name"] != "backend-ci" || metadata["enabled"] != true || metadata["created_at"] == nil || metadata["updated_at"] == nil {
+				t.Fatalf("unexpected PAT discovery metadata: %v", metadata)
+			}
+		}
+	})
 
 	updateBody := `{"enabled":false,"push_enabled":false,"push_branch":"","managed_image":null}`
 	updateReq := addURLParam(httptest.NewRequest(http.MethodPut, "/jobs/"+jobID, bytes.NewBufferString(updateBody)), "jobID", jobID)

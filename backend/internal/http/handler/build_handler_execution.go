@@ -26,7 +26,9 @@ const (
 
 // GetBuildSteps godoc
 // @Summary Get build steps
-// @Description Returns steps for a build.
+// @Description Returns steps for a build. Personal API tokens require build:read and receive step metadata and sanitized diagnostics without commands, environment, or raw logs.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -53,20 +55,43 @@ func (h *BuildHandler) GetBuildSteps(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
-
 	jobs, err := h.buildService.GetJobsByBuildID(r.Context(), id)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
+	jobByStepID := make(map[string]domain.ExecutionJob, len(jobs))
+	for _, job := range jobs {
+		jobByStepID[job.StepID] = job
+	}
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		response := make([]patBuildStepResponse, 0, len(steps))
+		for _, step := range steps {
+			item := patBuildStepResponse{
+				ID: step.ID, BuildID: step.BuildID, StepIndex: step.StepIndex, GroupName: step.GroupName,
+				Name: step.Name, Status: string(step.Status), ExitCode: step.ExitCode,
+				StartedAt: formatOptionalTime(step.StartedAt), FinishedAt: formatOptionalTime(step.FinishedAt),
+			}
+			if job, linked := jobByStepID[step.ID]; linked && job.BuildID == id {
+				diagnostic, notices := toExecutionDiagnosticResponse(&job), toExecutionNotices(job.Diagnostic)
+				if diagnostic != nil || len(notices) > 0 {
+					item.Job = &patStepDiagnostics{Diagnostic: diagnostic, Notices: notices}
+				}
+			}
+			response = append(response, item)
+		}
+		sort.Slice(response, func(left, right int) bool { return response[left].StepIndex < response[right].StepIndex })
+		writeDataJSON(w, http.StatusOK, struct {
+			BuildID string                 `json:"build_id"`
+			Steps   []patBuildStepResponse `json:"steps"`
+		}{BuildID: id, Steps: response})
+		return
+	}
+
 	outputs, err := h.buildService.GetJobOutputsByBuildID(r.Context(), id)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
-	}
-	jobByStepID := map[string]domain.ExecutionJob{}
-	for _, job := range jobs {
-		jobByStepID[job.StepID] = job
 	}
 	outputsByJobID := map[string][]domain.ExecutionJobOutput{}
 	for _, output := range outputs {
@@ -95,7 +120,9 @@ func (h *BuildHandler) GetBuildSteps(w http.ResponseWriter, r *http.Request) {
 
 // GetBuildLogs godoc
 // @Summary Get build logs
-// @Description Returns log lines for a build.
+// @Description Returns log lines for a build. Personal API tokens require build:logs.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -277,6 +304,9 @@ func resolveRequestedBuildLogStep(steps []domain.BuildStep, request buildLogsReq
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/queue [post]
 func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	var req api.QueueBuildRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -291,7 +321,7 @@ func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	h.transitionBuild(w, r, auth.CanTriggerBuild, func(ctx context.Context, id string) (domain.Build, error) {
+	h.transitionBuild(w, r, auth.CanTriggerBuild, "", func(ctx context.Context, id string) (domain.Build, error) {
 		return h.buildService.QueueBuildWithTemplateAndCustomSteps(ctx, id, req.Template, customSteps)
 	})
 }
@@ -309,7 +339,9 @@ func (h *BuildHandler) QueueBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/start [post]
 func (h *BuildHandler) StartBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, h.buildService.StartBuild)
+	if requireInteractiveBuildAction(w, r) {
+		h.transitionBuild(w, r, auth.CanTriggerBuild, "", h.buildService.StartBuild)
+	}
 }
 
 // CompleteBuild godoc
@@ -325,7 +357,9 @@ func (h *BuildHandler) StartBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/complete [post]
 func (h *BuildHandler) CompleteBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, h.buildService.CompleteBuild)
+	if requireInteractiveBuildAction(w, r) {
+		h.transitionBuild(w, r, auth.CanTriggerBuild, "", h.buildService.CompleteBuild)
+	}
 }
 
 // FailBuild godoc
@@ -341,12 +375,16 @@ func (h *BuildHandler) CompleteBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/fail [post]
 func (h *BuildHandler) FailBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanTriggerBuild, h.buildService.FailBuild)
+	if requireInteractiveBuildAction(w, r) {
+		h.transitionBuild(w, r, auth.CanTriggerBuild, "", h.buildService.FailBuild)
+	}
 }
 
 // CancelBuild godoc
 // @Summary Cancel build
-// @Description Marks a queued or running build as canceled and terminalizes cancellable steps/jobs.
+// @Description Marks a queued or running build as canceled and terminalizes cancellable steps/jobs. Personal API tokens require build:cancel and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -357,16 +395,16 @@ func (h *BuildHandler) FailBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/cancel [post]
 func (h *BuildHandler) CancelBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanCancelBuild, h.buildService.CancelBuild)
+	h.transitionBuild(w, r, auth.CanCancelBuild, domain.APITokenScopeBuildCancel, h.buildService.CancelBuild)
 }
 
-func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, check projectAuthorizer, transition func(ctx context.Context, id string) (domain.Build, error)) {
+func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, check projectAuthorizer, scope domain.APITokenScope, transition func(ctx context.Context, id string) (domain.Build, error)) {
 	id := chi.URLParam(r, "buildID")
 	if id == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "build id is required")
 		return
 	}
-	if _, ok := h.authorizeBuildAction(w, r, id, check); !ok {
+	if _, ok := h.authorizeBuildAction(w, r, id, check, scope); !ok {
 		return
 	}
 
@@ -376,7 +414,7 @@ func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 
-	writeDataJSON(w, http.StatusOK, toBuildResponse(build))
+	writeBuildActionResponse(w, r, http.StatusOK, build)
 }
 
 // RetryJob godoc
@@ -392,6 +430,9 @@ func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, c
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/jobs/{jobID}/retry [post]
 func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveBuildAction(w, r) {
+		return
+	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "jobID"))
 	if jobID == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "job id is required")
@@ -403,7 +444,7 @@ func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
-	if _, ok := h.authorizeBuildAction(w, r, job.BuildID, auth.CanTriggerBuild); !ok {
+	if _, ok := h.authorizeBuildAction(w, r, job.BuildID, auth.CanTriggerBuild, ""); !ok {
 		return
 	}
 
@@ -433,7 +474,9 @@ func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
 
 // RerunBuild godoc
 // @Summary Rerun build
-// @Description Creates a new queued build using the source, trigger, job, and step context from an existing build.
+// @Description Creates a new queued build from an existing build. Personal API tokens require build:run, can replay only saved-job builds, and receive build metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -450,7 +493,12 @@ func (h *BuildHandler) RerunBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, ok := h.authorizeBuildAction(w, r, buildID, auth.CanTriggerBuild); !ok {
+	source, ok := h.authorizeBuildAction(w, r, buildID, auth.CanTriggerBuild, domain.APITokenScopeBuildRun)
+	if !ok {
+		return
+	}
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT && (source.JobID == nil || strings.TrimSpace(*source.JobID) == "") {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "api tokens can only replay saved-job builds")
 		return
 	}
 
@@ -460,5 +508,5 @@ func (h *BuildHandler) RerunBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeDataJSON(w, http.StatusOK, toBuildResponse(build))
+	writeBuildActionResponse(w, r, http.StatusOK, build)
 }

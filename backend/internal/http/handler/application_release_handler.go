@@ -30,7 +30,8 @@ func (h *ApplicationReleaseHandler) SetAuthorization(mode auth.Mode, roles auth.
 
 // Get godoc
 // @Summary Get application release
-// @Description Returns a generic application release and its expected output publication state.
+// @Description Returns an application release and output state. Personal API tokens require build:read and artifact:read and receive no raw failure text or execution links.
+// @Failure 401 {object} api.ErrorResponse
 // @Tags application-releases
 // @Produce json
 // @Param releaseID path string true "Application release ID"
@@ -45,12 +46,13 @@ func (h *ApplicationReleaseHandler) Get(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	writeDataJSON(w, http.StatusOK, applicationReleaseResponse(release))
+	writeApplicationRelease(w, r, release, true)
 }
 
 // GetByBuild godoc
 // @Summary Get application release for build
-// @Description Returns the generic application release associated with a build.
+// @Description Returns the application release associated with a build. Personal API tokens require build:read and artifact:read and receive no raw failure text or execution links.
+// @Failure 401 {object} api.ErrorResponse
 // @Tags application-releases
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -79,15 +81,17 @@ func (h *ApplicationReleaseHandler) GetByBuild(w http.ResponseWriter, r *http.Re
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
-	if !authorizeProject(w, r, h.authMode, h.projectRoles, release.ProjectID, auth.CanReadProjectResources, "project membership is required") || !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !authorizeProject(w, r, h.authMode, h.projectRoles, release.ProjectID, auth.CanReadProjectResources, "project membership is required") ||
+		!requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) || !requireAPITokenScope(w, r, domain.APITokenScopeArtifactRead) {
 		return
 	}
-	writeDataJSON(w, http.StatusOK, applicationReleaseResponse(release))
+	writeApplicationRelease(w, r, release, true)
 }
 
 // PromoteStable godoc
 // @Summary Promote application release to stable
-// @Description Moves the generic stable channel to a complete job-backed application release.
+// @Description Moves the stable channel to a complete job-backed application release. Personal API tokens require channel:promote and receive only the release summary.
+// @Failure 401 {object} api.ErrorResponse
 // @Tags application-releases
 // @Produce json
 // @Param releaseID path string true "Application release ID"
@@ -121,7 +125,7 @@ func (h *ApplicationReleaseHandler) PromoteStable(w http.ResponseWriter, r *http
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
-	writeDataJSON(w, http.StatusOK, applicationReleaseResponse(promoted))
+	writeApplicationRelease(w, r, promoted, false)
 }
 
 func (h *ApplicationReleaseHandler) loadAuthorized(w http.ResponseWriter, r *http.Request, manage bool) (domain.ApplicationRelease, bool) {
@@ -147,26 +151,78 @@ func (h *ApplicationReleaseHandler) loadAuthorized(w http.ResponseWriter, r *htt
 	message := "project membership is required"
 	scope := domain.APITokenScopeBuildRead
 	if manage {
-		check, message, scope = auth.CanManageProjectJobs, "project owner or maintainer is required", domain.APITokenScopeBuildRun
+		check, message, scope = auth.CanManageProjectJobs, "project owner or maintainer is required", domain.APITokenScopeChannelPromote
 	}
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, release.ProjectID, check, message) || !requireAPITokenScope(w, r, scope) {
 		return domain.ApplicationRelease{}, false
 	}
+	if !manage && !requireAPITokenScope(w, r, domain.APITokenScopeArtifactRead) {
+		return domain.ApplicationRelease{}, false
+	}
 	return release, true
+}
+
+type patApplicationReleaseOutput struct {
+	ID                   string  `json:"id"`
+	Kind                 string  `json:"kind"`
+	Key                  string  `json:"key"`
+	Name                 string  `json:"name"`
+	Status               string  `json:"status"`
+	TargetImageReference string  `json:"target_image_reference,omitempty"`
+	ImmutableReference   string  `json:"immutable_reference,omitempty"`
+	ArtifactID           *string `json:"artifact_id,omitempty"`
+}
+
+type patApplicationReleaseResponse struct {
+	ID                 string                        `json:"id"`
+	BuildID            string                        `json:"build_id"`
+	ProjectID          string                        `json:"project_id"`
+	JobID              *string                       `json:"job_id,omitempty"`
+	ApplicationVersion string                        `json:"application_version"`
+	Status             string                        `json:"status"`
+	AutoChannel        string                        `json:"auto_channel,omitempty"`
+	Outputs            []patApplicationReleaseOutput `json:"outputs"`
+}
+
+func writeApplicationRelease(w http.ResponseWriter, r *http.Request, release domain.ApplicationRelease, includeOutputs bool) {
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); !pat {
+		writeDataJSON(w, http.StatusOK, applicationReleaseResponse(release))
+		return
+	}
+	response := patApplicationReleaseResponse{
+		ID: release.ID, BuildID: release.BuildID, ProjectID: release.ProjectID, JobID: release.JobID,
+		ApplicationVersion: release.ApplicationVersion, Status: string(release.Status), AutoChannel: release.AutoChannelName,
+		Outputs: []patApplicationReleaseOutput{},
+	}
+	if includeOutputs {
+		for _, output := range release.Outputs {
+			response.Outputs = append(response.Outputs, patApplicationReleaseOutput{
+				ID: output.ID, Kind: string(output.Kind), Key: output.OutputKey, Name: output.DisplayName, Status: string(output.Status),
+				TargetImageReference: releaseOutputImageTarget(output), ImmutableReference: output.ImmutableReference, ArtifactID: output.ArtifactID,
+			})
+		}
+	}
+	writeDataJSON(w, http.StatusOK, response)
+}
+
+func releaseOutputImageTarget(output domain.ApplicationReleaseOutput) string {
+	if output.Kind != domain.ApplicationReleaseOutputImage {
+		return ""
+	}
+	var definition struct {
+		TargetImageReference string `json:"target_image_reference"`
+	}
+	if decodeErr := json.Unmarshal([]byte(output.DefinitionJSON), &definition); decodeErr != nil {
+		return ""
+	}
+	return definition.TargetImageReference
 }
 
 func applicationReleaseResponse(release domain.ApplicationRelease) api.ApplicationReleaseResponse {
 	outputs := make([]api.ApplicationReleaseOutputResponse, 0, len(release.Outputs))
 	for _, output := range release.Outputs {
 		response := api.ApplicationReleaseOutputResponse{ID: output.ID, Kind: string(output.Kind), Key: output.OutputKey, Name: output.DisplayName, Status: string(output.Status), ImmutableReference: output.ImmutableReference, FailureReason: output.FailureReason, ArtifactID: output.ArtifactID, ExecutionJobID: output.ExecutionJobID}
-		if output.Kind == domain.ApplicationReleaseOutputImage {
-			var definition struct {
-				TargetImageReference string `json:"target_image_reference"`
-			}
-			if err := json.Unmarshal([]byte(output.DefinitionJSON), &definition); err == nil {
-				response.TargetImageReference = definition.TargetImageReference
-			}
-		}
+		response.TargetImageReference = releaseOutputImageTarget(output)
 		outputs = append(outputs, response)
 	}
 	return api.ApplicationReleaseResponse{ID: release.ID, BuildID: release.BuildID, ProjectID: release.ProjectID, JobID: release.JobID, ApplicationVersion: release.ApplicationVersion, Status: string(release.Status), AutoChannel: release.AutoChannelName, FailureReason: release.FailureReason, Outputs: outputs}

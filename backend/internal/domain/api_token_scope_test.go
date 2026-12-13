@@ -10,9 +10,13 @@ func TestAPITokenScopesReturnsCopyInDisplayOrder(t *testing.T) {
 	got := APITokenScopes()
 	want := []APITokenScope{
 		APITokenScopeArtifactRead,
+		APITokenScopeBuildCancel,
 		APITokenScopeBuildLogs,
 		APITokenScopeBuildRead,
 		APITokenScopeBuildRun,
+		APITokenScopeChannelPromote,
+		APITokenScopeProjectRead,
+		APITokenScopeVersionAssign,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("expected scopes %v, got %v", want, got)
@@ -53,6 +57,31 @@ func TestNormalizeAPITokenScopes(t *testing.T) {
 			t.Fatalf("expected unknown scope error, got %v", err)
 		}
 	})
+}
+
+func TestNormalizeHumanAPITokenScopes(t *testing.T) {
+	for _, test := range []struct {
+		input   []string
+		want    []APITokenScope
+		wantErr error
+	}{
+		{wantErr: ErrAPITokenScopesRequired},
+		{input: []string{"build:run", ""}, wantErr: ErrUnknownAPITokenScope},
+		{input: []string{" build:run"}, wantErr: ErrUnknownAPITokenScope},
+		{input: []string{"*"}, wantErr: ErrUnknownAPITokenScope},
+		{input: []string{"enterprise:admin"}, wantErr: ErrUnknownAPITokenScope},
+		{input: []string{"release:publish"}, wantErr: ErrUnknownAPITokenScope},
+		{input: []string{"artifact:write"}, wantErr: ErrUnknownAPITokenScope},
+		{input: []string{"version:assign", "project:read", "channel:promote", "build:cancel", "build:cancel"}, want: []APITokenScope{
+			APITokenScopeBuildCancel, APITokenScopeChannelPromote, APITokenScopeProjectRead, APITokenScopeVersionAssign,
+		}},
+		{input: []string{"build:run"}, want: []APITokenScope{APITokenScopeBuildRun}},
+	} {
+		scopes, scopeErr := NormalizeHumanAPITokenScopes(test.input)
+		if scopeErr != test.wantErr || !reflect.DeepEqual(scopes, test.want) {
+			t.Errorf("normalize(%q) = %v, %v; want %v, %v", test.input, scopes, scopeErr, test.want, test.wantErr)
+		}
+	}
 }
 
 func TestCloneAPITokenScopes(t *testing.T) {

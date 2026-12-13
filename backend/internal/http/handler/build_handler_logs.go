@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -10,13 +11,17 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 // GetBuildStepLogs godoc
 // @Summary Get build step logs
-// @Description Returns persisted log chunks for a build step.
+// @Description Returns persisted log chunks for a build step. Personal API tokens require build:logs.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce json
 // @Param buildID path string true "Build ID"
@@ -101,7 +106,9 @@ func (h *BuildHandler) GetBuildStepLogs(w http.ResponseWriter, r *http.Request) 
 
 // StreamBuildStepLogs godoc
 // @Summary Stream build step logs
-// @Description Streams build step log chunks over SSE with cursor resume support.
+// @Description Streams build step log chunks over SSE with cursor resume support. Personal API tokens require build:logs. Failed stream reauthorization closes the connection without an error event.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags builds
 // @Produce text/event-stream
 // @Param buildID path string true "Build ID"
@@ -118,7 +125,8 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "build id is required")
 		return
 	}
-	if _, ok := h.authorizeBuildRead(w, r, buildID); !ok {
+	build, ok := h.authorizeBuildRead(w, r, buildID)
+	if !ok {
 		return
 	}
 	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildLogs) {
@@ -146,7 +154,34 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	_, pat := auth.CurrentAuthenticatedAPIToken(r.Context())
+	controller := http.NewResponseController(w)
+	const patIOTimeout = 2 * time.Second
+	setWriteDeadline := func() bool {
+		if !pat {
+			return true
+		}
+		deadlineErr := controller.SetWriteDeadline(time.Now().Add(patIOTimeout))
+		return deadlineErr == nil || errors.Is(deadlineErr, http.ErrNotSupported)
+	}
+	if pat {
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+	}
+	var recheck <-chan time.Time
+	if pat {
+		w.Header().Set("Cache-Control", "no-store")
+		interval := h.patStreamRecheckInterval
+		if interval <= 0 {
+			interval = 15 * time.Second
+		}
+		patTicker := time.NewTicker(interval)
+		defer patTicker.Stop()
+		recheck = patTicker.C
+	}
 
+	if !setWriteDeadline() {
+		return
+	}
 	writeSSEComment(w, "connected")
 	flusher.Flush()
 
@@ -158,9 +193,29 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 	defer ticker.Stop()
 
 	for {
-		chunks, err := h.buildService.GetStepLogChunks(ctx, buildID, stepIndex, after, 500)
+		if pat {
+			select {
+			case <-ctx.Done():
+				return
+			case <-recheck:
+				if !h.recheckPATStream(r, build.ProjectID) {
+					return
+				}
+			default:
+			}
+		}
+		readCtx := ctx
+		cancelRead := func() {}
+		if pat {
+			readCtx, cancelRead = context.WithTimeout(ctx, patIOTimeout)
+		}
+		chunks, err := h.buildService.GetStepLogChunks(readCtx, buildID, stepIndex, after, 500)
+		cancelRead()
 		if err != nil {
 			if errors.Is(err, buildsvc.ErrBuildNotFound) {
+				return
+			}
+			if pat {
 				return
 			}
 			writeSSEEvent(w, "error", 0, map[string]string{"message": err.Error()})
@@ -168,7 +223,21 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 			return
 		}
 
+		if !setWriteDeadline() {
+			return
+		}
 		for _, chunk := range chunks {
+			if pat {
+				select {
+				case <-ctx.Done():
+					return
+				case <-recheck:
+					if !h.recheckPATStream(r, build.ProjectID) || !setWriteDeadline() {
+						return
+					}
+				default:
+				}
+			}
 			resp := toStepLogChunkResponse(chunk)
 			writeSSEEvent(w, "chunk", chunk.SequenceNo, resp)
 			after = chunk.SequenceNo
@@ -179,12 +248,27 @@ func (h *BuildHandler) StreamBuildStepLogs(w http.ResponseWriter, r *http.Reques
 		case <-ctx.Done():
 			return
 		case <-deadlineTimer.C:
-			writeSSEEvent(w, "timeout", 0, map[string]string{"message": "maximum stream duration exceeded"})
-			flusher.Flush()
+			if setWriteDeadline() {
+				writeSSEEvent(w, "timeout", 0, map[string]string{"message": "maximum stream duration exceeded"})
+				flusher.Flush()
+			}
 			return
 		case <-ticker.C:
+		case <-recheck:
+			if !h.recheckPATStream(r, build.ProjectID) {
+				return
+			}
 		}
 	}
+}
+
+func (h *BuildHandler) recheckPATStream(request *http.Request, projectID string) bool {
+	ctx, cancel := context.WithTimeout(request.Context(), 2*time.Second)
+	defer cancel()
+	principal, principalErr := auth.RecheckAPIToken(ctx, request)
+	authorizer := authorization.NewAuthorizer(false, h.projectRoles)
+	return principalErr == nil && authorizer.RequireCredentialScopes(principal, domain.APITokenScopeBuildLogs) == nil &&
+		authorizer.RequireProjectRole(ctx, principal, projectID, domain.ProjectMemberRoleViewer) == nil
 }
 
 func parseStepIndex(w http.ResponseWriter, r *http.Request) (int, bool) {

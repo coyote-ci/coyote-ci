@@ -165,6 +165,25 @@ func (a Authorizer) RequireAPITokenScope(principal Principal, scope domain.APITo
 	return &MissingAPITokenScopeError{Scope: scope}
 }
 
+func (a Authorizer) RequireCredentialScopes(principal Principal, scopes ...domain.APITokenScope) error {
+	if a.AuthDisabled || (principal.APIToken == nil && principal.Kind != PrincipalKindServiceAccount) {
+		return ErrUnauthenticated
+	}
+	if principal.Kind == PrincipalKindServiceAccount {
+		if principal.APIToken != nil || principal.ID == "" || principal.GlobalRole != domain.GlobalRoleUser || !domain.ValidServiceAccountCredentialScopes(principal.MachineScopes) {
+			return ErrUnauthenticated
+		}
+	} else if !principal.isAuthenticatedHuman() || strings.TrimSpace(principal.APIToken.ID) == "" {
+		return ErrUnauthenticated
+	}
+	for _, scope := range scopes {
+		if scopeErr := a.RequireAPITokenScope(principal, scope); scopeErr != nil {
+			return scopeErr
+		}
+	}
+	return nil
+}
+
 func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, projectIDs []string, minimum domain.ProjectMemberRole) (map[string]struct{}, error) {
 	if !a.AuthDisabled && !principal.isAuthenticatedHuman() {
 		return nil, ErrUnauthenticated

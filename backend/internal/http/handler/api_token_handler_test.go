@@ -51,6 +51,9 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 
 	createReq := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"fixtures","expires_at":"`+expiresAt+`","scopes":["build:logs","build:read"]}`))
 	createReq = withUserAndAuthMethod(createReq, user, method)
+	if method == auth.MethodOIDC {
+		createReq.Header.Set("Origin", "http://example.com")
+	}
 	createRes := httptest.NewRecorder()
 	h.CreateMyToken(createRes, createReq)
 	if createRes.Code != http.StatusCreated {
@@ -97,6 +100,9 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 
 	revokeReq := addURLParam(httptest.NewRequest(http.MethodDelete, "/api/me/tokens/"+createBody.Data.ID, nil), "token_id", createBody.Data.ID)
 	revokeReq = withUserAndAuthMethod(revokeReq, user, method)
+	if method == auth.MethodOIDC {
+		revokeReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
 	revokeRes := httptest.NewRecorder()
 	h.RevokeMyToken(revokeRes, revokeReq)
 	if revokeRes.Code != http.StatusNoContent {
@@ -111,6 +117,79 @@ func withUserAndAuthMethod(req *http.Request, user domain.User, method auth.Meth
 	ctx := withTestUser(req.Context(), user)
 	ctx = auth.WithAuthMethod(ctx, method)
 	return req.WithContext(ctx)
+}
+
+func TestAPITokenHandler_RejectsCrossOriginMutations(t *testing.T) {
+	// A denial must happen before any token service call.
+	h := NewAPITokenHandler(nil)
+	user := domain.User{ID: "user-1", Email: "dev@example.com", GlobalRole: domain.GlobalRoleUser}
+	for _, authMethod := range []auth.Method{auth.MethodOIDC, auth.MethodHeader} {
+		for _, operation := range []struct {
+			method string
+			handle http.HandlerFunc
+		}{
+			{http.MethodPost, h.CreateMyToken},
+			{http.MethodDelete, h.RevokeMyToken},
+		} {
+			for _, test := range []struct {
+				name    string
+				origins []string
+				site    string
+			}{
+				{name: "foreign origin", origins: []string{"https://untrusted.example"}},
+				{name: "foreign origin contradicts same origin", origins: []string{"https://untrusted.example"}, site: "same-origin"},
+				{name: "different scheme", origins: []string{"http://coyote.example"}},
+				{name: "empty origin", origins: []string{""}},
+				{name: "same site different origin", site: "same-site"},
+				{name: "cross site", site: "cross-site"},
+				{name: "duplicate origin", origins: []string{"https://coyote.example", "https://untrusted.example"}},
+			} {
+				t.Run(string(authMethod)+"/"+operation.method+"/"+test.name, func(t *testing.T) {
+					request := httptest.NewRequest(operation.method, "https://coyote.example/api/me/tokens", nil)
+					request = withUserAndAuthMethod(request, user, authMethod)
+					for _, origin := range test.origins {
+						request.Header.Add("Origin", origin)
+					}
+					if test.site != "" {
+						request.Header.Set("Sec-Fetch-Site", test.site)
+					}
+					response := httptest.NewRecorder()
+					operation.handle(response, request)
+					if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "same-origin request required") {
+						t.Fatalf("expected same-origin denial, got status %d", response.Code)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAPITokenHandler_OIDCRequiresOriginEvidence(t *testing.T) {
+	h := NewAPITokenHandler(nil)
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		request := httptest.NewRequest(method, "https://coyote.example/api/me/tokens", nil)
+		request = request.WithContext(auth.WithAuthMethod(request.Context(), auth.MethodOIDC))
+		if !h.rejectCrossOriginMutation(httptest.NewRecorder(), request) {
+			t.Errorf("%s accepted OIDC mutation without browser origin evidence", method)
+		}
+		request.Header.Set("Sec-Fetch-Site", "none")
+		if !h.rejectCrossOriginMutation(httptest.NewRecorder(), request) {
+			t.Errorf("%s accepted a navigation signal as same-origin evidence", method)
+		}
+	}
+}
+
+func TestAPITokenHandler_PublicOriginThroughReverseProxy(t *testing.T) {
+	h := NewAPITokenHandler(nil).WithPublicOrigin("https://coyote.example/coyote")
+	request := httptest.NewRequest(http.MethodPost, "http://backend:8080/api/me/tokens", nil)
+	request.Header.Set("Origin", "https://coyote.example")
+	if h.rejectCrossOriginMutation(httptest.NewRecorder(), request) {
+		t.Fatal("configured public origin was denied behind TLS termination")
+	}
+	request.Header.Set("Origin", "http://backend:8080")
+	if !h.rejectCrossOriginMutation(httptest.NewRecorder(), request) {
+		t.Fatal("internal origin was accepted instead of the configured public origin")
+	}
 }
 
 func TestAPITokenHandler_APITokenAuthCannotManageTokens(t *testing.T) {

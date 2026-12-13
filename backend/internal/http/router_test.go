@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -776,6 +778,10 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 				path := "/api/users/" + admin.ID
 				const demote = `{"global_role":"user"}`
 				request(method, path, demote, true, http.StatusUnauthorized)
+				if bearer != "" {
+					request(method, path, demote, false, http.StatusForbidden)
+					return
+				}
 				conflict := request(method, path, demote, false, http.StatusConflict)
 				var payload api.ErrorResponse
 				if decodeErr := json.Unmarshal(conflict.Body.Bytes(), &payload); decodeErr != nil || payload.Error.Code != "conflict" ||
@@ -1314,7 +1320,8 @@ func newRBACTestRouter(t *testing.T, withVersionTags ...bool) rbacRouterFixture 
 	membershipService := service.NewProjectMembershipService(projectRepo, membershipRepo)
 	projectService := service.NewProjectService(projectRepo)
 	userService := service.NewUserService(userRepo)
-	apiTokenService := service.NewAPITokenService(repositorymemory.NewAPITokenRepository(), userRepo)
+	apiTokenRepo := repositorymemory.NewAPITokenRepository()
+	apiTokenService := service.NewAPITokenService(apiTokenRepo, userRepo)
 	buildSvc := buildsvc.NewBuildService(buildRepo, nil, nil)
 	jobSvc := service.NewJobService(jobRepo, buildSvc).WithProjectRepository(projectRepo)
 
@@ -1346,18 +1353,19 @@ func newRBACTestRouter(t *testing.T, withVersionTags ...bool) rbacRouterFixture 
 	}
 	tokens := map[string]string{}
 	tokenIDs := map[string]string{}
-	tokenScopesByUserID := map[string][]string{
-		"viewer-rbac":     {string(domain.APITokenScopeBuildRead)},
-		"maintainer-rbac": {string(domain.APITokenScopeBuildRun)},
-		"outsider-rbac":   {string(domain.APITokenScopeBuildRead)},
+	tokenScopesByUserID := map[string][]domain.APITokenScope{
+		"viewer-rbac":     {domain.APITokenScopeBuildRead, domain.APITokenScopeProjectRead},
+		"maintainer-rbac": {domain.APITokenScopeBuildRun, domain.APITokenScopeVersionAssign, domain.APITokenScopeChannelPromote},
+		"outsider-rbac":   {domain.APITokenScopeProjectRead},
 	}
 	for _, user := range users {
-		created, tokenErr := apiTokenService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: user.ID, Name: "test-token", Scopes: tokenScopesByUserID[user.ID]})
+		plaintext := service.APITokenPrefix + uuid.NewString()
+		created, tokenErr := apiTokenRepo.Create(ctx, domain.APIToken{ID: uuid.NewString(), UserID: user.ID, Name: "test-token", Scopes: tokenScopesByUserID[user.ID], TokenHash: service.HashAPIToken(plaintext), CreatedAt: now, UpdatedAt: now})
 		if tokenErr != nil {
 			t.Fatalf("create api token for %s failed: %v", user.ID, tokenErr)
 		}
-		tokens[user.ID] = created.PlaintextToken
-		tokenIDs[user.ID] = created.Token.ID
+		tokens[user.ID] = plaintext
+		tokenIDs[user.ID] = created.ID
 	}
 	build, err := buildSvc.CreateBuild(ctx, buildsvc.CreateBuildInput{ProjectID: project.ID})
 	if err != nil {
@@ -1379,8 +1387,8 @@ func newRBACTestRouter(t *testing.T, withVersionTags ...bool) rbacRouterFixture 
 			{"both-reads", "viewer-rbac", []string{"build:read", "artifact:read"}},
 			{"maintainer-reads", "maintainer-rbac", []string{"build:read", "artifact:read"}},
 			{"admin-reads", "admin-rbac", []string{"build:read", "artifact:read"}},
-			{"viewer-write", "viewer-rbac", []string{"build:run"}},
-			{"outsider-all", "outsider-rbac", []string{"build:read", "artifact:read", "build:run"}},
+			{"viewer-write", "viewer-rbac", []string{"version:assign"}},
+			{"outsider-all", "outsider-rbac", []string{"build:read", "artifact:read", "version:assign"}},
 		} {
 			created, tokenErr := apiTokenService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: token.owner, Name: token.name, Scopes: token.scopes})
 			if tokenErr != nil {
@@ -1547,7 +1555,8 @@ func TestNewRouter_VersionTagReadAuthorization(t *testing.T) {
 		{"invalid image ID", "both-reads", "/api/managed-image-versions/invalid/version-tags", 404, "not_found", ""},
 		{"own artifact bindings", "artifact-read", artifactTags, 200, "", `"version":"stable"`},
 		{"own mixed bindings", "both-reads", jobTags, 200, "", target.imageVersionID},
-		{"own image bindings", "viewer-rbac", imageTags, 200, "", `"version":"v1"`},
+		{"image build scope only", "viewer-rbac", imageTags, 403, "missing_token_scope", ""},
+		{"own image bindings", "both-reads", imageTags, 200, "", `"version":"v1"`},
 		{"interactive admin across projects", "admin@example.com", "/api/artifacts/" + target.foreign.ID + "/version-tags", 200, "", `"version":"v1"`},
 		{"artifact metadata", "both-reads", "/api/artifacts/" + target.first.ID, 200, "", target.first.ID},
 		{"artifact list", "artifact-read", buildPath + "/artifacts", 200, "", target.first.ID},
@@ -1609,10 +1618,10 @@ func TestNewRouter_VersionTagWriteAuthorization(t *testing.T) {
 		{"viewer version", "viewer@example.com", path, newVersion, 403, "forbidden"},
 		{"viewer channel move", "viewer@example.com", path, moveChannel, 403, "forbidden"},
 		{"viewer with write scope", "viewer-write", path, newVersion, 403, "forbidden"},
-		{"read scopes version", "both-reads", path, newVersion, 403, "missing_token_scope"},
-		{"read scopes channel move", "both-reads", path, moveChannel, 403, "missing_token_scope"},
-		{"read scopes inferred channel", "both-reads", path, inferredChannel, 403, "missing_token_scope"},
-		{"read scopes image tag", "both-reads", path, imageVersion, 403, "missing_token_scope"},
+		{"read scopes version", "maintainer-reads", path, newVersion, 403, "missing_token_scope"},
+		{"read scopes channel move", "maintainer-reads", path, moveChannel, 403, "missing_token_scope"},
+		{"read scopes inferred channel", "maintainer-reads", path, inferredChannel, 403, "missing_token_scope"},
+		{"read scopes image tag", "maintainer-reads", path, imageVersion, 403, "missing_token_scope"},
 		{"under-scoped admin", "admin-reads", path, newVersion, 403, "missing_token_scope"},
 		{"foreign job", "maintainer-rbac", foreignPath, request("version", "v2", []string{target.foreign.ID}, nil), 403, "forbidden"},
 		{"foreign artifact alongside valid target", "maintainer-rbac", path, request("", "stable", []string{target.second.ID, target.foreign.ID}, nil), 404, "not_found"},
@@ -1627,7 +1636,7 @@ func TestNewRouter_VersionTagWriteAuthorization(t *testing.T) {
 			}
 		})
 	}
-	fixture.checkVersionTagRequest(t, "maintainer-reads", http.MethodPost, "/api/builds/"+target.first.BuildID+"/complete", "", 403, "missing_token_scope")
+	fixture.checkVersionTagRequest(t, "maintainer-reads", http.MethodPost, "/api/builds/"+target.first.BuildID+"/complete", "", 403, "forbidden")
 	fixture.checkVersionTagRequest(t, "maintainer-rbac", http.MethodPost, path, newVersion, 201, "")
 	saved := snapshot()
 	fixture.checkVersionTagRequest(t, "maintainer@example.com", http.MethodPost, path, newVersion, 201, "")
@@ -1673,8 +1682,49 @@ func TestNewRouter_APITokenCannotManageAPITokens(t *testing.T) {
 			if res.Code != http.StatusForbidden {
 				t.Fatalf("expected status %d, got %d body=%s", http.StatusForbidden, res.Code, res.Body.String())
 			}
-			if !strings.Contains(res.Body.String(), "api tokens cannot manage api tokens") {
+			if !strings.Contains(res.Body.String(), "api token is not permitted on this operation") {
 				t.Fatalf("expected clear token-management error, got %s", res.Body.String())
+			}
+		})
+	}
+}
+
+func TestPATNativeCLIWorkflow(t *testing.T) {
+	binary := os.Getenv("COYOTE_PAT_TEST_CLI")
+	if binary == "" {
+		t.Skip("set COYOTE_PAT_TEST_CLI to a locally built Coyote CLI binary")
+	}
+	fixture := newRBACTestRouter(t, true)
+	server := httptest.NewServer(fixture.router)
+	t.Cleanup(server.Close)
+	home := t.TempDir()
+	for _, test := range []struct {
+		name, token, output string
+		args                []string
+		exit                int
+	}{
+		{"identity for legacy empty grant", "admin-rbac", "admin@example.com", []string{"auth", "status", "--json"}, 0},
+		{"project discovery", "viewer-rbac", fixture.projectID, []string{"project", "list", "--json"}, 0},
+		{"build status", "viewer-rbac", fixture.buildID, []string{"build", "status", fixture.buildID, "--json"}, 0},
+		{"logs are independent", "viewer-rbac", "required scope: build:logs", []string{"build", "logs", fixture.buildID, "--json"}, 5},
+		{"job lookup is insufficient to run", "viewer-rbac", "required scope: build:run", []string{"job", "run", fixture.versionTags.job.ID, "--ref", "main", "--yes", "--json"}, 5},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, binary, test.args...)
+			command.Env = []string{"HOME=" + home, "XDG_CONFIG_HOME=" + home, "COYOTE_SERVER=" + server.URL, "COYOTE_TOKEN=" + fixture.tokens[test.token]}
+			output, runErr := command.CombinedOutput()
+			var exitErr *exec.ExitError
+			status := 0
+			if runErr != nil {
+				if !errors.As(runErr, &exitErr) {
+					t.Fatalf("could not start local CLI: %v", runErr)
+				}
+				status = exitErr.ExitCode()
+			}
+			if status != test.exit || !strings.Contains(string(output), test.output) || bytes.Contains(output, []byte(fixture.tokens[test.token])) {
+				t.Fatalf("exit=%d (want %d), expected output marker present=%t", status, test.exit, strings.Contains(string(output), test.output))
 			}
 		})
 	}
@@ -1683,7 +1733,7 @@ func TestNewRouter_APITokenCannotManageAPITokens(t *testing.T) {
 func TestNewRouter_HeaderUserCanManageOwnAPITokens(t *testing.T) {
 	fixture := newRBACTestRouter(t)
 
-	createReq := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"header-managed"}`))
+	createReq := httptest.NewRequest(http.MethodPost, "/api/me/tokens", bytes.NewBufferString(`{"name":"header-managed","scopes":["project:read"]}`))
 	createReq.Header.Set("X-Coyote-User-Email", "viewer@example.com")
 	createRes := httptest.NewRecorder()
 	fixture.router.ServeHTTP(createRes, createReq)
@@ -1784,7 +1834,7 @@ func TestNewRouter_APITokenViewerCannotMutateProjectJobOrBuild(t *testing.T) {
 	}
 }
 
-func TestNewRouter_APITokenMaintainerCanMutateAllowedProjectRoutes(t *testing.T) {
+func TestNewRouter_APITokenMaintainerCannotManageJobConfigurationOrQueueBuild(t *testing.T) {
 	fixture := newRBACTestRouter(t)
 	body := `{"project_id":"` + fixture.projectID + `","name":"maintainer-job","repository_url":"https://github.com/example/backend.git","default_ref":"main","pipeline_yaml":"version: 1\nsteps:\n  - name: test\n    run: go test ./...\n","enabled":true}`
 
@@ -1792,17 +1842,18 @@ func TestNewRouter_APITokenMaintainerCanMutateAllowedProjectRoutes(t *testing.T)
 	jobReq.Header.Set("Authorization", "Bearer "+fixture.tokens["maintainer-rbac"])
 	jobRes := httptest.NewRecorder()
 	fixture.router.ServeHTTP(jobRes, jobReq)
-	if jobRes.Code != http.StatusCreated {
-		t.Fatalf("expected maintainer token job create status %d, got %d body=%s", http.StatusCreated, jobRes.Code, jobRes.Body.String())
+	if jobRes.Code != http.StatusForbidden {
+		t.Fatalf("expected maintainer token job create status %d, got %d body=%s", http.StatusForbidden, jobRes.Code, jobRes.Body.String())
 	}
 
 	buildReq := httptest.NewRequest(http.MethodPost, "/api/builds/"+fixture.buildID+"/queue", bytes.NewBufferString(`{}`))
 	buildReq.Header.Set("Authorization", "Bearer "+fixture.tokens["maintainer-rbac"])
 	buildRes := httptest.NewRecorder()
 	fixture.router.ServeHTTP(buildRes, buildReq)
-	if buildRes.Code != http.StatusOK {
-		t.Fatalf("expected maintainer token build queue status %d, got %d body=%s", http.StatusOK, buildRes.Code, buildRes.Body.String())
+	if buildRes.Code != http.StatusForbidden {
+		t.Fatalf("expected maintainer token build queue status %d, got %d body=%s", http.StatusForbidden, buildRes.Code, buildRes.Body.String())
 	}
+	fixture.checkVersionTagRequest(t, "maintainer-rbac", http.MethodPost, "/api/builds/"+fixture.buildID+"/rerun", "", http.StatusForbidden, "forbidden")
 }
 
 func githubRouterTestSignature(secret string, body []byte) string {

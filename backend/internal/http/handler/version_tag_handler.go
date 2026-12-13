@@ -79,7 +79,7 @@ func (h *VersionTagHandler) ListArtifactVersionTags(w http.ResponseWriter, r *ht
 
 // ListManagedImageVersionTags godoc
 // @Summary List managed image version tags
-// @Description Returns immutable version tags for one managed image version. Requires project viewer access or higher, or global admin; API tokens also require build:read.
+// @Description Returns immutable version tags for one managed image version. Requires project viewer access or higher, or global admin; personal API tokens also require build:read and artifact:read.
 // @Tags version-tags
 // @Produce json
 // @Param managedImageVersionID path string true "Managed image version ID"
@@ -96,7 +96,7 @@ func (h *VersionTagHandler) ListManagedImageVersionTags(w http.ResponseWriter, r
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "managed image version id is required")
 		return
 	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) || !requireAPITokenScope(w, r, domain.APITokenScopeArtifactRead) {
 		return
 	}
 	if normalizedAuthMode(h.authMode) != auth.ModeDisabled {
@@ -115,7 +115,7 @@ func (h *VersionTagHandler) ListManagedImageVersionTags(w http.ResponseWriter, r
 
 // CreateJobVersionTags godoc
 // @Summary Assign versions or artifact channels for job targets
-// @Description Assigns immutable versions to artifacts or managed image versions, or assigns or moves artifact channels. Requires project maintainer, owner, or global admin; API tokens also require build:run.
+// @Description Assigns immutable versions to artifacts or managed image versions, or assigns or moves artifact channels. Requires project maintainer, owner, or global admin. Personal API tokens require version:assign for immutable versions or channel:promote for channels, based on the resolved kind.
 // @Tags version-tags
 // @Accept json
 // @Produce json
@@ -135,9 +135,6 @@ func (h *VersionTagHandler) CreateJobVersionTags(w http.ResponseWriter, r *http.
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "job id is required")
 		return
 	}
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRun) {
-		return
-	}
 	var req api.VersionTagCreateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
@@ -149,6 +146,27 @@ func (h *VersionTagHandler) CreateJobVersionTags(w http.ResponseWriter, r *http.
 	}
 	if !h.validateTargets(w, r, job, req) {
 		return
+	}
+	if _, isPAT := auth.CurrentAuthenticatedAPIToken(r.Context()); isPAT {
+		kind, kindErr := versiontagsvc.ResolveKind(req.Kind, req.Version)
+		if kindErr != nil {
+			h.writeServiceError(w, kindErr)
+			return
+		}
+		switch kind {
+		case domain.VersionTagKindVersion:
+			if !requireAPITokenScope(w, r, domain.APITokenScopeVersionAssign) {
+				return
+			}
+		case domain.VersionTagKindChannel:
+			if !requireAPITokenScope(w, r, domain.APITokenScopeChannelPromote) {
+				return
+			}
+		default:
+			writeErrorJSON(w, http.StatusForbidden, "forbidden", "version effect is not permitted")
+			return
+		}
+		req.Kind = string(kind)
 	}
 	tags, err := h.service.CreateVersionTags(r.Context(), jobID, versiontagsvc.CreateVersionTagsInput{
 		Kind:                   req.Kind,

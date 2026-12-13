@@ -51,7 +51,9 @@ func (h *ArtifactHandler) SetAuthorization(mode auth.Mode, projectRoles auth.Pro
 
 // ListArtifactCatalog godoc
 // @Summary List persisted artifact instances
-// @Description Returns persisted artifact metadata rows across builds for artifact catalog browsing. Use /artifacts for the grouped logical artifact browser.
+// @Description Returns persisted artifact metadata rows across builds. Use /artifacts for grouped browsing. Personal API tokens require artifact:read and receive no storage locators or linked execution data.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags artifacts
 // @Produce json
 // @Param q query string false "Search artifacts by path, name, artifact id, build id, build number, or job id"
@@ -117,6 +119,16 @@ func (h *ArtifactHandler) ListArtifactCatalog(w http.ResponseWriter, r *http.Req
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		response := make([]patArtifactDetail, 0, len(records))
+		for _, record := range records {
+			response = append(response, toPATArtifactDetail(record, projectLookup, jobLookup, false))
+		}
+		writeDataJSON(w, http.StatusOK, struct {
+			Artifacts []patArtifactDetail `json:"artifacts"`
+		}{Artifacts: response})
+		return
+	}
 
 	response := make([]api.ArtifactCatalogItemResponse, 0, len(records))
 	for _, record := range records {
@@ -128,7 +140,9 @@ func (h *ArtifactHandler) ListArtifactCatalog(w http.ResponseWriter, r *http.Req
 
 // GetArtifact godoc
 // @Summary Get artifact detail
-// @Description Returns one persisted artifact instance. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.
+// @Description Returns one persisted artifact instance. Personal API tokens require artifact:read and receive artifact metadata without storage locators, source provenance, or linked execution data. Service account bearers require artifact:read and an exact viewer grant on the producing build's project. They receive stable download metadata and immutable version bindings for the producing job and artifact, without step details or lineage.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags artifacts
 // @Produce json
 // @Param artifactID path string true "Artifact ID"
@@ -179,6 +193,10 @@ func (h *ArtifactHandler) GetArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		writeDataJSON(w, http.StatusOK, toPATArtifactDetail(record, projectLookup, jobLookup, true))
+		return
+	}
 	response := toArtifactDetailResponse(record, projectLookup, jobLookup)
 	if auth.IsMachine(r.Context()) {
 		response.StepID, response.StepIndex, response.StepName = nil, nil, nil
@@ -190,7 +208,9 @@ func (h *ArtifactHandler) GetArtifact(w http.ResponseWriter, r *http.Request) {
 
 // ListArtifacts godoc
 // @Summary List logical artifacts
-// @Description Returns logical artifacts grouped with their available versions for artifact repository browsing.
+// @Description Returns logical artifacts grouped with their available versions. Personal API tokens require artifact:read and receive no storage locators or linked execution data.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags artifacts
 // @Produce json
 // @Param q query string false "Search artifacts by path, project, job, version label, or channel"
@@ -272,6 +292,28 @@ func (h *ArtifactHandler) ListArtifacts(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if _, pat := auth.CurrentAuthenticatedAPIToken(r.Context()); pat {
+		response := make([]patArtifactBrowseItem, 0, len(items))
+		for _, item := range items {
+			projectName, projectSlug := projectContext(projectLookup, item.ProjectID)
+			group := patArtifactBrowseItem{
+				Key: item.Key, Name: item.Name, Path: item.Path, ProjectID: item.ProjectID, ProjectName: projectName,
+				ProjectSlug: projectSlug, JobID: item.JobID, JobName: jobContext(jobLookup, item.JobID),
+				ArtifactType: string(item.ArtifactType), LatestCreatedAt: item.LatestCreatedAt.Format(time.RFC3339),
+				Versions: make([]patArtifactBrowseVersion, 0, len(item.Versions)),
+			}
+			for _, version := range item.Versions {
+				record := domain.ArtifactRecord{Artifact: version.Artifact, Build: version.Build}
+				detail := toPATArtifactDetail(record, projectLookup, jobLookup, true)
+				group.Versions = append(group.Versions, patArtifactBrowseVersion{ArtifactID: detail.ID, patArtifactMetadata: detail.patArtifactMetadata})
+			}
+			response = append(response, group)
+		}
+		writeDataJSON(w, http.StatusOK, struct {
+			Artifacts []patArtifactBrowseItem `json:"artifacts"`
+		}{Artifacts: response})
+		return
+	}
 	response := make([]api.ArtifactBrowseItemResponse, 0, len(items))
 	for _, item := range items {
 		response = append(response, toArtifactBrowseItemResponse(item, projectLookup, jobLookup))
@@ -330,6 +372,70 @@ func collectArtifactBrowseArtifactIDs(items []domain.ArtifactBrowseItem) []strin
 		}
 	}
 	return artifactIDs
+}
+
+type patArtifactMetadata struct {
+	Name            string                   `json:"name,omitempty"`
+	Path            string                   `json:"path"`
+	ArtifactType    string                   `json:"artifact_type"`
+	BuildID         string                   `json:"build_id"`
+	ProjectID       string                   `json:"project_id"`
+	ProjectName     *string                  `json:"project_name,omitempty"`
+	ProjectSlug     *string                  `json:"project_slug,omitempty"`
+	JobID           *string                  `json:"job_id,omitempty"`
+	JobName         *string                  `json:"job_name,omitempty"`
+	SizeBytes       int64                    `json:"size_bytes"`
+	ContentType     *string                  `json:"content_type"`
+	ChecksumSHA256  *string                  `json:"checksum_sha256"`
+	DownloadURLPath string                   `json:"download_url_path"`
+	VersionTags     []api.VersionTagResponse `json:"version_tags,omitempty"`
+	CreatedAt       string                   `json:"created_at"`
+}
+
+type patArtifactDetail struct {
+	ID string `json:"id"`
+	patArtifactMetadata
+}
+
+type patArtifactBrowseVersion struct {
+	ArtifactID string `json:"artifact_id"`
+	patArtifactMetadata
+}
+
+type patArtifactBrowseItem struct {
+	Key             string                     `json:"key"`
+	Name            string                     `json:"name,omitempty"`
+	Path            string                     `json:"path"`
+	ProjectID       string                     `json:"project_id"`
+	ProjectName     *string                    `json:"project_name,omitempty"`
+	ProjectSlug     *string                    `json:"project_slug,omitempty"`
+	JobID           *string                    `json:"job_id,omitempty"`
+	JobName         *string                    `json:"job_name,omitempty"`
+	ArtifactType    string                     `json:"artifact_type"`
+	LatestCreatedAt string                     `json:"latest_created_at"`
+	Versions        []patArtifactBrowseVersion `json:"versions"`
+}
+
+func toPATArtifactDetail(record domain.ArtifactRecord, projects map[string]domain.Project, jobs map[string]domain.Job, includeTags bool) patArtifactDetail {
+	artifact, build := record.Artifact, record.Build
+	projectName, projectSlug := projectContext(projects, build.ProjectID)
+	response := patArtifactDetail{ID: artifact.ID, patArtifactMetadata: patArtifactMetadata{
+		Name: artifact.Name, Path: artifact.LogicalPath, ArtifactType: string(domain.ResolveArtifactType(artifact)),
+		BuildID: build.ID, ProjectID: build.ProjectID, ProjectName: projectName, ProjectSlug: projectSlug,
+		JobID: build.JobID, JobName: jobContext(jobs, build.JobID), SizeBytes: artifact.SizeBytes,
+		ContentType: artifact.ContentType, ChecksumSHA256: artifact.ChecksumSHA256,
+		DownloadURLPath: "/builds/" + build.ID + "/artifacts/" + artifact.ID + "/download", CreatedAt: artifact.CreatedAt.Format(time.RFC3339),
+	}}
+	if includeTags {
+		var tags []domain.VersionTag
+		for _, tag := range artifact.VersionTags {
+			if tag.ArtifactID != nil && *tag.ArtifactID == artifact.ID && tag.JobID == jobIDValue(build.JobID) && tag.ManagedImageVersionID == nil {
+				tags = append(tags, tag)
+			}
+		}
+		response.VersionTags = toVersionTagResponses(tags)
+	}
+	return response
 }
 
 func toArtifactBrowseItemResponse(item domain.ArtifactBrowseItem, projects map[string]domain.Project, jobs map[string]domain.Job) api.ArtifactBrowseItemResponse {

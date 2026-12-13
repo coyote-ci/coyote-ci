@@ -27,6 +27,9 @@ func normalizedAuthMode(mode auth.Mode) auth.Mode {
 }
 
 func authorizeGlobalAdmin(w http.ResponseWriter, r *http.Request, mode auth.Mode, message string) bool {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return false
+	}
 	mode = normalizedAuthMode(mode)
 	if mode == auth.ModeDisabled {
 		return true
@@ -41,6 +44,20 @@ func authorizeGlobalAdmin(w http.ResponseWriter, r *http.Request, mode auth.Mode
 		return false
 	}
 	return true
+}
+
+func requireInteractiveAuthorization(w http.ResponseWriter, r *http.Request, message string) bool {
+	if hasBearerIdentity(r.Context()) {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", message)
+		return false
+	}
+	return true
+}
+
+func hasBearerIdentity(ctx context.Context) bool {
+	credential, _ := auth.CurrentCredential(ctx)
+	method, _ := auth.CurrentAuthMethod(ctx)
+	return credential.Kind == auth.CredentialHumanPAT || credential.Kind == auth.CredentialMachine || method == auth.MethodAPIToken || method == auth.MethodMachineCredential
 }
 
 func authorizeProject(w http.ResponseWriter, r *http.Request, mode auth.Mode, lookup auth.ProjectRoleLookup, projectID string, check projectAuthorizer, message string) bool {
@@ -74,12 +91,12 @@ func authorizeProject(w http.ResponseWriter, r *http.Request, mode auth.Mode, lo
 }
 
 func requireAPITokenScope(w http.ResponseWriter, r *http.Request, scope domain.APITokenScope) bool {
-	method, ok := auth.CurrentAuthMethod(r.Context())
-	if !ok || method != auth.MethodAPIToken {
+	method, _ := auth.CurrentAuthMethod(r.Context())
+	token, hasToken := auth.CurrentAuthenticatedAPIToken(r.Context())
+	if !hasToken && method != auth.MethodAPIToken {
 		return true
 	}
-	token, ok := auth.CurrentAuthenticatedAPIToken(r.Context())
-	if !ok {
+	if !hasToken || strings.TrimSpace(token.ID) == "" {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "api token context is not available")
 		return false
 	}

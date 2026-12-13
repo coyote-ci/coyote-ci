@@ -79,7 +79,7 @@ func (s *Service) CreateVersionTags(ctx context.Context, jobID string, input Cre
 	if len(artifactIDs) == 0 && len(managedImageVersionIDs) == 0 {
 		return nil, ErrTargetRequired
 	}
-	kind, err := resolveKind(input.Kind, trimmedVersion)
+	kind, err := ResolveKind(input.Kind, trimmedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +254,7 @@ func uniqueTrimmed(values []string) []string {
 	return out
 }
 
-func resolveKind(input string, value string) (domain.VersionTagKind, error) {
+func ResolveKind(input string, value string) (domain.VersionTagKind, error) {
 	trimmedKind := strings.ToLower(strings.TrimSpace(input))
 	switch trimmedKind {
 	case "":

@@ -71,3 +71,12 @@ Drain in-flight builds before a mixed-version upgrade. Apply migration 63 before
 5. Verify readiness, login/authorization, historical builds and exact artifact bytes. Re-enable one worker, verify a published predecessor handoff and a new build, then admit traffic. Record the recovery point, elapsed time and missing data. A prior database restore rehearsal, object checksum reconciliation and a verified workspace handoff are useful evidence, **not** a complete application disaster-recovery rehearsal.
 
 For upgrades, follow the [migration runbook](database-migrations.md): take a coordinated backup, quiesce consumers *before* a maintenance upgrade, and review explicit compatibility approval before permitting online changes. A pre-upgrade hook runs before new replica settings take effect. On migration failure hold writers stopped. Helm rollback or selecting an older image cannot undo SQL; restore an incompatible upgrade into an isolated stopped installation using its original release and coordinated recovery point. Do not delete volumes or run down migrations as an automatic rollback.
+
+## Personal API token cutover
+
+The [personal API token policy](../../backend/docs/api-tokens.md#cutover) changes authorization at schema 67 without a migration or grant rewrite. Treat REST and MCP as one bearer-traffic cutover even when they are deployed separately.
+
+1. Inventory each PAT consumer's actual request chain and its grants. Plan explicit replacement tokens for consumers that need new scopes; existing grants cannot be edited or expanded. Leave machine credentials on their existing policy.
+2. Pause PAT clients or isolate PAT traffic at ingress before replacing serving replicas. Include long-lived REST streams and MCP connections when draining. Do not strip bearer headers and send those requests through as anonymous or session-authenticated traffic.
+3. Verify that only enforcing replicas can serve PAT requests. From that fleet, check scope-free identity and info, representative allowed and denied operations, cross-project denial, and the unchanged machine artifact reader. Switch consumers to verified replacement tokens where needed, revoke superseded tokens, and resume PAT traffic.
+4. Prefer rolling forward. If binaries must be rolled back, keep PAT traffic suspended or routed exclusively to verified enforcing replicas, and drain connections to any older replicas before reopening traffic. Do not roll back schema 67 or widen stored grants to restore compatibility.

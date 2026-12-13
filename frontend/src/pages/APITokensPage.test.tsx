@@ -88,6 +88,7 @@ function renderPage(authValue?: Partial<AuthContextValue>) {
 function issuanceForm() {
   const nameInput = screen.getByLabelText("Name") as HTMLInputElement;
   fireEvent.change(nameInput, { target: { value: issuedToken.name } });
+  fireEvent.click(screen.getByRole("button", { name: "Build diagnostics" }));
   return nameInput.form!;
 }
 
@@ -139,9 +140,7 @@ describe("APITokensPage", () => {
     await screen.findByText("fixture-token");
     expect(screen.getByText("Never")).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText("Name"), {
-      target: { value: "coyote cli" },
-    });
+    issuanceForm();
     fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
 
     await waitFor(() => {
@@ -313,7 +312,7 @@ describe("APITokensPage", () => {
     expect(mockedCreateAPIToken).not.toHaveBeenCalled();
   });
 
-  it("renders scope options separately and preserves defaults", async () => {
+  it("renders scope options separately without defaults", async () => {
     renderPage();
 
     await screen.findByText("fixture-token");
@@ -325,21 +324,23 @@ describe("APITokensPage", () => {
       name: "Read artifacts",
     });
 
-    expect(buildStatus).toBeChecked();
-    expect(buildLogs).toBeChecked();
+    expect(buildStatus).not.toBeChecked();
+    expect(buildLogs).not.toBeChecked();
     expect(rerunBuilds).not.toBeChecked();
     expect(readArtifacts).not.toBeChecked();
 
     expect(
       screen.getByText(
-        "Read build metadata, status, and project or job context.",
+        "Read build metadata, status, steps, and queue entries.",
       ),
     ).toBeTruthy();
     expect(
-      screen.getByText("Read build logs and failed-step diagnostics."),
+      screen.getByText("Read raw build and step logs, including live streams."),
     ).toBeTruthy();
     expect(
-      screen.getByText("Trigger reruns and other build-run actions."),
+      screen.getByText(
+        "Start saved jobs and replay saved-job builds. Does not allow cancellation.",
+      ),
     ).toBeTruthy();
     expect(
       screen.getByText("List artifact metadata and download build artifacts."),
@@ -355,6 +356,14 @@ describe("APITokensPage", () => {
       target: { value: "narrow token" },
     });
 
+    expect(screen.getAllByRole("checkbox")).toHaveLength(8);
+    for (const checkbox of screen.getAllByRole("checkbox")) {
+      expect(checkbox).not.toBeChecked();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
+    expect(screen.getByText("Select at least one scope.")).toBeTruthy();
+    expect(mockedCreateAPIToken).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Build diagnostics" }));
     fireEvent.click(screen.getByText("Rerun builds"));
     fireEvent.click(screen.getByText("Build logs"));
 
@@ -381,9 +390,7 @@ describe("APITokensPage", () => {
     const firstRender = renderPage();
 
     await screen.findByText("fixture-token");
-    fireEvent.change(screen.getByLabelText("Name"), {
-      target: { value: "coyote cli" },
-    });
+    issuanceForm();
     fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
 
     expect(await screen.findByDisplayValue("coyote_pat_rawtoken")).toBeTruthy();
@@ -423,6 +430,7 @@ describe("APITokensPage", () => {
     fireEvent.change(screen.getByLabelText("Name"), {
       target: { value: "bad token" },
     });
+    fireEvent.click(screen.getByRole("button", { name: "Build diagnostics" }));
     fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
 
     expect(
@@ -515,9 +523,7 @@ describe("APITokensPage", () => {
     renderPage();
 
     await screen.findByText("fixture-token");
-    fireEvent.change(screen.getByLabelText("Name"), {
-      target: { value: "coyote cli" },
-    });
+    issuanceForm();
     fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
 
     expect(await screen.findByDisplayValue("coyote_pat_rawtoken")).toBeTruthy();
@@ -542,9 +548,7 @@ describe("APITokensPage", () => {
     renderPage();
 
     await screen.findByText("fixture-token");
-    fireEvent.change(screen.getByLabelText("Name"), {
-      target: { value: "coyote cli" },
-    });
+    issuanceForm();
     fireEvent.click(
       screen.getByRole("button", { name: /Create Token|Creating\.\.\./ }),
     );
@@ -555,13 +559,18 @@ describe("APITokensPage", () => {
     expect(await screen.findByText("Unable to copy token.")).toBeTruthy();
   });
 
-  it("defaults to least-privilege diagnostic scopes and leaves build:run unselected", async () => {
+  it("selects only the release bridge scopes when requested", async () => {
     renderPage();
 
     await screen.findByText("fixture-token");
+    fireEvent.click(screen.getByRole("button", { name: "Build diagnostics" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Release bridge reads" }),
+    );
     expect(screen.getByLabelText(/Build status/i)).toBeChecked();
-    expect(screen.getByLabelText(/Build logs/i)).toBeChecked();
+    expect(screen.getByLabelText(/Build logs/i)).not.toBeChecked();
     expect(screen.getByLabelText(/Rerun builds/i)).not.toBeChecked();
-    expect(screen.getByLabelText(/Read artifacts/i)).not.toBeChecked();
+    expect(screen.getByLabelText(/Read artifacts/i)).toBeChecked();
+    expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
   });
 });

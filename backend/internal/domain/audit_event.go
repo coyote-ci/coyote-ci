@@ -24,6 +24,8 @@ const (
 	AuditHumanUserPromote               AuditOperation = "human_user.promote"
 	AuditHumanUserDemote                AuditOperation = "human_user.demote"
 	AuditHumanUserDeleteAdmin           AuditOperation = "human_user.delete_admin"
+	AuditHumanPATIssue                  AuditOperation = "human_pat.issue"
+	AuditHumanPATRevoke                 AuditOperation = "human_pat.revoke"
 )
 
 type AuditEvent struct {
@@ -55,6 +57,13 @@ type ServiceAccountCredentialIssueAuditMetadata struct {
 
 type ServiceAccountCredentialRevokeAuditMetadata struct{}
 
+type HumanPATIssueAuditMetadata struct {
+	Scopes    []APITokenScope `json:"scopes"`
+	ExpiresAt *time.Time      `json:"expires_at,omitempty"`
+}
+
+func (HumanPATIssueAuditMetadata) isAuditMetadata() {}
+
 type ServiceAccountDisableAuditMetadata struct {
 	RevokedCredentialCount int64 `json:"revoked_credential_count"`
 }
@@ -66,7 +75,23 @@ func (ServiceAccountDisableAuditMetadata) isAuditMetadata()          {}
 func (event AuditEvent) ValidateMetadata() error {
 	switch metadata := event.Metadata.(type) {
 	case nil:
+		if event.Operation == AuditHumanPATRevoke && event.CredentialID != nil && event.Actor.PrincipalID == event.TargetPrincipalID {
+			return nil
+		}
+		if event.Operation == AuditHumanPATRevoke || event.Operation == AuditHumanPATIssue {
+			break
+		}
 		if event.Operation != AuditServiceAccountCredentialIssue && event.Operation != AuditServiceAccountCredentialRevoke {
+			return nil
+		}
+	case HumanPATIssueAuditMetadata:
+		if event.Operation == AuditHumanPATIssue && event.CredentialID != nil && event.Actor.PrincipalID == event.TargetPrincipalID &&
+			len(metadata.Scopes) > 0 && len(metadata.Scopes) <= len(apiTokenScopeOrder) && (metadata.ExpiresAt == nil || metadata.ExpiresAt.After(event.OccurredAt)) {
+			for index, scope := range metadata.Scopes {
+				if !IsAPITokenScope(scope) || (index > 0 && metadata.Scopes[index-1] >= scope) {
+					return fmt.Errorf("invalid audit PAT scopes")
+				}
+			}
 			return nil
 		}
 	case ServiceAccountCredentialIssueAuditMetadata:

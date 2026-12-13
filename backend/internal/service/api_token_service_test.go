@@ -71,7 +71,7 @@ func TestAPITokenService_AuthenticateAndRejectInvalidStates(t *testing.T) {
 	tokenService := NewAPITokenService(tokenRepo, userRepo)
 	tokenService.now = func() time.Time { return now }
 
-	created, err := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "cli"})
+	created, err := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "cli", Scopes: []string{"project:read"}})
 	if err != nil {
 		t.Fatalf("create token failed: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestAPITokenService_RevokedAndExpiredTokensAreRejected(t *testing.T) {
 	tokenService := NewAPITokenService(tokenRepo, userRepo)
 	tokenService.now = func() time.Time { return now }
 
-	created, err := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "cli"})
+	created, err := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "cli", Scopes: []string{"build:cancel"}})
 	if err != nil {
 		t.Fatalf("create token failed: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestAPITokenService_RevokedAndExpiredTokensAreRejected(t *testing.T) {
 	}
 
 	expiresAt := now.Add(time.Hour)
-	expiring, err := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "short-lived", ExpiresAt: &expiresAt})
+	expiring, err := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "short-lived", Scopes: []string{"version:assign"}, ExpiresAt: &expiresAt})
 	if err != nil {
 		t.Fatalf("create expiring token failed: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestAPITokenService_RevokedAndExpiredTokensAreRejected(t *testing.T) {
 	}
 
 	past := now.Add(-time.Minute)
-	if _, createErr := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "past", ExpiresAt: &past}); !errors.Is(createErr, ErrAPITokenExpirationInvalid) {
+	if _, createErr := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "past", Scopes: []string{"channel:promote"}, ExpiresAt: &past}); !errors.Is(createErr, ErrAPITokenExpirationInvalid) {
 		t.Fatalf("expected invalid expiration error, got %v", createErr)
 	}
 }
@@ -209,7 +209,10 @@ func TestAPITokenService_ValidationAndDependencyErrors(t *testing.T) {
 	}
 
 	tokenService.random = strings.NewReader("short")
-	if _, createErr := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "cli"}); createErr == nil {
+	if _, createErr := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "cli"}); !errors.Is(createErr, domain.ErrAPITokenScopesRequired) {
+		t.Fatalf("expected empty scope error, got %v", createErr)
+	}
+	if _, createErr := tokenService.CreateAPIToken(ctx, CreateAPITokenInput{UserID: user.ID, Name: "cli", Scopes: []string{"project:read"}}); createErr == nil {
 		t.Fatal("expected random reader error, got nil")
 	}
 

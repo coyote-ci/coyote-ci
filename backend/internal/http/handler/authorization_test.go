@@ -53,6 +53,8 @@ func TestAuthorizeGlobalAdmin(t *testing.T) {
 		{name: "missing user is unauthorized", mode: auth.ModeOIDC, ctx: context.Background(), expectedOK: false, expectedStatus: http.StatusUnauthorized},
 		{name: "non-admin is forbidden", mode: auth.ModeOIDC, ctx: withTestUser(context.Background(), member), expectedOK: false, expectedStatus: http.StatusForbidden},
 		{name: "admin is allowed", mode: auth.ModeOIDC, ctx: withTestUser(context.Background(), admin), expectedOK: true, expectedStatus: http.StatusOK},
+		{name: "admin PAT is forbidden", mode: auth.ModeOIDC, ctx: auth.WithAuthenticatedAPIToken(withTestUser(context.Background(), admin), "pat-id", domain.APITokenScopes()), expectedStatus: http.StatusForbidden},
+		{name: "disabled mode does not accept a machine credential", mode: auth.ModeDisabled, ctx: auth.WithAuthMethod(context.Background(), auth.MethodMachineCredential), expectedStatus: http.StatusForbidden},
 		{name: "bare admin profile is unauthenticated", mode: auth.ModeOIDC, ctx: auth.WithUser(context.Background(), admin), expectedStatus: http.StatusUnauthorized},
 	}
 
@@ -69,6 +71,45 @@ func TestAuthorizeGlobalAdmin(t *testing.T) {
 				t.Fatalf("expected status %d, got %d", tc.expectedStatus, response.Code)
 			}
 		})
+	}
+}
+
+func TestConfigurationHandlersRejectPATBeforeDependencies(t *testing.T) {
+	admin := domain.User{ID: "admin-1", GlobalRole: domain.GlobalRoleAdmin}
+	for _, test := range []struct {
+		name   string
+		handle http.HandlerFunc
+	}{
+		{"create job", (&JobHandler{}).CreateJob},
+		{"update job", (&JobHandler{}).UpdateJob},
+		{"update project", (&ProjectHandler{}).UpdateProject},
+		{"list project members", (&ProjectMembershipHandler{}).ListProjectMembers},
+		{"update project membership", (&ProjectMembershipHandler{}).UpsertProjectMember},
+		{"list users", (&UserHandler{}).ListUsers},
+		{"list workers", (&WorkerHandler{}).ListWorkers},
+		{"send sample notification", (&NotificationHandler{}).SendSampleBuildFailure},
+		{"logout", (&AuthHandler{}).Logout},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := withScopedAPIToken(httptest.NewRequest(http.MethodPost, "/", nil), admin, domain.APITokenScopes()...)
+			response := httptest.NewRecorder()
+			test.handle(response, request)
+			if response.Code != http.StatusForbidden {
+				t.Fatalf("expected forbidden, got %d: %s", response.Code, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestNotificationPersonalIdentityRejectsBearer(t *testing.T) {
+	handler := &NotificationHandler{authMode: auth.ModeDisabled}
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	if _, ok := handler.currentRequestUser(request); !ok {
+		t.Fatal("disabled mode should support ordinary requests")
+	}
+	request = withScopedAPIToken(request, domain.User{ID: "user-1"}, domain.APITokenScopeBuildRead)
+	if _, ok := handler.currentRequestUser(request); ok {
+		t.Fatal("PAT must not be accepted as an interactive notification identity")
 	}
 }
 
@@ -222,6 +263,15 @@ func TestRequireAPITokenScope(t *testing.T) {
 		}
 		if res.Code != http.StatusInternalServerError {
 			t.Fatalf("expected status %d, got %d", http.StatusInternalServerError, res.Code)
+		}
+	})
+
+	t.Run("PAT credential without method marker still requires scope", func(t *testing.T) {
+		ctx := auth.WithAuthenticatedAPIToken(withTestUser(t.Context(), user), "token-1", nil)
+		request := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+		response := httptest.NewRecorder()
+		if requireAPITokenScope(response, request, domain.APITokenScopeBuildRead) || response.Code != http.StatusForbidden {
+			t.Fatalf("expected PAT scope enforcement, got %d", response.Code)
 		}
 	})
 

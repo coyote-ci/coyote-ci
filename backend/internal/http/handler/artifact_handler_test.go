@@ -700,6 +700,21 @@ func TestArtifactHandlerGetArtifact(t *testing.T) {
 	if len(repo.ids) != 1 || repo.ids[0] != "artifact-1" {
 		t.Fatalf("expected artifact lookup for artifact-1, got %v", repo.ids)
 	}
+	patResponse := httptest.NewRecorder()
+	handler.GetArtifact(patResponse, withScopedAPIToken(req, domain.User{ID: "human"}, domain.APITokenScopeArtifactRead))
+	if patResponse.Code != http.StatusOK {
+		t.Fatalf("PAT detail status=%d, want 200", patResponse.Code)
+	}
+	data := decodeDataMap(t, patResponse)
+	for _, field := range []string{"step_id", "step_index", "step_name", "lineage", "storage_provider", "storage_key", "build_status"} {
+		if _, exposed := data[field]; exposed {
+			t.Errorf("PAT detail exposed %s", field)
+		}
+	}
+	patTags, tagsOK := data["version_tags"].([]any)
+	if !tagsOK || len(patTags) != 1 || data["id"] != "artifact-1" || data["download_url_path"] != "/builds/build-1/artifacts/artifact-1/download" {
+		t.Fatal("PAT detail must retain artifact identity, tags and download path")
+	}
 }
 
 func TestArtifactHandlerGetArtifact_VersionTagError(t *testing.T) {

@@ -140,6 +140,9 @@ func (h *ProjectMembershipHandler) DeleteProjectMember(w http.ResponseWriter, r 
 }
 
 func (h *ProjectMembershipHandler) canViewProjectMembers(w http.ResponseWriter, r *http.Request, projectID string) bool {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return false
+	}
 	principal, principalErr := auth.PrincipalFromContext(r.Context())
 	if principalErr != nil && h.authMode != auth.ModeDisabled {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "project membership visibility requires a project membership or global admin")
@@ -158,6 +161,9 @@ func (h *ProjectMembershipHandler) canViewProjectMembers(w http.ResponseWriter, 
 }
 
 func (h *ProjectMembershipHandler) canManageProjectMembers(w http.ResponseWriter, r *http.Request, projectID string) bool {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return false
+	}
 	principal, principalErr := auth.PrincipalFromContext(r.Context())
 	if principalErr != nil && h.authMode != auth.ModeDisabled {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "global admin or project owner is required")

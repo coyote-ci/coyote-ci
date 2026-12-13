@@ -27,28 +27,55 @@ const TOKEN_SCOPE_OPTIONS: Array<{
   description: string;
 }> = [
   {
+    value: "project:read",
+    label: "Project and job discovery",
+    description:
+      "Find projects and saved jobs without reading their execution configuration.",
+  },
+  {
     value: "build:read",
     label: "Build status",
-    description: "Read build metadata, status, and project or job context.",
+    description: "Read build metadata, status, steps, and queue entries.",
   },
   {
     value: "build:logs",
     label: "Build logs",
-    description: "Read build logs and failed-step diagnostics.",
+    description: "Read raw build and step logs, including live streams.",
   },
   {
     value: "build:run",
     label: "Rerun builds",
-    description: "Trigger reruns and other build-run actions.",
+    description:
+      "Start saved jobs and replay saved-job builds. Does not allow cancellation.",
+  },
+  {
+    value: "build:cancel",
+    label: "Cancel builds",
+    description: "Cancel builds. Does not allow starting or replaying builds.",
   },
   {
     value: "artifact:read",
     label: "Read artifacts",
     description: "List artifact metadata and download build artifacts.",
   },
+  {
+    value: "version:assign",
+    label: "Assign versions",
+    description:
+      "Assign immutable versions to artifacts or managed image versions.",
+  },
+  {
+    value: "channel:promote",
+    label: "Promote channels",
+    description:
+      "Move artifact channels or promote an application release to stable.",
+  },
 ];
 
-const DEFAULT_TOKEN_SCOPES: APITokenScope[] = ["build:read", "build:logs"];
+const TOKEN_SCOPE_PRESETS: { label: string; scopes: APITokenScope[] }[] = [
+  { label: "Build diagnostics", scopes: ["build:read", "build:logs"] },
+  { label: "Release bridge reads", scopes: ["build:read", "artifact:read"] },
+];
 
 export function APITokensPage() {
   const { authMode, authMethod, authStatus, currentUser } = useAuth();
@@ -77,8 +104,7 @@ function PersonalTokens({
   const [issuing, setIssuing] = useState(false);
   const [name, setName] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
-  const [selectedScopes, setSelectedScopes] =
-    useState<APITokenScope[]>(DEFAULT_TOKEN_SCOPES);
+  const [selectedScopes, setSelectedScopes] = useState<APITokenScope[]>([]);
   const [createdToken, setCreatedToken] = useState<Pick<
     CreatedAPIToken,
     "id" | "token"
@@ -160,6 +186,10 @@ function PersonalTokens({
       setErrorMessage("Token name is required.");
       return;
     }
+    if (selectedScopes.length === 0) {
+      setErrorMessage("Select at least one scope.");
+      return;
+    }
 
     const expiration = expiresAt ? new Date(expiresAt) : undefined;
     if (expiration && !Number.isFinite(expiration.getTime())) {
@@ -184,7 +214,7 @@ function PersonalTokens({
       setCreatedToken({ id: issued.id, token: issued.token });
       setName("");
       setExpiresAt("");
-      setSelectedScopes(DEFAULT_TOKEN_SCOPES);
+      setSelectedScopes([]);
       void refreshTokenList();
     } catch (failure) {
       if (!mounted.current) return;
@@ -315,9 +345,22 @@ function PersonalTokens({
           <fieldset className="job-form-fieldset">
             <legend>Scopes</legend>
             <p className="subtle-text api-token-form-copy">
-              Choose the smallest set of permissions this token needs. The
-              default is a read-only diagnostic token for IDE agents.
+              Select at least one scope. The token can only act within your
+              current permissions, and access changes when your permissions
+              change.
             </p>
+            <div className="job-form-actions">
+              {TOKEN_SCOPE_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={issuing}
+                  onClick={() => setSelectedScopes(preset.scopes)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
             <div className="api-token-scope-list">
               {TOKEN_SCOPE_OPTIONS.map((scope) => {
                 const checkboxID = `api-token-scope-${scope.value.replace(/[^a-z0-9]+/gi, "-")}`;

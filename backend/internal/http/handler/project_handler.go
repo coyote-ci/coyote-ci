@@ -36,14 +36,16 @@ func (h *ProjectHandler) SetAuthorization(mode auth.Mode, projectRoles auth.Proj
 
 // ListProjects godoc
 // @Summary List projects
-// @Description Lists projects.
+// @Description Lists projects. Personal API tokens require project:read and are limited to projects the owner can read.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags projects
 // @Produce json
 // @Success 200 {object} api.ProjectListEnvelope
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects [get]
 func (h *ProjectHandler) ListProjects(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	projects, err := h.projects.ListProjects(r.Context())
@@ -103,7 +105,9 @@ func (h *ProjectHandler) CreateProject(w http.ResponseWriter, r *http.Request) {
 
 // GetProject godoc
 // @Summary Get project
-// @Description Returns one project. Service account bearers require build:read and an exact viewer grant on the resolved project.
+// @Description Returns one project. Personal API tokens require project:read and project access. Service account bearers require build:read and an exact viewer grant on the resolved project.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags projects
 // @Produce json
 // @Param id path string true "Project ID"
@@ -112,7 +116,7 @@ func (h *ProjectHandler) CreateProject(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects/{id} [get]
 func (h *ProjectHandler) GetProject(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	selector := strings.TrimSpace(chi.URLParam(r, "id"))
@@ -143,6 +147,9 @@ func (h *ProjectHandler) GetProject(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects/{id} [patch]
 func (h *ProjectHandler) UpdateProject(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return
+	}
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	if !authorizeProject(w, r, h.authMode, h.projectRoles, id, auth.CanUpdateProject, "project owner is required") {
 		return
@@ -191,7 +198,9 @@ func (h *ProjectHandler) DeleteProject(w http.ResponseWriter, r *http.Request) {
 
 // ListProjectJobs godoc
 // @Summary List project jobs
-// @Description Lists jobs for one project.
+// @Description Lists jobs for one project. Personal API tokens require project:read and receive saved-job metadata only.
+// @Failure 401 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Tags projects
 // @Produce json
 // @Param id path string true "Project ID"
@@ -200,7 +209,7 @@ func (h *ProjectHandler) DeleteProject(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects/{id}/jobs [get]
 func (h *ProjectHandler) ListProjectJobs(w http.ResponseWriter, r *http.Request) {
-	if !requireAPITokenScope(w, r, domain.APITokenScopeBuildRead) {
+	if !requireAPITokenScope(w, r, domain.APITokenScopeProjectRead) {
 		return
 	}
 	project, err := h.resolveProjectSelector(r.Context(), strings.TrimSpace(chi.URLParam(r, "id")))
@@ -214,6 +223,9 @@ func (h *ProjectHandler) ListProjectJobs(w http.ResponseWriter, r *http.Request)
 	jobs, err := h.jobs.ListJobsByProject(r.Context(), project.ID)
 	if err != nil {
 		h.writeProjectError(w, err)
+		return
+	}
+	if writePATJobList(w, r, jobs) {
 		return
 	}
 

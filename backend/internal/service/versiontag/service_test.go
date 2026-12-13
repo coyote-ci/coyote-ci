@@ -374,7 +374,7 @@ func TestService_ListJobVersionTags_UsesSingleRepositoryBranches(t *testing.T) {
 }
 
 func TestResolveKind(t *testing.T) {
-	kind, err := resolveKind("", "prod")
+	kind, err := ResolveKind("", "prod")
 	if err != nil {
 		t.Fatalf("expected no error for inferred channel, got %v", err)
 	}
@@ -382,7 +382,7 @@ func TestResolveKind(t *testing.T) {
 		t.Fatalf("expected channel kind, got %q", kind)
 	}
 
-	kind, err = resolveKind("version", "prod")
+	kind, err = ResolveKind("version", "prod")
 	if err != nil {
 		t.Fatalf("expected no error for explicit version kind, got %v", err)
 	}
@@ -390,7 +390,7 @@ func TestResolveKind(t *testing.T) {
 		t.Fatalf("expected version kind, got %q", kind)
 	}
 
-	_, err = resolveKind("invalid", "prod")
+	_, err = ResolveKind("invalid", "prod")
 	if !errors.Is(err, ErrVersionTagKindInvalid) {
 		t.Fatalf("expected ErrVersionTagKindInvalid, got %v", err)
 	}

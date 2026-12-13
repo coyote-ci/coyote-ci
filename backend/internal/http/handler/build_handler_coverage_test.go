@@ -150,6 +150,111 @@ func TestBuildHandlerStreamBuildStepLogs_ReplaysFromLastEventID(t *testing.T) {
 	}
 }
 
+type streamTokenAuthenticator func(context.Context, string) (service.AuthenticatedAPIToken, error)
+
+func (verify streamTokenAuthenticator) AuthenticateAPIToken(ctx context.Context, token string) (service.AuthenticatedAPIToken, error) {
+	return verify(ctx, token)
+}
+
+func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		failure         error
+		loseScope       bool
+		loseRole        bool
+		changeOwner     bool
+		reconnectStatus int
+	}{
+		{name: "revoked", failure: errors.Join(service.ErrAPITokenInvalid, service.ErrAPITokenRevoked), reconnectStatus: http.StatusUnauthorized},
+		{name: "expired", failure: errors.Join(service.ErrAPITokenInvalid, service.ErrAPITokenExpired), reconnectStatus: http.StatusUnauthorized},
+		{name: "owner unavailable", failure: service.ErrAPITokenOwnerResolutionFailure, reconnectStatus: http.StatusServiceUnavailable},
+		{name: "verifier unavailable", failure: errors.New("private verifier failure"), reconnectStatus: http.StatusServiceUnavailable},
+		{name: "lost scope", loseScope: true, reconnectStatus: http.StatusForbidden},
+		{name: "lost project access", loseRole: true, reconnectStatus: http.StatusForbidden},
+		{name: "changed owner still has admin access", changeOwner: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
+			h := NewBuildHandler(buildsvc.NewBuildService(repo, nil, logs.NewMemorySink()))
+			h.SetAuthorization(auth.ModeHeader, &stubProjectRoleLookup{})
+			h.patStreamRecheckInterval = time.Millisecond
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			checks := 0
+			verifier := streamTokenAuthenticator(func(context.Context, string) (service.AuthenticatedAPIToken, error) {
+				checks++
+				user := domain.User{ID: "operator", PrincipalID: "operator", PrincipalKind: domain.PrincipalKindHuman,
+					PrincipalStatus: domain.PrincipalStatusActive, Email: "operator@example.test", GlobalRole: domain.GlobalRoleAdmin}
+				token := domain.APIToken{ID: "token", UserID: user.ID, Scopes: []domain.APITokenScope{domain.APITokenScopeBuildLogs}}
+				if checks > 1 {
+					if test.loseRole {
+						user.GlobalRole = domain.GlobalRoleUser
+					}
+					if test.loseScope {
+						token.Scopes = nil
+					}
+					if test.changeOwner {
+						user.ID, user.PrincipalID, token.UserID = "different-owner", "different-owner", "different-owner"
+					}
+					return service.AuthenticatedAPIToken{User: user, Token: token}, test.failure
+				}
+				return service.AuthenticatedAPIToken{User: user, Token: token}, nil
+			})
+			handler := auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeHeader, APITokens: verifier}, nil)(http.HandlerFunc(h.StreamBuildStepLogs))
+			request := addStepIndexParam(addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
+			request.Header.Set("Authorization", "Bearer coyote_pat_fixture")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request.WithContext(context.WithValue(ctx, chi.RouteCtxKey, chi.RouteContext(request.Context()))))
+			if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" || checks != 2 || ctx.Err() != nil {
+				t.Fatalf("expected stream to open and close after recheck: status=%d checks=%d deadline=%v", response.Code, checks, ctx.Err())
+			}
+			if response.Body.String() != ": connected\n\n" {
+				t.Fatal("expected silent stream closure after failed reauthorization")
+			}
+			if test.changeOwner {
+				return
+			}
+			reconnect := httptest.NewRecorder()
+			request.Header.Set("Last-Event-ID", "1")
+			handler.ServeHTTP(reconnect, request)
+			if reconnect.Code != test.reconnectStatus {
+				t.Fatalf("reconnect status=%d, want %d", reconnect.Code, test.reconnectStatus)
+			}
+			if strings.Contains(reconnect.Body.String(), ": connected") {
+				t.Fatal("reconnect opened a stream after authorization failed")
+			}
+		})
+	}
+}
+
+type cancelOnStreamFlush struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (writer cancelOnStreamFlush) Flush() {
+	writer.ResponseRecorder.Flush()
+	writer.cancel()
+}
+
+func TestBuildHandlerStreamBuildStepLogs_PATClientCancellation(t *testing.T) {
+	repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
+	sink := logs.NewMemorySink()
+	if _, appendErr := sink.AppendStepLogChunk(context.Background(), logs.StepLogChunk{BuildID: "build-1", StepID: "step-1", StepIndex: 0, Stream: logs.StepLogStreamStdout, ChunkText: "must not replay"}); appendErr != nil {
+		t.Fatal(appendErr)
+	}
+	handler := NewBuildHandler(buildsvc.NewBuildService(repo, nil, sink))
+	request := addStepIndexParam(addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
+	request = withScopedAPIToken(request, domain.User{ID: "human"}, domain.APITokenScopeBuildLogs)
+	ctx, cancel := context.WithCancel(request.Context())
+	defer cancel()
+	response := cancelOnStreamFlush{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+	handler.StreamBuildStepLogs(response, request.WithContext(ctx))
+	if response.Body.String() != ": connected\n\n" || ctx.Err() != context.Canceled {
+		t.Fatalf("expected stream to exit without replay after disconnect: %s", response.Body.String())
+	}
+}
+
 func TestBuildHandlerStreamBuildStepLogs_RequiresFlusher(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning, CreatedAt: now}}

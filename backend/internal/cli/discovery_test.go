@@ -36,7 +36,7 @@ func TestProjectDiscoveryCommands(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"code":"forbidden","message":"project membership is required"}}`))
 		case "/api/projects/no-scope":
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":{"code":"missing_token_scope","message":"api token does not have the required scope: build:read"}}`))
+			_, _ = w.Write([]byte(`{"error":{"code":"missing_token_scope","message":"api token does not have the required scope: project:read"}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -125,7 +125,7 @@ func TestProjectDiscoveryCommands(t *testing.T) {
 	if code != 5 {
 		t.Fatalf("expected missing scope exit code 5, got %d stderr=%s", code, stderr.String())
 	}
-	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "api token does not have the required scope: build:read") {
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "api token does not have the required scope: project:read") {
 		t.Fatalf("unexpected missing scope result stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 	if strings.Contains(stderr.String(), "stored-token") {
@@ -173,7 +173,7 @@ func TestJobDiscoveryCommands(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"code":"ambiguous_selector","message":"job selector matched multiple jobs in project"}}`))
 		case "/api/jobs/" + forbiddenJobID:
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":{"code":"missing_token_scope","message":"api token does not have the required scope: build:read"}}`))
+			_, _ = w.Write([]byte(`{"error":{"code":"missing_token_scope","message":"api token does not have the required scope: project:read"}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -299,7 +299,7 @@ func TestJobDiscoveryCommands(t *testing.T) {
 	if code != 5 {
 		t.Fatalf("expected missing scope exit code 5, got %d stderr=%s", code, stderr.String())
 	}
-	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "api token does not have the required scope: build:read") {
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "api token does not have the required scope: project:read") {
 		t.Fatalf("unexpected missing scope result stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 	if strings.Contains(stderr.String(), "stored-token") {

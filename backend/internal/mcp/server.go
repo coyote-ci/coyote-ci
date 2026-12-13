@@ -10,6 +10,8 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	artifactsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/artifact"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
@@ -107,6 +109,7 @@ func newAuthenticatedProtocolHandler(cfg Config, implementation *sdkmcp.Implemen
 	}
 
 	server := sdkmcp.NewServer(implementation, nil)
+	server.AddReceivingMiddleware(authorizeCredentialOperation)
 	if buildReader != nil {
 		registerBuildTools(server, buildReader)
 	}
@@ -121,6 +124,53 @@ func newAuthenticatedProtocolHandler(cfg Config, implementation *sdkmcp.Implemen
 		MaxRequestBodyBytes:          cfg.MaxRequestBodyBytes,
 		PropagateRequestCancellation: true,
 	}), nil
+}
+
+var toolCredentialPolicies = map[string][]domain.APITokenScope{
+	GetBuildToolName:             {domain.APITokenScopeBuildRead},
+	GetBuildFailuresToolName:     {domain.APITokenScopeBuildRead},
+	GetStepLogsToolName:          {domain.APITokenScopeBuildRead, domain.APITokenScopeBuildLogs},
+	ListArtifactVersionsToolName: {domain.APITokenScopeArtifactRead},
+	GetArtifactVersionToolName:   {domain.APITokenScopeArtifactRead},
+	GetVersionProvenanceToolName: {domain.APITokenScopeArtifactRead},
+}
+
+func authorizeCredentialOperation(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+	return func(ctx context.Context, method string, request sdkmcp.Request) (sdkmcp.Result, error) {
+		if _, presented := auth.CurrentCredential(ctx); !presented {
+			return next(ctx, method, request)
+		}
+		principal, ok := currentPrincipal(ctx)
+		if !ok || principal.APIToken == nil {
+			return nil, authorization.ErrForbidden
+		}
+		authorizer := authorization.NewAuthorizer(false, nil)
+		switch method {
+		case "initialize", "notifications/initialized", "ping", "tools/list":
+			if scopeErr := authorizer.RequireCredentialScopes(principal); scopeErr != nil {
+				return nil, authorization.ErrForbidden
+			}
+		case "tools/call":
+			call, valid := request.(*sdkmcp.CallToolRequest)
+			if !valid || call.Params == nil {
+				return toolError("invalid_request"), nil
+			}
+			scopes, declared := toolCredentialPolicies[call.Params.Name]
+			if !declared {
+				return toolError("forbidden"), nil
+			}
+			if scopeErr := authorizer.RequireCredentialScopes(principal, scopes...); scopeErr != nil {
+				var missing *authorization.MissingAPITokenScopeError
+				if errors.As(scopeErr, &missing) {
+					return toolError("missing_token_scope"), nil
+				}
+				return toolError("forbidden"), nil
+			}
+		default:
+			return nil, authorization.ErrForbidden
+		}
+		return next(ctx, method, request)
+	}
 }
 
 func protectMCP(next http.Handler, cfg Config, authenticate func(http.Handler) http.Handler) (http.Handler, error) {

@@ -117,6 +117,9 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return
+	}
 	if h.sessions != nil {
 		h.sessions.ClearSession(w)
 	}

@@ -38,7 +38,14 @@ export interface APIToken {
 }
 
 export type APITokenScope =
-  "build:read" | "build:logs" | "build:run" | "artifact:read";
+  | "project:read"
+  | "build:read"
+  | "build:logs"
+  | "build:run"
+  | "build:cancel"
+  | "artifact:read"
+  | "version:assign"
+  | "channel:promote";
 
 export interface APITokenListResponse {
   tokens: APIToken[];
@@ -51,7 +58,7 @@ export interface CreatedAPIToken extends APIToken {
 export interface CreateAPITokenRequest {
   name: string;
   expires_at?: string;
-  scopes?: APITokenScope[];
+  scopes: APITokenScope[];
 }
 
 export interface CreateUserRequest {

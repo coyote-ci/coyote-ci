@@ -54,7 +54,10 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 	createRes := httptest.NewRecorder()
 	h.CreateMyToken(createRes, createReq)
 	if createRes.Code != http.StatusCreated {
-		t.Fatalf("expected create status %d, got %d body=%s", http.StatusCreated, createRes.Code, createRes.Body.String())
+		t.Fatalf("expected create status %d, got %d", http.StatusCreated, createRes.Code)
+	}
+	if cacheControl := createRes.Result().Header.Get("Cache-Control"); cacheControl != "no-store" {
+		t.Fatalf("expected Cache-Control no-store, got %q", cacheControl)
 	}
 	var createBody struct {
 		Data struct {
@@ -69,13 +72,13 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 		t.Fatalf("decode create response failed: %v", err)
 	}
 	if createBody.Data.ID == "" || createBody.Data.Token == "" || !strings.HasPrefix(createBody.Data.Token, service.APITokenPrefix) {
-		t.Fatalf("unexpected create token response: %+v", createBody.Data)
+		t.Fatal("create response is missing an ID or a valid token prefix")
 	}
 	if len(createBody.Data.Scopes) != 2 || createBody.Data.Scopes[0] != "build:logs" || createBody.Data.Scopes[1] != "build:read" {
 		t.Fatalf("unexpected create scopes: %+v", createBody.Data.Scopes)
 	}
 	if strings.Contains(createRes.Body.String(), "token_hash") {
-		t.Fatalf("create response exposed token_hash: %s", createRes.Body.String())
+		t.Fatal("create response exposed token_hash")
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/api/me/tokens", nil)
@@ -86,7 +89,7 @@ func runAPITokenManagementFlow(t *testing.T, method auth.Method) {
 		t.Fatalf("expected list status %d, got %d body=%s", http.StatusOK, listRes.Code, listRes.Body.String())
 	}
 	if strings.Contains(listRes.Body.String(), "token_hash") || strings.Contains(listRes.Body.String(), createBody.Data.Token) {
-		t.Fatalf("list response exposed sensitive token data: %s", listRes.Body.String())
+		t.Fatal("list response exposed sensitive token data")
 	}
 	if !strings.Contains(listRes.Body.String(), `"scopes":["build:logs","build:read"]`) {
 		t.Fatalf("expected list response to include scopes, got %s", listRes.Body.String())

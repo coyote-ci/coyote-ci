@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { APITokensPage } from "./APITokensPage";
 import {
@@ -9,6 +15,7 @@ import {
   revokeAPIToken,
 } from "../api";
 import { AuthContext, type AuthContextValue } from "../auth-context";
+import type { APIToken, CreatedAPIToken } from "../types/identity";
 import { formatTime } from "../utils/time";
 
 vi.mock("../api", async () => {
@@ -42,21 +49,54 @@ function buildAuthValue(
   };
 }
 
+const listedToken: APIToken = {
+  id: "token-2",
+  name: "coyote cli",
+  scopes: ["build:read", "build:logs"],
+  token_prefix: "coyote_pat_rawtok12",
+  created_at: "2026-05-12T01:00:00Z",
+};
+const issuedToken: CreatedAPIToken = {
+  ...listedToken,
+  token: "coyote_pat_rawtoken",
+};
+
 function renderPage(authValue?: Partial<AuthContextValue>) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
-      mutations: { retry: false },
+      mutations: { retry: 2, retryDelay: 0 },
     },
   });
 
-  return render(
+  const page = (auth?: Partial<AuthContextValue>, visible = true) => (
     <QueryClientProvider client={queryClient}>
-      <AuthContext.Provider value={buildAuthValue(authValue)}>
-        <APITokensPage />
+      <AuthContext.Provider value={buildAuthValue(auth)}>
+        {visible && <APITokensPage />}
       </AuthContext.Provider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(page(authValue));
+  return {
+    ...view,
+    queryClient,
+    changePage: (auth?: Partial<AuthContextValue>, visible = true) =>
+      view.rerender(page(auth, visible)),
+  };
+}
+
+function issuanceForm() {
+  const nameInput = screen.getByLabelText("Name") as HTMLInputElement;
+  fireEvent.change(nameInput, { target: { value: issuedToken.name } });
+  return nameInput.form!;
+}
+
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  const promise = new Promise<Value>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
 }
 
 describe("APITokensPage", () => {
@@ -84,14 +124,7 @@ describe("APITokensPage", () => {
         created_at: "2026-05-12T00:00:00Z",
       },
     ]);
-    mockedCreateAPIToken.mockResolvedValue({
-      id: "token-2",
-      name: "coyote cli",
-      scopes: ["build:read", "build:logs"],
-      token_prefix: "coyote_pat_rawtok12",
-      token: "coyote_pat_rawtoken",
-      created_at: "2026-05-12T01:00:00Z",
-    });
+    mockedCreateAPIToken.mockResolvedValue(issuedToken);
     mockedRevokeAPIToken.mockResolvedValue();
     writeText.mockResolvedValue(undefined);
   });
@@ -165,6 +198,105 @@ describe("APITokensPage", () => {
         /use the Coyote CLI or another authenticated API client without relying on a browser session/i,
       ),
     ).toBeTruthy();
+  });
+
+  it("guards duplicate submits and reveals independently of metadata refresh without caching the secret", async () => {
+    const issuance = deferred<CreatedAPIToken>();
+    const metadata = deferred<APIToken[]>();
+    mockedCreateAPIToken.mockReturnValueOnce(issuance.promise);
+    const { queryClient } = renderPage();
+    await screen.findByText("fixture-token");
+    mockedListAPITokens.mockReturnValueOnce(metadata.promise);
+    const form = issuanceForm();
+
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(mockedCreateAPIToken).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();
+    expect(screen.queryByLabelText("New token")).not.toBeInTheDocument();
+
+    await act(() => issuance.resolve(issuedToken));
+    expect(await screen.findByLabelText("New token")).toHaveValue(
+      issuedToken.token,
+    );
+    expect(mockedListAPITokens).toHaveBeenCalledTimes(2);
+    expect(queryClient.getMutationCache().getAll()).toHaveLength(0);
+    expect(JSON.stringify(queryClient.getQueriesData({}))).not.toContain(
+      issuedToken.token,
+    );
+
+    await act(() => metadata.resolve([listedToken]));
+    expect(await screen.findByText(issuedToken.name)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByLabelText("New token")).not.toBeInTheDocument();
+    expect(JSON.stringify(queryClient.getQueriesData({}))).not.toContain(
+      issuedToken.token,
+    );
+  });
+
+  it.each([new Error("connection lost"), new APIError(500, "internal error")])(
+    "refreshes metadata after an uncertain result without retrying or displaying the error payload",
+    async (failure) => {
+      mockedCreateAPIToken.mockRejectedValue(failure);
+      const { queryClient } = renderPage();
+      await screen.findByText("fixture-token");
+      fireEvent.submit(issuanceForm());
+
+      expect(
+        await screen.findByText(
+          /check the token list and revoke any unexpected new token before retrying/i,
+        ),
+      ).toBeInTheDocument();
+      await waitFor(() => expect(mockedListAPITokens).toHaveBeenCalledTimes(2));
+      expect(mockedCreateAPIToken).toHaveBeenCalledTimes(1);
+      expect(queryClient.getMutationCache().getAll()).toHaveLength(0);
+      expect(screen.queryByLabelText("New token")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["navigation", "account change"])(
+    "ignores a late secret after %s",
+    async (change) => {
+      const issuance = deferred<CreatedAPIToken>();
+      mockedCreateAPIToken.mockReturnValueOnce(issuance.promise);
+      const { changePage, queryClient } = renderPage();
+      await screen.findByText("fixture-token");
+      fireEvent.submit(issuanceForm());
+      if (change === "navigation") {
+        changePage(undefined, false);
+        changePage();
+      } else {
+        changePage({
+          currentUser: {
+            id: "user-2",
+            email: "other@example.com",
+            global_role: "user",
+          },
+        });
+      }
+
+      await act(() => issuance.resolve(issuedToken));
+      expect(screen.queryByLabelText("New token")).not.toBeInTheDocument();
+      expect(queryClient.getMutationCache().getAll()).toHaveLength(0);
+      expect(JSON.stringify(queryClient.getQueriesData({}))).not.toContain(
+        issuedToken.token,
+      );
+    },
+  );
+
+  it("clears a visible reveal when authentication changes", async () => {
+    const { changePage } = renderPage();
+    await screen.findByText("fixture-token");
+    fireEvent.submit(issuanceForm());
+    await screen.findByLabelText("New token");
+
+    changePage({ authStatus: "unauthenticated", currentUser: null });
+    expect(screen.queryByLabelText("New token")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create Token" })).toBeDisabled();
+    changePage();
+    expect(screen.queryByLabelText("New token")).not.toBeInTheDocument();
   });
 
   it("requires a token name", async () => {
@@ -392,6 +524,13 @@ describe("APITokensPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy token" }));
 
     expect(await screen.findByText("Unable to copy token.")).toBeTruthy();
+    const secret = screen.getByLabelText<HTMLTextAreaElement>("New token");
+    expect(secret).toHaveFocus();
+    expect(secret.selectionStart).toBe(0);
+    expect(secret.selectionEnd).toBe(secret.value.length);
+    expect(
+      screen.getByText("Select and copy the token manually."),
+    ).toBeInTheDocument();
   });
 
   it("shows copy failure feedback when the clipboard API is unavailable", async () => {

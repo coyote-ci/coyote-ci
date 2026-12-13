@@ -98,6 +98,7 @@ func (h *APITokenHandler) CreateMyToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	response := api.CreatedAPITokenResponse{APITokenResponse: toAPITokenResponse(created.Token), Token: created.PlaintextToken}
+	w.Header().Set("Cache-Control", "no-store")
 	writeDataJSON(w, http.StatusCreated, response)
 }
 

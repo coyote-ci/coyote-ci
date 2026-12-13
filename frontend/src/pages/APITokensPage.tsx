@@ -1,4 +1,10 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createAPIToken,
@@ -12,6 +18,8 @@ import type { APITokenScope, CreatedAPIToken } from "../types/identity";
 import { formatTime } from "../utils/time";
 
 const TOKEN_COPY_STATUS_RESET_MS = 2000;
+const UNCERTAIN_ISSUANCE_MESSAGE =
+  "Could not confirm issuance. Check the token list and revoke any unexpected new token before retrying.";
 
 const TOKEN_SCOPE_OPTIONS: Array<{
   value: APITokenScope;
@@ -43,15 +51,38 @@ const TOKEN_SCOPE_OPTIONS: Array<{
 const DEFAULT_TOKEN_SCOPES: APITokenScope[] = ["build:read", "build:logs"];
 
 export function APITokensPage() {
-  const { authMode } = useAuth();
+  const { authMode, authMethod, authStatus, currentUser } = useAuth();
+  const identity = [authMode, authMethod, authStatus, currentUser?.id];
+  return (
+    <PersonalTokens
+      key={JSON.stringify(identity)}
+      authMode={authMode}
+      userID={authStatus === "authenticated" ? currentUser?.id : undefined}
+    />
+  );
+}
+
+function PersonalTokens({
+  authMode,
+  userID,
+}: {
+  authMode: ReturnType<typeof useAuth>["authMode"];
+  userID: string | undefined;
+}) {
   const queryClient = useQueryClient();
+  const tokenListKey = ["api-tokens", userID];
+  const mounted = useRef(false);
+  const inFlight = useRef(false);
+  const secretField = useRef<HTMLTextAreaElement>(null);
+  const [issuing, setIssuing] = useState(false);
   const [name, setName] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
   const [selectedScopes, setSelectedScopes] =
     useState<APITokenScope[]>(DEFAULT_TOKEN_SCOPES);
-  const [createdToken, setCreatedToken] = useState<CreatedAPIToken | null>(
-    null,
-  );
+  const [createdToken, setCreatedToken] = useState<Pick<
+    CreatedAPIToken,
+    "id" | "token"
+  > | null>(null);
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -62,35 +93,24 @@ export function APITokensPage() {
     isLoading,
     error,
   } = useQuery({
-    queryKey: ["api-tokens"],
+    queryKey: tokenListKey,
     queryFn: listAPITokens,
-    enabled: authMode !== "disabled",
+    enabled: authMode !== "disabled" && !!userID,
   });
 
-  const createMutation = useMutation({
-    mutationFn: createAPIToken,
-    onMutate: () => {
-      setCreatedToken(null);
-      setErrorMessage(null);
-      setCopyStatus("idle");
-    },
-    onSuccess: async (token) => {
-      setCreatedToken(token);
-      setName("");
-      setExpiresAt("");
-      setSelectedScopes(DEFAULT_TOKEN_SCOPES);
-      await queryClient.invalidateQueries({ queryKey: ["api-tokens"] });
-    },
-    onError: (mutationError) => {
-      setErrorMessage(
-        formatAPIErrorMessage(
-          mutationError,
-          "API tokens can only be managed from a signed-in user session.",
-          "Failed to create API token",
-        ),
-      );
-    },
-  });
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  function refreshTokenList() {
+    return queryClient.invalidateQueries({
+      queryKey: tokenListKey,
+      exact: true,
+    });
+  }
 
   const revokeMutation = useMutation({
     mutationFn: revokeAPIToken,
@@ -99,14 +119,14 @@ export function APITokensPage() {
       if (createdToken?.id === tokenID) {
         setCreatedToken(null);
       }
-      await queryClient.invalidateQueries({ queryKey: ["api-tokens"] });
+      await refreshTokenList();
     },
     onError: async (mutationError, tokenID) => {
       if (isAPIErrorStatus(mutationError, 404)) {
         if (createdToken?.id === tokenID) {
           setCreatedToken(null);
         }
-        await queryClient.invalidateQueries({ queryKey: ["api-tokens"] });
+        await refreshTokenList();
         return;
       }
 
@@ -132,19 +152,62 @@ export function APITokensPage() {
     return () => window.clearTimeout(timer);
   }, [copyStatus]);
 
-  function onSubmit(event: FormEvent<HTMLFormElement>) {
+  async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!userID || inFlight.current) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
       setErrorMessage("Token name is required.");
       return;
     }
 
-    createMutation.mutate({
-      name: trimmedName,
-      expires_at: expiresAt ? new Date(expiresAt).toISOString() : undefined,
-      scopes: selectedScopes,
-    });
+    const expiration = expiresAt ? new Date(expiresAt) : undefined;
+    if (expiration && !Number.isFinite(expiration.getTime())) {
+      setErrorMessage("Choose a valid expiration date and time.");
+      return;
+    }
+
+    inFlight.current = true;
+    setIssuing(true);
+    dismissCreatedToken();
+    setErrorMessage(null);
+    try {
+      const issued = await createAPIToken({
+        name: trimmedName,
+        expires_at: expiration?.toISOString(),
+        scopes: selectedScopes,
+      });
+      if (!issued?.id || !issued.token) {
+        throw new Error("Incomplete issuance response");
+      }
+      if (!mounted.current) return;
+      setCreatedToken({ id: issued.id, token: issued.token });
+      setName("");
+      setExpiresAt("");
+      setSelectedScopes(DEFAULT_TOKEN_SCOPES);
+      void refreshTokenList();
+    } catch (failure) {
+      if (!mounted.current) return;
+      if (
+        [400, 401, 403, 404, 409].some((status) =>
+          isAPIErrorStatus(failure, status),
+        )
+      ) {
+        setErrorMessage(
+          formatAPIErrorMessage(
+            failure,
+            "API tokens can only be managed from a signed-in user session.",
+            "Failed to create API token",
+          ).replace(/coyote_pat_[\w-]+/g, "[redacted]"),
+        );
+      } else {
+        void refreshTokenList();
+        setErrorMessage(UNCERTAIN_ISSUANCE_MESSAGE);
+      }
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setIssuing(false);
+    }
   }
 
   function toggleScope(scope: APITokenScope) {
@@ -157,7 +220,8 @@ export function APITokensPage() {
   }
 
   async function copyToken() {
-    if (!createdToken) {
+    const field = secretField.current;
+    if (!createdToken || !field) {
       return;
     }
 
@@ -166,9 +230,13 @@ export function APITokensPage() {
         throw new Error("Clipboard API unavailable");
       }
       await globalThis.navigator.clipboard.writeText(createdToken.token);
-      setCopyStatus("copied");
+      if (secretField.current === field) setCopyStatus("copied");
     } catch {
-      setCopyStatus("failed");
+      if (secretField.current === field) {
+        field.focus();
+        field.select();
+        setCopyStatus("failed");
+      }
     }
   }
 
@@ -229,7 +297,7 @@ export function APITokensPage() {
             value={name}
             onChange={(event) => setName(event.target.value)}
             placeholder="coyote cli"
-            disabled={createMutation.isPending}
+            disabled={issuing}
           />
 
           <label htmlFor="api-token-expires-at">Expires At</label>
@@ -238,7 +306,7 @@ export function APITokensPage() {
             type="datetime-local"
             value={expiresAt}
             onChange={(event) => setExpiresAt(event.target.value)}
-            disabled={createMutation.isPending}
+            disabled={issuing}
           />
           <p className="subtle-text api-token-form-copy">
             Leave expiration blank to create a token that does not expire.
@@ -265,7 +333,7 @@ export function APITokensPage() {
                       onChange={() => toggleScope(scope.value)}
                       aria-labelledby={labelID}
                       aria-describedby={descriptionID}
-                      disabled={createMutation.isPending}
+                      disabled={issuing}
                     />
                     <span className="api-token-scope-copy">
                       <span id={labelID} className="api-token-scope-label">
@@ -285,8 +353,8 @@ export function APITokensPage() {
           </fieldset>
 
           <div className="job-form-actions">
-            <button type="submit" disabled={createMutation.isPending}>
-              {createMutation.isPending ? "Creating..." : "Create Token"}
+            <button type="submit" disabled={issuing || !userID}>
+              {issuing ? "Creating..." : "Create Token"}
             </button>
           </div>
         </form>
@@ -298,7 +366,12 @@ export function APITokensPage() {
           <p className="subtle-text">
             Copy this token now. Coyote will not show it again.
           </p>
+          <p className="subtle-text">
+            Store it securely before dismissing this panel or navigating away.
+          </p>
           <textarea
+            key={createdToken.id}
+            ref={secretField}
             readOnly
             value={createdToken.token}
             aria-label="New token"
@@ -332,6 +405,9 @@ export function APITokensPage() {
             <p className="error-text api-token-copy-status" aria-live="polite">
               Unable to copy token.
             </p>
+          )}
+          {copyStatus === "failed" && (
+            <p className="subtle-text">Select and copy the token manually.</p>
           )}
         </section>
       )}

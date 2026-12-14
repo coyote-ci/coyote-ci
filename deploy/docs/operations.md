@@ -4,6 +4,9 @@ Start with the [architecture and failure matrix](production-architecture.md), th
 
 ## Protect access
 
+See [Google Workspace directory reconciliation](google-workspace-directory.md)
+for the optional, evidence-only Workspace integration.
+
 Terminate TLS at a controlled ingress. Keep DB, internal services, worker diagnostics and MCP private. Use OIDC for Helm. A trusted-header Compose site requires a proxy that authenticates all requests, discards incoming identity headers, supplies verified identity and is the only route to the frontend. Disabled auth is for isolated loopback evaluation only. Enforce project membership and least-privilege roles; use expiring [scoped API tokens](../../backend/docs/api-tokens.md) for automation and MCP. Restrict MCP origins and verify missing, invalid and valid bearer tokens. See [identity, sessions and access](../../backend/README.md#identity-sessions-and-access).
 
 **Push-event authentication** is separate from user login. Generic senders posting to `/api/events/push` must send the exact site-owned `PUSH_EVENT_SECRET` in the `X-Coyote-Secret` header over TLS. If the setting is unset, empty or whitespace-only, the server starts normally but rejects every generic push with HTTP 401 before processing the payload. Previously unauthenticated senders must now be configured on both ends or their pushes will no longer trigger builds. Keep the existing Compose-generated push secret. Native GitHub App deliveries to `/api/webhooks/github/apps/{registrationID}` use the webhook signature for that registration, not `PUSH_EVENT_SECRET`; disabling generic push does not disable the App.

@@ -456,7 +456,7 @@ func (h *JobHandler) filterJobsForRead(ctx context.Context, jobs []domain.Job) (
 	for _, job := range jobs {
 		projectIDs = append(projectIDs, job.ProjectID)
 	}
-	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, domain.ProjectMemberRoleViewer)
 	if err != nil {
 		return nil, err
 	}

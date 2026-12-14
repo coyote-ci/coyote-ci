@@ -208,7 +208,7 @@ func TestAllowedProjectsForUserUsesBatchedMembershipLookup(t *testing.T) {
 		auth.ModeOIDC,
 		lookup,
 		[]string{"project-1", "project-2", "project-2"},
-		auth.CanManageProjectJobs,
+		domain.ProjectMemberRoleMaintainer,
 	)
 	if err != nil {
 		t.Fatalf("expected nil error, got %v", err)

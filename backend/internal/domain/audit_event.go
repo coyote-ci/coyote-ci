@@ -50,6 +50,8 @@ const (
 	AuditTargetManagedImageVersion      AuditTargetKind = "managed_image_version"
 	AuditTargetApplicationRelease       AuditTargetKind = "application_release"
 	AuditTargetJob                      AuditTargetKind = "job"
+	AuditTargetDirectoryMapping         AuditTargetKind = "directory_mapping"
+	AuditTargetDirectoryEvidence        AuditTargetKind = "directory_evidence"
 )
 
 type AuditActor struct {
@@ -160,6 +162,12 @@ const (
 	AuditJobCreate                      AuditOperation = "job.create"
 	AuditJobUpdate                      AuditOperation = "job.update"
 	AuditJobDelete                      AuditOperation = "job.delete"
+	AuditDirectoryMappingCreate         AuditOperation = "directory_mapping.create"
+	AuditDirectoryMappingUpdate         AuditOperation = "directory_mapping.update"
+	AuditDirectoryMappingDelete         AuditOperation = "directory_mapping.delete"
+	AuditDirectoryEvidenceConfirm       AuditOperation = "directory_evidence.confirm"
+	AuditDirectoryEvidenceRemove        AuditOperation = "directory_evidence.remove"
+	AuditDirectoryEvidenceExpire        AuditOperation = "directory_evidence.expire"
 )
 
 type AuditEvent struct {
@@ -244,6 +252,13 @@ func (event AuditEvent) Validate() error {
 		target, project, projectAudience = AuditTargetApplicationRelease, true, true
 	case AuditJobCreate, AuditJobUpdate, AuditJobDelete:
 		target, project, projectAudience = AuditTargetJob, true, true
+	case AuditDirectoryMappingCreate, AuditDirectoryMappingUpdate, AuditDirectoryMappingDelete:
+		target, project = AuditTargetDirectoryMapping, true
+	case AuditDirectoryEvidenceConfirm, AuditDirectoryEvidenceRemove, AuditDirectoryEvidenceExpire:
+		target, project = AuditTargetDirectoryEvidence, true
+		if event.Actor.Origin != AuditOriginSystem {
+			return ErrInvalidAuditEvent
+		}
 	default:
 		return fmt.Errorf("%w: unknown operation", ErrInvalidAuditEvent)
 	}
@@ -269,11 +284,11 @@ func (event AuditEvent) validTarget() bool {
 	switch event.Target.Kind {
 	case AuditTargetPrincipal, AuditTargetMembership:
 		return event.Target.ID == event.Target.PrincipalID
-	case AuditTargetCredential:
+	case AuditTargetCredential, AuditTargetDirectoryEvidence:
 		return validAuditID(event.Target.PrincipalID)
 	case AuditTargetProject:
 		return event.Target.PrincipalID == "" && event.Target.ID == event.ProjectID
-	case AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository,
+	case AuditTargetDirectoryMapping, AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository,
 		AuditTargetNotificationSubscription, AuditTargetNotificationTarget, AuditTargetNotificationDefaults, AuditTargetSlackWorkspace,
 		AuditTargetBuild, AuditTargetExecutionJob, AuditTargetArtifact, AuditTargetManagedImageVersion, AuditTargetApplicationRelease, AuditTargetJob:
 		return event.Target.PrincipalID == ""
@@ -304,6 +319,13 @@ type MembershipAuditMetadata struct {
 }
 
 func (MembershipAuditMetadata) isAuditMetadata() {}
+
+type DirectoryMappingAuditMetadata struct {
+	Before ProjectMemberRole `json:"before_role,omitempty"`
+	After  ProjectMemberRole `json:"after_role,omitempty"`
+}
+
+func (DirectoryMappingAuditMetadata) isAuditMetadata() {}
 
 type ProjectUpdateAuditMetadata struct {
 	NameChanged        bool `json:"name_changed,omitempty"`
@@ -367,13 +389,20 @@ func (event AuditEvent) ValidateMetadata() error {
 			(event.Operation == AuditProjectMembershipRemove && validAuditProjectRole(metadata.Before) && metadata.After == "") {
 			return nil
 		}
+	case DirectoryMappingAuditMetadata:
+		if (event.Operation == AuditDirectoryMappingCreate && metadata.Before == "" && IsDirectoryProjectRole(metadata.After)) ||
+			(event.Operation == AuditDirectoryMappingUpdate && IsDirectoryProjectRole(metadata.Before) && IsDirectoryProjectRole(metadata.After) && metadata.Before != metadata.After) ||
+			(event.Operation == AuditDirectoryMappingDelete && IsDirectoryProjectRole(metadata.Before) && metadata.After == "") {
+			return nil
+		}
 	case nil:
 		if event.Operation == AuditHumanPATRevoke && event.Actor.PrincipalID == event.Target.PrincipalID {
 			return nil
 		}
 		if event.Operation == AuditHumanPATRevoke || event.Operation == AuditHumanPATIssue || event.Operation == AuditHumanUserDisable ||
 			event.Operation == AuditProjectMembershipGrant || event.Operation == AuditProjectMembershipChangeRole || event.Operation == AuditProjectMembershipRemove ||
-			event.Operation == AuditProjectUpdate {
+			event.Operation == AuditProjectUpdate || event.Operation == AuditDirectoryMappingCreate ||
+			event.Operation == AuditDirectoryMappingUpdate || event.Operation == AuditDirectoryMappingDelete {
 			break
 		}
 		if event.Operation != AuditServiceAccountCredentialIssue && event.Operation != AuditServiceAccountCredentialRevoke {

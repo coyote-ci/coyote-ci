@@ -17,12 +17,18 @@ import (
 )
 
 type ProjectMembershipHandler struct {
-	memberships *service.ProjectMembershipService
-	authMode    auth.Mode
+	memberships  *service.ProjectMembershipService
+	authMode     auth.Mode
+	projectRoles auth.ProjectRoleLookup
 }
 
 func NewProjectMembershipHandler(memberships *service.ProjectMembershipService, authMode auth.Mode) *ProjectMembershipHandler {
-	return &ProjectMembershipHandler{memberships: memberships, authMode: authMode}
+	return &ProjectMembershipHandler{memberships: memberships, authMode: authMode, projectRoles: memberships}
+}
+
+func (h *ProjectMembershipHandler) WithProjectRoleLookup(projectRoles auth.ProjectRoleLookup) *ProjectMembershipHandler {
+	h.projectRoles = projectRoles
+	return h
 }
 
 // ListProjectMembers godoc
@@ -151,7 +157,7 @@ func (h *ProjectMembershipHandler) canViewProjectMembers(w http.ResponseWriter, 
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "project membership visibility requires a project membership or global admin")
 		return false
 	}
-	allowed, err := auth.CanViewProjectMembers(r.Context(), h.memberships, h.authMode, principal, projectID)
+	allowed, err := auth.CanViewProjectMembers(r.Context(), h.projectRoles, h.authMode, principal, projectID)
 	if err != nil {
 		h.writeMembershipError(w, err)
 		return false
@@ -172,7 +178,7 @@ func (h *ProjectMembershipHandler) canManageProjectMembers(w http.ResponseWriter
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "global admin or project owner is required")
 		return false
 	}
-	allowed, err := auth.CanManageProjectMembers(r.Context(), h.memberships, h.authMode, principal, projectID)
+	allowed, err := auth.CanManageProjectMembers(r.Context(), h.projectRoles, h.authMode, principal, projectID)
 	if err != nil {
 		h.writeMembershipError(w, err)
 		return false

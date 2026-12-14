@@ -326,6 +326,69 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksInteractiveHuman(t *testing.T) 
 	}
 }
 
+type streamDirectoryRoles struct {
+	stubProjectRoleLookup
+	read func() bool
+}
+
+func (lookup *streamDirectoryRoles) DirectoryProjectRoles(_ context.Context, principalID string, generation int64, projects []string) (map[string]domain.ProjectMemberRole, error) {
+	if principalID == "operator" && generation == 1 && len(projects) == 1 && lookup.read() {
+		return map[string]domain.ProjectMemberRole{projects[0]: domain.ProjectMemberRoleViewer}, nil
+	}
+	return nil, nil
+}
+
+func TestBuildHandlerStreamBuildStepLogs_RechecksDirectoryEvidence(t *testing.T) {
+	for _, loss := range []string{"removal", "expiry"} {
+		t.Run(loss, func(t *testing.T) {
+			repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
+			handler := NewBuildHandler(buildsvc.NewBuildService(repo, nil, logs.NewMemorySink()))
+			handler.patStreamRecheckInterval = time.Millisecond
+			human := domain.User{ID: "operator", PrincipalID: "operator", PrincipalKind: domain.PrincipalKindHuman,
+				PrincipalStatus: domain.PrincipalStatusActive, Email: "operator@example.test", GlobalRole: domain.GlobalRoleUser, AuthGeneration: 1}
+			now := time.Unix(10, 0)
+			expires := now.Add(time.Second)
+			present := true
+			checks := 0
+			resolver := streamHumanResolver{initial: human, lookup: func(context.Context, string) (domain.User, error) {
+				checks++
+				if checks == 2 {
+					if loss == "expiry" {
+						now = expires
+					} else {
+						present = false
+					}
+				}
+				return human, nil
+			}}
+			handler.SetAuthorization(auth.ModeOIDC, &streamDirectoryRoles{read: func() bool { return present && now.Before(expires) }})
+			sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cookie := httptest.NewRecorder()
+			if createErr := sessions.CreateSession(cookie, human.ID, human.AuthGeneration); createErr != nil {
+				t.Fatal(createErr)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			request := addStepIndexParam(addBuildIDParam(httptest.NewRequestWithContext(ctx, http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
+			request.AddCookie(cookie.Result().Cookies()[0])
+			serve := auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeOIDC, Sessions: sessions}, resolver)(http.HandlerFunc(handler.StreamBuildStepLogs))
+			response := httptest.NewRecorder()
+			serve.ServeHTTP(response, request)
+			if response.Code != http.StatusOK || response.Body.String() != ": connected\n\n" || checks != 2 || ctx.Err() != nil {
+				t.Fatalf("stream did not reauthorize: %d %q, checks=%d", response.Code, response.Body.String(), checks)
+			}
+			reconnect := httptest.NewRecorder()
+			serve.ServeHTTP(reconnect, request)
+			if reconnect.Code != http.StatusForbidden {
+				t.Fatalf("reconnect after directory %s = %d", loss, reconnect.Code)
+			}
+		})
+	}
+}
+
 func TestBuildHandlerStreamBuildStepLogs_ExpiresOriginalOIDCCookie(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}

@@ -220,7 +220,7 @@ def render(root, overrides: {}, failure: nil, gke: false, release: "portable", n
     return
   end
   abort error unless result.success?
-  if !gke && output.match?(/secrets-store|cloud-sql|iam\.gke|GOOGLE_|CLOUD_BUILD_|_GCS_|SecretProviderClass|networking\.gke/)
+  if !gke && output.match?(/secrets-store|cloud-sql|iam\.gke|\bGOOGLE_|CLOUD_BUILD_|_GCS_|SecretProviderClass|networking\.gke/)
     abort "generic render contains cloud integration"
   end
   documents = YAML.load_stream(output).compact
@@ -237,6 +237,21 @@ def resource(documents, kind, name)
 end
 
 control = render(root)
+server_env = ->(documents) do
+  resource(documents, "Deployment", "coyote-server").dig("spec", "template", "spec", "containers", 0, "env").to_h { |entry| [entry.fetch("name"), entry["value"]] }
+end
+directory_env = server_env.call(control)
+abort "directory must be disabled by default" unless directory_env["COYOTE_DIRECTORY_ENABLED"] == "false"
+abort "disabled directory must not render delegated identities" if directory_env.key?("COYOTE_DIRECTORY_GOOGLE_DELEGATED_ADMIN")
+render(root, overrides: {"server" => {"directory" => {"enabled" => true}}}, failure: "server.directory.googleServiceAccount")
+directory_values = {"enabled" => true, "googleServiceAccount" => "directory@project.iam.gserviceaccount.com",
+  "googleDelegatedAdmin" => "reader@example.invalid", "refreshInterval" => "6m"}
+directory_docs = render(root, overrides: {"server" => {"directory" => directory_values}})
+directory_env = server_env.call(directory_docs)
+abort "directory settings did not render on server" unless directory_env.values_at("COYOTE_DIRECTORY_ENABLED",
+  "COYOTE_DIRECTORY_GOOGLE_SERVICE_ACCOUNT", "COYOTE_DIRECTORY_GOOGLE_DELEGATED_ADMIN", "COYOTE_DIRECTORY_REFRESH_INTERVAL",
+  "COYOTE_DIRECTORY_STALE_AFTER", "COYOTE_DIRECTORY_EXPIRE_AFTER") == ["true", directory_values["googleServiceAccount"], directory_values["googleDelegatedAdmin"], "6m", "15m", "30m"]
+abort "directory settings must not be shared via ConfigMap" if directory_docs.any? { |doc| doc["kind"] == "ConfigMap" && doc.fetch("data", {}).keys.any? { |key| key.start_with?("COYOTE_DIRECTORY_") } }
 migration = resource(control, "Job", "coyote-migrate-portable-1")
 abort "migration must precede ordinary resources" unless migration.dig("metadata", "annotations", "helm.sh/hook") == "pre-install,pre-upgrade"
 abort "MCP must be disabled by default" if control.any? { |doc| doc["kind"] == "Deployment" && doc.dig("metadata", "name") == "coyote-mcp" }
@@ -430,7 +445,7 @@ def unified(root, overrides = {}, failure: nil, upgrade: false)
     return
   end
   abort error unless result.success?
-  abort "generic unified render contains cloud integration" if output.match?(/secrets-store|cloud-sql|iam\.gke|GOOGLE_|CLOUD_BUILD_|_GCS_|SecretProviderClass|networking\.gke/)
+  abort "generic unified render contains cloud integration" if output.match?(/secrets-store|cloud-sql|iam\.gke|\bGOOGLE_|CLOUD_BUILD_|_GCS_|SecretProviderClass|networking\.gke/)
   documents = YAML.load_stream(output).compact
   keys = documents.map { |doc| [doc["kind"], doc.dig("metadata", "namespace"), doc.dig("metadata", "name")] }
   abort "duplicate resource identities" unless keys.uniq == keys

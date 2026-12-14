@@ -302,15 +302,29 @@ func main() {
 	projectHandler := handler.NewProjectHandler(projectService, jobService)
 	publicHandler := handler.NewPublicHandler(projectService, buildService, jobService)
 	authMode := auth.ParseMode(cfg.AuthMode)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	directoryReconciler, directoryStore, directoryErr := configureDirectory(ctx, cfg, authMode, db)
+	if directoryErr != nil {
+		log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
+	}
+	var projectRoles auth.ProjectRoleLookup = projectMembershipService
+	directoryAdmin := service.NewDirectoryAdministration(projectMembershipService, nil, domain.DirectoryScope{}, nil, 0)
+	if directoryReconciler != nil {
+		projectRoles = directoryProjectRoles{ProjectMembershipService: projectMembershipService, store: directoryStore,
+			scope: directoryReconciler.Provider.Scope(), issuers: directoryReconciler.Issuers}
+		directoryAdmin = service.NewDirectoryAdministration(projectMembershipService, directoryStore, directoryReconciler.Provider.Scope(),
+			directoryReconciler.Issuers, directoryReconciler.Stale)
+	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
 	if bootstrapErr := bootstrapAdminsAtStartup(context.Background(), userService, bootstrapAdmins); bootstrapErr != nil {
 		log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
 	}
-	buildHandler.SetAuthorization(authMode, projectMembershipService)
-	applicationReleaseHandler.SetAuthorization(authMode, projectMembershipService)
-	artifactHandler.SetAuthorization(authMode, projectMembershipService)
-	jobHandler.SetAuthorization(authMode, projectMembershipService)
-	projectHandler.SetAuthorization(authMode, projectMembershipService)
+	buildHandler.SetAuthorization(authMode, projectRoles)
+	applicationReleaseHandler.SetAuthorization(authMode, projectRoles)
+	artifactHandler.SetAuthorization(authMode, projectRoles)
+	jobHandler.SetAuthorization(authMode, projectRoles)
+	projectHandler.SetAuthorization(authMode, projectRoles)
 	userHandler := handler.NewUserHandler(userService, authMode).WithAdministration(projectMembershipService, cfg.PublicURL)
 	serviceAccountRepo := repositorypostgres.NewServiceAccountRepository(db)
 	serviceAccountService := service.NewServiceAccountService(serviceAccountRepo)
@@ -318,9 +332,9 @@ func main() {
 	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, credentialService, authMode, cfg.OIDCRedirectURL)
 	serverInfoHandler := handler.NewServerInfoHandler()
 	apiTokenHandler := handler.NewAPITokenHandler(apiTokenService).WithPublicOrigin(cfg.PublicURL)
-	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode)
+	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode).WithProjectRoleLookup(projectRoles)
 	versionTagHandler := handler.NewVersionTagHandler(versionTagService, jobService, artifactService, versionTagRepo)
-	versionTagHandler.SetAuthorization(authMode, projectMembershipService)
+	versionTagHandler.SetAuthorization(authMode, projectRoles)
 	credentialHandler := handler.NewSourceCredentialHandler(sourceCredentialService)
 	credentialHandler.SetAuthorization(authMode)
 	scmHandler := handler.NewSCMHandler(scmAdminService)
@@ -394,12 +408,7 @@ func main() {
 		sessionManager = createdSessionManager
 
 		oidcAuthenticator, oidcErr := auth.NewOIDCAuthenticator(context.Background(), auth.OIDCConfig{
-			Registration: auth.OIDCRegistrationConfig{
-				ID:                 cfg.OIDCRegistrationID,
-				IssuerURL:          cfg.OIDCIssuerURL,
-				GoogleHostedDomain: cfg.OIDCGoogleHostedDomain,
-				DirectoryTenantID:  cfg.OIDCDirectoryTenantID,
-			},
+			Registration: oidcRegistrationConfig(cfg),
 			ClientID:     cfg.OIDCClientID,
 			ClientSecret: oidcClientSecret,
 			RedirectURL:  cfg.OIDCRedirectURL,
@@ -435,6 +444,7 @@ func main() {
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
 		apphttp.WithAuditHandler(handler.NewAuditHandler(auditService, authMode)),
+		apphttp.WithDirectoryHandler(handler.NewDirectoryHandler(directoryAdmin, cfg.OIDCRedirectURL)),
 		apphttp.WithServiceAccountHandler(serviceAccountHandler),
 		apphttp.WithServerInfoHandler(serverInfoHandler),
 		apphttp.WithAPITokenHandler(apiTokenHandler),
@@ -453,11 +463,12 @@ func main() {
 
 	addr := ":" + cfg.AppPort
 	log.Printf("starting server on %s", addr)
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	go releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run(ctx)
 	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateRESTCredentials(router, mux)}
 	var wg sync.WaitGroup
+	if directoryReconciler != nil {
+		wg.Go(func() { directoryReconciler.Run(ctx) })
+	}
 	wg.Go(func() { jobService.RunArtifactTriggerRecovery(ctx, 10*time.Second) })
 	wg.Add(1)
 	go func() {

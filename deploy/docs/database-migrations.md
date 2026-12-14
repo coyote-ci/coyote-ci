@@ -129,6 +129,17 @@ changes, drain work and stop every database consumer before invoking Helm; zero
 replicas in the same upgrade take effect only after its pre-upgrade hook. V3
 `compatibility.maintenance` describes support lifecycle, not downtime permission.
 
+### Migration 70: Directory reconciliation evidence
+
+Migration 70 adds directory registration pins, mapping rules, and per-human
+reconciliation evidence. Existing identities, tokens, manual grants, and audit
+rows are not rewritten. The ledger constraint change takes a short exclusive
+table lock but does not scan or backfill existing audit rows. Follow the
+deployment's normal upgrade approval; an upgrade starting below 69 still has to
+meet the earlier maintenance requirements. Migration 70 is forward-only. See
+[Google Workspace directory reconciliation](google-workspace-directory.md) for
+enabling the background server process after migration.
+
 ### Migration 69: IAM audit ledger cutover
 
 Migration 69 adds actor origin, caller credential, typed target and audience to

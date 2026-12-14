@@ -23,6 +23,10 @@ type ProjectMembershipBatchLookup interface {
 	ListProjectMembershipsByPrincipal(context.Context, string) ([]domain.ProjectMembership, error)
 }
 
+type DirectoryProjectRoleLookup interface {
+	DirectoryProjectRoles(context.Context, string, int64, []string) (map[string]domain.ProjectMemberRole, error)
+}
+
 type PrincipalKind string
 
 const PrincipalKindHuman PrincipalKind = "human"
@@ -35,11 +39,22 @@ func WithOperationProjectRole(ctx context.Context, role domain.ProjectMemberRole
 }
 
 type Principal struct {
-	ID            string
-	Kind          PrincipalKind
-	GlobalRole    domain.GlobalRole
-	APIToken      *APITokenIdentity
-	MachineScopes []domain.APITokenScope
+	ID             string
+	Kind           PrincipalKind
+	GlobalRole     domain.GlobalRole
+	APIToken       *APITokenIdentity
+	MachineScopes  []domain.APITokenScope
+	oidcGeneration int64
+}
+
+func NewOIDCSessionPrincipal(id string, globalRole domain.GlobalRole, generation int64) Principal {
+	principal := NewHumanPrincipal(id, globalRole)
+	principal.oidcGeneration = generation
+	return principal
+}
+
+func (p Principal) IsNativeOIDCSession() bool {
+	return p.isAuthenticatedHuman() && p.oidcGeneration > 0 && p.APIToken == nil
 }
 
 func NewHumanPrincipal(id string, globalRole domain.GlobalRole) Principal {
@@ -92,11 +107,19 @@ func HasProjectRole(ctx context.Context, lookup ProjectRoleLookup, principalID s
 	return projectRoleRank(membership.Role) >= projectRoleRank(minimum), nil
 }
 
+func (a Authorizer) serviceAccountProjectRole(ctx context.Context, principal Principal) (domain.ProjectMemberRole, error) {
+	role, _ := ctx.Value(operationProjectRoleKey{}).(domain.ProjectMemberRole)
+	if a.AuthDisabled || principal.ID == "" || principal.GlobalRole != domain.GlobalRoleUser || role == "" {
+		return "", ErrUnauthenticated
+	}
+	return role, nil
+}
+
 func (a Authorizer) CanAccessProject(ctx context.Context, principal Principal, projectID string, minimum domain.ProjectMemberRole) (bool, error) {
 	if principal.Kind == PrincipalKindServiceAccount {
-		role, _ := ctx.Value(operationProjectRoleKey{}).(domain.ProjectMemberRole)
-		if a.AuthDisabled || principal.ID == "" || principal.GlobalRole != domain.GlobalRoleUser || role == "" {
-			return false, ErrUnauthenticated
+		role, roleErr := a.serviceAccountProjectRole(ctx, principal)
+		if roleErr != nil {
+			return false, roleErr
 		}
 		if strings.TrimSpace(projectID) == "" || role != domain.ProjectMemberRoleViewer || minimum != role {
 			return false, ErrForbidden
@@ -122,7 +145,28 @@ func (a Authorizer) CanAccessProject(ctx context.Context, principal Principal, p
 	if a.Memberships == nil {
 		return false, ErrProjectAuthorizationNotConfigured
 	}
-	return HasProjectRole(ctx, a.Memberships, principal.ID, projectID, minimum)
+	allowed, err := HasProjectRole(ctx, a.Memberships, principal.ID, projectID, minimum)
+	if allowed || err != nil || minimum == domain.ProjectMemberRoleOwner || projectID == "" {
+		return allowed, err
+	}
+	roles, err := a.directoryRoles(ctx, principal, []string{projectID})
+	if err != nil {
+		return false, err
+	}
+	return directoryRoleAllows(roles[projectID], minimum), nil
+}
+
+func (a Authorizer) directoryRoles(ctx context.Context, principal Principal, ids []string) (map[string]domain.ProjectMemberRole, error) {
+	lookup, ok := a.Memberships.(DirectoryProjectRoleLookup)
+	if !ok || a.AuthDisabled || !principal.IsNativeOIDCSession() {
+		return nil, nil
+	}
+	return lookup.DirectoryProjectRoles(ctx, principal.ID, principal.oidcGeneration, ids)
+}
+
+func directoryRoleAllows(role, minimum domain.ProjectMemberRole) bool {
+	return domain.IsDirectoryProjectRole(role) &&
+		projectRoleRank(minimum) > 0 && projectRoleRank(role) >= projectRoleRank(minimum)
 }
 
 func (a Authorizer) RequireProjectRole(ctx context.Context, principal Principal, projectID string, minimum domain.ProjectMemberRole) error {
@@ -185,7 +229,12 @@ func (a Authorizer) RequireCredentialScopes(principal Principal, scopes ...domai
 }
 
 func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, projectIDs []string, minimum domain.ProjectMemberRole) (map[string]struct{}, error) {
-	if !a.AuthDisabled && !principal.isAuthenticatedHuman() {
+	machine := principal.Kind == PrincipalKindServiceAccount
+	if machine {
+		if _, roleErr := a.serviceAccountProjectRole(ctx, principal); roleErr != nil {
+			return nil, roleErr
+		}
+	} else if !a.AuthDisabled && !principal.isAuthenticatedHuman() {
 		return nil, ErrUnauthenticated
 	}
 	uniqueProjectIDs := make(map[string]struct{}, len(projectIDs))
@@ -215,13 +264,34 @@ func (a Authorizer) FilterProjectIDs(ctx context.Context, principal Principal, p
 	}
 
 	allowed := make(map[string]struct{}, len(uniqueProjectIDs))
+	missing := make([]string, 0, len(uniqueProjectIDs))
+	manual := NewAuthorizer(false, lookup)
 	for projectID := range uniqueProjectIDs {
-		hasRole, err := HasProjectRole(ctx, lookup, principal.ID, projectID, minimum)
+		var hasRole bool
+		var err error
+		if machine {
+			hasRole, err = manual.CanAccessProject(ctx, principal, projectID, minimum)
+		} else {
+			hasRole, err = HasProjectRole(ctx, lookup, principal.ID, projectID, minimum)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if hasRole {
 			allowed[projectID] = struct{}{}
+		} else {
+			missing = append(missing, projectID)
+		}
+	}
+	if len(missing) > 0 && minimum != domain.ProjectMemberRoleOwner {
+		roles, err := a.directoryRoles(ctx, principal, missing)
+		if err != nil {
+			return nil, err
+		}
+		for _, projectID := range missing {
+			if directoryRoleAllows(roles[projectID], minimum) {
+				allowed[projectID] = struct{}{}
+			}
 		}
 	}
 	return allowed, nil

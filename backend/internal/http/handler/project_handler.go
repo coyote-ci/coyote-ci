@@ -261,7 +261,7 @@ func (h *ProjectHandler) filterProjectsForRead(ctx context.Context, projects []d
 	for _, project := range projects {
 		projectIDs = append(projectIDs, project.ID)
 	}
-	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, auth.CanReadProject)
+	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, domain.ProjectMemberRoleViewer)
 	if err != nil {
 		return nil, err
 	}

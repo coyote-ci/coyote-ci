@@ -136,6 +136,13 @@ auth:
     maxLifetime: "2160h"
 
 server:
+  directory:
+    enabled: false
+    googleServiceAccount: ""
+    googleDelegatedAdmin: ""
+    refreshInterval: 5m
+    staleAfter: 15m
+    expireAfter: 30m
   extraEnvSecrets: {}
   replicas: 1
   replicasManagedExternally: false

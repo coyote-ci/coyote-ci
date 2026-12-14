@@ -409,7 +409,7 @@ func main() {
 		createdSessionManager, sessionErr := auth.NewCookieSessionManager(auth.CookieSessionConfig{
 			Secret:     sessionSecret,
 			CookieName: cfg.SessionCookieName,
-			Secure:     cfg.SessionCookieSecure || oidcLogin.SecureCookies(),
+			Secure:     cfg.SessionCookieSecure,
 			SameSite:   sameSite,
 		})
 		if sessionErr != nil {

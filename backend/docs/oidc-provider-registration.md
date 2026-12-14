@@ -35,6 +35,8 @@ Schema 71 reserves each configured registration ID permanently on startup. The p
 
 ## Login Requests and Rollouts
 
+By default, the session cookie is Secure on HTTPS and not Secure on HTTP loopback. Registry mode derives this from `COYOTE_PUBLIC_URL`; legacy mode derives it from `OIDC_REDIRECT_URL`. An explicit `SESSION_COOKIE_SECURE` overrides the session setting only, not the temporary login binding cookie. Keep Secure enabled on HTTPS deployments.
+
 Schema 72 adds short-lived Postgres login requests. Each attempt has its own host-only, HTTP-only, SameSite=Lax browser cookie, secure over HTTPS. Postgres holds state and browser-binding digests, the registration ID, exact callback URI and configuration revision, the nonce and verifier, and a ten-minute expiry. A correlated callback (including an IdP error) consumes the row atomically before exchange. Crossed callbacks, replays, expired attempts, retired providers and incompatible revisions cannot exchange a code. Coyote validates a response `iss` when present and requires it when discovery advertises support. Each API replica can consume requests and periodically deletes expired ones. Restrict database access and do not log SQL bind values or browser callback queries at proxies, ingress, IdPs, or APM collectors.
 
 1. Apply schema 72 with the matching migration image. Before enabling the new API, route `/auth` and its subpaths to the backend without path rewrites. Keep the canonical public origin and shared session secret unchanged for existing sessions. For legacy configuration without a public URL, the callback remains usable, but set `COYOTE_PUBLIC_URL` explicitly for administrative same-origin mutations.

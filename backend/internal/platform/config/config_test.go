@@ -50,6 +50,35 @@ func TestLoadServiceAccountCredentials(t *testing.T) {
 	}
 }
 
+func TestLoadSessionCookieSecure(t *testing.T) {
+	for _, test := range []struct {
+		name, publicURL, legacyCallback, override string
+		registry, secure                          bool
+	}{
+		{name: "registry HTTP loopback", publicURL: "http://127.0.0.2:3000", registry: true},
+		{name: "registry IPv6 loopback ignores legacy HTTPS callback", publicURL: "http://[::1]:3000", legacyCallback: "https://old.example/auth/callback", registry: true},
+		{name: "registry HTTPS ignores legacy HTTP callback", publicURL: "https://ci.example", legacyCallback: "http://localhost:3000/auth/callback", registry: true, secure: true},
+		{name: "registry explicit true", publicURL: "http://localhost:3000", override: "true", registry: true, secure: true},
+		{name: "registry explicit false", publicURL: "https://ci.example", override: "false", registry: true},
+		{name: "legacy HTTP callback", publicURL: "https://ci.example", legacyCallback: "http://localhost:3000/auth/callback"},
+		{name: "legacy secure fallback", secure: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			providers := ""
+			if test.registry {
+				providers = `[{"id":"work","callback_uri":"` + test.publicURL + `/auth/callback/work"}]`
+			}
+			t.Setenv("OIDC_PROVIDERS", providers)
+			t.Setenv("COYOTE_PUBLIC_URL", test.publicURL)
+			t.Setenv("OIDC_REDIRECT_URL", test.legacyCallback)
+			t.Setenv("SESSION_COOKIE_SECURE", test.override)
+			if got := Load().SessionCookieSecure; got != test.secure {
+				t.Fatalf("SessionCookieSecure = %t, want %t", got, test.secure)
+			}
+		})
+	}
+}
+
 func TestLoad(t *testing.T) {
 	defaultWorkspaceRoot := filepath.Join(os.TempDir(), "coyote-builds")
 	defaultCacheRoot := filepath.Join(os.TempDir(), "coyote-cache")
@@ -505,6 +534,7 @@ func TestLoad(t *testing.T) {
 		"OIDC_CLIENT_SECRET",
 		"OIDC_CLIENT_SECRET_FILE",
 		"OIDC_ISSUER_URL",
+		"OIDC_PROVIDERS",
 		"OIDC_REGISTRATION_ID",
 		"OIDC_GOOGLE_HOSTED_DOMAIN",
 		"OIDC_DIRECTORY_TENANT_ID",

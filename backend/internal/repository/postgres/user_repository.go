@@ -264,7 +264,7 @@ func (r *UserRepository) SetHumanStatus(ctx context.Context, id string, status d
 	if _, updateErr := tx.ExecContext(ctx, `UPDATE principals SET status = $2, updated_at = $3 WHERE id = $1`, id, status, now); updateErr != nil {
 		return domain.User{}, updateErr
 	}
-	event := domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(id), domain.AuditHumanUserReactivate, now)
+	event := domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(current.PrincipalID), domain.AuditHumanUserReactivate, now)
 	if status == domain.PrincipalStatusInactive {
 		if principal.isActiveAdministrator() {
 			if guardErr := requireActiveHumanAdministrator(ctx, tx); guardErr != nil {

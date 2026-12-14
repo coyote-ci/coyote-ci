@@ -170,9 +170,10 @@ func (r *APITokenRepository) RevokeByID(ctx context.Context, userID string, toke
 func (r *APITokenRepository) RevokeAudited(ctx context.Context, userID string, tokenID string, revokedAt time.Time, actor domain.AuditActor) error {
 	_, err := serviceAccountTransaction(ctx, r.db, func(tx *sql.Tx) (bool, error) {
 		const query = `UPDATE api_tokens SET revoked_at = $3, updated_at = $3
-			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING revoked_at`
+			WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING user_id::text, id::text, revoked_at`
+		var storedUserID, storedTokenID string
 		var occurredAt time.Time
-		updateErr := tx.QueryRowContext(ctx, query, tokenID, userID, revokedAt).Scan(&occurredAt)
+		updateErr := tx.QueryRowContext(ctx, query, tokenID, userID, revokedAt).Scan(&storedUserID, &storedTokenID, &occurredAt)
 		if errors.Is(updateErr, sql.ErrNoRows) {
 			var exists bool
 			if lookupErr := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM api_tokens WHERE id = $1 AND user_id = $2)`, tokenID, userID).Scan(&exists); lookupErr != nil {
@@ -186,7 +187,7 @@ func (r *APITokenRepository) RevokeAudited(ctx context.Context, userID string, t
 		if updateErr != nil {
 			return false, updateErr
 		}
-		event := domain.NewAuditEvent(actor, domain.CredentialAuditTarget(userID, tokenID), domain.AuditHumanPATRevoke, occurredAt)
+		event := domain.NewAuditEvent(actor, domain.CredentialAuditTarget(storedUserID, storedTokenID), domain.AuditHumanPATRevoke, occurredAt)
 		return true, appendAuditEvent(ctx, tx, event)
 	})
 	return err

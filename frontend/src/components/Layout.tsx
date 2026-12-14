@@ -1,7 +1,11 @@
 import { Suspense } from "react";
 import { Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { AppShell, type AppShellNavigationSection } from "./AppShell";
-import { canManageServiceAccounts, useAuth } from "../auth-context";
+import {
+  canManageServiceAccounts,
+  canReadSystemAudit,
+  useAuth,
+} from "../auth-context";
 import { useTheme } from "../theme-context";
 
 const primaryNavigation: AppShellNavigationSection[] = [
@@ -81,6 +85,11 @@ export function Layout() {
       to: "/settings/service-accounts",
       label: "Service Accounts",
       visible: canManageServiceAccounts(auth),
+    },
+    {
+      to: "/settings/audit-log",
+      label: "Audit Log",
+      visible: canReadSystemAudit(auth),
     },
   ];
 

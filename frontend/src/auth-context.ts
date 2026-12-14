@@ -31,6 +31,19 @@ export function retireAuthCacheSession(client: QueryClient) {
   cacheSessions.set(client, Symbol());
 }
 
+export function canReadAudit(auth: AuthContextValue): boolean {
+  return (
+    auth.authStatus === "authenticated" &&
+    auth.currentUser?.status === "active" &&
+    ((auth.authMode === "oidc" && auth.authMethod === "oidc") ||
+      (auth.authMode === "header" && auth.authMethod === "header"))
+  );
+}
+
+export function canReadSystemAudit(auth: AuthContextValue): boolean {
+  return canReadAudit(auth) && auth.isGlobalAdmin;
+}
+
 export function canManageServiceAccounts(auth: AuthContextValue): boolean {
   return (
     auth.authStatus === "authenticated" &&

@@ -86,6 +86,10 @@ const ServiceAccountsPage = lazyPage(
   () => import("../pages/ServiceAccountsPage"),
   "ServiceAccountsPage",
 );
+const SystemAuditLogPage = lazyPage(
+  () => import("../pages/SystemAuditLogPage"),
+  "SystemAuditLogPage",
+);
 const CredentialsPage = lazyPage(
   () => import("../pages/CredentialsPage"),
   "CredentialsPage",
@@ -133,6 +137,7 @@ export const appRoutes: RouteObject[] = [
       { path: "/settings/profile", element: <ProfilePage /> },
       { path: "/settings/my-notifications", element: <MyNotificationsPage /> },
       { path: "/settings/users", element: <UsersPage /> },
+      { path: "/settings/audit-log", element: <SystemAuditLogPage /> },
       { path: "/settings/service-accounts", element: <ServiceAccountsPage /> },
       {
         path: "/settings/service-accounts/:id",

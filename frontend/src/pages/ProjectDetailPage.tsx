@@ -21,6 +21,12 @@ import {
   upsertProjectMember,
 } from "../api";
 import { useAuth } from "../auth-context";
+import { useProjectAuditAccess } from "../components/useAuditAccess";
+import {
+  AuditAccessDenied,
+  AuditLog,
+  AuditLoadError,
+} from "../components/AuditLog";
 import {
   QueueActivityPanel,
   RecentBuildsPanel,
@@ -42,6 +48,13 @@ import {
 
 export function ProjectDetailPage() {
   const { authStatus } = useAuth();
+  const { search } = useLocation();
+  if (
+    authStatus === "unauthenticated" &&
+    new URLSearchParams(search).get("view") === "audit"
+  ) {
+    return <AuditAccessDenied />;
+  }
 
   return authStatus === "unauthenticated" ? (
     <PublicProjectDetailPage />
@@ -217,11 +230,14 @@ function PublicProjectDetailPage() {
 
 function ProjectWorkspace({ project }: { project: Project }) {
   const { pathname, search, hash } = useLocation();
+  const audit = useProjectAuditAccess(project.id);
   const views = ["Overview", "Jobs", "Builds", "Settings"];
+  if (audit.allowed) views.push("Audit Log");
+  const viewParam = new URLSearchParams(search).get("view");
   const view =
-    views.find(
-      (name) => name.toLowerCase() === new URLSearchParams(search).get("view"),
-    ) ?? "Overview";
+    viewParam === "audit"
+      ? "Audit Log"
+      : (views.find((name) => name.toLowerCase() === viewParam) ?? "Overview");
   const scope = { type: "project", projectId: project.id } as const;
   return (
     <div className="ci-workspace">
@@ -237,7 +253,11 @@ function ProjectWorkspace({ project }: { project: Project }) {
         {views.map((name) => {
           const params = new URLSearchParams(search);
           if (name === "Overview") params.delete("view");
-          else params.set("view", name.toLowerCase());
+          else
+            params.set(
+              "view",
+              name === "Audit Log" ? "audit" : name.toLowerCase(),
+            );
           return (
             <Link
               key={name}
@@ -283,6 +303,19 @@ function ProjectWorkspace({ project }: { project: Project }) {
       {view === "Jobs" && <ProjectJobsSection id={project.id} />}
       {view === "Builds" && <ProjectBuildsSection id={project.id} />}
       {view === "Settings" && <ProjectSettingsSection id={project.id} />}
+      {view === "Audit Log" &&
+        (audit.loading ? (
+          <p role="status">Checking audit access...</p>
+        ) : audit.allowed ? (
+          <AuditLog scope={{ audience: "project", projectID: project.id }} />
+        ) : audit.error &&
+          ![401, 403, 404].some((status) =>
+            isAPIErrorStatus(audit.error, status),
+          ) ? (
+          <AuditLoadError error={audit.error} />
+        ) : (
+          <AuditAccessDenied />
+        ))}
     </div>
   );
 }

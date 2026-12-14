@@ -60,6 +60,8 @@ Supply external PostgreSQL, a StorageClass or existing writable claim, registry 
 
 Set `CI_HOST`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `ADMIN_EMAIL` and `INGRESS_CLASS` to site values. Register `https://$CI_HOST/auth/callback`. Prepare protected files `database-url` (full DB URL with DB TLS policy) and `oidc-client-secret` with exact values, no trailing newline. Keep and back up the generated keys; **do not regenerate on upgrade**. Use fresh namespaces or confirm ownership before using existing ones.
 
+For schema 71 and later, the recipe scopes bootstrap to the `default` registration and the exact issuer URL because it configures no hosted domain or directory customer. For Google with a verified Gmail address, leave `OIDC_BOOTSTRAP_SUBJECT` unset. For other identities in this recipe, set it to the independently verified subject for this issuer and client, and supply exactly one `ADMIN_EMAIL`. For an existing or tenant-scoped registration, use its actual ID and [admission tenant](../../backend/docs/oidc-provider-registration.md#schema-71-cutover) instead of the recipe defaults.
+
 ```sh
 : "${CI_HOST:?}" "${OIDC_ISSUER:?}" "${OIDC_CLIENT_ID:?}" "${ADMIN_EMAIL:?}" "${INGRESS_CLASS:?}"
 COYOTE_NAMESPACE=coyote-control
@@ -73,9 +75,11 @@ for key in session helper push; do openssl rand -hex 32 | tr -d '\n' > "$key"; d
 kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-runtime --from-file=session --from-file=helper --from-file=push
 kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-oidc --from-file=client-secret=oidc-client-secret
 jq -n --arg ns "$EXECUTION_NAMESPACE" --arg host "$CI_HOST" --arg issuer "$OIDC_ISSUER" \
-  --arg client "$OIDC_CLIENT_ID" --arg admin "$ADMIN_EMAIL" '{executionNamespace:$ns,
+  --arg client "$OIDC_CLIENT_ID" --arg admin "$ADMIN_EMAIL" \
+  --arg subject "${OIDC_BOOTSTRAP_SUBJECT:-}" '{executionNamespace:$ns,
   auth:{publicURL:("https://"+$host), bootstrapAdminEmails:$admin, oidc:{issuerURL:$issuer,
-  clientID:$client,redirectURL:("https://"+$host+"/auth/callback")}},
+  clientID:$client,redirectURL:("https://"+$host+"/auth/callback"),
+  bootstrapRegistrationID:"default",bootstrapTenant:$issuer,bootstrapSubject:$subject}},
   server:{extraEnvSecrets:{PUSH_EVENT_SECRET:{name:"coyote-runtime",key:"push"}}},
   worker:{enabled:true,replicas:1,maxInFlightJobs:1}}' > site.json
 ```
@@ -116,11 +120,14 @@ curl -fsS "https://$CI_HOST/api/readyz"
 
 Verify anonymous API and push denial again through HTTPS. Visit `/auth/login`, verify the bootstrap administrator in the UI and check **Workers** for a fresh heartbeat. [Run your first build](../../docs/getting-started.md), inspect step logs and compare the downloaded artifact to the expected bytes. A ready Pod alone does not prove execution or recovery. See [production architecture](../docs/production-architecture.md) to add worker slots and [operations](../docs/operations.md) for retention, restore and troubleshooting.
 
+After verifying that an active, bound manual administrator can sign in again in a fresh browser session, clear `auth.bootstrapAdminEmails` and the three OIDC bootstrap fields in the desired values for the next upgrade. Keep the provider registration, callback URL and session secret unchanged.
+
 ## Portable configuration reference
 
 Start with `examples/generic-values.yaml`. It contains placeholder image digests
 and Secret references, never credentials. Supply real digest-pinned images,
-an HTTPS OIDC issuer, client ID, callback/public URLs and bootstrap admin emails.
+an HTTPS OIDC issuer, client ID and callback/public URLs. Configure scoped
+bootstrap only for initial setup or recovery.
 OIDC remains required; the chart does not disable authentication for local use.
 
 Select the control-plane namespace using `helm --namespace`. Leave `namespace: ""`
@@ -450,6 +457,12 @@ use a forward fix or a separately planned database-and-artifact restore.
 ### GKE operations
 
 For the hosted 0.0.44 two-phase cutover, use the [production hostname migration runbook](../docs/production-hostname-migration.md). It starts from verified live values and a digest-pinned chart rather than applying the final overlay directly.
+
+The maintained GKE overlay scopes its bootstrap email to registration `default`
+and tenant `https://accounts.google.com`. Before upgrading to schema 71, follow
+the [OIDC cutover and recovery procedure](../../backend/docs/oidc-provider-registration.md#schema-71-cutover).
+Keep matching bootstrap scope for recovery, or clear the bootstrap email and
+scope in the desired site values after verifying a bound manual administrator.
 
 Use the maintained environment values and the resolved immutable image overlay:
 

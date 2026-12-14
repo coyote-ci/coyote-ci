@@ -304,35 +304,9 @@ func main() {
 	authMode := auth.ParseMode(cfg.AuthMode)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	var registration auth.OIDCRegistration
-	var oidcAuthenticator *auth.CoreOSOIDCAuthenticator
-	if authMode == auth.ModeOIDC {
-		var registrationErr error
-		registration, registrationErr = auth.NewOIDCRegistration(oidcRegistrationConfig(cfg))
-		if registrationErr != nil {
-			log.Fatalf("invalid OIDC registration: %v", registrationErr)
-		}
-		oidcClientSecret, oidcClientSecretErr := cfg.OIDCClientSecretValue()
-		if oidcClientSecretErr != nil {
-			log.Fatalf("failed to resolve OIDC client secret: %v", oidcClientSecretErr)
-		}
-		discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 15*time.Second)
-		var oidcErr error
-		oidcAuthenticator, oidcErr = auth.NewOIDCAuthenticator(discoveryCtx, auth.OIDCConfig{
-			Registration: oidcRegistrationConfig(cfg),
-			ClientID:     cfg.OIDCClientID,
-			ClientSecret: oidcClientSecret,
-			RedirectURL:  cfg.OIDCRedirectURL,
-			Scopes:       auth.ParseOIDCScopes(cfg.OIDCScopes),
-		})
-		cancelDiscovery()
-		if oidcErr != nil {
-			log.Fatalf("failed to configure OIDC: %v", oidcErr)
-		}
-		if pinErr := userRepo.PinOIDCRegistration(ctx, registration.Pin()); pinErr != nil {
-			log.Fatalf("could not pin OIDC registration; verify schema 71 and the configured authority: %v", pinErr)
-		}
-		userService.WithOIDCAdmission(userRepo, registration.ValidateApproval)
+	registration, oidcAuthenticator, oidcErr := configureOIDCRuntime(ctx, cfg, authMode, userRepo, userService)
+	if oidcErr != nil {
+		log.Fatal(oidcErr)
 	}
 	directoryReconciler, directoryStore, directoryErr := configureDirectory(ctx, cfg, authMode, db)
 	if directoryErr != nil {
@@ -668,6 +642,38 @@ func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repo
 		return nil, err
 	}
 	return handler.NewWorkspaceHelperHandler(capabilities), nil
+}
+
+func configureOIDCRuntime(ctx context.Context, cfg config.Config, mode auth.Mode, admission repository.OIDCAdmissionRepository, users *service.UserService) (auth.OIDCRegistration, *auth.CoreOSOIDCAuthenticator, error) {
+	if mode != auth.ModeOIDC {
+		return auth.OIDCRegistration{}, nil, nil
+	}
+	registrationConfig := oidcRegistrationConfig(cfg)
+	registration, err := auth.NewOIDCRegistration(registrationConfig)
+	if err != nil {
+		return auth.OIDCRegistration{}, nil, fmt.Errorf("invalid OIDC registration: %w", err)
+	}
+	secret, err := cfg.OIDCClientSecretValue()
+	if err != nil {
+		return auth.OIDCRegistration{}, nil, fmt.Errorf("failed to resolve OIDC client secret: %w", err)
+	}
+	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 15*time.Second)
+	authenticator, err := auth.NewOIDCAuthenticator(discoveryCtx, auth.OIDCConfig{
+		Registration: registrationConfig,
+		ClientID:     cfg.OIDCClientID,
+		ClientSecret: secret,
+		RedirectURL:  cfg.OIDCRedirectURL,
+		Scopes:       auth.ParseOIDCScopes(cfg.OIDCScopes),
+	})
+	cancelDiscovery()
+	if err != nil {
+		return auth.OIDCRegistration{}, nil, fmt.Errorf("failed to configure OIDC: %w", err)
+	}
+	if pinErr := admission.PinOIDCRegistration(ctx, registration.Pin()); pinErr != nil {
+		return auth.OIDCRegistration{}, nil, fmt.Errorf("could not pin OIDC registration; verify schema 71 and the configured authority: %w", pinErr)
+	}
+	users.WithOIDCAdmission(admission, registration.ValidateApproval)
+	return registration, authenticator, nil
 }
 
 func bootstrapAdminsAtStartup(ctx context.Context, users *service.UserService, emails map[string]struct{}, mode auth.Mode, registration auth.OIDCRegistration, cfg config.Config) error {

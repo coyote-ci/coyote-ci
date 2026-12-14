@@ -31,6 +31,7 @@ import type {
 import type {
   CreateUserRequest,
   AuthConfigResponse,
+  HumanStatus,
   MeResponse,
   ProjectMember,
   ProjectMemberListResponse,
@@ -180,9 +181,19 @@ export async function logoutSession(): Promise<void> {
   }
 }
 
-export async function listUsers(): Promise<User[]> {
-  const envelope = await fetchJSON<DataEnvelope<UserListResponse>>("/users");
+export async function listUsers(status?: HumanStatus): Promise<User[]> {
+  const suffix = status ? `?status=${encodeURIComponent(status)}` : "";
+  const envelope = await fetchJSON<DataEnvelope<UserListResponse>>(
+    `/users${suffix}`,
+  );
   return envelope.data.users;
+}
+
+export async function getUser(id: string): Promise<User> {
+  const envelope = await fetchJSON<DataEnvelope<User>>(
+    `/users/${encodeURIComponent(id)}`,
+  );
+  return envelope.data;
 }
 
 export async function createUser(input: CreateUserRequest): Promise<User> {
@@ -210,8 +221,27 @@ export async function updateUser(
   return envelope.data;
 }
 
-export async function deleteUser(id: string): Promise<void> {
-  await deleteNoContent(`/users/${encodeURIComponent(id)}`);
+export async function disableUser(id: string): Promise<User> {
+  const envelope = await postNoBodyJSON<DataEnvelope<User>>(
+    `/users/${encodeURIComponent(id)}/disable`,
+  );
+  return envelope.data;
+}
+
+export async function reactivateUser(id: string): Promise<User> {
+  const envelope = await postNoBodyJSON<DataEnvelope<User>>(
+    `/users/${encodeURIComponent(id)}/reactivate`,
+  );
+  return envelope.data;
+}
+
+export async function listUserMemberships(
+  id: string,
+): Promise<ProjectMember[]> {
+  const envelope = await fetchJSON<DataEnvelope<ProjectMemberListResponse>>(
+    `/users/${encodeURIComponent(id)}/memberships`,
+  );
+  return envelope.data.members;
 }
 
 export async function listProjectMembers(

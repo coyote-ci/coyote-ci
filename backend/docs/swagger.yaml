@@ -1597,6 +1597,11 @@ definitions:
         type: string
       role:
         type: string
+      status:
+        enum:
+        - active
+        - inactive
+        type: string
       updated_at:
         type: string
       user_id:
@@ -2317,7 +2322,8 @@ definitions:
   api.UpdateUserRequest:
     properties:
       display_name:
-        $ref: '#/definitions/api.StringPatch'
+        type: string
+        x-nullable: true
       global_role:
         type: string
     type: object
@@ -5262,7 +5268,8 @@ paths:
       - projects
   /projects/{id}/members:
     get:
-      description: Lists project memberships with basic user fields.
+      description: Lists project memberships with basic human profile fields and active
+        or inactive status.
       parameters:
       - description: Project ID
         in: path
@@ -5363,6 +5370,10 @@ paths:
           description: Not Found
           schema:
             $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Inactive human recipient
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -5408,6 +5419,10 @@ paths:
             $ref: '#/definitions/api.ErrorResponse'
         "404":
           description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Inactive human recipient
           schema:
             $ref: '#/definitions/api.ErrorResponse'
         "500":

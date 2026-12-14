@@ -72,6 +72,7 @@ type ProjectMembership struct {
 
 type ProjectMembershipWithUser struct {
 	ProjectMembership
-	Email       string
-	DisplayName *string
+	Email           string
+	DisplayName     *string
+	PrincipalStatus PrincipalStatus
 }

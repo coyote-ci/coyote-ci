@@ -27,7 +27,7 @@ func NewProjectMembershipHandler(memberships *service.ProjectMembershipService, 
 
 // ListProjectMembers godoc
 // @Summary List project members
-// @Description Lists project memberships with basic user fields.
+// @Description Lists project memberships with basic human profile fields and active or inactive status.
 // @Tags project-memberships
 // @Produce json
 // @Param id path string true "Project ID"
@@ -67,6 +67,7 @@ func (h *ProjectMembershipHandler) ListProjectMembers(w http.ResponseWriter, r *
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
+// @Failure 409 {object} api.ErrorResponse "Inactive human recipient"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects/{id}/members/{user_id} [put]
 func (h *ProjectMembershipHandler) UpsertProjectMember(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +87,7 @@ func (h *ProjectMembershipHandler) UpsertProjectMember(w http.ResponseWriter, r 
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
+// @Failure 409 {object} api.ErrorResponse "Inactive human recipient"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /projects/{id}/members/{user_id} [patch]
 func (h *ProjectMembershipHandler) UpdateProjectMember(w http.ResponseWriter, r *http.Request) {
@@ -217,6 +219,7 @@ func toProjectMembershipResponse(membership domain.ProjectMembership) api.Projec
 
 func toProjectMembershipWithUserResponse(membership domain.ProjectMembershipWithUser) api.ProjectMembershipResponse {
 	response := toProjectMembershipResponse(membership.ProjectMembership)
+	response.Status = string(membership.PrincipalStatus)
 	response.Email = membership.Email
 	response.DisplayName = membership.DisplayName
 	return response

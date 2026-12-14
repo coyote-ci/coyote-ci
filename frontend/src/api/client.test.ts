@@ -32,9 +32,12 @@ import {
   authLoginURL,
   logoutSession,
   listUsers,
+  getUser,
+  disableUser,
+  reactivateUser,
+  listUserMemberships,
   createUser,
   updateUser,
-  deleteUser,
   listAPITokens,
   createAPIToken,
   revokeAPIToken,
@@ -116,7 +119,6 @@ describe("API client - types", () => {
     expect(typeof listUsers).toBe("function");
     expect(typeof createUser).toBe("function");
     expect(typeof updateUser).toBe("function");
-    expect(typeof deleteUser).toBe("function");
     expect(typeof listAPITokens).toBe("function");
     expect(typeof createAPIToken).toBe("function");
     expect(typeof revokeAPIToken).toBe("function");
@@ -1034,7 +1036,6 @@ describe("API client - types", () => {
           },
         }),
       } as Response)
-      .mockResolvedValueOnce({ ok: true, text: async () => "" } as Response)
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({ data: { members: [] } }),
@@ -1056,7 +1057,6 @@ describe("API client - types", () => {
     await listUsers();
     await createUser({ email: "dev@example.com", global_role: "user" });
     await updateUser("user-1", { global_role: "admin" });
-    await deleteUser("user-1");
     await listProjectMembers("project-1");
     await upsertProjectMember("project-1", "user-1", "viewer");
     await updateProjectMember("project-1", "user-1", "owner");
@@ -1077,17 +1077,13 @@ describe("API client - types", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ global_role: "admin" }),
     });
-    expect(fetchMock).toHaveBeenNthCalledWith(4, "/api/users/user-1", {
-      credentials: "include",
-      method: "DELETE",
-    });
     expect(fetchMock).toHaveBeenNthCalledWith(
-      5,
+      4,
       "/api/projects/project-1/members",
       { credentials: "include" },
     );
     expect(fetchMock).toHaveBeenNthCalledWith(
-      6,
+      5,
       "/api/projects/project-1/members/user-1",
       {
         credentials: "include",
@@ -1097,7 +1093,7 @@ describe("API client - types", () => {
       },
     );
     expect(fetchMock).toHaveBeenNthCalledWith(
-      7,
+      6,
       "/api/projects/project-1/members/user-1",
       {
         credentials: "include",
@@ -1107,10 +1103,57 @@ describe("API client - types", () => {
       },
     );
     expect(fetchMock).toHaveBeenNthCalledWith(
-      8,
+      7,
       "/api/projects/project-1/members/user-1",
       { credentials: "include", method: "DELETE" },
     );
+  });
+
+  it("uses credentialed user lifecycle endpoints without serializing a body", async () => {
+    const active = {
+      id: "human/1",
+      email: "dev@example.com",
+      global_role: "user",
+      status: "active",
+    };
+    const inactive = { ...active, status: "inactive" };
+    const members = [
+      { project_id: "project-1", user_id: active.id, role: "viewer" },
+    ];
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    for (const data of [
+      { users: [active] },
+      { users: [inactive] },
+      active,
+      inactive,
+      active,
+      { members },
+    ]) {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data }),
+      } as Response);
+    }
+    expect(await listUsers("active")).toEqual([active]);
+    expect(await listUsers("inactive")).toEqual([inactive]);
+    expect(await getUser(active.id)).toEqual(active);
+    expect(await disableUser(active.id)).toEqual(inactive);
+    expect(await reactivateUser(active.id)).toEqual(active);
+    expect(await listUserMemberships(active.id)).toEqual(members);
+    expect(fetchMock.mock.calls).toEqual([
+      ["/api/users?status=active", { credentials: "include" }],
+      ["/api/users?status=inactive", { credentials: "include" }],
+      ["/api/users/human%2F1", { credentials: "include" }],
+      [
+        "/api/users/human%2F1/disable",
+        { method: "POST", credentials: "include" },
+      ],
+      [
+        "/api/users/human%2F1/reactivate",
+        { method: "POST", credentials: "include" },
+      ],
+      ["/api/users/human%2F1/memberships", { credentials: "include" }],
+    ]);
   });
 
   it("uses notification target and subscription endpoints", async () => {
@@ -1875,7 +1918,7 @@ describe("API client - types", () => {
       code: "artifact_not_found",
       message: "API 404: artifact not found",
     });
-    await expect(deleteUser("user-1")).rejects.toMatchObject({
+    await expect(disableUser("user-1")).rejects.toMatchObject({
       name: "APIError",
       status: 500,
       message: "API 500: internal server error",

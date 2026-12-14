@@ -4162,7 +4162,7 @@ const docTemplate = `{
         },
         "/projects/{id}/members": {
             "get": {
-                "description": "Lists project memberships with basic user fields.",
+                "description": "Lists project memberships with basic human profile fields and active or inactive status.",
                 "produces": [
                     "application/json"
                 ],
@@ -4266,6 +4266,12 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Inactive human recipient",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -4382,6 +4388,12 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Inactive human recipient",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
@@ -8227,6 +8239,13 @@ const docTemplate = `{
                 "role": {
                     "type": "string"
                 },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "active",
+                        "inactive"
+                    ]
+                },
                 "updated_at": {
                     "type": "string"
                 },
@@ -9333,7 +9352,8 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "display_name": {
-                    "$ref": "#/definitions/api.StringPatch"
+                    "type": "string",
+                    "x-nullable": true
                 },
                 "global_role": {
                     "type": "string"

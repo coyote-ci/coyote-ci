@@ -663,6 +663,10 @@ func TestPrincipalPersistenceAdministratorProtectionPostgres(t *testing.T) {
 	if grantErr != nil {
 		t.Fatalf("disable lost membership: %v", grantErr)
 	}
+	listed, listErr := grants.ListByProjectID(ctx, projectID)
+	if listErr != nil || len(listed) != 1 || listed[0].PrincipalID != first.ID || listed[0].PrincipalStatus != domain.PrincipalStatusInactive {
+		t.Fatalf("project membership list did not retain inactive status: %+v, %v", listed, listErr)
+	}
 	retained.Role = domain.ProjectMemberRoleOwner
 	if _, updateErr := grants.Upsert(ctx, retained); !errors.Is(updateErr, repository.ErrInactiveHumanIdentity) {
 		t.Fatalf("inactive grant update: %v", updateErr)

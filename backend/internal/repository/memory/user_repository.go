@@ -319,6 +319,7 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 			ProjectMembership: membership,
 			Email:             user.Email,
 			DisplayName:       user.DisplayName,
+			PrincipalStatus:   user.PrincipalStatus,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

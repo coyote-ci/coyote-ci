@@ -1,11 +1,15 @@
-import { useCallback, useMemo, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCallback, useLayoutEffect, useMemo, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { APIError, getAuthConfig, getMe, logoutSession } from "./api";
+import type { MeResponse } from "./types/identity";
 import {
   AuthContext,
   type AuthContextValue,
   type AuthStatus,
 } from "./auth-context";
+
+const authConfigKey = ["auth-config"] as const;
+const currentUserKey = ["me", "auth-provider"] as const;
 
 export function AuthProvider({
   children,
@@ -14,6 +18,7 @@ export function AuthProvider({
   children: ReactNode;
   navigate?: (url: string) => void;
 }) {
+  const queryClient = useQueryClient();
   const {
     data: authConfig,
     error: authConfigError,
@@ -21,7 +26,7 @@ export function AuthProvider({
     isPending: isAuthConfigPending,
     refetch: refetchAuthConfig,
   } = useQuery({
-    queryKey: ["auth-config"],
+    queryKey: authConfigKey,
     queryFn: getAuthConfig,
     retry: false,
   });
@@ -32,8 +37,8 @@ export function AuthProvider({
     isError,
     isPending,
     refetch,
-  } = useQuery({
-    queryKey: ["me", "auth-provider"],
+  } = useQuery<MeResponse | null>({
+    queryKey: currentUserKey,
     queryFn: getMe,
     retry: false,
   });
@@ -78,7 +83,9 @@ export function AuthProvider({
         ? queryError instanceof APIError && queryError.status === 401
           ? "unauthenticated"
           : "error"
-        : "authenticated";
+        : data === null
+          ? "unauthenticated"
+          : "authenticated";
 
     return {
       authMode:
@@ -102,9 +109,29 @@ export function AuthProvider({
     queryError,
   ]);
 
-  const refreshCurrentUser = useCallback(async () => {
-    await Promise.all([refetchAuthConfig(), refetch()]);
-  }, [refetch, refetchAuthConfig]);
+  useLayoutEffect(() => {
+    if (data !== null) return;
+    queryClient.removeQueries({
+      predicate: ({ queryKey }) =>
+        queryKey[0] !== authConfigKey[0] &&
+        !(
+          queryKey[0] === currentUserKey[0] && queryKey[1] === currentUserKey[1]
+        ),
+    });
+    queryClient.getMutationCache().clear();
+  }, [data, queryClient]);
+
+  const refreshCurrentUser = useCallback(
+    async (options?: { sessionInvalidated: true }) => {
+      if (options?.sessionInvalidated) {
+        await queryClient.cancelQueries();
+        queryClient.setQueryData<MeResponse | null>(currentUserKey, null);
+        return;
+      }
+      await Promise.all([refetchAuthConfig(), refetch()]);
+    },
+    [queryClient, refetch, refetchAuthConfig],
+  );
 
   const login = useCallback(() => {
     if (loginUrl) {

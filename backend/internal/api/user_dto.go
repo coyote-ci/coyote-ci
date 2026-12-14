@@ -7,7 +7,7 @@ type CreateUserRequest struct {
 }
 
 type UpdateUserRequest struct {
-	DisplayName StringPatch `json:"display_name,omitempty"`
+	DisplayName StringPatch `json:"display_name,omitempty" swaggertype:"primitive,string" extensions:"x-nullable"`
 	GlobalRole  *string     `json:"global_role,omitempty"`
 }
 
@@ -96,6 +96,7 @@ type ProjectMembershipResponse struct {
 	UserID      string  `json:"user_id"`
 	Email       string  `json:"email,omitempty"`
 	DisplayName *string `json:"display_name,omitempty"`
+	Status      string  `json:"status,omitempty" enums:"active,inactive"`
 	Role        string  `json:"role"`
 	CreatedAt   string  `json:"created_at"`
 	UpdatedAt   string  `json:"updated_at"`

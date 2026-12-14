@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { FAST_POLL_INTERVAL, SLOW_POLL_INTERVAL } from "../utils/build";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -159,6 +160,7 @@ describe("ProjectDetailPage", () => {
         id: "user-2",
         email: "viewer@example.com",
         global_role: "user",
+        status: "active",
       },
     ]);
     mockedListQueue.mockResolvedValue([
@@ -583,6 +585,126 @@ describe("ProjectDetailPage", () => {
         screen.getByText("You do not have permission to view project members."),
       ).toBeTruthy();
     });
+  });
+
+  it("keeps inactive grants visible and removable, but disables role edits and assignment", async () => {
+    const [existing] = await mockedListProjectMembers("project-1");
+    mockedListProjectMembers.mockResolvedValue([
+      { ...existing, status: "inactive" },
+    ]);
+    mockedListUsers.mockResolvedValue([
+      {
+        id: "user-2",
+        email: "viewer@example.com",
+        global_role: "user",
+        status: "active",
+      },
+      {
+        id: existing.user_id,
+        email: existing.email!,
+        global_role: "user",
+        status: "inactive",
+      },
+    ]);
+    renderPage("authenticated", settingsURL);
+    const cell = await screen.findByText("maintainer@example.com");
+    const row = within(cell.closest("tr")!);
+    expect(row.getByText("Inactive")).toBeVisible();
+    expect(
+      row.getByLabelText("Role for maintainer@example.com"),
+    ).toBeDisabled();
+    await waitFor(() =>
+      expect(
+        document.querySelector('datalist option[value="user-2"]'),
+      ).not.toBeNull(),
+    );
+    expect(
+      document.querySelector(`datalist option[value="${existing.user_id}"]`),
+    ).toBeNull();
+    expect(mockedListUsers).toHaveBeenLastCalledWith("active");
+
+    fireEvent.change(screen.getByLabelText("User ID"), {
+      target: { value: existing.user_id },
+    });
+    expect(screen.getByRole("button", { name: "Add Member" })).toBeDisabled();
+    expect(mockedUpsertProjectMember).not.toHaveBeenCalled();
+    fireEvent.click(row.getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(mockedDeleteProjectMember).toHaveBeenCalledWith(
+        "project-1",
+        existing.user_id,
+      ),
+    );
+  });
+
+  it("shows the server conflict and refreshes suggestions if an assignee becomes inactive", async () => {
+    mockedUpsertProjectMember.mockRejectedValueOnce(
+      new APIError(
+        409,
+        "cannot assign membership to an inactive human",
+        "conflict",
+      ),
+    );
+    mockedListUsers
+      .mockResolvedValueOnce([
+        {
+          id: "user-2",
+          email: "viewer@example.com",
+          global_role: "user",
+          status: "active",
+        },
+      ])
+      .mockResolvedValue([]);
+    renderPage("authenticated", settingsURL);
+    await waitFor(() =>
+      expect(
+        document.querySelector('datalist option[value="user-2"]'),
+      ).not.toBeNull(),
+    );
+    fireEvent.change(screen.getByLabelText("User ID"), {
+      target: { value: "user-2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Member" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "cannot assign membership to an inactive human",
+    );
+    await waitFor(() =>
+      expect(
+        document.querySelector('datalist option[value="user-2"]'),
+      ).toBeNull(),
+    );
+    expect(mockedListProjectMembers).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps known-ID assignment available when the directory is forbidden", async () => {
+    const [existing] = await mockedListProjectMembers("project-1");
+    mockedListProjectMembers.mockResolvedValue([
+      { ...existing, status: "inactive" },
+    ]);
+    mockedListUsers.mockRejectedValue(
+      new APIError(403, "global admin required"),
+    );
+    renderPage("authenticated", settingsURL);
+    expect(
+      await screen.findByText(
+        "User suggestions unavailable. Enter a known user ID.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole("cell", { name: "Inactive" })).toBeVisible();
+    expect(
+      screen.getByLabelText("Role for maintainer@example.com"),
+    ).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("User ID"), {
+      target: { value: "known-user" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Member" }));
+    await waitFor(() =>
+      expect(mockedUpsertProjectMember).toHaveBeenCalledWith(
+        "project-1",
+        "known-user",
+        "viewer",
+      ),
+    );
   });
 
   it("keeps a load prefix for generic member list failures", async () => {

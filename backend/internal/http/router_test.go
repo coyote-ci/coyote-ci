@@ -853,7 +853,8 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 func TestNewRouterHumanLifecycleContracts(t *testing.T) {
 	profiles := repositorymemory.NewUserRepository()
 	users := service.NewUserService(profiles)
-	memberships := repositorymemory.NewProjectMembershipRepository(nil, profiles)
+	projects := repositorymemory.NewProjectRepository(repositorymemory.NewJobRepository())
+	memberships := repositorymemory.NewProjectMembershipRepository(projects, profiles)
 	admin, err := users.CreateUser(t.Context(), service.CreateUserInput{Email: "lifecycle-admin@example.test", GlobalRole: "admin"})
 	if err != nil {
 		t.Fatal(err)
@@ -863,12 +864,24 @@ func TestNewRouterHumanLifecycleContracts(t *testing.T) {
 		t.Fatal(createErr)
 	}
 	project := uuid.NewString()
+	if _, projectErr := projects.Create(t.Context(), domain.Project{ID: project, Name: "Lifecycle", Slug: "lifecycle"}); projectErr != nil {
+		t.Fatal(projectErr)
+	}
+	owner, ownerErr := users.CreateUser(t.Context(), service.CreateUserInput{Email: "project-owner@example.test"})
+	if ownerErr != nil {
+		t.Fatal(ownerErr)
+	}
+	if _, grantErr := memberships.Upsert(t.Context(), domain.ProjectMembership{ProjectID: project, PrincipalID: owner.ID, Role: domain.ProjectMemberRoleOwner}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
 	if _, grantErr := memberships.Upsert(t.Context(), domain.ProjectMembership{ProjectID: project, PrincipalID: target.ID, Role: domain.ProjectMemberRoleViewer}); grantErr != nil {
 		t.Fatal(grantErr)
 	}
-	memberService := service.NewProjectMembershipService(nil, memberships)
-	router := NewRouter(nil, nil, nil, nil, nil, nil, nil, "",
+	memberService := service.NewProjectMembershipService(projects, memberships)
+	projectHandler := handler.NewProjectHandler(service.NewProjectService(projects), nil)
+	router := NewRouter(nil, nil, nil, projectHandler, nil, nil, nil, "",
 		WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeHeader}, users)),
+		WithProjectMembershipHandler(handler.NewProjectMembershipHandler(memberService, auth.ModeHeader)),
 		WithUserHandler(handler.NewUserHandler(users, auth.ModeHeader).WithAdministration(memberService, "https://coyote.example.test")))
 	request := func(method, path, email, origin string, want int) string {
 		t.Helper()
@@ -897,6 +910,10 @@ func TestNewRouterHumanLifecycleContracts(t *testing.T) {
 	}
 	if body := request(http.MethodGet, path+"/memberships", admin.Email, "", http.StatusOK); !strings.Contains(body, project) {
 		t.Fatalf("retained membership missing: %s", body)
+	}
+	request(http.MethodGet, "/api/users?status=active", owner.Email, "", http.StatusForbidden)
+	if body := request(http.MethodGet, "/api/projects/"+project+"/members", owner.Email, "", http.StatusOK); !strings.Contains(body, target.ID) || !strings.Contains(body, `"status":"inactive"`) {
+		t.Fatalf("project owner did not receive retained inactive member status: %s", body)
 	}
 	request(http.MethodGet, "/api/users", target.Email, "", http.StatusUnauthorized)
 	if body := request(http.MethodPost, path+"/reactivate", admin.Email, "", http.StatusOK); !strings.Contains(body, `"status":"active"`) {

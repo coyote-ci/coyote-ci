@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { AppShell, type AppShellNavigationSection } from "./AppShell";
 import {
+  canManageDirectoryGroups,
   canManageServiceAccounts,
   canReadSystemAudit,
   useAuth,
@@ -90,6 +91,11 @@ export function Layout() {
       to: "/settings/audit-log",
       label: "Audit Log",
       visible: canReadSystemAudit(auth),
+    },
+    {
+      to: "/settings/directory-groups",
+      label: "Directory Groups",
+      visible: canManageDirectoryGroups(auth),
     },
   ];
 

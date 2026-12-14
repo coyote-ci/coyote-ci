@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 )
 
@@ -77,11 +78,11 @@ func TestCoreOSOIDCAuthenticator_AuthCodeURLIncludesNonce(t *testing.T) {
 }
 
 func TestCoreOSOIDCAuthenticator_Exchange(t *testing.T) {
-	issuer, closeServer := newTestOIDCProvider(t, true)
+	issuer, closeServer := newTestOIDCProvider(t, true, nil)
 	defer closeServer()
 
 	authenticator, err := NewOIDCAuthenticator(context.Background(), OIDCConfig{
-		IssuerURL:    issuer,
+		Registration: OIDCRegistrationConfig{ID: "test-provider", IssuerURL: issuer},
 		ClientID:     "client-id",
 		ClientSecret: "client-secret",
 		RedirectURL:  "https://coyote.example.com/auth/callback",
@@ -97,17 +98,65 @@ func TestCoreOSOIDCAuthenticator_Exchange(t *testing.T) {
 	if identity.Email != "user@example.com" {
 		t.Fatalf("expected email user@example.com, got %q", identity.Email)
 	}
+	if identity.RegistrationID != "test-provider" || identity.Issuer != issuer || identity.Subject != "user-1" || !identity.FirstBindingAllowed {
+		t.Fatal("verified identity did not use the configured registration")
+	}
 	if identity.DisplayName == nil || *identity.DisplayName != "OIDC User" {
 		t.Fatalf("expected display name OIDC User, got %v", identity.DisplayName)
 	}
 }
 
+func TestCoreOSOIDCAuthenticator_GoogleFirstBinding(t *testing.T) {
+	registration, err := NewOIDCRegistration(OIDCRegistrationConfig{ID: "workspace", IssuerURL: googleOIDCIssuer, GoogleHostedDomain: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, issuer string
+		hostedDomain any
+		allowed      bool
+	}{
+		{name: "workspace", issuer: googleOIDCIssuer, hostedDomain: "example.com", allowed: true},
+		{name: "legacy issuer", issuer: "accounts.google.com", hostedDomain: "example.com", allowed: true},
+		{name: "consumer", issuer: googleOIDCIssuer},
+		{name: "different workspace", issuer: googleOIDCIssuer, hostedDomain: "other.example.com"},
+		{name: "malformed claim", issuer: googleOIDCIssuer, hostedDomain: []string{"example.com"}},
+		{name: "different issuer", issuer: "https://issuer.example", hostedDomain: "example.com"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			serverURL, stop := newTestOIDCProvider(t, true, func(claims map[string]any) {
+				claims["iss"] = test.issuer
+				if test.hostedDomain != nil {
+					claims["hd"] = test.hostedDomain
+				}
+			})
+			defer stop()
+			authenticator := CoreOSOIDCAuthenticator{
+				oauthConfig: oauth2.Config{ClientID: "client-id", Endpoint: oauth2.Endpoint{TokenURL: serverURL + "/token"}},
+				verifier: oidc.NewVerifier(googleOIDCIssuer, oidc.NewRemoteKeySet(t.Context(), serverURL+"/keys"),
+					&oidc.Config{ClientID: "client-id"}),
+				registration: registration,
+			}
+			identity, exchangeErr := authenticator.Exchange(t.Context(), "code-1", "nonce-1")
+			if !registration.acceptsIssuer(test.issuer) {
+				if exchangeErr == nil {
+					t.Fatal("accepted an unregistered token issuer")
+				}
+				return
+			}
+			if exchangeErr != nil || identity.Issuer != test.issuer || identity.RegistrationID != "workspace" || identity.FirstBindingAllowed != test.allowed {
+				t.Fatalf("unexpected identity or first-bind decision: %+v, %v", identity, exchangeErr)
+			}
+		})
+	}
+}
+
 func TestCoreOSOIDCAuthenticator_ExchangeRequiresIDToken(t *testing.T) {
-	issuer, closeServer := newTestOIDCProvider(t, false)
+	issuer, closeServer := newTestOIDCProvider(t, false, nil)
 	defer closeServer()
 
 	authenticator, err := NewOIDCAuthenticator(context.Background(), OIDCConfig{
-		IssuerURL:    issuer,
+		Registration: OIDCRegistrationConfig{IssuerURL: issuer},
 		ClientID:     "client-id",
 		ClientSecret: "client-secret",
 		RedirectURL:  "https://coyote.example.com/auth/callback",
@@ -122,7 +171,7 @@ func TestCoreOSOIDCAuthenticator_ExchangeRequiresIDToken(t *testing.T) {
 	}
 }
 
-func newTestOIDCProvider(t *testing.T, includeIDToken bool) (string, func()) {
+func newTestOIDCProvider(t *testing.T, includeIDToken bool, adjustClaims func(map[string]any)) (string, func()) {
 	t.Helper()
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -155,7 +204,7 @@ func newTestOIDCProvider(t *testing.T, includeIDToken bool) (string, func()) {
 				"token_type":   "Bearer",
 			}
 			if includeIDToken {
-				response["id_token"] = signIDToken(t, privateKey, map[string]any{
+				claims := map[string]any{
 					"iss":            serverURL,
 					"sub":            "user-1",
 					"aud":            "client-id",
@@ -165,7 +214,11 @@ func newTestOIDCProvider(t *testing.T, includeIDToken bool) (string, func()) {
 					"email":          "user@example.com",
 					"email_verified": true,
 					"name":           "OIDC User",
-				})
+				}
+				if adjustClaims != nil {
+					adjustClaims(claims)
+				}
+				response["id_token"] = signIDToken(t, privateKey, claims)
 			}
 			writeJSON(t, w, response)
 		default:

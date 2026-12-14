@@ -365,7 +365,7 @@ func TestBootstrapAdminsAtStartup(t *testing.T) {
 		t.Fatalf("bootstrap startup provisioning failed: %v", err)
 	}
 
-	user, err := userService.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "admin@example.com", nil)
+	user, err := userService.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "admin@example.com", nil, true)
 	if err != nil {
 		t.Fatalf("resolve bootstrapped admin failed: %v", err)
 	}

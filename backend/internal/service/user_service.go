@@ -108,7 +108,7 @@ func (s *UserService) ResolveHeaderUser(ctx context.Context, email string, displ
 	return s.resolveHeaderUser(ctx, email)
 }
 
-func (s *UserService) ResolveOIDCUser(ctx context.Context, issuer, subject, email string, displayName *string) (domain.User, error) {
+func (s *UserService) ResolveOIDCUser(ctx context.Context, issuer, subject, email string, displayName *string, firstBindingAllowed bool) (domain.User, error) {
 	email = NormalizeEmail(email)
 	if email == "" {
 		return domain.User{}, ErrUserEmailRequired
@@ -116,7 +116,7 @@ func (s *UserService) ResolveOIDCUser(ctx context.Context, issuer, subject, emai
 	if strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
-	user, err := s.users.ResolveOIDC(ctx, issuer, subject, email, normalizeStringPtr(displayName), s.now().UTC())
+	user, err := s.users.ResolveOIDC(ctx, issuer, subject, email, normalizeStringPtr(displayName), s.now().UTC(), firstBindingAllowed)
 	if errors.Is(err, repository.ErrUserNotFound) {
 		return domain.User{}, ErrUserNotPreauthorized
 	}

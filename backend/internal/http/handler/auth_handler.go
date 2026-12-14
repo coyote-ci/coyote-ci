@@ -97,7 +97,7 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-ID", requestID)
 	ctx := domain.WithAuditRequestID(r.Context(), requestID)
-	user, resolveErr := h.users.ResolveOIDCUser(ctx, identity.Issuer, identity.Subject, identity.Email, identity.DisplayName)
+	user, resolveErr := h.users.ResolveOIDCUser(ctx, identity.Issuer, identity.Subject, identity.Email, identity.DisplayName, identity.FirstBindingAllowed)
 	if resolveErr != nil {
 		status := http.StatusInternalServerError
 		code := "internal_error"

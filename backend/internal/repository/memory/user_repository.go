@@ -31,7 +31,7 @@ func NewUserRepositoryWithNotificationLedger(ledger *NotificationDeliveryReposit
 	return users
 }
 
-func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
+func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
 	if issuer == "" || subject == "" || email == "" {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
@@ -44,7 +44,7 @@ func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email s
 			user = candidate
 			break
 		}
-		if candidate.Email == email {
+		if firstBindingAllowed && candidate.Email == email {
 			user = candidate
 		}
 	}
@@ -54,10 +54,13 @@ func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email s
 	if user.PrincipalStatus != domain.PrincipalStatusActive {
 		return domain.User{}, repository.ErrInactiveHumanIdentity
 	}
-	if existing, bound := r.bindings[user.ID]; bound && existing != binding {
-		return domain.User{}, repository.ErrInvalidHumanIdentity
+	if existing, bound := r.bindings[user.ID]; bound {
+		if existing != binding {
+			return domain.User{}, repository.ErrInvalidHumanIdentity
+		}
+	} else {
+		r.bindings[user.ID] = binding
 	}
-	r.bindings[user.ID] = binding
 	if name != nil && (user.DisplayName == nil || *user.DisplayName != *name) {
 		user.DisplayName = name
 		user.UpdatedAt = now

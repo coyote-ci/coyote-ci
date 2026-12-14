@@ -82,6 +82,9 @@ type Config struct {
 	AuthMode                               string
 	BootstrapAdminEmails                   string
 	OIDCIssuerURL                          string
+	OIDCRegistrationID                     string
+	OIDCGoogleHostedDomain                 string
+	OIDCDirectoryTenantID                  string
 	OIDCClientID                           string
 	OIDCClientSecret                       string
 	OIDCClientSecretFile                   string
@@ -231,6 +234,9 @@ func Load() Config {
 		AuthMode:                               getEnv("AUTH_MODE", "disabled"),
 		BootstrapAdminEmails:                   getEnv("BOOTSTRAP_ADMIN_EMAILS", ""),
 		OIDCIssuerURL:                          getEnv("OIDC_ISSUER_URL", ""),
+		OIDCRegistrationID:                     getEnv("OIDC_REGISTRATION_ID", ""),
+		OIDCGoogleHostedDomain:                 getEnv("OIDC_GOOGLE_HOSTED_DOMAIN", ""),
+		OIDCDirectoryTenantID:                  getEnv("OIDC_DIRECTORY_TENANT_ID", ""),
 		OIDCClientID:                           getEnv("OIDC_CLIENT_ID", ""),
 		OIDCClientSecret:                       getEnv("OIDC_CLIENT_SECRET", ""),
 		OIDCClientSecretFile:                   getEnv("OIDC_CLIENT_SECRET_FILE", ""),

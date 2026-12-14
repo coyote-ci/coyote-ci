@@ -733,10 +733,10 @@ func TestAuditHumanOriginsAndDenialsPostgres(t *testing.T) {
 	bindRequestID := uuid.NewString()
 	bindCtx := domain.WithAuditRequestID(ctx, bindRequestID)
 	for range 2 {
-		if _, bindErr := svc.ResolveOIDCUser(bindCtx, issuer, "private-subject", adminEmail, nil); bindErr != nil {
+		if _, bindErr := svc.ResolveOIDCUser(bindCtx, issuer, "private-subject", adminEmail, nil, true); bindErr != nil {
 			t.Fatal(bindErr)
 		}
-		if _, conflictErr := svc.ResolveOIDCUser(bindCtx, issuer, "different-private-subject", adminEmail, nil); !errors.Is(conflictErr, repository.ErrInvalidHumanIdentity) {
+		if _, conflictErr := svc.ResolveOIDCUser(bindCtx, issuer, "different-private-subject", adminEmail, nil, true); !errors.Is(conflictErr, repository.ErrInvalidHumanIdentity) {
 			t.Fatalf("binding conflict: %v", conflictErr)
 		}
 	}

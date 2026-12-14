@@ -25,7 +25,7 @@ const humanUserColumns = `u.id, u.email, u.display_name, u.created_at, u.updated
 
 const selectHumanUser = `SELECT ` + humanUserColumns + ` FROM users u LEFT JOIN principals p ON p.id = u.id`
 
-func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
+func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
 	if issuer == "" || subject == "" || email == "" {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
@@ -36,8 +36,8 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 	defer func() { _ = tx.Rollback() }()
 	var id string
 	lookupErr := tx.QueryRowContext(ctx, `SELECT id FROM users
-		WHERE (oidc_issuer = $1 AND oidc_subject = $2) OR email = $3
-		ORDER BY (oidc_issuer = $1 AND oidc_subject = $2) DESC NULLS LAST LIMIT 1`, issuer, subject, email).Scan(&id)
+		WHERE (oidc_issuer = $1 AND oidc_subject = $2) OR ($4 AND email = $3)
+		ORDER BY (oidc_issuer = $1 AND oidc_subject = $2) DESC NULLS LAST LIMIT 1`, issuer, subject, email, firstBindingAllowed).Scan(&id)
 	if errors.Is(lookupErr, sql.ErrNoRows) {
 		return domain.User{}, repository.ErrUserNotFound
 	}
@@ -63,6 +63,9 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 			return domain.User{}, repository.ErrInvalidHumanIdentity
 		}
 	} else {
+		if !firstBindingAllowed {
+			return domain.User{}, repository.ErrUserNotFound
+		}
 		if currentEmail != email {
 			r.rejectOIDCBinding(ctx, tx, id)
 			return domain.User{}, repository.ErrInvalidHumanIdentity

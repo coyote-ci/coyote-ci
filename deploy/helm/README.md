@@ -268,6 +268,10 @@ package-integrity self-tests, including source/package equivalence and rejection
 of secret-like archive paths. Helm and Ruby are required for these local checks;
 Ruby parses rendered YAML only in `scripts/helm-schema-test.sh`. Use
 `make helm-schema-test` for a focused structural check.
+
+### Multiple OIDC Providers
+
+Use `auth.oidc.providers` for a deployment-managed registry. It accepts the [registry entry fields](../../backend/docs/oidc-provider-registration.md#provider-registry) except that each entry supplies `clientSecret: {name: oidc-secrets, key: provider-client-secret}` instead of an env or file reference. The chart injects each referenced key into the server only. Supply these Kubernetes Secrets in the release namespace, including on GKE when other control-plane secrets use CSI. Set `auth.publicURL` to the canonical browser origin, and `server.directory.registrationID` to the pinned Google Workspace registration when reconciliation is enabled. The `/auth` prefix includes every provider callback; configure external ingress or load balancer logging to omit query strings or exclude `/auth/callback` and `/auth/callback/*` entirely. Follow the [schema 72 upgrade and coordinated rollout procedure](../../backend/docs/oidc-provider-registration.md#login-requests-and-rollouts).
 `bash scripts/kind-helm-smoke.sh` creates a
 disposable Kind cluster, builds local OCI test images without pushing them,
 installs PostgreSQL/native Secrets and an HTTPS OIDC discovery fixture, and checks

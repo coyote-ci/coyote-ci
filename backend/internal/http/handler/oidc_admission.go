@@ -32,6 +32,30 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 	})
 }
 
+// @Summary List active OIDC registrations for onboarding
+// @Description Requires an active native OIDC global administrator. Returns authority and first-binding methods, not OAuth credentials.
+// @Tags users
+// @Produce json
+// @Success 200 {object} api.OIDCOnboardingRegistrationsEnvelope
+// @Failure 401,403 {object} api.ErrorResponse
+// @Router /admin/oidc/registrations [get]
+func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, _ *http.Request) {
+	registrations := make([]api.OIDCOnboardingRegistration, 0)
+	if h.oidcLogin != nil {
+		for _, provider := range h.oidcLogin.Providers() {
+			registration, _ := h.oidcLogin.Registration(provider.ID)
+			pin := registration.Pin()
+			methods := []string{string(domain.OIDCExactSubject)}
+			if registration.ValidateApproval(domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCVerifiedEmail}) {
+				methods = append(methods, string(domain.OIDCVerifiedEmail))
+			}
+			registrations = append(registrations, api.OIDCOnboardingRegistration{ID: provider.ID, Label: provider.Label,
+				Issuer: pin.Issuer, Tenant: pin.Tenant, ApprovalMethods: methods})
+		}
+	}
+	writeDataJSON(w, http.StatusOK, registrations)
+}
+
 // @Summary Inspect a human's pending OIDC first-binding approval
 // @Description Requires an active native OIDC global administrator. Returns a null approval if none is pending.
 // @Tags users

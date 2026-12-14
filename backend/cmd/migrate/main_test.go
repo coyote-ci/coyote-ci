@@ -660,7 +660,7 @@ func TestPostgresDirectoryReconciliationMigration70(t *testing.T) {
 	execSQL(mappingSQL, "Cexpected", project, "maintainer")
 }
 
-func TestPostgresOIDCAdmissionMigration71(t *testing.T) {
+func TestPostgresOIDCLoginPreservationMigration72(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -719,6 +719,25 @@ func TestPostgresOIDCAdmissionMigration71(t *testing.T) {
 		if snapshot(table) != "[]" {
 			t.Errorf("migration invented rows in %s", table)
 		}
+	}
+	execSQL(`INSERT INTO oidc_registrations (id,audit_id,issuer,tenant,hosted_domain,directory_tenant)
+		VALUES ('google','00000000-0000-4000-8000-000000000074','https://accounts.google.com','Cexpected','example.test','Cexpected')`)
+	execSQL(`INSERT INTO oidc_first_binding_approvals (user_id,registration_id,tenant,method,revoked)
+		VALUES ($1,'google','Cexpected','verified_email',TRUE)`, user)
+	tables = append(tables, "oidc_registrations", "oidc_first_binding_approvals")
+	for _, table := range tables {
+		before[table] = snapshot(table)
+	}
+	if _, upErr := provider.UpTo(ctx, 72); upErr != nil {
+		t.Fatal(upErr)
+	}
+	for _, table := range tables {
+		if snapshot(table) != before[table] {
+			t.Errorf("schema 72 changed historical %s", table)
+		}
+	}
+	if snapshot("oidc_login_requests") != "[]" {
+		t.Fatal("migration invented login requests")
 	}
 }
 

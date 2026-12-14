@@ -506,6 +506,38 @@ const docTemplate = `{
                 }
             }
         },
+        "/admin/oidc/registrations": {
+            "get": {
+                "description": "Requires an active native OIDC global administrator. Returns authority and first-binding methods, not OAuth credentials.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "List active OIDC registrations for onboarding",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.OIDCOnboardingRegistrationsEnvelope"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/admin/service-accounts": {
             "get": {
                 "description": "Requires an active human OIDC administrator session.",
@@ -1731,6 +1763,25 @@ const docTemplate = `{
                         "description": "Internal Server Error",
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/config": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Get public browser authentication configuration",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.AuthConfigEnvelope"
                         }
                     }
                 }
@@ -7108,6 +7159,45 @@ const docTemplate = `{
                 }
             }
         },
+        "api.AuthConfigEnvelope": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "$ref": "#/definitions/api.AuthConfigResponse"
+                }
+            }
+        },
+        "api.AuthConfigResponse": {
+            "type": "object",
+            "properties": {
+                "auth_mode": {
+                    "type": "string"
+                },
+                "login_url": {
+                    "type": "string"
+                },
+                "providers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.AuthProvider"
+                    }
+                }
+            }
+        },
+        "api.AuthProvider": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "label": {
+                    "type": "string"
+                },
+                "login_url": {
+                    "type": "string"
+                }
+            }
+        },
         "api.BuildArtifactResponse": {
             "type": "object",
             "properties": {
@@ -9006,6 +9096,40 @@ const docTemplate = `{
                         }
                     ],
                     "x-nullable": true
+                }
+            }
+        },
+        "api.OIDCOnboardingRegistration": {
+            "type": "object",
+            "properties": {
+                "approval_methods": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "id": {
+                    "type": "string"
+                },
+                "issuer": {
+                    "type": "string"
+                },
+                "label": {
+                    "type": "string"
+                },
+                "tenant": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.OIDCOnboardingRegistrationsEnvelope": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.OIDCOnboardingRegistration"
+                    }
                 }
             }
         },

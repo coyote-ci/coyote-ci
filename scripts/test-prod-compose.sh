@@ -5,22 +5,30 @@ export SITE_DIR=/tmp/coyote-structural WORKSPACE_ROOT=/tmp/coyote-structural/wor
 export MIGRATION_SCHEMA_TARGET=62
 digest=$(printf '%064d' 1)
 for component in SERVER FRONTEND WORKER MIGRATE MCP; do export "COYOTE_${component}_IMAGE=example.org/$component@sha256:$digest"; done
+registry='[{"id":"custom","label":"Custom","issuer":"https://issuer.example","client_id":"coyote","client_secret_env":"CUSTOM_OIDC_SECRET","callback_uri":"https://site.example/auth/callback/custom"}]'
 for database in external bundled; do
-  for auth in oidc header evaluation; do
+  for auth in oidc oidc-registry header evaluation; do
     for profile in off on; do
       args=(-p coyote-structural -f docker-compose.prod.yml)
       [[ $database != bundled ]] || args+=(-f deploy/compose/postgres.yml)
       [[ $auth == oidc ]] || args+=(-f "deploy/compose/$auth.yml")
       [[ $profile == off ]] || args+=(--profile mcp)
-      docker compose "${args[@]}" config --format json | jq -e --arg db "$database" --arg auth "$auth" --arg profile "$profile" '
+      providers=
+      [[ $auth != oidc-registry ]] || providers=$registry
+      OIDC_PROVIDERS="$providers" COYOTE_PUBLIC_URL=https://site.example docker compose "${args[@]}" config --format json | jq -e --arg db "$database" --arg auth "$auth" --arg profile "$profile" --arg registry "$providers" '
         .services as $s | .name=="coyote-structural" and
         (($s|has("db"))==($db=="bundled")) and (($s|has("mcp"))==($profile=="on")) and
         (if $db=="bundled" then $s.migrate.depends_on.db.condition=="service_healthy" else true end) and
         all($s[]; .build==null and .container_name==null) and
         all($s|to_entries[]|select(.key!="frontend"); (.value.ports//[]|length)==0) and
         (if $auth=="header" then ($s.frontend.ports//[]|length)==0 else ($s.frontend.ports|length)==1 and $s.frontend.ports[0].host_ip=="127.0.0.1" end) and
-        ($s.server.environment.AUTH_MODE==(if $auth=="evaluation" then "disabled" else $auth end)) and
-        ($s.server.secrets|length)==(if $auth=="oidc" then 4 else 2 end) and
+        ($s.server.environment.AUTH_MODE==(if $auth=="evaluation" then "disabled" elif $auth=="oidc-registry" then "oidc" else $auth end)) and
+        ([$s.server.secrets[].source]|sort)==(if $auth=="oidc" then ["database_url","oidc_client","push_event","session"] elif $auth=="oidc-registry" then ["database_url","push_event","session"] else ["database_url","push_event"] end) and
+        (if $auth=="oidc" then
+          $s.server.environment.OIDC_CLIENT_SECRET_FILE=="/run/secrets/oidc_client" and .secrets.oidc_client.file=="/tmp/coyote-structural/secrets/oidc_client"
+        elif $auth=="oidc-registry" then
+          $s.server.environment.OIDC_PROVIDERS==$registry and ($s.server.environment|has("OIDC_CLIENT_SECRET_FILE")|not) and (.secrets|has("oidc_client")|not)
+        else true end) and
         ([$s|to_entries[]|select(any(.value.secrets[]?; .source=="push_event"))|.key]==["server"]) and
         all($s|to_entries[]|select(.key=="server" or .key=="worker" or .key=="mcp"); .value.depends_on.migrate.condition=="service_completed_successfully") and
         $s.migrate.environment.MIGRATION_SCHEMA_TARGET=="62" and $s.worker.environment.WORKER_MOUNT_DOCKER_SOCKET=="false" and
@@ -30,7 +38,7 @@ for database in external bundled; do
   done
 done
 if env -u COYOTE_MIGRATE_IMAGE docker compose --env-file /dev/null -f docker-compose.prod.yml config --quiet 2>/dev/null; then exit 1; fi
-printf 'Passed 12 database/auth/MCP render combinations and missing-image rejection.\n'
+printf 'Passed 16 database/auth/MCP render combinations and missing-image rejection.\n'
 
 for compose_file in docker-compose.yml docker-compose.prod.yml; do
   for mode in defaults overrides empty; do
@@ -97,6 +105,7 @@ install_release
 cmp good.json releases/1.2.3/manifest.json
 R=$scratch/releases/1.2.3
 SITE=$scratch/site
+cmp "$repo/deploy/compose/oidc-registry.yml" "$R/oidc-registry.yml"
 sh "$R/install-assets.sh" init
 grep -Eq '^[0-9a-f]{64}$' site/secrets/push_event
 startup=$("$real_docker" compose -f "$R/docker-compose.prod.yml" config --format json | jq -r '
@@ -119,8 +128,7 @@ while IFS= read -r link; do
   path=${target#"$tree/"}
   [[ -f "$repo/${path%%#*}" ]] || exit 1
   if [[ $path == *'#'* ]]; then
-    [[ $path == 'backend/README.md#identity-sessions-and-access' ]] || exit 1
-    grep -Fxq '## Identity, sessions and access' "$repo/backend/README.md"
+    sed -nE 's/^#+ (.*)$/\1/p' "$repo/${path%%#*}" | tr '[:upper:] ' '[:lower:]-' | tr -d ',' | grep -Fx "${path#*#}" >/dev/null
   fi
 done <<< "$links"
 sed -n '/^dc() (/,/^)/p' "$R/single-host-compose.md" > dc.sh

@@ -12,7 +12,22 @@
 {{- $namespace := include "coyote-ci.namespace" . -}}
 {{- if ne .Release.Namespace $namespace }}{{ fail "release namespace must match namespace" }}{{ end -}}
 {{- if and (eq $namespace .Values.executionNamespace) (not .Values.allowSharedExecutionNamespace) }}{{ fail "control-plane and execution namespaces must differ unless allowSharedExecutionNamespace is true" }}{{ end -}}
-{{- if ne .Values.auth.oidc.redirectURL (printf "%s/auth/callback" (trimSuffix "/" .Values.auth.publicURL)) }}{{ fail "auth.oidc.redirectURL must equal auth.publicURL/auth/callback" }}{{ end -}}
+{{- $origin := trimSuffix "/" .Values.auth.publicURL -}}
+{{- $providers := .Values.auth.oidc.providers -}}
+{{- if $providers -}}
+{{- $ids := dict -}}{{- $issuers := dict -}}{{- $callbacks := dict -}}
+{{- range $provider := $providers -}}
+{{- if or (hasKey $ids $provider.id) (hasKey $issuers $provider.issuer) (hasKey $callbacks $provider.callback_uri) }}{{ fail "duplicate OIDC registration ID, issuer or callback URI" }}{{ end -}}
+{{- $_ := set $ids $provider.id true -}}{{- $_ := set $issuers $provider.issuer true -}}{{- $_ := set $callbacks $provider.callback_uri true -}}
+{{- if and (ne $provider.callback_uri (printf "%s/auth/callback/%s" $origin $provider.id)) (ne $provider.callback_uri (printf "%s/auth/callback" $origin)) }}{{ fail "OIDC provider callback must match auth.publicURL and its registration route" }}{{ end -}}
+{{- include "coyote-ci.requireSecret" (dict "name" $provider.id "reference" $provider.clientSecret) -}}
+{{- end -}}
+{{- if and .Values.server.directory.enabled (not (hasKey $ids .Values.server.directory.registrationID)) }}{{ fail "server.directory.registrationID must select an OIDC provider" }}{{ end -}}
+{{- else -}}
+{{- $_ := required "auth.oidc.issuerURL is required" .Values.auth.oidc.issuerURL -}}
+{{- $_ := required "auth.oidc.clientID is required" .Values.auth.oidc.clientID -}}
+{{- if ne .Values.auth.oidc.redirectURL (printf "%s/auth/callback" $origin) }}{{ fail "auth.oidc.redirectURL must equal auth.publicURL/auth/callback" }}{{ end -}}
+{{- end -}}
 {{- $_ := required "compatibility.schema_target is required; obtain it from the pinned migration image or V3 manifest" .Values.compatibility.schema_target -}}
 {{- if or (hasKey .Values.migration "render") (hasKey .Values.migration "runID") }}{{ fail "manual migration.render/runID controls are no longer supported" }}{{ end -}}
 {{- $source := include "coyote-ci.migrationSource" . -}}
@@ -36,6 +51,8 @@
 {{- end -}}
 {{- $csi := and .Values.gke.enabled .Values.gke.secretManagerCSI.enabled -}}
 {{- $identity := and .Values.gke.enabled .Values.gke.workloadIdentity.enabled -}}
+{{- $secretNames := list "databaseUrl" "workspaceHelperCapability" "session" -}}
+{{- if not $providers }}{{ $secretNames = append $secretNames "oidcClient" }}{{ end -}}
 {{- if and (not .Values.gke.enabled) (or .Values.gke.secretManagerCSI.enabled .Values.gke.workloadIdentity.enabled .Values.gateway.enabled) }}{{ fail "GKE integrations require explicit gke.enabled=true" }}{{ end -}}
 {{- if and .Values.cloudSql.enabled (not $identity) }}{{ fail "cloudSql.enabled requires GKE workload identity" }}{{ end -}}
 {{- if .Values.cloudSql.enabled -}}
@@ -50,7 +67,7 @@
 {{- end -}}
 {{- if $csi -}}
 {{- $_ := required "secrets.project is required for CSI" .Values.secrets.project -}}
-{{- range $name := list "databaseUrl" "workspaceHelperCapability" "oidcClient" "session" -}}
+{{- range $name := $secretNames -}}
 {{- $_ := required (printf "secrets.%s is required for CSI" $name) (index $.Values.secrets $name) -}}
 {{- $reference := index $.Values.secrets.existingSecrets $name -}}
 {{- if or $reference.name $reference.key }}{{ fail "choose CSI or native Secrets, not both" }}{{ end -}}
@@ -59,8 +76,8 @@
 {{- range $name := list "project" "databaseUrl" "workspaceHelperCapability" "oidcClient" "session" -}}
 {{- if index $.Values.secrets $name }}{{ fail "legacy Secret Manager references require explicit GKE CSI opt-ins; update existing GKE values" }}{{ end -}}
 {{- end -}}
-{{- range $name, $reference := .Values.secrets.existingSecrets -}}
-{{- include "coyote-ci.requireSecret" (dict "name" $name "reference" $reference) -}}
+{{- range $name := $secretNames -}}
+{{- include "coyote-ci.requireSecret" (dict "name" $name "reference" (index $.Values.secrets.existingSecrets $name)) -}}
 {{- end -}}
 {{- end -}}
 {{- range $name, $reference := .Values.server.extraEnvSecrets -}}
@@ -124,7 +141,7 @@ annotations:
       {{- $keys := dict "databaseUrl" "database-url" -}}
       {{- if not .databaseOnly -}}
       {{- $_ := set $keys "workspaceHelperCapability" "workspace-helper-capability-secret" -}}
-      {{- $_ := set $keys "oidcClient" "oidc-client-secret" -}}
+      {{- if not .root.Values.auth.oidc.providers }}{{- $_ := set $keys "oidcClient" "oidc-client-secret" -}}{{- end -}}
       {{- $_ := set $keys "session" "session-secret" -}}
       {{- end -}}
       {{- range $key, $path := $keys }}
@@ -139,4 +156,14 @@ annotations:
 
 {{- define "coyote-ci.claimName" -}}
 {{- default "coyote-data" .Values.storage.filesystem.existingClaim -}}
+{{- end -}}
+
+{{- define "coyote-ci.oidcProviders" -}}
+{{- $providers := list -}}
+{{- range $index, $provider := .Values.auth.oidc.providers -}}
+{{- $record := omit $provider "clientSecret" -}}
+{{- $_ := set $record "client_secret_env" (printf "OIDC_PROVIDER_%d_SECRET" $index) -}}
+{{- $providers = append $providers $record -}}
+{{- end -}}
+{{- $providers | toJson -}}
 {{- end -}}

@@ -25,21 +25,20 @@ func (roles directoryProjectRoles) DirectoryProjectRoles(ctx context.Context, pr
 	return roles.store.EffectiveDirectoryRoles(ctx, roles.scope, roles.issuers, principalID, generation, projectIDs)
 }
 
-func oidcRegistrationConfig(cfg config.Config) auth.OIDCRegistrationConfig {
-	return auth.OIDCRegistrationConfig{
-		ID: cfg.OIDCRegistrationID, IssuerURL: cfg.OIDCIssuerURL,
-		GoogleHostedDomain: cfg.OIDCGoogleHostedDomain, DirectoryTenantID: cfg.OIDCDirectoryTenantID,
-	}
-}
-
-func configureDirectory(ctx context.Context, cfg config.Config, mode auth.Mode, db *sql.DB) (*service.DirectoryReconciler, *postgres.DirectoryRepository, error) {
+func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.DB) (*service.DirectoryReconciler, *postgres.DirectoryRepository, error) {
 	settings, err := config.LoadDirectory()
 	if err != nil || !settings.Enabled {
 		return nil, nil, err
 	}
-	registration, registrationErr := auth.NewOIDCRegistration(oidcRegistrationConfig(cfg))
+	if login == nil {
+		return nil, nil, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
+	}
+	registration, found := login.Registration(settings.RegistrationID)
+	if settings.RegistrationID == "" {
+		registration, found = login.LegacyRegistration()
+	}
 	_, tenant := registration.DirectoryRegistration()
-	if mode != auth.ModeOIDC || registrationErr != nil || tenant == "" {
+	if !found || tenant == "" {
 		return nil, nil, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
 	}
 	client, clientErr := googledirectory.DelegatedHTTPClient(ctx, settings.ServiceAccount, settings.DelegatedAdmin)

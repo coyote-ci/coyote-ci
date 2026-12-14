@@ -75,8 +75,27 @@ type CreatedAPITokenResponse struct {
 }
 
 type AuthConfigResponse struct {
-	AuthMode string  `json:"auth_mode"`
-	LoginURL *string `json:"login_url"`
+	AuthMode  string         `json:"auth_mode"`
+	LoginURL  *string        `json:"login_url"`
+	Providers []AuthProvider `json:"providers,omitempty"`
+}
+
+type AuthProvider struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	LoginURL string `json:"login_url"`
+}
+
+type OIDCOnboardingRegistration struct {
+	ID              string   `json:"id"`
+	Label           string   `json:"label"`
+	Issuer          string   `json:"issuer"`
+	Tenant          string   `json:"tenant"`
+	ApprovalMethods []string `json:"approval_methods"`
+}
+
+type OIDCOnboardingRegistrationsEnvelope struct {
+	Data []OIDCOnboardingRegistration `json:"data"`
 }
 
 type UserEnvelope struct {

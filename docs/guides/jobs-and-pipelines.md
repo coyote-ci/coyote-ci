@@ -2,6 +2,8 @@
 
 A project groups jobs and controls who can work with them. A job saves the repository, default ref and pipeline definition. Each run creates a build with its own source revision, execution results and outputs. Start with the [Proof job](../getting-started.md) before adding triggers or caches.
 
+For a complete before-and-after example and manual run, see [Migrate a GitHub Actions workflow](migrate-from-github-actions.md).
+
 ## Put a pipeline under review
 
 1. In your own repository, add the working Proof YAML to `.coyote/pipeline.yml`, commit it, and push the branch to a remote Coyote can read.

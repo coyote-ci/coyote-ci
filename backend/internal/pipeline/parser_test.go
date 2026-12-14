@@ -38,6 +38,40 @@ artifacts:
 	}
 }
 
+func TestLoadAndResolve_GitHubActionsMigrationGuide(t *testing.T) {
+	guide, readErr := os.ReadFile(filepath.Join("..", "..", "..", "docs", "guides", "migrate-from-github-actions.md"))
+	if readErr != nil {
+		t.Fatalf("read migration guide: %v", readErr)
+	}
+	_, block, found := strings.Cut(string(guide), "### `.coyote/pipeline.yml`\n\n```yaml\n")
+	if !found {
+		t.Fatal("migration guide is missing its pipeline example")
+	}
+	data, _, found := strings.Cut(block, "\n```")
+	if !found {
+		t.Fatal("migration guide pipeline example has no closing fence")
+	}
+	resolved, loadErr := LoadAndResolve([]byte(data))
+	if loadErr != nil {
+		t.Fatalf("load migration guide pipeline: %v", loadErr)
+	}
+	if resolved.Image != "node:24-bookworm-slim" || resolved.Cache != nil || len(resolved.Steps) != 2 {
+		t.Fatalf("unexpected migration pipeline: %+v", resolved)
+	}
+	testStep, packageStep := resolved.Steps[0], resolved.Steps[1]
+	if testStep.Name != "test" || testStep.WorkingDir != "app" || testStep.Run != "npm ci && npm test" || len(testStep.DependsOnNodeIDs) != 0 {
+		t.Fatalf("unexpected test root: %+v", testStep)
+	}
+	if packageStep.Name != "package" || packageStep.WorkingDir != "app" ||
+		len(packageStep.DependsOnNodeIDs) != 1 || packageStep.DependsOnNodeIDs[0] != testStep.NodeID {
+		t.Fatalf("unexpected package dependency: %+v", packageStep)
+	}
+	if len(packageStep.ArtifactDecls) != 1 || packageStep.ArtifactDecls[0].Name != "route-slug" ||
+		packageStep.ArtifactDecls[0].Path != "dist/route-slug-1.0.0.tgz" {
+		t.Fatalf("unexpected package artifacts: %+v", packageStep.ArtifactDecls)
+	}
+}
+
 func TestLoadAndResolve_RepositoryPipeline(t *testing.T) {
 	data, readErr := os.ReadFile(filepath.Join("..", "..", "..", ".coyote", "pipeline.yml"))
 	if readErr != nil {

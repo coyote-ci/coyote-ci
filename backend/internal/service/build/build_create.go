@@ -148,6 +148,8 @@ func logBuildPlanningFailure(buildID string) {
 }
 
 // CreatePipelineBuildInput is the service-level input for creating a build from pipeline YAML.
+type InitialJobBuildWriter func(context.Context, repository.InitialJobBuildPlan) (domain.Build, error)
+
 type CreatePipelineBuildInput struct {
 	ProjectID          string
 	JobID              *string
@@ -157,6 +159,7 @@ type CreatePipelineBuildInput struct {
 	Source             *CreateBuildSourceInput
 	Trigger            *CreateBuildTriggerInput
 	RepositoryIdentity *domain.RepositoryIdentitySnapshot
+	PersistInitialJob  InitialJobBuildWriter
 }
 
 // CreateBuildFromPipeline parses, validates, and resolves pipeline YAML, then creates
@@ -233,10 +236,10 @@ func (s *BuildService) CreateBuildFromPipeline(ctx context.Context, input Create
 		return domain.Build{}, triggerErr
 	}
 
-	return s.persistPipelineBuild(ctx, build, steps, input.Trigger)
+	return s.persistPipelineBuild(ctx, build, steps, input.Trigger, input.PersistInitialJob)
 }
 
-func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Build, steps []domain.BuildStep, trigger *CreateBuildTriggerInput) (domain.Build, error) {
+func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Build, steps []domain.BuildStep, trigger *CreateBuildTriggerInput, persistInitialJob InitialJobBuildWriter) (domain.Build, error) {
 	profiled := false
 	for index := range steps {
 		step := &steps[index]
@@ -255,7 +258,7 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 	}
 	writer, atomic := s.buildRepo.(queuedPlanWriter)
 	artifactAdmission := trigger != nil && trigger.PersistArtifactBuild != nil
-	if artifactAdmission || (atomic && s.executionJobRepo != nil && s.executionOutputRepo != nil) {
+	if persistInitialJob != nil || artifactAdmission || (atomic && s.executionJobRepo != nil && s.executionOutputRepo != nil) {
 		jobs, err := s.executionPlanner.Plan(build, steps, s.resolveExecutionImage(build))
 		if err != nil {
 			return domain.Build{}, err
@@ -265,7 +268,9 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 			return domain.Build{}, err
 		}
 		var created domain.Build
-		if artifactAdmission {
+		if persistInitialJob != nil {
+			created, err = persistInitialJob(ctx, repository.InitialJobBuildPlan{Build: build, Steps: steps, Jobs: jobs, Outputs: outputs})
+		} else if artifactAdmission {
 			created, err = trigger.PersistArtifactBuild(ctx, repository.ArtifactBuildPlan{Build: build, Steps: steps, Jobs: jobs, Outputs: outputs})
 		} else {
 			created, err = writer.CreateQueuedPlan(ctx, build, steps, jobs, outputs)

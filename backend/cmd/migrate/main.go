@@ -42,7 +42,7 @@ func (p policy) check(applied []int64) error {
 		appliedVersions[version] = true
 	}
 	if p.guard && current > 0 && !p.maintenance {
-		for _, version := range []int64{66, 67, 68} {
+		for _, version := range []int64{66, 67, 68, 69} {
 			if p.versions[version] && !appliedVersions[version] {
 				return fmt.Errorf("migration %d requires an acknowledged maintenance window on an existing database", version)
 			}

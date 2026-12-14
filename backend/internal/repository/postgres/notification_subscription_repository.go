@@ -14,11 +14,16 @@ import (
 )
 
 type NotificationSubscriptionRepository struct {
-	db *sql.DB
+	db    *sql.DB
+	audit bool
 }
 
 func NewNotificationSubscriptionRepository(db *sql.DB) *NotificationSubscriptionRepository {
 	return &NotificationSubscriptionRepository{db: db}
+}
+
+func NewAuditedNotificationSubscriptionRepository(db *sql.DB) *NotificationSubscriptionRepository {
+	return &NotificationSubscriptionRepository{db: db, audit: true}
 }
 
 const notificationSubscriptionColumns = `id, target_id, project_id::text, job_id::text, event_type, enabled, created_at, updated_at`
@@ -46,6 +51,19 @@ const notificationConfigEmailTargetSelectQuery = `
 `
 
 func (r *NotificationSubscriptionRepository) CreateTarget(ctx context.Context, target domain.NotificationTarget) (domain.NotificationTarget, error) {
+	if !r.audit || target.OwnerUserID != nil {
+		return insertNotificationTarget(ctx, r.db, target)
+	}
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.NotificationTarget, error) {
+		created, err := insertNotificationTarget(ctx, tx, target)
+		if err != nil {
+			return domain.NotificationTarget{}, err
+		}
+		return created, appendNotificationTargetAudit(ctx, tx, created, domain.AuditNotificationTargetCreate, created.CreatedAt)
+	})
+}
+
+func insertNotificationTarget(ctx context.Context, db projectQuerier, target domain.NotificationTarget) (domain.NotificationTarget, error) {
 	normalizedTarget, err := domain.ValidateExplicitNotificationTarget(target)
 	if err != nil {
 		return domain.NotificationTarget{}, err
@@ -57,7 +75,7 @@ func (r *NotificationSubscriptionRepository) CreateTarget(ctx context.Context, t
 		RETURNING ` + notificationTargetSelectColumns + `
 	`
 
-	created, err := scanNotificationTarget(r.db.QueryRowContext(ctx, query,
+	created, err := scanNotificationTarget(db.QueryRowContext(ctx, query,
 		target.ID,
 		nullableOptionalString(target.OwnerUserID),
 		string(target.Type),
@@ -456,11 +474,35 @@ func getNotificationDefaultsTx(ctx context.Context, tx *sql.Tx) (bool, bool, err
 }
 
 func (r *NotificationSubscriptionRepository) UpdateTarget(ctx context.Context, target domain.NotificationTarget) (domain.NotificationTarget, error) {
-	normalizedTarget, err := domain.ValidateExplicitNotificationTarget(target)
-	if err != nil {
-		return domain.NotificationTarget{}, err
+	if !r.audit {
+		normalized, err := domain.ValidateExplicitNotificationTarget(target)
+		if err != nil {
+			return domain.NotificationTarget{}, err
+		}
+		return updateNotificationTarget(ctx, r.db, normalized)
 	}
-	target = normalizedTarget
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.NotificationTarget, error) {
+		current, err := lockNotificationTarget(ctx, tx, target.ID)
+		if err != nil {
+			return domain.NotificationTarget{}, err
+		}
+		target.OwnerUserID, target.Type, target.Origin = current.OwnerUserID, current.Type, current.Origin
+		normalized, normalizeErr := domain.ValidateExplicitNotificationTarget(target)
+		if normalizeErr != nil {
+			return domain.NotificationTarget{}, normalizeErr
+		}
+		if current.Name == normalized.Name && current.Recipient == normalized.Recipient && current.Enabled == normalized.Enabled {
+			return current, nil
+		}
+		updated, updateErr := updateNotificationTarget(ctx, tx, normalized)
+		if updateErr != nil {
+			return domain.NotificationTarget{}, updateErr
+		}
+		return updated, appendNotificationTargetAudit(ctx, tx, updated, domain.AuditNotificationTargetUpdate, updated.UpdatedAt)
+	})
+}
+
+func updateNotificationTarget(ctx context.Context, db projectQuerier, target domain.NotificationTarget) (domain.NotificationTarget, error) {
 	const query = `
 		UPDATE notification_targets
 		SET owner_user_id = $2,
@@ -474,7 +516,7 @@ func (r *NotificationSubscriptionRepository) UpdateTarget(ctx context.Context, t
 		RETURNING ` + notificationTargetSelectColumns + `
 	`
 
-	updated, err := scanNotificationTarget(r.db.QueryRowContext(ctx, query,
+	updated, err := scanNotificationTarget(db.QueryRowContext(ctx, query,
 		strings.TrimSpace(target.ID),
 		nullableOptionalString(target.OwnerUserID),
 		string(target.Type),
@@ -498,6 +540,19 @@ func (r *NotificationSubscriptionRepository) UpdateTarget(ctx context.Context, t
 
 func (r *NotificationSubscriptionRepository) DeleteTarget(ctx context.Context, id string) error {
 	const query = `DELETE FROM notification_targets WHERE id = $1`
+	if r.audit {
+		_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+			target, lockErr := lockNotificationTarget(ctx, tx, id)
+			if lockErr != nil {
+				return struct{}{}, lockErr
+			}
+			if _, deleteErr := tx.ExecContext(ctx, query, target.ID); deleteErr != nil {
+				return struct{}{}, deleteErr
+			}
+			return struct{}{}, appendNotificationTargetAudit(ctx, tx, target, domain.AuditNotificationTargetDelete, time.Now())
+		})
+		return err
+	}
 
 	res, err := r.db.ExecContext(ctx, query, strings.TrimSpace(id))
 	if err != nil {
@@ -513,14 +568,43 @@ func (r *NotificationSubscriptionRepository) DeleteTarget(ctx context.Context, i
 	return nil
 }
 
+func lockNotificationTarget(ctx context.Context, tx *sql.Tx, id string) (domain.NotificationTarget, error) {
+	target, err := scanNotificationTarget(tx.QueryRowContext(ctx, `SELECT `+notificationTargetSelectColumns+`
+		FROM notification_targets WHERE id=$1 FOR UPDATE`, strings.TrimSpace(id)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.NotificationTarget{}, repository.ErrNotificationTargetNotFound
+	}
+	return target, err
+}
+
+func appendNotificationTargetAudit(ctx context.Context, tx *sql.Tx, target domain.NotificationTarget, operation domain.AuditOperation, now time.Time) error {
+	if target.OwnerUserID != nil {
+		return nil
+	}
+	return appendResourceAudit(ctx, tx, domain.AuditTargetNotificationTarget, target.ID, "", operation, now, domain.AuditAudienceSystem)
+}
+
 func (r *NotificationSubscriptionRepository) CreateSubscription(ctx context.Context, subscription domain.NotificationSubscription) (domain.NotificationSubscription, error) {
+	if !r.audit {
+		return insertNotificationSubscription(ctx, r.db, subscription)
+	}
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.NotificationSubscription, error) {
+		created, err := insertNotificationSubscription(ctx, tx, subscription)
+		if err != nil {
+			return domain.NotificationSubscription{}, err
+		}
+		return created, appendSubscriptionAudit(ctx, tx, created, domain.AuditNotificationSubscriptionCreate, created.CreatedAt)
+	})
+}
+
+func insertNotificationSubscription(ctx context.Context, db projectQuerier, subscription domain.NotificationSubscription) (domain.NotificationSubscription, error) {
 	const query = `
 		INSERT INTO notification_subscriptions (id, target_id, project_id, job_id, event_type, enabled, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING ` + notificationSubscriptionColumns + `
 	`
 
-	created, err := scanNotificationSubscription(r.db.QueryRowContext(ctx, query,
+	created, err := scanNotificationSubscription(db.QueryRowContext(ctx, query,
 		subscription.ID,
 		strings.TrimSpace(subscription.TargetID),
 		nullableOptionalString(subscription.ProjectID),
@@ -594,6 +678,24 @@ func (r *NotificationSubscriptionRepository) GetSubscriptionByID(ctx context.Con
 }
 
 func (r *NotificationSubscriptionRepository) UpdateSubscription(ctx context.Context, subscription domain.NotificationSubscription) (domain.NotificationSubscription, error) {
+	if r.audit {
+		return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.NotificationSubscription, error) {
+			current, err := lockNotificationSubscription(ctx, tx, subscription.ID)
+			if err != nil {
+				return domain.NotificationSubscription{}, err
+			}
+			if subscription.Enabled == current.Enabled {
+				return current, nil
+			}
+			updated, updateErr := scanNotificationSubscription(tx.QueryRowContext(ctx, `UPDATE notification_subscriptions
+				SET enabled=$2, updated_at=$3 WHERE id=$1 RETURNING `+notificationSubscriptionColumns,
+				current.ID, subscription.Enabled, subscription.UpdatedAt))
+			if updateErr != nil {
+				return domain.NotificationSubscription{}, updateErr
+			}
+			return updated, appendSubscriptionAudit(ctx, tx, updated, domain.AuditNotificationSubscriptionUpdate, updated.UpdatedAt)
+		})
+	}
 	const query = `
 		UPDATE notification_subscriptions
 		SET target_id = $2,
@@ -629,6 +731,19 @@ func (r *NotificationSubscriptionRepository) UpdateSubscription(ctx context.Cont
 
 func (r *NotificationSubscriptionRepository) DeleteSubscription(ctx context.Context, id string) error {
 	const query = `DELETE FROM notification_subscriptions WHERE id = $1`
+	if r.audit {
+		_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+			current, lockErr := lockNotificationSubscription(ctx, tx, id)
+			if lockErr != nil {
+				return struct{}{}, lockErr
+			}
+			if _, deleteErr := tx.ExecContext(ctx, query, current.ID); deleteErr != nil {
+				return struct{}{}, deleteErr
+			}
+			return struct{}{}, appendSubscriptionAudit(ctx, tx, current, domain.AuditNotificationSubscriptionDelete, time.Now())
+		})
+		return err
+	}
 
 	res, err := r.db.ExecContext(ctx, query, strings.TrimSpace(id))
 	if err != nil {
@@ -642,6 +757,27 @@ func (r *NotificationSubscriptionRepository) DeleteSubscription(ctx context.Cont
 		return repository.ErrNotificationSubscriptionNotFound
 	}
 	return nil
+}
+
+func lockNotificationSubscription(ctx context.Context, tx *sql.Tx, id string) (domain.NotificationSubscription, error) {
+	current, err := scanNotificationSubscription(tx.QueryRowContext(ctx, `SELECT `+notificationSubscriptionColumns+`
+		FROM notification_subscriptions WHERE id=$1 FOR UPDATE`, strings.TrimSpace(id)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.NotificationSubscription{}, repository.ErrNotificationSubscriptionNotFound
+	}
+	return current, err
+}
+
+func appendSubscriptionAudit(ctx context.Context, tx *sql.Tx, item domain.NotificationSubscription, operation domain.AuditOperation, now time.Time) error {
+	var projectID string
+	if item.ProjectID != nil {
+		projectID = *item.ProjectID
+	} else if item.JobID != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM jobs WHERE id=$1`, *item.JobID).Scan(&projectID); err != nil {
+			return err
+		}
+	}
+	return appendResourceAudit(ctx, tx, domain.AuditTargetNotificationSubscription, item.ID, projectID, operation, now, domain.AuditAudienceProject)
 }
 
 const notificationSubscriptionMatchColumns = `

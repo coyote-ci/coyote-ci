@@ -17,6 +17,7 @@ import (
 	docs "github.com/coyote-ci/coyote-ci/backend/docs"
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	apphttp "github.com/coyote-ci/coyote-ci/backend/internal/http"
@@ -148,9 +149,9 @@ func main() {
 	apiTokenRepo := repositorypostgres.NewAPITokenRepository(db)
 	projectMembershipRepo := repositorypostgres.NewProjectMembershipRepository(db)
 	jobManagedImageConfigRepo := repositorypostgres.NewJobManagedImageConfigRepository(db)
-	sourceCredentialRepo := repositorypostgres.NewSourceCredentialRepository(db)
-	scmConnectionRepo := repositorypostgres.NewSCMConnectionRepository(db)
-	scmRepositoryRegistrationRepo := repositorypostgres.NewSCMRepositoryRegistrationRepository(db)
+	sourceCredentialRepo := repositorypostgres.NewAuditedSourceCredentialRepository(db)
+	scmConnectionRepo := repositorypostgres.NewAuditedSCMConnectionRepository(db)
+	scmRepositoryRegistrationRepo := repositorypostgres.NewAuditedSCMRepositoryRegistrationRepository(db)
 	managedImageCatalogRepo := repositorypostgres.NewManagedImageCatalogRepository(db)
 	versionTagRepo := repositorypostgres.NewVersionTagRepository(db)
 	artifactLabelRepo := repositorypostgres.NewArtifactLabelRepository(db)
@@ -158,10 +159,10 @@ func main() {
 	artifactTriggerDeliveryRepo := repositorypostgres.NewArtifactTriggerDeliveryRepository(db)
 	notificationDeliveryRepo := repositorypostgres.NewNotificationDeliveryRepository(db)
 	scmStatusDeliveryRepo := repositorypostgres.NewSCMStatusDeliveryRepository(db)
-	notificationSubscriptionRepo := repositorypostgres.NewNotificationSubscriptionRepository(db)
+	notificationSubscriptionRepo := repositorypostgres.NewAuditedNotificationSubscriptionRepository(db)
 	notificationPreferenceRepo := repositorypostgres.NewUserNotificationPreferenceRepository(db)
 	notificationInstanceSettingsRepo := repositorypostgres.NewNotificationInstanceSettingsRepository(db)
-	slackWorkspaceIntegrationRepo := repositorypostgres.NewSlackWorkspaceIntegrationRepository(db)
+	slackWorkspaceIntegrationRepo := repositorypostgres.NewAuditedSlackWorkspaceIntegrationRepository(db)
 	userSlackIdentityRepo := repositorypostgres.NewUserSlackIdentityRepository(db)
 	artifactRepo := repositorypostgres.NewArtifactRepository(db)
 	cacheEntryRepo := repositorypostgres.NewCacheEntryRepository(db)
@@ -364,11 +365,15 @@ func main() {
 
 	var sessionManager *auth.CookieSessionManager
 	var authHandler *handler.AuthHandler
+	auditService, sessionSecret, auditErr := configureAuditReads(cfg, authMode, repositorypostgres.NewAuditEventRepository(db),
+		authorization.NewAuthorizer(false, projectMembershipService))
+	if auditErr != nil {
+		log.Fatal(auditErr)
+	}
+	if authMode == auth.ModeHeader && sessionSecret == "" {
+		log.Print("WARNING: audit reads unavailable: configure SESSION_SECRET or SESSION_SECRET_FILE")
+	}
 	if authMode == auth.ModeOIDC {
-		sessionSecret, sessionSecretErr := cfg.SessionSecretValue()
-		if sessionSecretErr != nil {
-			log.Fatalf("failed to resolve session secret: %v", sessionSecretErr)
-		}
 		oidcClientSecret, oidcClientSecretErr := cfg.OIDCClientSecretValue()
 		if oidcClientSecretErr != nil {
 			log.Fatalf("failed to resolve OIDC client secret: %v", oidcClientSecretErr)
@@ -424,6 +429,7 @@ func main() {
 		apphttp.WithSCMHandler(scmHandler),
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
+		apphttp.WithAuditHandler(handler.NewAuditHandler(auditService, authMode)),
 		apphttp.WithServiceAccountHandler(serviceAccountHandler),
 		apphttp.WithServerInfoHandler(serverInfoHandler),
 		apphttp.WithAPITokenHandler(apiTokenHandler),
@@ -481,6 +487,28 @@ func main() {
 
 func databaseConfigError(err error) string {
 	return fmt.Sprintf("failed to resolve database configuration: %v", err)
+}
+
+func configureAuditReads(cfg config.Config, mode auth.Mode, reader repository.AuditEventReader, authorizer authorization.Authorizer) (*service.AuditService, string, error) {
+	if mode == auth.ModeDisabled {
+		return nil, "", nil
+	}
+	secret, err := cfg.SessionSecretValue()
+	if err != nil && mode == auth.ModeOIDC {
+		return nil, "", fmt.Errorf("failed to resolve session secret: %w", err)
+	}
+	key, err := service.DeriveAuditCursorKey(secret)
+	if err != nil {
+		if mode == auth.ModeHeader {
+			return service.NewUnavailableAuditService(authorizer), "", nil
+		}
+		return nil, "", fmt.Errorf("failed to configure audit cursors: %w", err)
+	}
+	audit, err := service.NewAuditService(reader, authorizer, key)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to configure audit reads: %w", err)
+	}
+	return audit, secret, nil
 }
 
 func newWorkspaceHelperHandler(cfg config.Config, executionJobs repository.ExecutionJobRepository, builds repository.BuildRepository) (*handler.WorkspaceHelperHandler, error) {

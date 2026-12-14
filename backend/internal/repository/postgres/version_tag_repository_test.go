@@ -94,7 +94,7 @@ func TestVersionTagRepository_CreateForTargets_WithManagedImageVersionTarget(t *
 		SELECT managed_image_versions.id
 		FROM managed_image_versions
 		JOIN managed_images ON managed_images.id = managed_image_versions.managed_image_id
-		JOIN jobs ON jobs.project_id = managed_images.project_id
+		JOIN jobs ON jobs.project_id::text = managed_images.project_id
 		WHERE managed_image_versions.id IN ($1) AND jobs.id = $2
 	`)).
 		WithArgs("managed-version-1", "job-1").

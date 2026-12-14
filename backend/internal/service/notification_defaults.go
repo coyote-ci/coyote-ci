@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -28,6 +29,15 @@ func (s *NotificationService) SetNotificationDefaults(ctx context.Context, failu
 		return NotificationDefaultsState{}, errors.New("notification instance settings repository is not configured")
 	}
 	now := s.now().UTC()
+	if audited, ok := s.settingsRepo.(interface {
+		PatchAudited(context.Context, *bool, *bool, time.Time) (domain.NotificationInstanceSettings, error)
+	}); ok {
+		settings, err := audited.PatchAudited(ctx, failureEnabled, successEnabled, now)
+		return NotificationDefaultsState{
+			DefaultCommitAuthorFailureEmailEnabled: settings.DefaultCommitAuthorFailureEmailEnabled,
+			DefaultCommitAuthorSuccessEmailEnabled: settings.DefaultCommitAuthorSuccessEmailEnabled,
+		}, err
+	}
 	settings := domain.NotificationInstanceSettings{
 		DefaultCommitAuthorFailureEmailEnabled: true,
 		DefaultCommitAuthorSuccessEmailEnabled: false,

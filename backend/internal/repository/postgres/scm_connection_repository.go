@@ -13,11 +13,16 @@ import (
 )
 
 type SCMConnectionRepository struct {
-	db *sql.DB
+	db           *sql.DB
+	requireAudit bool
 }
 
 func NewSCMConnectionRepository(db *sql.DB) *SCMConnectionRepository {
 	return &SCMConnectionRepository{db: db}
+}
+
+func NewAuditedSCMConnectionRepository(db *sql.DB) *SCMConnectionRepository {
+	return &SCMConnectionRepository{db: db, requireAudit: true}
 }
 
 const scmConnectionColumns = `c.id, c.provider, c.display_name, c.deployment_kind, c.api_base_url, c.web_base_url, c.enabled, c.health_status, c.health_summary, c.last_health_checked_at, c.created_at, c.updated_at,
@@ -25,6 +30,19 @@ const scmConnectionColumns = `c.id, c.provider, c.display_name, c.deployment_kin
 	gi.connection_id, gi.app_registration_id, gi.installation_id, gi.account_login, gi.account_type, gi.account_id, gi.created_at, gi.updated_at`
 
 func (r *SCMConnectionRepository) CreateGitHubAppRegistration(ctx context.Context, registration domain.GitHubAppRegistration) (domain.GitHubAppRegistration, error) {
+	if !r.requireAudit {
+		return insertGitHubAppRegistration(ctx, r.db, registration)
+	}
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.GitHubAppRegistration, error) {
+		created, err := insertGitHubAppRegistration(ctx, tx, registration)
+		if err != nil {
+			return domain.GitHubAppRegistration{}, err
+		}
+		return created, appendResourceAudit(ctx, tx, domain.AuditTargetSCMApp, created.ID, "", domain.AuditSCMAppCreate, created.CreatedAt, domain.AuditAudienceSystem)
+	})
+}
+
+func insertGitHubAppRegistration(ctx context.Context, db projectQuerier, registration domain.GitHubAppRegistration) (domain.GitHubAppRegistration, error) {
 	registration = registration.Normalize()
 	if err := registration.Validate(); err != nil {
 		return domain.GitHubAppRegistration{}, err
@@ -37,7 +55,7 @@ func (r *SCMConnectionRepository) CreateGitHubAppRegistration(ctx context.Contex
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING id, app_id, display_name, api_base_url, web_base_url, private_key_secret_ref, webhook_secret_ref, created_at, updated_at
 	`
-	created, err := scanGitHubAppRegistration(r.db.QueryRowContext(ctx, query,
+	created, err := scanGitHubAppRegistration(db.QueryRowContext(ctx, query,
 		registration.ID,
 		registration.AppID,
 		registration.DisplayName,
@@ -165,8 +183,14 @@ func (r *SCMConnectionRepository) CreateGitHubAppInstallationConnection(ctx cont
 		return domain.SCMConnectionDetail{}, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return domain.SCMConnectionDetail{}, err
+	if r.requireAudit {
+		if auditErr := appendResourceAudit(ctx, tx, domain.AuditTargetSCMConnection, detail.Connection.ID, "",
+			domain.AuditSCMConnectionCreate, detail.Connection.CreatedAt, domain.AuditAudienceSystem); auditErr != nil {
+			return domain.SCMConnectionDetail{}, auditErr
+		}
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.SCMConnectionDetail{}, commitErr
 	}
 	return domain.SCMConnectionDetail{Connection: detail.Connection, GitHubAppRegistration: &registration, GitHubAppInstallation: &installation}, nil
 }
@@ -217,6 +241,10 @@ func (r *SCMConnectionRepository) List(ctx context.Context) ([]domain.SCMConnect
 }
 
 func (r *SCMConnectionRepository) GetByID(ctx context.Context, id string) (domain.SCMConnectionDetail, error) {
+	return getSCMConnectionByID(ctx, r.db, id)
+}
+
+func getSCMConnectionByID(ctx context.Context, db projectQuerier, id string) (domain.SCMConnectionDetail, error) {
 	const query = `
 		SELECT ` + scmConnectionColumns + `
 		FROM scm_connections c
@@ -224,7 +252,7 @@ func (r *SCMConnectionRepository) GetByID(ctx context.Context, id string) (domai
 		LEFT JOIN github_app_registrations ga ON ga.id = gi.app_registration_id
 		WHERE c.id = $1
 	`
-	item, err := scanSCMConnectionDetail(r.db.QueryRowContext(ctx, query, id))
+	item, err := scanSCMConnectionDetail(db.QueryRowContext(ctx, query, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.SCMConnectionDetail{}, repository.ErrSCMConnectionNotFound
@@ -235,6 +263,22 @@ func (r *SCMConnectionRepository) GetByID(ctx context.Context, id string) (domai
 }
 
 func (r *SCMConnectionRepository) SetEnabled(ctx context.Context, id string, enabled bool, updatedAt time.Time) (domain.SCMConnectionDetail, error) {
+	if r.requireAudit {
+		return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.SCMConnectionDetail, error) {
+			var changedID string
+			changeErr := tx.QueryRowContext(ctx, `UPDATE scm_connections SET enabled=$2, updated_at=$3
+				WHERE id=$1 AND enabled IS DISTINCT FROM $2 RETURNING id`, id, enabled, updatedAt.UTC()).Scan(&changedID)
+			if changeErr != nil && !errors.Is(changeErr, sql.ErrNoRows) {
+				return domain.SCMConnectionDetail{}, changeErr
+			}
+			detail, err := getSCMConnectionByID(ctx, tx, id)
+			if err != nil || changedID == "" {
+				return detail, err
+			}
+			return detail, appendResourceAudit(ctx, tx, domain.AuditTargetSCMConnection, changedID, "",
+				domain.AuditSCMConnectionChange, updatedAt, domain.AuditAudienceSystem)
+		})
+	}
 	const query = `
 		UPDATE scm_connections
 		SET enabled = $2, updated_at = $3

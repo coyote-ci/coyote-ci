@@ -59,18 +59,26 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 	}
 	if boundIssuer.Valid {
 		if boundIssuer.String != issuer || boundSubject.String != subject {
+			r.rejectOIDCBinding(ctx, tx, id)
 			return domain.User{}, repository.ErrInvalidHumanIdentity
 		}
 	} else {
 		if currentEmail != email {
+			r.rejectOIDCBinding(ctx, tx, id)
 			return domain.User{}, repository.ErrInvalidHumanIdentity
 		}
 		if _, bindErr := tx.ExecContext(ctx, `UPDATE users SET oidc_issuer = $2, oidc_subject = $3 WHERE id = $1`, id, issuer, subject); bindErr != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(bindErr, &pgErr) && pgErr.ConstraintName == "users_oidc_binding_key" {
+				r.rejectOIDCBinding(ctx, tx, id)
 				return domain.User{}, repository.ErrInvalidHumanIdentity
 			}
 			return domain.User{}, bindErr
+		}
+		actor := domain.HumanAuditActor(id, domain.AuditOriginOIDC, domain.AuditRequestID(ctx))
+		event := domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(id), domain.AuditHumanOIDCBind, now)
+		if auditErr := appendAuditEvent(ctx, tx, event); auditErr != nil {
+			return domain.User{}, auditErr
 		}
 	}
 	if name != nil {
@@ -91,6 +99,12 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 
 func (r *UserRepository) Create(ctx context.Context, user domain.User) (domain.User, error) {
 	return r.create(ctx, user, nil)
+}
+
+func (r *UserRepository) rejectOIDCBinding(ctx context.Context, tx *sql.Tx, principalID string) {
+	_ = tx.Rollback()
+	actor := domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: domain.AuditRequestID(ctx)}
+	recordAuditDenial(ctx, r.db, actor, principalID, domain.AuditHumanOIDCBind, domain.AuditDenialOIDCConflict)
 }
 
 func (r *UserRepository) CreateAudited(ctx context.Context, user domain.User, actor domain.AuditActor) (domain.User, error) {
@@ -200,6 +214,10 @@ func (r *UserRepository) Update(ctx context.Context, id string, patch repository
 	}
 	if principal.isActiveAdministrator() && updated.GlobalRole != principal.role {
 		if populationErr := requireActiveHumanAdministrator(ctx, tx); populationErr != nil {
+			if patch.AuditActor != nil && errors.Is(populationErr, repository.ErrLastActiveHumanAdministrator) {
+				_ = tx.Rollback()
+				recordAuditDenial(ctx, r.db, *patch.AuditActor, updated.PrincipalID, domain.AuditHumanUserDemote, domain.AuditDenialLastAdministrator)
+			}
 			return domain.User{}, populationErr
 		}
 	}
@@ -246,13 +264,14 @@ func (r *UserRepository) SetHumanStatus(ctx context.Context, id string, status d
 	if _, updateErr := tx.ExecContext(ctx, `UPDATE principals SET status = $2, updated_at = $3 WHERE id = $1`, id, status, now); updateErr != nil {
 		return domain.User{}, updateErr
 	}
-	event := domain.AuditEvent{
-		Actor: actor, TargetPrincipalID: id, Operation: domain.AuditHumanUserReactivate,
-		Outcome: "success", OccurredAt: now,
-	}
+	event := domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(id), domain.AuditHumanUserReactivate, now)
 	if status == domain.PrincipalStatusInactive {
 		if principal.isActiveAdministrator() {
 			if guardErr := requireActiveHumanAdministrator(ctx, tx); guardErr != nil {
+				if errors.Is(guardErr, repository.ErrLastActiveHumanAdministrator) {
+					_ = tx.Rollback()
+					recordAuditDenial(ctx, r.db, actor, current.PrincipalID, domain.AuditHumanUserDisable, domain.AuditDenialLastAdministrator)
+				}
 				return domain.User{}, guardErr
 			}
 		}
@@ -289,9 +308,7 @@ func (r *UserRepository) SetHumanStatus(ctx context.Context, id string, status d
 }
 
 func appendHumanAdministratorAudit(ctx context.Context, tx *sql.Tx, actor domain.AuditActor, targetID string, operation domain.AuditOperation) error {
-	return appendAuditEvent(ctx, tx, domain.AuditEvent{
-		Actor: actor, TargetPrincipalID: targetID, Operation: operation, Outcome: "success", OccurredAt: time.Now().UTC(),
-	})
+	return appendAuditEvent(ctx, tx, domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(targetID), operation, time.Now()))
 }
 
 // The two-int key (COYT, 1) is reserved for the human administrator set.

@@ -24,7 +24,20 @@ func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 		humanMutation := (r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/")) && (r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodPost)
 		patMutation := (r.Method == nethttp.MethodPost && r.URL.Path == "/api/me/tokens") ||
 			(r.Method == nethttp.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/me/tokens/"))
-		if humanMutation || patMutation || serviceAccountAdminPath(r.URL.Path) || humanBearerAttempt(r) {
+		projectMutation := (r.URL.Path == "/api/projects" || strings.HasPrefix(r.URL.Path, "/api/projects/")) &&
+			(r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPut || r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodDelete)
+		credentialMutation := (r.URL.Path == "/api/source-credentials" || strings.HasPrefix(r.URL.Path, "/api/source-credentials/")) &&
+			(r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPut || r.Method == nethttp.MethodDelete)
+		scmMutation := strings.HasPrefix(r.URL.Path, "/api/settings/scm/") && (r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPatch)
+		notificationMutation := (strings.HasPrefix(r.URL.Path, "/api/notification-") || r.URL.Path == "/api/settings/notifications/defaults" ||
+			r.URL.Path == "/api/settings/integrations/slack") && r.Method != nethttp.MethodGet
+		executionMutation := r.Method == nethttp.MethodPost && strings.HasPrefix(r.URL.Path, "/api/builds/") &&
+			(strings.HasSuffix(r.URL.Path, "/cancel") || strings.HasSuffix(r.URL.Path, "/rerun") || strings.HasSuffix(r.URL.Path, "/retry"))
+		artifactMutation := r.Method == nethttp.MethodPost && ((strings.HasPrefix(r.URL.Path, "/api/jobs/") && strings.HasSuffix(r.URL.Path, "/version-tags")) ||
+			(strings.HasPrefix(r.URL.Path, "/api/application-releases/") && strings.HasSuffix(r.URL.Path, "/channels/stable")))
+		jobMutation := ((r.URL.Path == "/api/jobs" || r.URL.Path == "/api/jobs/") && r.Method == nethttp.MethodPost) ||
+			(strings.HasPrefix(r.URL.Path, "/api/jobs/") && r.Method == nethttp.MethodPut)
+		if humanMutation || patMutation || projectMutation || credentialMutation || scmMutation || notificationMutation || executionMutation || artifactMutation || jobMutation || serviceAccountAdminPath(r.URL.Path) || humanBearerAttempt(r) {
 			r = r.Clone(r.Context())
 			r.Header.Set(middleware.RequestIDHeader, uuid.NewString())
 		}
@@ -55,6 +68,7 @@ type routerConfig struct {
 	notificationHandler       *handler.NotificationHandler
 	userHandler               *handler.UserHandler
 	serviceAccountHandler     *handler.ServiceAccountHandler
+	auditHandler              *handler.AuditHandler
 	serverInfoHandler         *handler.ServerInfoHandler
 	apiTokenHandler           *handler.APITokenHandler
 	projectMembershipHandler  *handler.ProjectMembershipHandler
@@ -89,6 +103,10 @@ func WithUserHandler(userHandler *handler.UserHandler) RouterOption {
 
 func WithServiceAccountHandler(accounts *handler.ServiceAccountHandler) RouterOption {
 	return func(cfg *routerConfig) { cfg.serviceAccountHandler = accounts }
+}
+
+func WithAuditHandler(audit *handler.AuditHandler) RouterOption {
+	return func(cfg *routerConfig) { cfg.auditHandler = audit }
 }
 
 func WithNotificationHandler(notificationHandler *handler.NotificationHandler) RouterOption {
@@ -248,6 +266,10 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 				r.Use(operations.authenticateInteractive)
 			}
 
+			if audit := cfg.auditHandler; audit != nil {
+				r.Get("/admin/audit-events", audit.ListSystem)
+				r.Get("/projects/{id}/audit-events", audit.ListProject)
+			}
 			r.Get("/queue", buildHandler.ListQueue)
 			if cfg.workerHandler != nil {
 				r.Get("/workers", cfg.workerHandler.ListWorkers)

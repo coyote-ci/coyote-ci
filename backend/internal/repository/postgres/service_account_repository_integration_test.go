@@ -64,7 +64,7 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 	memberships := NewProjectMembershipRepository(db)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	actorID, accountID, projectID := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	actor := domain.AuditActor{PrincipalID: actorID, RequestID: uuid.NewString()}
+	actor := domain.HumanAuditActor(actorID, domain.AuditOriginOIDC, uuid.NewString())
 	brokenAudit := domain.AuditActor{PrincipalID: actorID}
 	if _, err := users.Create(ctx, domain.User{ID: actorID, Email: actorID + "@example.test", GlobalRole: domain.GlobalRoleAdmin, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 	}
 	account := domain.ServiceAccount{ID: accountID, Slug: "website-" + accountID, DisplayName: "Website", CreatedAt: now}
 	_, createErr := accounts.Create(ctx, account, brokenAudit)
-	requirePrincipalSQLState(t, createErr, "23514")
+	requireInvalidAuditEvent(t, createErr)
 	assertCount(0, `SELECT count(*) FROM principals WHERE id=$1`, accountID)
 	assertCount(0, `SELECT count(*) FROM service_accounts WHERE id=$1`, accountID)
 	created, err := accounts.Create(ctx, account, actor)
@@ -126,7 +126,7 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 		event.Metadata = invalid.metadata
 		if _, mismatchErr := serviceAccountTransaction(ctx, db, func(tx *sql.Tx) (bool, error) {
 			return false, appendAuditEvent(ctx, tx, event)
-		}); mismatchErr == nil || mismatchErr.Error() != `audit metadata does not match operation "`+string(invalid.operation)+`"` {
+		}); !errors.Is(mismatchErr, domain.ErrInvalidAuditEvent) {
 			t.Fatalf("writer did not reject mismatched metadata before SQL: %v", mismatchErr)
 		}
 	}
@@ -149,7 +149,7 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 	name, description := "Updated", "private-not-for-audit"
 	patch := domain.ServiceAccountPatch{DisplayName: &name, DescriptionSet: true, Description: &description}
 	_, updateErr := accounts.Update(ctx, accountID, patch, brokenAudit, now)
-	requirePrincipalSQLState(t, updateErr, "23514")
+	requireInvalidAuditEvent(t, updateErr)
 	if current, getErr := accounts.Get(ctx, accountID); getErr != nil || current.DisplayName != account.DisplayName || current.Description != nil {
 		t.Fatalf("update did not roll back: %+v %v", current, getErr)
 	}
@@ -163,8 +163,9 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 		AND metadata='{"display_name_changed":true,"description_changed":true}'::jsonb`, accountID)
 	assertCount(0, `SELECT count(*) FROM audit_events WHERE target_principal_id=$1 AND metadata::text LIKE '%' || $2 || '%'`, accountID, description)
 	for _, unsafe := range []string{`{"description":"secret"}`, `{"description_changed":"secret"}`} {
-		_, metadataErr := db.ExecContext(ctx, `INSERT INTO audit_events(id,actor_principal_id,target_principal_id,operation,outcome,occurred_at,request_id,metadata)
-			VALUES ($1,$2,$3,'service_account.update','success',now(),'request',$4)`, uuid.NewString(), actorID, accountID, unsafe)
+		_, metadataErr := db.ExecContext(ctx, `INSERT INTO audit_events(id,actor_principal_id,target_principal_id,operation,outcome,occurred_at,request_id,metadata,
+			actor_kind,actor_origin,target_kind,target_id,audience)
+			VALUES ($1,$2,$3,'service_account.update','success',now(),'request',$4,'human','oidc','principal',$3,'system')`, uuid.NewString(), actorID, accountID, unsafe)
 		requirePrincipalSQLState(t, metadataErr, "23514")
 	}
 
@@ -172,7 +173,7 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 		t.Fatalf("missing project: %v", grantErr)
 	}
 	_, grantErr := accounts.GrantViewer(ctx, accountID, projectID, brokenAudit, now)
-	requirePrincipalSQLState(t, grantErr, "23514")
+	requireInvalidAuditEvent(t, grantErr)
 	rejectHumanUpserts := func() {
 		t.Helper()
 		for _, role := range []domain.ProjectMemberRole{domain.ProjectMemberRoleOwner, domain.ProjectMemberRoleMaintainer} {
@@ -203,7 +204,7 @@ func TestServiceAccountAuditedManagementPostgres(t *testing.T) {
 		AND role='viewer' AND created_at=$3 AND updated_at=$3`, projectID, accountID, now)
 
 	_, disableErr := accounts.SetActive(ctx, accountID, false, brokenAudit, now)
-	requirePrincipalSQLState(t, disableErr, "23514")
+	requireInvalidAuditEvent(t, disableErr)
 	if current, getErr := accounts.Get(ctx, accountID); getErr != nil || current.Status != domain.PrincipalStatusActive {
 		t.Fatalf("disable did not roll back: %+v %v", current, getErr)
 	}

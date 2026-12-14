@@ -241,7 +241,7 @@ func NewProjectMembershipRepository(projects repository.ProjectRepository, users
 	}
 }
 
-func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership domain.ProjectMembership) (domain.ProjectMembership, error) {
+func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership domain.ProjectMembership, _ ...domain.AuditActor) (domain.ProjectMembership, error) {
 	if r.projects != nil {
 		if _, err := r.projects.GetByID(ctx, membership.ProjectID); err != nil {
 			return domain.ProjectMembership{}, err
@@ -347,7 +347,7 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 	return out, nil
 }
 
-func (r *ProjectMembershipRepository) Delete(_ context.Context, projectID string, principalID string) error {
+func (r *ProjectMembershipRepository) Delete(_ context.Context, projectID string, principalID string, _ ...domain.AuditActor) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 

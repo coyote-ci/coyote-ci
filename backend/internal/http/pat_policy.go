@@ -66,6 +66,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/auth/config", "/api/public/projects", "/api/public/projects/{slug}",
 			"/api/public/projects/{slug}/builds", "/api/public/projects/{slug}/builds/{buildID}",
 			"/api/admin/service-accounts", "/api/admin/service-accounts/{id}", "/api/admin/service-accounts/{id}/credentials",
+			"/api/admin/audit-events", "/api/projects/{id}/audit-events",
 			"/api/workers", "/api/me/tokens", "/api/users/", "/api/users/{id}", "/api/users/{id}/memberships",
 			"/api/me/slack-identity", "/api/me/notification-targets/email",
 			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",

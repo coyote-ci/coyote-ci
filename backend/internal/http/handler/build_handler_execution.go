@@ -395,7 +395,9 @@ func (h *BuildHandler) FailBuild(w http.ResponseWriter, r *http.Request) {
 // @Failure 500 {object} api.ErrorResponse
 // @Router /builds/{buildID}/cancel [post]
 func (h *BuildHandler) CancelBuild(w http.ResponseWriter, r *http.Request) {
-	h.transitionBuild(w, r, auth.CanCancelBuild, domain.APITokenScopeBuildCancel, h.buildService.CancelBuild)
+	h.transitionBuild(w, r, auth.CanCancelBuild, domain.APITokenScopeBuildCancel, func(_ context.Context, id string) (domain.Build, error) {
+		return h.buildService.CancelBuild(requestAuditContext(w, r, h.authMode), id)
+	})
 }
 
 func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, check projectAuthorizer, scope domain.APITokenScope, transition func(ctx context.Context, id string) (domain.Build, error)) {
@@ -448,7 +450,7 @@ func (h *BuildHandler) RetryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	retryResult, err := h.buildService.RetryJob(r.Context(), jobID)
+	retryResult, err := h.buildService.RetryJob(requestAuditContext(w, r, h.authMode), jobID)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -502,7 +504,7 @@ func (h *BuildHandler) RerunBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	build, err := h.buildService.RerunBuild(r.Context(), buildID)
+	build, err := h.buildService.RerunBuild(requestAuditContext(w, r, h.authMode), buildID)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return

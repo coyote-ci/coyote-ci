@@ -244,6 +244,29 @@ func (s *JobService) CreateJob(ctx context.Context, input CreateJobInput) (domai
 		}
 	}
 
+	if writer, ok := s.jobRepo.(interface {
+		CreateAudited(context.Context, domain.Job, *repository.InitialJobBuildPlan) (domain.Job, domain.Build, error)
+	}); ok {
+		if input.ManagedImage != nil && input.ManagedImage.Enabled {
+			config, configErr := s.prepareManagedImageConfig(ctx, job, input.ManagedImage)
+			if configErr != nil {
+				return domain.Job{}, configErr
+			}
+			job.ManagedImageConfig = &config
+		}
+		if !job.Enabled {
+			created, _, createErr := writer.CreateAudited(ctx, job, nil)
+			return created, createErr
+		}
+		var created domain.Job
+		_, buildErr := s.createBuildForJobWithPlan(ctx, job, nil, func(ctx context.Context, plan repository.InitialJobBuildPlan) (domain.Build, error) {
+			stored, build, createErr := writer.CreateAudited(ctx, job, &plan)
+			created = stored
+			return build, createErr
+		})
+		return created, buildErr
+	}
+
 	created, err := s.jobRepo.Create(ctx, job)
 	if err != nil {
 		return domain.Job{}, err
@@ -452,16 +475,79 @@ func (s *JobService) ResolveJobByProjectAndName(ctx context.Context, projectID s
 }
 
 func (s *JobService) UpdateJob(ctx context.Context, id string, input UpdateJobInput) (domain.Job, error) {
+	if writer, ok := s.jobRepo.(interface {
+		UpdateAudited(context.Context, string, func(domain.Job) (domain.Job, error)) (domain.Job, error)
+	}); ok {
+		var replacedID *string
+		var replacedURL string
+		if input.RepositoryIDSet {
+			var resolveErr error
+			replacedID, replacedURL, resolveErr = s.resolveUpdatedJobRepositorySource(ctx, domain.Job{}, input)
+			if resolveErr != nil {
+				return domain.Job{}, resolveErr
+			}
+		}
+		if input.ManagedImageSet {
+			if credentialErr := s.validateManagedImagePatchCredential(ctx, input.ManagedImage); credentialErr != nil {
+				return domain.Job{}, credentialErr
+			}
+		}
+		updated, err := writer.UpdateAudited(ctx, strings.TrimSpace(id), func(current domain.Job) (domain.Job, error) {
+			repositoryID, repositoryURL := replacedID, replacedURL
+			if !input.RepositoryIDSet {
+				if input.RepositoryURL != nil && current.RepositoryID != nil {
+					return domain.Job{}, ErrJobRepositoryAssignmentConflict
+				}
+				repositoryID, repositoryURL = current.RepositoryID, current.RepositoryURL
+				if input.RepositoryURL != nil {
+					repositoryURL = strings.TrimSpace(*input.RepositoryURL)
+				}
+			}
+			next, patchErr := applyJobUpdate(current, input, repositoryID, repositoryURL)
+			if patchErr != nil || !input.ManagedImageSet {
+				return next, patchErr
+			}
+			config, configErr := s.prepareManagedImagePatch(next, input.ManagedImage)
+			next.ManagedImageConfig = config
+			return next, configErr
+		})
+		if errors.Is(err, repository.ErrJobNotFound) {
+			return domain.Job{}, ErrJobNotFound
+		}
+		return updated, err
+	}
 	job, err := s.GetJob(ctx, id)
 	if err != nil {
 		return domain.Job{}, err
 	}
-
 	repositoryID, repositoryURL, err := s.resolveUpdatedJobRepositorySource(ctx, job, input)
 	if err != nil {
 		return domain.Job{}, err
 	}
+	job, err = applyJobUpdate(job, input, repositoryID, repositoryURL)
+	if err != nil {
+		return domain.Job{}, err
+	}
+	updated, err := s.jobRepo.Update(ctx, job)
+	if err != nil {
+		if errors.Is(err, repository.ErrJobNotFound) {
+			return domain.Job{}, ErrJobNotFound
+		}
+		return domain.Job{}, err
+	}
+	if input.ManagedImageSet {
+		config, configErr := s.patchManagedImageConfig(ctx, updated, input.ManagedImage)
+		if configErr != nil {
+			return domain.Job{}, configErr
+		}
+		updated.ManagedImageConfig = config
+	} else if attachErr := s.attachManagedImageConfig(ctx, &updated); attachErr != nil {
+		return domain.Job{}, attachErr
+	}
+	return updated, nil
+}
 
+func applyJobUpdate(job domain.Job, input UpdateJobInput, repositoryID *string, repositoryURL string) (domain.Job, error) {
 	if input.Name != nil {
 		job.Name = strings.TrimSpace(*input.Name)
 	}
@@ -558,24 +644,7 @@ func (s *JobService) UpdateJob(ctx context.Context, id string, input UpdateJobIn
 	}
 
 	job.UpdatedAt = time.Now().UTC()
-	updated, err := s.jobRepo.Update(ctx, job)
-	if err != nil {
-		if errors.Is(err, repository.ErrJobNotFound) {
-			return domain.Job{}, ErrJobNotFound
-		}
-		return domain.Job{}, err
-	}
-	if input.ManagedImageSet {
-		config, configErr := s.patchManagedImageConfig(ctx, updated, input.ManagedImage)
-		if configErr != nil {
-			return domain.Job{}, configErr
-		}
-		updated.ManagedImageConfig = config
-	} else if attachErr := s.attachManagedImageConfig(ctx, &updated); attachErr != nil {
-		return domain.Job{}, attachErr
-	}
-
-	return updated, nil
+	return job, nil
 }
 
 func (s *JobService) resolveJobRepositorySource(ctx context.Context, repositoryID string, repositoryURL string) (*string, string, error) {
@@ -680,6 +749,10 @@ func (s *JobService) createBuildForJob(ctx context.Context, job domain.Job) (dom
 }
 
 func (s *JobService) createBuildForJobWithTrigger(ctx context.Context, job domain.Job, trigger *buildsvc.CreateBuildTriggerInput) (domain.Build, error) {
+	return s.createBuildForJobWithPlan(ctx, job, trigger, nil)
+}
+
+func (s *JobService) createBuildForJobWithPlan(ctx context.Context, job domain.Job, trigger *buildsvc.CreateBuildTriggerInput, persistInitialJob buildsvc.InitialJobBuildWriter) (domain.Build, error) {
 	if s.buildService == nil {
 		return domain.Build{}, ErrJobBuildServiceNotConfigured
 	}
@@ -700,6 +773,7 @@ func (s *JobService) createBuildForJobWithTrigger(ctx context.Context, job domai
 			PipelinePath:       readStringPtr(job.PipelinePath),
 			Trigger:            trigger,
 			RepositoryIdentity: identity,
+			PersistInitialJob:  persistInitialJob,
 			Source: &buildsvc.CreateBuildSourceInput{
 				RepositoryURL: job.RepositoryURL,
 				Ref:           job.DefaultRef,
@@ -717,6 +791,7 @@ func (s *JobService) createBuildForJobWithTrigger(ctx context.Context, job domai
 			PipelinePath:       strings.TrimSpace(*job.PipelinePath),
 			Trigger:            trigger,
 			RepositoryIdentity: identity,
+			PersistInitialJob:  persistInitialJob,
 		})
 	} else {
 		build, err = s.buildService.CreateBuildFromPipeline(ctx, buildsvc.CreatePipelineBuildInput{
@@ -726,6 +801,7 @@ func (s *JobService) createBuildForJobWithTrigger(ctx context.Context, job domai
 			PipelineYAML:       job.PipelineYAML,
 			Trigger:            trigger,
 			RepositoryIdentity: identity,
+			PersistInitialJob:  persistInitialJob,
 			Source: &buildsvc.CreateBuildSourceInput{
 				RepositoryURL: job.RepositoryURL,
 				Ref:           job.DefaultRef,

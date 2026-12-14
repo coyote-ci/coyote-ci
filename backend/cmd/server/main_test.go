@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -37,6 +39,46 @@ func TestNotificationRecoveryEmailSender(t *testing.T) {
 func TestDatabaseConfigError(t *testing.T) {
 	if got, want := databaseConfigError(errors.New("mounted URL is empty")), "failed to resolve database configuration: mounted URL is empty"; got != want {
 		t.Fatalf("database configuration error=%q, want %q", got, want)
+	}
+}
+
+type serverAuditReader struct {
+	repository.AuditEventReader
+}
+
+func (serverAuditReader) ListSystem(context.Context, repository.AuditQuery) ([]repository.SystemAuditRecord, error) {
+	return []repository.SystemAuditRecord{{Operation: domain.AuditProjectCreate}}, nil
+}
+
+func TestTrustedHeaderAuditSigningKeyConfiguration(t *testing.T) {
+	const secret = "test-signing-key"
+	admin := authorization.NewHumanPrincipal("e7c5916b-b633-4f6f-8e90-e6c00aa5838d", domain.GlobalRoleAdmin)
+	for _, test := range []struct {
+		name string
+		cfg  config.Config
+		key  string
+	}{
+		{name: "missing"},
+		{name: "unreadable file takes precedence", cfg: config.Config{SessionSecret: secret, SessionSecretFile: t.TempDir() + "/missing"}},
+		{name: "configured", cfg: config.Config{SessionSecret: secret}, key: secret},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			audit, configured, err := configureAuditReads(test.cfg, auth.ModeHeader, serverAuditReader{}, authorization.NewAuthorizer(false, nil))
+			if err != nil || audit == nil || configured != test.key {
+				t.Fatalf("trusted-header audit initialization failed: %v", err)
+			}
+			page, listErr := audit.ListSystem(t.Context(), admin, domain.AuditOriginTrustedHeader, service.AuditListOptions{})
+			if test.key == "" {
+				if !errors.Is(listErr, service.ErrAuditReadsUnavailable) {
+					t.Fatalf("authorized unconfigured read: %v", listErr)
+				}
+				if _, oidcSecret, oidcErr := configureAuditReads(test.cfg, auth.ModeOIDC, serverAuditReader{}, authorization.NewAuthorizer(false, nil)); oidcErr == nil || oidcSecret != "" {
+					t.Fatal("OIDC accepted missing session signing material")
+				}
+			} else if listErr != nil || len(page.Records) != 1 || page.Records[0].Operation != domain.AuditProjectCreate {
+				t.Fatalf("configured read: %+v %v", page, listErr)
+			}
+		})
 	}
 }
 

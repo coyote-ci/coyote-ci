@@ -169,7 +169,7 @@ func (handler *ServiceAccountHandler) RequireAdministrator(next http.Handler) ht
 			return
 		}
 		actor := serviceAccountActor(r)
-		actor.PrincipalID = principal.ID
+		actor = domain.HumanAuditActor(principal.ID, domain.AuditOriginOIDC, actor.RequestID)
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), serviceAccountActorKey{}, actor)))
 	})
 }

@@ -94,18 +94,42 @@ func (r *VersionTagRepository) ListByJobIDAndVersion(ctx context.Context, jobID 
 }
 
 func (r *VersionTagRepository) CreateForTargets(ctx context.Context, params repository.CreateVersionTagsParams) ([]domain.VersionTag, error) {
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) ([]domain.VersionTag, error) {
+		return r.createForTargets(ctx, tx, params)
+	})
+}
+
+func (r *VersionTagRepository) CreateAuditedLabels(ctx context.Context, labels repository.CreateArtifactLabelsParams, managedImageIDs []string) ([]domain.VersionTag, error) {
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) ([]domain.VersionTag, error) {
+		artifactTags, err := NewArtifactLabelRepository(r.db).createForArtifacts(ctx, tx, labels, true)
+		if err != nil || len(managedImageIDs) == 0 {
+			return artifactTags, err
+		}
+		imageTags, err := r.createForTargets(ctx, tx, repository.CreateVersionTagsParams{
+			JobID: labels.JobID, Version: labels.Value, ManagedImageVersionIDs: managedImageIDs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		var projectID string
+		if queryErr := tx.QueryRowContext(ctx, `SELECT project_id FROM jobs WHERE id=$1`, labels.JobID).Scan(&projectID); queryErr != nil {
+			return nil, queryErr
+		}
+		for _, tag := range imageTags {
+			if auditErr := appendResourceAudit(ctx, tx, domain.AuditTargetManagedImageVersion, *tag.ManagedImageVersionID, projectID,
+				domain.AuditManagedImageAssignVersion, tag.CreatedAt, domain.AuditAudienceProject); auditErr != nil {
+				return nil, auditErr
+			}
+		}
+		return append(artifactTags, imageTags...), nil
+	})
+}
+
+func (r *VersionTagRepository) createForTargets(ctx context.Context, tx *sql.Tx, params repository.CreateVersionTagsParams) ([]domain.VersionTag, error) {
 	jobID := strings.TrimSpace(params.JobID)
 	version := strings.TrimSpace(params.Version)
 	artifactIDs := uniqueTrimmedStrings(params.ArtifactIDs)
 	managedImageVersionIDs := uniqueTrimmedStrings(params.ManagedImageVersionIDs)
-
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
 
 	if err := r.validateArtifactTargets(ctx, tx, jobID, artifactIDs); err != nil {
 		return nil, err
@@ -145,9 +169,6 @@ func (r *VersionTagRepository) CreateForTargets(ctx context.Context, params repo
 		created = append(created, tag)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
 	return created, nil
 }
 
@@ -235,7 +256,7 @@ func (r *VersionTagRepository) validateManagedImageVersionTargets(ctx context.Co
 		SELECT managed_image_versions.id
 		FROM managed_image_versions
 		JOIN managed_images ON managed_images.id = managed_image_versions.managed_image_id
-		JOIN jobs ON jobs.project_id = managed_images.project_id
+		JOIN jobs ON jobs.project_id::text = managed_images.project_id
 		WHERE managed_image_versions.id IN (%s) AND jobs.id = $%d
 	`, strings.Join(placeholders, ", "), len(args)+1)
 	args = append(args, jobID)

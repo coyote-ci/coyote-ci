@@ -66,7 +66,7 @@ func (h *JobHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, err := h.jobService.CreateJob(r.Context(), service.CreateJobInput{
+	job, err := h.jobService.CreateJob(requestAuditContext(w, r, h.authMode), service.CreateJobInput{
 		ProjectID:          projectID,
 		Name:               req.Name,
 		Priority:           req.Priority,
@@ -302,7 +302,7 @@ func (h *JobHandler) UpdateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := h.jobService.UpdateJob(r.Context(), jobID, service.UpdateJobInput{
+	updated, err := h.jobService.UpdateJob(requestAuditContext(w, r, h.authMode), jobID, service.UpdateJobInput{
 		Name:               req.Name,
 		Priority:           req.Priority,
 		RepositoryIDSet:    req.RepositoryIDPresent(),

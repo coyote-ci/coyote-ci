@@ -40,7 +40,8 @@ func (h *SourceCredentialHandler) CreateSourceCredential(w http.ResponseWriter, 
 		return
 	}
 
-	credential, err := h.credentials.CreateSourceCredential(r.Context(), service.CreateSourceCredentialInput{
+	ctx := domain.WithAuditActor(r.Context(), requestAuditActor(w, r, normalizedAuthMode(h.authMode)))
+	credential, err := h.credentials.CreateSourceCredential(ctx, service.CreateSourceCredentialInput{
 		Name:      req.Name,
 		Kind:      req.Kind,
 		Username:  req.Username,
@@ -99,7 +100,8 @@ func (h *SourceCredentialHandler) UpdateSourceCredential(w http.ResponseWriter, 
 		return
 	}
 
-	updated, err := h.credentials.UpdateSourceCredential(r.Context(), id, service.UpdateSourceCredentialInput{
+	ctx := domain.WithAuditActor(r.Context(), requestAuditActor(w, r, normalizedAuthMode(h.authMode)))
+	updated, err := h.credentials.UpdateSourceCredential(ctx, id, service.UpdateSourceCredentialInput{
 		Name:      req.Name,
 		Kind:      req.Kind,
 		Username:  service.OptionalStringPatch{Set: req.Username.Set, Value: req.Username.Value},
@@ -119,7 +121,8 @@ func (h *SourceCredentialHandler) DeleteSourceCredential(w http.ResponseWriter, 
 	}
 
 	id := strings.TrimSpace(chi.URLParam(r, "credentialID"))
-	if err := h.credentials.DeleteSourceCredential(r.Context(), id); err != nil {
+	ctx := domain.WithAuditActor(r.Context(), requestAuditActor(w, r, normalizedAuthMode(h.authMode)))
+	if err := h.credentials.DeleteSourceCredential(ctx, id); err != nil {
 		h.writeSourceCredentialError(w, err)
 		return
 	}

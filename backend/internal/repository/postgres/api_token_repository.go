@@ -33,11 +33,9 @@ func (r *APITokenRepository) CreateAudited(ctx context.Context, token domain.API
 		if createErr != nil {
 			return domain.APIToken{}, createErr
 		}
-		return created, appendAuditEvent(ctx, tx, domain.AuditEvent{
-			Actor: actor, TargetPrincipalID: created.UserID, Operation: domain.AuditHumanPATIssue,
-			Outcome: "success", OccurredAt: created.CreatedAt, CredentialID: &created.ID,
-			Metadata: domain.HumanPATIssueAuditMetadata{Scopes: created.Scopes, ExpiresAt: created.ExpiresAt},
-		})
+		event := domain.NewAuditEvent(actor, domain.CredentialAuditTarget(created.UserID, created.ID), domain.AuditHumanPATIssue, created.CreatedAt)
+		event.Metadata = domain.HumanPATIssueAuditMetadata{Scopes: created.Scopes, ExpiresAt: created.ExpiresAt}
+		return created, appendAuditEvent(ctx, tx, event)
 	})
 }
 
@@ -188,10 +186,8 @@ func (r *APITokenRepository) RevokeAudited(ctx context.Context, userID string, t
 		if updateErr != nil {
 			return false, updateErr
 		}
-		return true, appendAuditEvent(ctx, tx, domain.AuditEvent{
-			Actor: actor, TargetPrincipalID: userID, Operation: domain.AuditHumanPATRevoke,
-			Outcome: "success", OccurredAt: occurredAt, CredentialID: &tokenID,
-		})
+		event := domain.NewAuditEvent(actor, domain.CredentialAuditTarget(userID, tokenID), domain.AuditHumanPATRevoke, occurredAt)
+		return true, appendAuditEvent(ctx, tx, event)
 	})
 	return err
 }

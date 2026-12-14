@@ -7,6 +7,8 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
+var ErrDefaultProjectDeleteForbidden = errors.New("default project cannot be deleted")
+
 var ErrProjectNotFound = errors.New("project not found")
 var ErrProjectSlugConflict = errors.New("project slug already exists")
 var ErrProjectHasJobs = errors.New("project has jobs")

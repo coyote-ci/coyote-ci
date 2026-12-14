@@ -168,7 +168,8 @@ func patAuditActor(w http.ResponseWriter, r *http.Request, userID string) *domai
 	if requestID != "" {
 		w.Header().Set("X-Request-ID", requestID)
 	}
-	return &domain.AuditActor{PrincipalID: userID, RequestID: requestID}
+	actor := domain.HumanAuditActor(userID, interactiveAuditOrigin(method), requestID)
+	return &actor
 }
 
 func (h *APITokenHandler) rejectCrossOriginMutation(w http.ResponseWriter, r *http.Request) bool {

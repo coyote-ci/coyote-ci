@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	"github.com/google/uuid"
 )
 
 type AuthHandler struct {
@@ -92,7 +94,10 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, status, "unauthorized", message)
 		return
 	}
-	user, resolveErr := h.users.ResolveOIDCUser(r.Context(), identity.Issuer, identity.Subject, identity.Email, identity.DisplayName)
+	requestID := uuid.NewString()
+	w.Header().Set("X-Request-ID", requestID)
+	ctx := domain.WithAuditRequestID(r.Context(), requestID)
+	user, resolveErr := h.users.ResolveOIDCUser(ctx, identity.Issuer, identity.Subject, identity.Email, identity.DisplayName)
 	if resolveErr != nil {
 		status := http.StatusInternalServerError
 		code := "internal_error"

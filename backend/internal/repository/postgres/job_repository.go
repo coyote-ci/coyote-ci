@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -21,6 +24,10 @@ func NewJobRepository(db *sql.DB) *JobRepository {
 }
 
 func (r *JobRepository) Create(ctx context.Context, job domain.Job) (domain.Job, error) {
+	return insertJob(ctx, r.db, job)
+}
+
+func insertJob(ctx context.Context, db projectQuerier, job domain.Job) (domain.Job, error) {
 	const query = `
 		INSERT INTO jobs (id, project_id, name, priority, repository_id, repository_url, default_ref, default_commit_sha, push_enabled, pull_request_enabled, push_branch, trigger_mode, branch_allowlist, tag_allowlist, artifact_triggers, pipeline_yaml, pipeline_path, enabled, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::jsonb, $15::jsonb, $16, $17, $18, $19, $20)
@@ -40,7 +47,7 @@ func (r *JobRepository) Create(ctx context.Context, job domain.Job) (domain.Job,
 		return domain.Job{}, err
 	}
 
-	return scanJob(r.db.QueryRowContext(ctx, query,
+	return scanJob(db.QueryRowContext(ctx, query,
 		job.ID,
 		job.ProjectID,
 		job.Name,
@@ -64,6 +71,42 @@ func (r *JobRepository) Create(ctx context.Context, job domain.Job) (domain.Job,
 	))
 }
 
+func (r *JobRepository) CreateAudited(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan) (domain.Job, domain.Build, error) {
+	type result struct {
+		job   domain.Job
+		build domain.Build
+	}
+	created, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (result, error) {
+		if job.Enabled != (plan != nil) || (plan != nil && (plan.Build.JobID == nil || *plan.Build.JobID != job.ID || plan.Build.ProjectID != job.ProjectID)) {
+			return result{}, domain.ErrInvalidAuditEvent
+		}
+		stored, err := insertJob(ctx, tx, job)
+		if err != nil {
+			return result{}, err
+		}
+		if job.ManagedImageConfig != nil {
+			config := *job.ManagedImageConfig
+			config.JobID = stored.ID
+			updated, configErr := upsertJobManagedImageConfig(ctx, tx, config)
+			if configErr != nil {
+				return result{}, configErr
+			}
+			stored.ManagedImageConfig = &updated
+		}
+		var build domain.Build
+		if plan != nil {
+			var planErr error
+			build, planErr = insertQueuedPlan(ctx, tx, plan.Build, plan.Steps, plan.Jobs, plan.Outputs)
+			if planErr != nil {
+				return result{}, planErr
+			}
+		}
+		return result{job: stored, build: build}, appendResourceAudit(ctx, tx, domain.AuditTargetJob, stored.ID, stored.ProjectID,
+			domain.AuditJobCreate, stored.CreatedAt, domain.AuditAudienceProject)
+	})
+	return created.job, created.build, err
+}
+
 func (r *JobRepository) Delete(ctx context.Context, id string) error {
 	const query = `
 		DELETE FROM jobs
@@ -82,6 +125,21 @@ func (r *JobRepository) Delete(ctx context.Context, id string) error {
 		return repository.ErrJobNotFound
 	}
 	return nil
+}
+
+func (r *JobRepository) DeleteAudited(ctx context.Context, id string, now time.Time) error {
+	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+		var projectID string
+		deleteErr := tx.QueryRowContext(ctx, `DELETE FROM jobs WHERE id=$1 RETURNING project_id`, id).Scan(&projectID)
+		if errors.Is(deleteErr, sql.ErrNoRows) {
+			return struct{}{}, repository.ErrJobNotFound
+		}
+		if deleteErr != nil {
+			return struct{}{}, deleteErr
+		}
+		return struct{}{}, appendResourceAudit(ctx, tx, domain.AuditTargetJob, id, projectID, domain.AuditJobDelete, now, domain.AuditAudienceProject)
+	})
+	return err
 }
 
 func (r *JobRepository) List(ctx context.Context) (jobs []domain.Job, err error) {
@@ -401,13 +459,20 @@ func normalizeRepositoryURLForMatch(value string) string {
 }
 
 func (r *JobRepository) GetByID(ctx context.Context, id string) (domain.Job, error) {
-	const query = `
+	return getJobByID(ctx, r.db, id, false)
+}
+
+func getJobByID(ctx context.Context, db projectQuerier, id string, lock bool) (domain.Job, error) {
+	query := `
 		SELECT id, project_id, name, priority, repository_id, repository_url, default_ref, default_commit_sha, push_enabled, pull_request_enabled, push_branch, trigger_mode, branch_allowlist, tag_allowlist, artifact_triggers, pipeline_yaml, pipeline_path, enabled, created_at, updated_at
 		FROM jobs
 		WHERE id = $1
 	`
 
-	job, err := scanJob(r.db.QueryRowContext(ctx, query, id))
+	if lock {
+		query += ` FOR UPDATE`
+	}
+	job, err := scanJob(db.QueryRowContext(ctx, query, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Job{}, repository.ErrJobNotFound
@@ -419,6 +484,80 @@ func (r *JobRepository) GetByID(ctx context.Context, id string) (domain.Job, err
 }
 
 func (r *JobRepository) Update(ctx context.Context, job domain.Job) (domain.Job, error) {
+	return updateJob(ctx, r.db, job)
+}
+
+func (r *JobRepository) UpdateAudited(ctx context.Context, id string, patch func(domain.Job) (domain.Job, error)) (domain.Job, error) {
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.Job, error) {
+		current, err := getJobByID(ctx, tx, id, true)
+		if err != nil {
+			return domain.Job{}, err
+		}
+		config, configErr := getJobManagedImageConfig(ctx, tx, id)
+		if configErr == nil {
+			current.ManagedImageConfig = &config
+		} else if !errors.Is(configErr, repository.ErrJobManagedImageConfigNotFound) {
+			return domain.Job{}, configErr
+		}
+		next, patchErr := patch(current)
+		if patchErr != nil {
+			return domain.Job{}, patchErr
+		}
+		if next.ID != current.ID || next.ProjectID != current.ProjectID {
+			return domain.Job{}, domain.ErrInvalidAuditEvent
+		}
+		configChanged := !sameJobManagedImageConfig(current.ManagedImageConfig, next.ManagedImageConfig)
+		if !configChanged && sameJobDefinition(current, next) {
+			return current, nil
+		}
+		updated, updateErr := updateJob(ctx, tx, next)
+		if updateErr != nil {
+			return domain.Job{}, updateErr
+		}
+		updated.ManagedImageConfig = current.ManagedImageConfig
+		if configChanged {
+			if next.ManagedImageConfig == nil {
+				if _, deleteErr := tx.ExecContext(ctx, `DELETE FROM job_managed_image_configs WHERE job_id=$1`, id); deleteErr != nil {
+					return domain.Job{}, deleteErr
+				}
+				updated.ManagedImageConfig = nil
+			} else {
+				candidate := *next.ManagedImageConfig
+				candidate.JobID = current.ID
+				stored, storeErr := upsertJobManagedImageConfig(ctx, tx, candidate)
+				if storeErr != nil {
+					return domain.Job{}, storeErr
+				}
+				updated.ManagedImageConfig = &stored
+			}
+		}
+		return updated, appendResourceAudit(ctx, tx, domain.AuditTargetJob, updated.ID, current.ProjectID,
+			domain.AuditJobUpdate, updated.UpdatedAt, domain.AuditAudienceProject)
+	})
+}
+
+func sameJobDefinition(current, next domain.Job) bool {
+	if !slices.Equal(current.BranchAllowlist, next.BranchAllowlist) || !slices.Equal(current.TagAllowlist, next.TagAllowlist) {
+		return false
+	}
+	current.BranchAllowlist, next.BranchAllowlist = nil, nil
+	current.TagAllowlist, next.TagAllowlist = nil, nil
+	current.ManagedImageConfig, next.ManagedImageConfig = nil, nil
+	current.LatestBuild, next.LatestBuild = nil, nil
+	current.UpdatedAt, next.UpdatedAt = time.Time{}, time.Time{}
+	return reflect.DeepEqual(current, next)
+}
+
+func sameJobManagedImageConfig(current, next *domain.JobManagedImageConfig) bool {
+	if current == nil || next == nil {
+		return current == next
+	}
+	before, after := *current, *next
+	before.UpdatedAt, after.UpdatedAt = time.Time{}, time.Time{}
+	return before == after
+}
+
+func updateJob(ctx context.Context, db projectQuerier, job domain.Job) (domain.Job, error) {
 	const query = `
 		UPDATE jobs
 		SET project_id = $2,
@@ -456,7 +595,7 @@ func (r *JobRepository) Update(ctx context.Context, job domain.Job) (domain.Job,
 		return domain.Job{}, err
 	}
 
-	updated, err := scanJob(r.db.QueryRowContext(ctx, query,
+	updated, err := scanJob(db.QueryRowContext(ctx, query,
 		job.ID,
 		job.ProjectID,
 		job.Name,

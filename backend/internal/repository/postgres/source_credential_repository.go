@@ -4,27 +4,46 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 type SourceCredentialRepository struct {
-	db *sql.DB
+	db           *sql.DB
+	requireAudit bool
 }
 
 func NewSourceCredentialRepository(db *sql.DB) *SourceCredentialRepository {
 	return &SourceCredentialRepository{db: db}
 }
 
+func NewAuditedSourceCredentialRepository(db *sql.DB) *SourceCredentialRepository {
+	return &SourceCredentialRepository{db: db, requireAudit: true}
+}
+
 func (r *SourceCredentialRepository) Create(ctx context.Context, credential domain.SourceCredential) (domain.SourceCredential, error) {
+	if !r.requireAudit {
+		return insertSourceCredential(ctx, r.db, credential)
+	}
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.SourceCredential, error) {
+		created, err := insertSourceCredential(ctx, tx, credential)
+		if err != nil {
+			return domain.SourceCredential{}, err
+		}
+		return created, appendSourceCredentialAudit(ctx, tx, created.ID, domain.AuditSourceCredentialCreate, created.CreatedAt)
+	})
+}
+
+func insertSourceCredential(ctx context.Context, db projectQuerier, credential domain.SourceCredential) (domain.SourceCredential, error) {
 	const query = `
 		INSERT INTO source_credentials (id, project_id, name, kind, username, secret_ref, created_at, updated_at)
 		VALUES ($1, NULL, $2, $3, $4, $5, $6, $7)
 		RETURNING id, name, kind, username, secret_ref, created_at, updated_at
 	`
 
-	return scanSourceCredential(r.db.QueryRowContext(ctx, query,
+	return scanSourceCredential(db.QueryRowContext(ctx, query,
 		credential.ID,
 		credential.Name,
 		string(credential.Kind),
@@ -85,6 +104,30 @@ func (r *SourceCredentialRepository) GetByID(ctx context.Context, id string) (do
 }
 
 func (r *SourceCredentialRepository) Update(ctx context.Context, credential domain.SourceCredential) (domain.SourceCredential, error) {
+	if !r.requireAudit {
+		return updateSourceCredential(ctx, r.db, credential)
+	}
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.SourceCredential, error) {
+		current, err := scanSourceCredential(tx.QueryRowContext(ctx, `SELECT id,name,kind,username,secret_ref,created_at,updated_at
+			FROM source_credentials WHERE id=$1 FOR UPDATE`, credential.ID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.SourceCredential{}, repository.ErrSourceCredentialNotFound
+		}
+		if err != nil {
+			return domain.SourceCredential{}, err
+		}
+		if current.Name == credential.Name && current.Kind == credential.Kind && current.SecretRef == credential.SecretRef && sameProjectDescription(current.Username, credential.Username) {
+			return current, nil
+		}
+		updated, err := updateSourceCredential(ctx, tx, credential)
+		if err != nil {
+			return domain.SourceCredential{}, err
+		}
+		return updated, appendSourceCredentialAudit(ctx, tx, updated.ID, domain.AuditSourceCredentialUpdate, updated.UpdatedAt)
+	})
+}
+
+func updateSourceCredential(ctx context.Context, db projectQuerier, credential domain.SourceCredential) (domain.SourceCredential, error) {
 	const query = `
 		UPDATE source_credentials
 		SET name = $2, kind = $3, username = $4, secret_ref = $5, updated_at = $6
@@ -92,7 +135,7 @@ func (r *SourceCredentialRepository) Update(ctx context.Context, credential doma
 		RETURNING id, name, kind, username, secret_ref, created_at, updated_at
 	`
 
-	updated, err := scanSourceCredential(r.db.QueryRowContext(ctx, query,
+	updated, err := scanSourceCredential(db.QueryRowContext(ctx, query,
 		credential.ID,
 		credential.Name,
 		string(credential.Kind),
@@ -110,20 +153,31 @@ func (r *SourceCredentialRepository) Update(ctx context.Context, credential doma
 }
 
 func (r *SourceCredentialRepository) Delete(ctx context.Context, id string) error {
-	const query = `DELETE FROM source_credentials WHERE id = $1`
+	if !r.requireAudit {
+		_, err := deleteSourceCredential(ctx, r.db, id)
+		return err
+	}
+	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (bool, error) {
+		deletedID, deleteErr := deleteSourceCredential(ctx, tx, id)
+		if deleteErr != nil {
+			return false, deleteErr
+		}
+		return true, appendSourceCredentialAudit(ctx, tx, deletedID, domain.AuditSourceCredentialDelete, time.Now())
+	})
+	return err
+}
 
-	res, err := r.db.ExecContext(ctx, query, id)
-	if err != nil {
-		return err
+func deleteSourceCredential(ctx context.Context, db projectQuerier, id string) (string, error) {
+	var deletedID string
+	err := db.QueryRowContext(ctx, `DELETE FROM source_credentials WHERE id=$1 RETURNING id`, id).Scan(&deletedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", repository.ErrSourceCredentialNotFound
 	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
-		return repository.ErrSourceCredentialNotFound
-	}
-	return nil
+	return deletedID, err
+}
+
+func appendSourceCredentialAudit(ctx context.Context, tx *sql.Tx, id string, op domain.AuditOperation, now time.Time) error {
+	return appendResourceAudit(ctx, tx, domain.AuditTargetSourceCredential, id, "", op, now, domain.AuditAudienceSystem)
 }
 
 type sourceCredentialScanner interface {

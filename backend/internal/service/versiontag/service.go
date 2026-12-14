@@ -63,6 +63,14 @@ func (s *Service) SetArtifactLabelRepository(repo repository.ArtifactLabelReposi
 }
 
 func (s *Service) CreateVersionTags(ctx context.Context, jobID string, input CreateVersionTagsInput) ([]domain.VersionTag, error) {
+	return s.createVersionTags(ctx, jobID, input, false)
+}
+
+func (s *Service) CreateOperatorVersionTags(ctx context.Context, jobID string, input CreateVersionTagsInput) ([]domain.VersionTag, error) {
+	return s.createVersionTags(ctx, jobID, input, true)
+}
+
+func (s *Service) createVersionTags(ctx context.Context, jobID string, input CreateVersionTagsInput, explicit bool) ([]domain.VersionTag, error) {
 	if s.repo == nil && s.artifactRepo == nil {
 		return nil, ErrVersionTagRepositoryNotConfigured
 	}
@@ -85,6 +93,13 @@ func (s *Service) CreateVersionTags(ctx context.Context, jobID string, input Cre
 	}
 	if len(managedImageVersionIDs) > 0 && kind != domain.VersionTagKindVersion {
 		return nil, ErrManagedImageVersionChannelsUnsupported
+	}
+	if writer, ok := s.repo.(interface {
+		CreateAuditedLabels(context.Context, repository.CreateArtifactLabelsParams, []string) ([]domain.VersionTag, error)
+	}); explicit && ok {
+		return writer.CreateAuditedLabels(ctx, repository.CreateArtifactLabelsParams{
+			JobID: trimmedJobID, Value: trimmedVersion, Kind: kind, ArtifactIDs: artifactIDs,
+		}, managedImageVersionIDs)
 	}
 	created := make([]domain.VersionTag, 0, len(artifactIDs)+len(managedImageVersionIDs))
 	if len(artifactIDs) > 0 {

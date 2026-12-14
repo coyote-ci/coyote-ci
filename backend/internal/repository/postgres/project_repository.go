@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -23,13 +24,21 @@ func NewProjectRepository(db *sql.DB) *ProjectRepository {
 }
 
 func (r *ProjectRepository) Create(ctx context.Context, project domain.Project) (domain.Project, error) {
+	return insertProject(ctx, r.db, project)
+}
+
+type projectQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func insertProject(ctx context.Context, db projectQuerier, project domain.Project) (domain.Project, error) {
 	const query = `
 		INSERT INTO projects (id, name, slug, description, is_public, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, name, slug, description, is_public, created_at, updated_at
 	`
 
-	created, err := scanProject(r.db.QueryRowContext(ctx, query,
+	created, err := scanProject(db.QueryRowContext(ctx, query,
 		project.ID,
 		project.Name,
 		project.Slug,
@@ -162,6 +171,10 @@ func (r *ProjectRepository) List(ctx context.Context) (projects []domain.Project
 }
 
 func (r *ProjectRepository) Update(ctx context.Context, project domain.Project) (domain.Project, error) {
+	return updateProject(ctx, r.db, project)
+}
+
+func updateProject(ctx context.Context, db projectQuerier, project domain.Project) (domain.Project, error) {
 	const query = `
 		UPDATE projects
 		SET name = $2,
@@ -173,7 +186,7 @@ func (r *ProjectRepository) Update(ctx context.Context, project domain.Project) 
 		RETURNING id, name, slug, description, is_public, created_at, updated_at
 	`
 
-	updated, err := scanProject(r.db.QueryRowContext(ctx, query,
+	updated, err := scanProject(db.QueryRowContext(ctx, query,
 		project.ID,
 		project.Name,
 		project.Slug,
@@ -195,11 +208,17 @@ func (r *ProjectRepository) Update(ctx context.Context, project domain.Project) 
 }
 
 func (r *ProjectRepository) Delete(ctx context.Context, id string) error {
+	return deleteProject(ctx, r.db, id)
+}
+
+func deleteProject(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, id string) error {
 	const deleteQuery = `
 		DELETE FROM projects
 		WHERE id = $1
 	`
-	result, err := r.db.ExecContext(ctx, deleteQuery, id)
+	result, err := db.ExecContext(ctx, deleteQuery, id)
 	if err != nil {
 		if isProjectDeleteBlockedByJobs(err) {
 			return repository.ErrProjectHasJobs
@@ -214,6 +233,110 @@ func (r *ProjectRepository) Delete(ctx context.Context, id string) error {
 		return repository.ErrProjectNotFound
 	}
 	return nil
+}
+
+func (r *ProjectRepository) CreateAudited(ctx context.Context, project domain.Project, actor domain.AuditActor) (domain.Project, error) {
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.Project, error) {
+		if actor.Kind == domain.AuditActorHuman {
+			principal, lockErr := lockHumanPrincipal(ctx, tx, actor.PrincipalID)
+			if lockErr != nil {
+				return domain.Project{}, lockErr
+			}
+			if principal.status != domain.PrincipalStatusActive {
+				return domain.Project{}, repository.ErrInactiveHumanIdentity
+			}
+		}
+		created, err := insertProject(ctx, tx, project)
+		if err != nil {
+			return domain.Project{}, err
+		}
+		if auditErr := appendProjectAudit(ctx, tx, actor, created.ID, domain.AuditProjectCreate, created.CreatedAt, nil); auditErr != nil {
+			return domain.Project{}, auditErr
+		}
+		if actor.Kind == domain.AuditActorHuman {
+			membership := domain.ProjectMembership{ProjectID: created.ID, PrincipalID: actor.PrincipalID,
+				Role: domain.ProjectMemberRoleOwner, CreatedAt: created.CreatedAt, UpdatedAt: created.CreatedAt}
+			if _, ownerErr := tx.ExecContext(ctx, `INSERT INTO project_memberships(project_id,principal_id,role,created_at,updated_at)
+				VALUES($1,$2,$3,$4,$4)`, membership.ProjectID, membership.PrincipalID, membership.Role, membership.CreatedAt); ownerErr != nil {
+				return domain.Project{}, ownerErr
+			}
+			if auditErr := appendMembershipAudit(ctx, tx, actor, membership, domain.AuditProjectMembershipGrant,
+				domain.MembershipAuditMetadata{After: membership.Role}); auditErr != nil {
+				return domain.Project{}, auditErr
+			}
+		}
+		return created, nil
+	})
+}
+
+func (r *ProjectRepository) UpdateAudited(ctx context.Context, id string, patch repository.ProjectAuditPatch, actor domain.AuditActor) (domain.Project, error) {
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.Project, error) {
+		project, err := lockProjectForAudit(ctx, tx, id)
+		if err != nil {
+			return domain.Project{}, err
+		}
+		changes := domain.ProjectUpdateAuditMetadata{}
+		if patch.Name != nil && *patch.Name != project.Name {
+			project.Name, changes.NameChanged = *patch.Name, true
+		}
+		if patch.Slug != nil && *patch.Slug != project.Slug {
+			project.Slug, changes.SlugChanged = *patch.Slug, true
+		}
+		if patch.SetDescription && !sameProjectDescription(project.Description, patch.Description) {
+			project.Description, changes.DescriptionChanged = patch.Description, true
+		}
+		if patch.IsPublic != nil && *patch.IsPublic != project.IsPublic {
+			project.IsPublic, changes.VisibilityChanged = *patch.IsPublic, true
+		}
+		if changes == (domain.ProjectUpdateAuditMetadata{}) {
+			return project, nil
+		}
+		project.UpdatedAt = patch.UpdatedAt
+		updated, err := updateProject(ctx, tx, project)
+		if err != nil {
+			return domain.Project{}, err
+		}
+		return updated, appendProjectAudit(ctx, tx, actor, updated.ID, domain.AuditProjectUpdate, updated.UpdatedAt, changes)
+	})
+}
+
+func (r *ProjectRepository) DeleteAudited(ctx context.Context, id string, actor domain.AuditActor, now time.Time) error {
+	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (bool, error) {
+		project, lookupErr := lockProjectForAudit(ctx, tx, id)
+		if lookupErr != nil {
+			return false, lookupErr
+		}
+		if project.Slug == domain.DefaultProjectSlug {
+			return false, repository.ErrDefaultProjectDeleteForbidden
+		}
+		if deleteErr := deleteProject(ctx, tx, project.ID); deleteErr != nil {
+			return false, deleteErr
+		}
+		return true, appendProjectAudit(ctx, tx, actor, project.ID, domain.AuditProjectDelete, now, nil)
+	})
+	return err
+}
+
+func lockProjectForAudit(ctx context.Context, tx *sql.Tx, id string) (domain.Project, error) {
+	project, err := scanProject(tx.QueryRowContext(ctx, `SELECT id,name,slug,description,is_public,created_at,updated_at
+		FROM projects WHERE id=$1 FOR UPDATE`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Project{}, repository.ErrProjectNotFound
+	}
+	return project, err
+}
+
+func sameProjectDescription(left, right *string) bool {
+	return left == right || (left != nil && right != nil && *left == *right)
+}
+
+func appendProjectAudit(ctx context.Context, tx *sql.Tx, actor domain.AuditActor, id string, operation domain.AuditOperation, now time.Time, metadata domain.AuditMetadata) error {
+	event := domain.NewAuditEvent(actor, domain.AuditTarget{Kind: domain.AuditTargetProject, ID: id}, operation, now)
+	event.ProjectID, event.Metadata = id, metadata
+	if operation != domain.AuditProjectDelete {
+		event.Audience = domain.AuditAudienceProject
+	}
+	return appendAuditEvent(ctx, tx, event)
 }
 
 func scanProject(scanner rowScanner) (domain.Project, error) {

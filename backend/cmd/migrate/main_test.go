@@ -453,15 +453,7 @@ func TestPostgresMachineCredentialMigration67(t *testing.T) {
 				existingPAT = service.APITokenPrefix + "migration-67"
 				seedLegacyHumanAuthentication(t, ctx, db, human, "schema67@example.test", existingPAT)
 				if source == 66 {
-					accounts := postgres.NewServiceAccountRepository(db)
-					actor := domain.AuditActor{PrincipalID: human, RequestID: "before-schema-67"}
-					now := time.Now().UTC()
-					if _, createErr := accounts.Create(ctx, domain.ServiceAccount{ID: account, Slug: "existing-machine", DisplayName: "Existing machine", CreatedAt: now}, actor); createErr != nil {
-						t.Fatal(createErr)
-					}
-					if _, grantErr := accounts.GrantViewer(ctx, account, project, actor, now); grantErr != nil {
-						t.Fatal(grantErr)
-					}
+					seedLegacyAuditServiceAccount(t, ctx, db, human, account, project)
 					before = snapshot()
 				}
 				if _, refusal := provider.UpTo(ctx, 67); refusal == nil || !strings.Contains(refusal.Error(), fmt.Sprintf("migration %d requires an acknowledged maintenance window", source+1)) {
@@ -525,6 +517,99 @@ func seedLegacyHumanAuthentication(t *testing.T, ctx context.Context, db *sql.DB
 	}
 }
 
+func seedLegacyAuditServiceAccount(t *testing.T, ctx context.Context, db *sql.DB, actorID, accountID, projectID string) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO principals(id,kind,global_role,status,created_at,updated_at)
+		VALUES($1,'service_account','user','active',now(),now())`, accountID); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO service_accounts(id,slug,display_name,created_by_principal_id,created_at,updated_at)
+		VALUES($1,'existing-machine','Existing machine',$2,now(),now())`, accountID, actorID); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO project_memberships(project_id,principal_id,role,created_at,updated_at)
+		VALUES($1,$2,'viewer',now(),now())`, projectID, accountID); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO audit_events(id,actor_principal_id,target_principal_id,operation,outcome,occurred_at,request_id,project_id)
+		VALUES(gen_random_uuid(),$1,$2,'service_account.create','success',now(),'migration-fixture',NULL),
+		(gen_random_uuid(),$1,$2,'service_account.grant','success',now(),'migration-fixture',$3)`, actorID, accountID, projectID); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+}
+
+func TestPostgresAuditLedgerMigration69(t *testing.T) {
+	db := migrationDatabase(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	files := os.DirFS("../../db/migrations")
+	provider, err := newProvider(db, files, "", policy{guard: true, online: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 68); upErr != nil {
+		t.Fatal(upErr)
+	}
+	const actor = "00000000-0000-4000-8000-000000000069"
+	const target = "00000000-0000-4000-8000-000000000070"
+	const credential = "00000000-0000-4000-8000-000000000071"
+	const project = "00000000-0000-4000-8000-000000000001"
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO audit_events(id,actor_principal_id,target_principal_id,operation,
+		outcome,occurred_at,request_id,project_id,credential_id,metadata) VALUES
+		(gen_random_uuid(),$1,$2,'service_account.grant','success',now(),'historical-grant',$3,NULL,'{}'),
+		(gen_random_uuid(),$1,$2,'service_account.remove_grant','success',now(),'historical-removal',$3,NULL,'{}'),
+		(gen_random_uuid(),$1,$2,'service_account.grant','denied',now(),'historical-denial',$3,NULL,'{}'),
+		(gen_random_uuid(),$1,$2,'service_account.remove_grant','success',now(),'historical-no-project',NULL,NULL,'{}'),
+		(gen_random_uuid(),$1,$1,'human_pat.issue','success',now(),'historical-pat',$3,$4,'{"scopes":["build:read"]}'),
+		(gen_random_uuid(),$1,$2,'human_user.disable','success',now(),'historical-disable',NULL,NULL,'{"revoked_credential_count":2}')`, actor, target, project, credential); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	snapshot := func(exclude string) string {
+		t.Helper()
+		var data string
+		if readErr := db.QueryRowContext(ctx, `SELECT jsonb_agg(to_jsonb(row) - string_to_array($1, ',') ORDER BY id)
+			FROM audit_events row`, exclude).Scan(&data); readErr != nil {
+			t.Fatal(readErr)
+		}
+		return data
+	}
+	before := snapshot("")
+	if _, refusal := provider.UpTo(ctx, 69); refusal == nil || !strings.Contains(refusal.Error(), "69 requires an acknowledged maintenance window") {
+		t.Fatalf("unexpected online upgrade result: %v", refusal)
+	}
+	provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 69); upErr != nil {
+		t.Fatal(upErr)
+	}
+	if snapshot("actor_kind,actor_origin,actor_credential_id,target_kind,target_id,audience") != before {
+		t.Fatal("original audit rows changed")
+	}
+	var legacy, visible, targetIDs, indexes int
+	if readErr := db.QueryRowContext(ctx, `SELECT
+		count(*) FILTER (WHERE actor_origin='legacy' AND actor_kind IS NULL AND actor_credential_id IS NULL),
+		count(*) FILTER (WHERE audience='project' AND target_kind='project_membership' AND request_id IN ('historical-grant','historical-removal')),
+		count(*) FILTER (WHERE target_id=COALESCE(credential_id,target_principal_id)),
+		(SELECT count(*) FROM pg_indexes WHERE tablename='audit_events' AND indexname IN ('audit_events_keyset_idx','audit_events_project_keyset_idx'))
+		FROM audit_events`).Scan(&legacy, &visible, &targetIDs, &indexes); readErr != nil || legacy != 6 || visible != 2 || targetIDs != 6 || indexes != 2 {
+		t.Fatalf("legacy=%d visible=%d targets=%d indexes=%d: %v", legacy, visible, targetIDs, indexes, readErr)
+	}
+	var totalVisible int
+	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events WHERE audience='project'`).Scan(&totalVisible); readErr != nil || totalVisible != 2 {
+		t.Fatalf("unexpected historical visibility: %d, %v", totalVisible, readErr)
+	}
+}
+
 func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -548,19 +633,17 @@ func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
 		VALUES ($1,$2,'viewer',now(),now())`, project, second); grantErr != nil {
 		t.Fatal(grantErr)
 	}
-	actor := domain.AuditActor{PrincipalID: first, RequestID: "before-schema-68"}
+	seedLegacyAuditServiceAccount(t, ctx, db, first, machine, project)
 	now := time.Now().UTC()
 	accounts := postgres.NewServiceAccountRepository(db)
-	if _, createErr := accounts.Create(ctx, domain.ServiceAccount{ID: machine, Slug: "schema-68-machine", DisplayName: "Existing machine", CreatedAt: now}, actor); createErr != nil {
-		t.Fatal(createErr)
-	}
-	if _, grantErr := accounts.GrantViewer(ctx, machine, project, actor, now); grantErr != nil {
-		t.Fatal(grantErr)
-	}
 	credentials := service.NewServiceAccountCredentialService(accounts, true, time.Hour, 2*time.Hour)
-	credential, err := credentials.Issue(ctx, machine, "existing", []string{"build:read"}, nil, actor)
-	if err != nil {
-		t.Fatal(err)
+	const machineSecret = "coyote_sa_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	const machineCredentialID = "00000000-0000-4000-8000-000000000071"
+	if _, insertErr := db.ExecContext(ctx, `INSERT INTO service_account_credentials(id,service_account_id,name,secret_hash,
+		display_prefix,scopes,created_at,expires_at,issued_by_principal_id)
+		VALUES($1,$2,'existing',$3,'coyote_sa_AAAAAAAA',ARRAY['build:read'],$4,$5,$6)`,
+		machineCredentialID, machine, service.HashAPIToken(machineSecret), now, now.Add(time.Hour), first); insertErr != nil {
+		t.Fatal(insertErr)
 	}
 	snapshot := func() string {
 		t.Helper()
@@ -590,7 +673,7 @@ func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
 	if snapshot() != before {
 		t.Fatal("schema 68 changed an existing principal, profile, grant, or credential")
 	}
-	if authenticated, authErr := credentials.Authenticate(ctx, credential.Secret); authErr != nil || authenticated.ID != credential.Credential.ID {
+	if authenticated, authErr := credentials.Authenticate(ctx, machineSecret); authErr != nil || authenticated.ID != machineCredentialID {
 		t.Fatalf("existing machine credential no longer authenticates: %v", authErr)
 	}
 	var initialized int

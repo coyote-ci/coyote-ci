@@ -46,6 +46,10 @@ func (r *JobManagedImageConfigRepository) Create(ctx context.Context, config dom
 }
 
 func (r *JobManagedImageConfigRepository) GetByJobID(ctx context.Context, jobID string) (domain.JobManagedImageConfig, error) {
+	return getJobManagedImageConfig(ctx, r.db, jobID)
+}
+
+func getJobManagedImageConfig(ctx context.Context, db projectQuerier, jobID string) (domain.JobManagedImageConfig, error) {
 	const query = `
 		SELECT id, job_id, managed_image_name, pipeline_path, write_credential_id,
 			bot_branch_prefix, commit_author_name, commit_author_email,
@@ -54,7 +58,7 @@ func (r *JobManagedImageConfigRepository) GetByJobID(ctx context.Context, jobID 
 		WHERE job_id = $1
 	`
 
-	config, err := scanJobManagedImageConfig(r.db.QueryRowContext(ctx, query, jobID))
+	config, err := scanJobManagedImageConfig(db.QueryRowContext(ctx, query, jobID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.JobManagedImageConfig{}, repository.ErrJobManagedImageConfigNotFound
@@ -66,6 +70,10 @@ func (r *JobManagedImageConfigRepository) GetByJobID(ctx context.Context, jobID 
 }
 
 func (r *JobManagedImageConfigRepository) UpsertByJobID(ctx context.Context, config domain.JobManagedImageConfig) (domain.JobManagedImageConfig, error) {
+	return upsertJobManagedImageConfig(ctx, r.db, config)
+}
+
+func upsertJobManagedImageConfig(ctx context.Context, db projectQuerier, config domain.JobManagedImageConfig) (domain.JobManagedImageConfig, error) {
 	const query = `
 		INSERT INTO job_managed_image_configs (
 			id, job_id, managed_image_name, pipeline_path, write_credential_id,
@@ -88,7 +96,7 @@ func (r *JobManagedImageConfigRepository) UpsertByJobID(ctx context.Context, con
 			enabled, created_at, updated_at
 	`
 
-	return scanJobManagedImageConfig(r.db.QueryRowContext(ctx, query,
+	return scanJobManagedImageConfig(db.QueryRowContext(ctx, query,
 		config.ID,
 		config.JobID,
 		config.ManagedImageName,

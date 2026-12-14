@@ -325,6 +325,26 @@ definitions:
           type: string
         type: array
     type: object
+  api.AuditActorResponse:
+    properties:
+      credential_id:
+        type: string
+      kind:
+        $ref: '#/definitions/domain.AuditActorKind'
+      origin:
+        $ref: '#/definitions/domain.AuditOrigin'
+      principal_id:
+        type: string
+    type: object
+  api.AuditTargetResponse:
+    properties:
+      id:
+        type: string
+      kind:
+        $ref: '#/definitions/domain.AuditTargetKind'
+      principal_id:
+        type: string
+    type: object
   api.BuildArtifactResponse:
     properties:
       artifact_type:
@@ -1551,6 +1571,39 @@ definitions:
       enabled:
         type: boolean
     type: object
+  api.ProjectAuditEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.ProjectAuditPageResponse'
+    type: object
+  api.ProjectAuditEventResponse:
+    properties:
+      actor_principal_id:
+        type: string
+      id:
+        type: string
+      membership:
+        $ref: '#/definitions/domain.MembershipAuditMetadata'
+      occurred_at:
+        type: string
+      operation:
+        $ref: '#/definitions/domain.AuditOperation'
+      project_id:
+        type: string
+      project_update:
+        $ref: '#/definitions/domain.ProjectUpdateAuditMetadata'
+      target:
+        $ref: '#/definitions/api.AuditTargetResponse'
+    type: object
+  api.ProjectAuditPageResponse:
+    properties:
+      events:
+        items:
+          $ref: '#/definitions/api.ProjectAuditEventResponse'
+        type: array
+      next_cursor:
+        type: string
+    type: object
   api.ProjectEnvelope:
     properties:
       data:
@@ -2238,6 +2291,43 @@ definitions:
       value:
         type: string
     type: object
+  api.SystemAuditEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.SystemAuditPageResponse'
+    type: object
+  api.SystemAuditEventResponse:
+    properties:
+      actor:
+        $ref: '#/definitions/api.AuditActorResponse'
+      audience:
+        $ref: '#/definitions/domain.AuditAudience'
+      id:
+        type: string
+      metadata:
+        type: object
+      occurred_at:
+        type: string
+      operation:
+        $ref: '#/definitions/domain.AuditOperation'
+      outcome:
+        type: string
+      project_id:
+        type: string
+      request_id:
+        type: string
+      target:
+        $ref: '#/definitions/api.AuditTargetResponse'
+    type: object
+  api.SystemAuditPageResponse:
+    properties:
+      events:
+        items:
+          $ref: '#/definitions/api.SystemAuditEventResponse'
+        type: array
+      next_cursor:
+        type: string
+    type: object
   api.UpdateJobManagedImageConfigRequest:
     properties:
       bot_branch_prefix:
@@ -2431,12 +2521,291 @@ definitions:
       version:
         type: string
     type: object
+  domain.AuditActorKind:
+    enum:
+    - human
+    - service_account
+    type: string
+    x-enum-varnames:
+    - AuditActorHuman
+    - AuditActorMachine
+  domain.AuditAudience:
+    enum:
+    - system
+    - project
+    type: string
+    x-enum-varnames:
+    - AuditAudienceSystem
+    - AuditAudienceProject
+  domain.AuditOperation:
+    enum:
+    - service_account.create
+    - service_account.update
+    - service_account.grant
+    - service_account.remove_grant
+    - service_account.disable
+    - service_account.reactivate
+    - service_account.credential.issue
+    - service_account.credential.revoke
+    - human_user.promote
+    - human_user.demote
+    - human_user.delete_admin
+    - human_user.disable
+    - human_user.reactivate
+    - human_user.provision
+    - human_user.profile_update
+    - human_pat.issue
+    - human_pat.revoke
+    - human_user.oidc_bind
+    - project_membership.grant
+    - project_membership.change_role
+    - project_membership.remove
+    - project.create
+    - project.update
+    - project.delete
+    - source_credential.create
+    - source_credential.update
+    - source_credential.delete
+    - scm_app_registration.create
+    - scm_connection.create
+    - scm_connection.update
+    - scm_repository.create
+    - scm_repository.refresh
+    - notification_subscription.create
+    - notification_subscription.update
+    - notification_subscription.delete
+    - notification_target.create
+    - notification_target.update
+    - notification_target.delete
+    - notification_defaults.update
+    - slack_workspace_integration.connect
+    - slack_workspace_integration.update
+    - slack_workspace_integration.disconnect
+    - build.cancel
+    - build.replay
+    - execution_job.retry
+    - artifact.assign_version
+    - artifact.promote_channel
+    - managed_image_version.assign_version
+    - application_release.promote_stable
+    - job.create
+    - job.update
+    - job.delete
+    type: string
+    x-enum-varnames:
+    - AuditServiceAccountCreate
+    - AuditServiceAccountUpdate
+    - AuditServiceAccountGrant
+    - AuditServiceAccountRemove
+    - AuditServiceAccountDisable
+    - AuditServiceAccountReactivate
+    - AuditServiceAccountCredentialIssue
+    - AuditServiceAccountCredentialRevoke
+    - AuditHumanUserPromote
+    - AuditHumanUserDemote
+    - AuditHumanUserDeleteAdmin
+    - AuditHumanUserDisable
+    - AuditHumanUserReactivate
+    - AuditHumanUserProvision
+    - AuditHumanUserProfileUpdate
+    - AuditHumanPATIssue
+    - AuditHumanPATRevoke
+    - AuditHumanOIDCBind
+    - AuditProjectMembershipGrant
+    - AuditProjectMembershipChangeRole
+    - AuditProjectMembershipRemove
+    - AuditProjectCreate
+    - AuditProjectUpdate
+    - AuditProjectDelete
+    - AuditSourceCredentialCreate
+    - AuditSourceCredentialUpdate
+    - AuditSourceCredentialDelete
+    - AuditSCMAppCreate
+    - AuditSCMConnectionCreate
+    - AuditSCMConnectionChange
+    - AuditSCMRepositoryCreate
+    - AuditSCMRepositoryRefresh
+    - AuditNotificationSubscriptionCreate
+    - AuditNotificationSubscriptionUpdate
+    - AuditNotificationSubscriptionDelete
+    - AuditNotificationTargetCreate
+    - AuditNotificationTargetUpdate
+    - AuditNotificationTargetDelete
+    - AuditNotificationDefaultsUpdate
+    - AuditSlackWorkspaceConnect
+    - AuditSlackWorkspaceUpdate
+    - AuditSlackWorkspaceDisconnect
+    - AuditBuildCancel
+    - AuditBuildReplay
+    - AuditExecutionJobRetry
+    - AuditArtifactAssignVersion
+    - AuditArtifactPromoteChannel
+    - AuditManagedImageAssignVersion
+    - AuditApplicationReleasePromote
+    - AuditJobCreate
+    - AuditJobUpdate
+    - AuditJobDelete
+  domain.AuditOrigin:
+    enum:
+    - legacy
+    - oidc
+    - trusted_header
+    - human_pat
+    - machine_credential
+    - bootstrap
+    - auth_disabled
+    - system
+    type: string
+    x-enum-varnames:
+    - AuditOriginLegacy
+    - AuditOriginOIDC
+    - AuditOriginTrustedHeader
+    - AuditOriginHumanPAT
+    - AuditOriginMachine
+    - AuditOriginBootstrap
+    - AuditOriginAuthDisabled
+    - AuditOriginSystem
+  domain.AuditTargetKind:
+    enum:
+    - principal
+    - credential
+    - project_membership
+    - project
+    - source_credential
+    - scm_app_registration
+    - scm_connection
+    - scm_repository
+    - notification_subscription
+    - notification_target
+    - notification_defaults
+    - slack_workspace_integration
+    - build
+    - execution_job
+    - artifact
+    - managed_image_version
+    - application_release
+    - job
+    type: string
+    x-enum-varnames:
+    - AuditTargetPrincipal
+    - AuditTargetCredential
+    - AuditTargetMembership
+    - AuditTargetProject
+    - AuditTargetSourceCredential
+    - AuditTargetSCMApp
+    - AuditTargetSCMConnection
+    - AuditTargetSCMRepository
+    - AuditTargetNotificationSubscription
+    - AuditTargetNotificationTarget
+    - AuditTargetNotificationDefaults
+    - AuditTargetSlackWorkspace
+    - AuditTargetBuild
+    - AuditTargetExecutionJob
+    - AuditTargetArtifact
+    - AuditTargetManagedImageVersion
+    - AuditTargetApplicationRelease
+    - AuditTargetJob
+  domain.MembershipAuditMetadata:
+    properties:
+      after_role:
+        $ref: '#/definitions/domain.ProjectMemberRole'
+      before_role:
+        $ref: '#/definitions/domain.ProjectMemberRole'
+    type: object
+  domain.ProjectMemberRole:
+    enum:
+    - owner
+    - maintainer
+    - viewer
+    type: string
+    x-enum-varnames:
+    - ProjectMemberRoleOwner
+    - ProjectMemberRoleMaintainer
+    - ProjectMemberRoleViewer
+  domain.ProjectUpdateAuditMetadata:
+    properties:
+      description_changed:
+        type: boolean
+      name_changed:
+        type: boolean
+      slug_changed:
+        type: boolean
+      visibility_changed:
+        type: boolean
+    type: object
 info:
   contact: {}
   description: HTTP API for Coyote CI control-plane workflows.
   title: Coyote CI API
   version: "0.1"
 paths:
+  /admin/audit-events:
+    get:
+      description: Requires an interactive human global administrator. Bearer credentials
+        are not accepted.
+      parameters:
+      - description: Inclusive RFC3339 start time
+        in: query
+        name: from
+        type: string
+      - description: Exclusive RFC3339 end time
+        in: query
+        name: until
+        type: string
+      - description: Exact operation
+        in: query
+        name: operation
+        type: string
+      - description: Exact outcome
+        in: query
+        name: outcome
+        type: string
+      - description: Actor principal UUID
+        in: query
+        name: actor_id
+        type: string
+      - description: Resource UUID
+        in: query
+        name: target_id
+        type: string
+      - description: Page size, 1 to 100 (default 50)
+        in: query
+        name: limit
+        type: integer
+      - description: Opaque continuation with unchanged filters
+        in: query
+        name: cursor
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.SystemAuditEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List system audit events
+      tags:
+      - audit
   /admin/service-accounts:
     get:
       description: Requires an active human OIDC administrator session.
@@ -5230,6 +5599,82 @@ paths:
       summary: Update project
       tags:
       - projects
+  /projects/{id}/audit-events:
+    get:
+      description: Requires interactive human project ownership or global administration.
+        Deleted projects are not available here.
+      parameters:
+      - description: Project UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Inclusive RFC3339 start time
+        in: query
+        name: from
+        type: string
+      - description: Exclusive RFC3339 end time
+        in: query
+        name: until
+        type: string
+      - description: Exact operation
+        in: query
+        name: operation
+        type: string
+      - description: Exact outcome
+        in: query
+        name: outcome
+        type: string
+      - description: Actor principal UUID
+        in: query
+        name: actor_id
+        type: string
+      - description: Resource UUID
+        in: query
+        name: target_id
+        type: string
+      - description: Page size, 1 to 100 (default 50)
+        in: query
+        name: limit
+        type: integer
+      - description: Opaque continuation with unchanged filters
+        in: query
+        name: cursor
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ProjectAuditEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List project audit events
+      tags:
+      - audit
   /projects/{id}/jobs:
     get:
       description: Lists jobs for one project. Personal API tokens require project:read

@@ -112,7 +112,7 @@ func (h *ApplicationReleaseHandler) PromoteStable(w http.ResponseWriter, r *http
 		value := user.ID
 		actorID = &value
 	}
-	promoted, err := h.releases.PromoteStable(r.Context(), release.ID, actorID)
+	promoted, err := h.releases.PromoteStable(requestAuditContext(w, r, h.authMode), release.ID, actorID)
 	if errors.Is(err, repository.ErrApplicationReleaseIncomplete) {
 		writeErrorJSON(w, http.StatusConflict, "release_incomplete", "only complete releases can be promoted")
 		return

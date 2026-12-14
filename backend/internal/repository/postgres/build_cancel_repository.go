@@ -102,6 +102,12 @@ func (r *BuildRepository) CancelBuild(ctx context.Context, id string, reason str
 		return domain.Build{}, 0, err
 	}
 
+	if _, explicit := domain.AuditActorFromContext(ctx); explicit {
+		if auditErr := appendResourceAudit(ctx, tx, domain.AuditTargetBuild, canceledBuild.ID, canceledBuild.ProjectID,
+			domain.AuditBuildCancel, canceledAt, domain.AuditAudienceProject); auditErr != nil {
+			return domain.Build{}, 0, auditErr
+		}
+	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return domain.Build{}, 0, commitErr
 	}

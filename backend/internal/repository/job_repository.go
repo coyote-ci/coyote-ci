@@ -7,6 +7,13 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
+type InitialJobBuildPlan struct {
+	Build   domain.Build
+	Steps   []domain.BuildStep
+	Jobs    []domain.ExecutionJob
+	Outputs []domain.ExecutionJobOutput
+}
+
 var ErrJobNotFound = errors.New("job not found")
 
 type JobRepository interface {

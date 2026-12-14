@@ -129,6 +129,35 @@ changes, drain work and stop every database consumer before invoking Helm; zero
 replicas in the same upgrade take effect only after its pre-upgrade hook. V3
 `compatibility.maintenance` describes support lifecycle, not downtime permission.
 
+### Migration 69: IAM audit ledger cutover
+
+Migration 69 adds actor origin, caller credential, typed target and audience to
+the existing ledger, backfills historical rows, and builds system and project
+pagination indexes. Original ledger values are preserved. The backfill does not
+infer legacy actor kind or calling credentials, and defaults legacy rows to
+system-only unless the recorded operation is an unambiguous successful
+service-account viewer grant or removal.
+
+On existing installations, schedule maintenance, drain traffic and stop old
+database consumers, and verify the coordinated database and blob-store backup
+before applying the pinned schema-69 migrator. Use
+`migration.maintenanceAcknowledged=true` in Helm or
+`MIGRATION_MAINTENANCE_ACKNOWLEDGED=true` in Compose; online approval alone is
+insufficient. Fresh databases do not need acknowledgment. New writers require
+schema 69, and older audit writers cannot supply its required fields. Confirm
+Goose recorded version 69 before starting only matching API and worker
+binaries. Do not mix versions. Use a forward fix on failure; migration 69 is
+not reversible. Restoring a verified pre-upgrade backup requires stopping the
+installation and restoring the matching binaries and blob data together.
+
+Before reopening ingress, configure the same `SESSION_SECRET` or
+`SESSION_SECRET_FILE` value on every API replica that serves audit reads. Check
+that an interactive administrator can read the system ledger and that a project
+owner's feed is scoped to that project. Trusted-header mode can operate without
+the key, but authorized audit reads return `503` until it is configured. See the
+[audit event catalog](../../backend/docs/audit-events.md) for historical limits
+and the effect of key rotation.
+
 ### Migration 68: durable human authentication cutover
 
 Migration 68 initializes a positive `users.auth_generation` to 1 and adds an initially empty, unique OIDC issuer/subject pair. It does not rewrite principal IDs, roles, memberships, or PATs and cannot infer bindings from email. New binaries require schema 68. Older binaries can ignore the binding, accept generation-less cookies, or change provisioning emails even after the additive DDL; they must not serve or write concurrently with the new binaries.

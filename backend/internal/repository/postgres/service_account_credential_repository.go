@@ -44,7 +44,7 @@ func (repo *ServiceAccountRepository) IssueCredential(ctx context.Context, crede
 			return domain.ServiceAccountCredential{}, repository.ErrServiceAccountCredentialExpiration
 		}
 		event := serviceAccountEvent(actor, account.ID, domain.AuditServiceAccountCredentialIssue, credential.CreatedAt)
-		event.CredentialID = &credential.ID
+		event.Target = domain.CredentialAuditTarget(account.ID, credential.ID)
 		event.Metadata = domain.ServiceAccountCredentialIssueAuditMetadata{Scopes: credential.Scopes, ExpiresAt: credential.ExpiresAt}
 		return credential, appendAuditEvent(ctx, tx, event)
 	})
@@ -94,7 +94,7 @@ func (repo *ServiceAccountRepository) RevokeCredential(ctx context.Context, acco
 			return false, updateErr
 		}
 		event := serviceAccountEvent(actor, accountID, domain.AuditServiceAccountCredentialRevoke, revoked.UTC())
-		event.CredentialID = &credentialID
+		event.Target = domain.CredentialAuditTarget(accountID, credentialID)
 		event.Metadata = domain.ServiceAccountCredentialRevokeAuditMetadata{}
 		return true, appendAuditEvent(ctx, tx, event)
 	})

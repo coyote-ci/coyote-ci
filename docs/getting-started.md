@@ -26,3 +26,5 @@ steps:
 Choose **Run Now**. In **Activity > Builds**, open the new Proof build. The `verify` step should finish successfully. Open its logs and find `coyote-compose-ok`. Under artifacts, download `proof.txt` and open it: it contains exactly `coyote-compose-ok` followed by a newline. No `git push` or registry credentials are required.
 
 The saved job is reusable: [run it from the CLI](guides/agent-workflows.md), or [put its pipeline in your repository](guides/jobs-and-pipelines.md) so future changes are reviewed alongside your code.
+
+Moving an existing workflow? Follow the [GitHub Actions migration guide](guides/migrate-from-github-actions.md) to run a repository-backed pipeline and verify its package.

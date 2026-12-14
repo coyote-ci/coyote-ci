@@ -2,6 +2,8 @@
 
 A saved job can supply inline YAML or read a file such as `.coyote/pipeline.yml` at the build's Git ref. Both use the same language. For the steps to create and run a job, see [Jobs and pipelines](../guides/jobs-and-pipelines.md).
 
+For a complete repository-backed example, see [Migrate a GitHub Actions workflow](../guides/migrate-from-github-actions.md).
+
 ## Commands and defaults
 
 Use `version: 1` and a nonempty `steps` list. Optional `pipeline` metadata includes a name and a default container image. Put shared `env` at the **top level**, not under `pipeline`. A shell step has a name and a `run` command (`command` is an alias). A step can override the image and individual environment keys, set `working_dir` relative to the workspace, and bound its runtime with a positive `timeout_seconds`.

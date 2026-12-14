@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -13,7 +14,7 @@ var ErrOIDCEmailRequired = errors.New("oidc email claim is required")
 var ErrOIDCEmailNotVerified = errors.New("oidc email claim is not verified")
 
 type OIDCConfig struct {
-	IssuerURL    string
+	Registration OIDCRegistrationConfig
 	ClientID     string
 	ClientSecret string
 	RedirectURL  string
@@ -21,10 +22,12 @@ type OIDCConfig struct {
 }
 
 type OIDCIdentity struct {
-	Issuer      string
-	Subject     string
-	Email       string
-	DisplayName *string
+	Issuer              string
+	Subject             string
+	Email               string
+	DisplayName         *string
+	RegistrationID      string
+	FirstBindingAllowed bool
 }
 
 type OIDCAuthenticator interface {
@@ -33,27 +36,32 @@ type OIDCAuthenticator interface {
 }
 
 type CoreOSOIDCAuthenticator struct {
-	oauthConfig oauth2.Config
-	verifier    *oidc.IDTokenVerifier
+	oauthConfig  oauth2.Config
+	verifier     *oidc.IDTokenVerifier
+	registration OIDCRegistration
 }
 
 type oidcClaims struct {
-	EmailVerified     *bool  `json:"email_verified"`
-	Email             string `json:"email"`
-	Name              string `json:"name"`
-	PreferredUsername string `json:"preferred_username"`
+	EmailVerified     *bool           `json:"email_verified"`
+	Email             string          `json:"email"`
+	Name              string          `json:"name"`
+	PreferredUsername string          `json:"preferred_username"`
+	HostedDomain      json.RawMessage `json:"hd"`
 }
 
 func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthenticator, error) {
-	issuerURL := strings.TrimSpace(cfg.IssuerURL)
 	clientID := strings.TrimSpace(cfg.ClientID)
 	clientSecret := strings.TrimSpace(cfg.ClientSecret)
 	redirectURL := strings.TrimSpace(cfg.RedirectURL)
-	if issuerURL == "" || clientID == "" || clientSecret == "" || redirectURL == "" {
+	if strings.TrimSpace(cfg.Registration.IssuerURL) == "" || clientID == "" || clientSecret == "" || redirectURL == "" {
 		return nil, errors.New("OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and OIDC_REDIRECT_URL are required")
 	}
 
-	provider, providerErr := oidc.NewProvider(ctx, issuerURL)
+	registration, registrationErr := NewOIDCRegistration(cfg.Registration)
+	if registrationErr != nil {
+		return nil, registrationErr
+	}
+	provider, providerErr := oidc.NewProvider(ctx, registration.issuer)
 	if providerErr != nil {
 		return nil, providerErr
 	}
@@ -71,7 +79,8 @@ func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthe
 			Endpoint:     provider.Endpoint(),
 			Scopes:       scopes,
 		},
-		verifier: provider.Verifier(&oidc.Config{ClientID: clientID}),
+		verifier:     provider.Verifier(&oidc.Config{ClientID: clientID}),
+		registration: registration,
 	}, nil
 }
 
@@ -120,10 +129,16 @@ func (a *CoreOSOIDCAuthenticator) Exchange(ctx context.Context, code string, non
 	if identityErr != nil {
 		return OIDCIdentity{}, identityErr
 	}
-	if strings.TrimSpace(idToken.Issuer) == "" || strings.TrimSpace(idToken.Subject) == "" {
-		return OIDCIdentity{}, errors.New("oidc issuer and subject are required")
+	if !a.registration.acceptsIssuer(idToken.Issuer) || strings.TrimSpace(idToken.Subject) == "" {
+		return OIDCIdentity{}, errors.New("oidc issuer or subject is invalid")
 	}
 	identity.Issuer, identity.Subject = idToken.Issuer, idToken.Subject
+	identity.RegistrationID = a.registration.id
+	var hostedDomain string
+	if len(claims.HostedDomain) != 0 {
+		_ = json.Unmarshal(claims.HostedDomain, &hostedDomain)
+	}
+	identity.FirstBindingAllowed = a.registration.allowsFirstBinding(identity.Issuer, hostedDomain)
 	return identity, nil
 }
 

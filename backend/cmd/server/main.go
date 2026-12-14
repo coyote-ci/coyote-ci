@@ -394,7 +394,12 @@ func main() {
 		sessionManager = createdSessionManager
 
 		oidcAuthenticator, oidcErr := auth.NewOIDCAuthenticator(context.Background(), auth.OIDCConfig{
-			IssuerURL:    cfg.OIDCIssuerURL,
+			Registration: auth.OIDCRegistrationConfig{
+				ID:                 cfg.OIDCRegistrationID,
+				IssuerURL:          cfg.OIDCIssuerURL,
+				GoogleHostedDomain: cfg.OIDCGoogleHostedDomain,
+				DirectoryTenantID:  cfg.OIDCDirectoryTenantID,
+			},
 			ClientID:     cfg.OIDCClientID,
 			ClientSecret: oidcClientSecret,
 			RedirectURL:  cfg.OIDCRedirectURL,

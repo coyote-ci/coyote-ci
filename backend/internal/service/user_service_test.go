@@ -132,7 +132,7 @@ func TestUserService_ResolveOIDCUserRequiresPreauthorizedUser(t *testing.T) {
 	userRepo := memory.NewUserRepository()
 	service := NewUserService(userRepo)
 
-	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "unknown@example.com", nil)
+	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "unknown@example.com", nil, true)
 	if !errors.Is(err, ErrUserNotPreauthorized) {
 		t.Fatalf("expected ErrUserNotPreauthorized, got %v", err)
 	}
@@ -153,7 +153,7 @@ func TestUserService_ResolveOIDCUserUpdatesDisplayNameWithoutDemoting(t *testing
 	}
 	displayName := "Updated User"
 
-	resolved, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "USER@example.com", &displayName)
+	resolved, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "USER@example.com", &displayName, true)
 	if err != nil {
 		t.Fatalf("resolve oidc user failed: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestUserService_ResolveOIDCUserUpdatesDisplayNameWithoutDemoting(t *testing
 func TestUserService_ResolveOIDCUserRequiresEmail(t *testing.T) {
 	service := NewUserService(memory.NewUserRepository())
 
-	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", " ", nil)
+	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", " ", nil, true)
 	if !errors.Is(err, ErrUserEmailRequired) {
 		t.Fatalf("expected ErrUserEmailRequired, got %v", err)
 	}

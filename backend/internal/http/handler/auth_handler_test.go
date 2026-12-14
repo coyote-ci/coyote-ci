@@ -17,11 +17,12 @@ import (
 )
 
 type fakeOIDCAuthenticator struct {
-	email       string
-	displayName *string
-	err         error
-	lastState   string
-	lastNonce   string
+	email            string
+	displayName      *string
+	denyFirstBinding bool
+	err              error
+	lastState        string
+	lastNonce        string
 }
 
 func (f *fakeOIDCAuthenticator) AuthCodeURL(state string, nonce string) string {
@@ -37,7 +38,41 @@ func (f *fakeOIDCAuthenticator) Exchange(_ context.Context, _ string, nonce stri
 	if nonce != f.lastNonce {
 		return auth.OIDCIdentity{}, errors.New("nonce mismatch")
 	}
-	return auth.OIDCIdentity{Issuer: "https://issuer.example", Subject: "subject", Email: f.email, DisplayName: f.displayName}, nil
+	return auth.OIDCIdentity{Issuer: "https://issuer.example", Subject: "subject", Email: f.email, DisplayName: f.displayName, FirstBindingAllowed: !f.denyFirstBinding}, nil
+}
+
+func TestAuthHandler_CallbackTenantAdmissionAndBootstrapRecovery(t *testing.T) {
+	users := service.NewUserService(memory.NewUserRepository())
+	const email = "admin@example.com"
+	if err := users.BootstrapAdmins(t.Context(), map[string]struct{}{email: {}}); err != nil {
+		t.Fatal(err)
+	}
+	provider := &fakeOIDCAuthenticator{email: email, denyFirstBinding: true}
+	sessions := newTestSessionManager(t)
+	handler := NewAuthHandler(provider, sessions, users, AuthHandlerConfig{})
+	callback := func() *httptest.ResponseRecorder {
+		login := httptest.NewRecorder()
+		handler.Login(login, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+		request := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+provider.lastState+"&code=code", nil)
+		for _, cookie := range login.Result().Cookies() {
+			request.AddCookie(cookie)
+		}
+		response := httptest.NewRecorder()
+		handler.Callback(response, request)
+		return response
+	}
+	if response := callback(); response.Code != http.StatusForbidden {
+		t.Fatalf("out-of-tenant bootstrap first bind returned %d", response.Code)
+	}
+	provider.denyFirstBinding = false
+	if response := callback(); response.Code != http.StatusFound {
+		t.Fatalf("eligible bootstrap first bind returned %d", response.Code)
+	}
+	provider.denyFirstBinding = true
+	provider.email = "renamed@example.org"
+	if response := callback(); response.Code != http.StatusFound {
+		t.Fatalf("established recovery admin returned %d", response.Code)
+	}
 }
 
 func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
@@ -97,8 +132,8 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 
 type callbackSnapshotRepository struct{ repository.UserRepository }
 
-func (repo callbackSnapshotRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
-	user, err := repo.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now)
+func (repo callbackSnapshotRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
+	user, err := repo.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now, firstBindingAllowed)
 	user.AuthGeneration = 7
 	return user, err
 }

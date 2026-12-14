@@ -231,7 +231,7 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 	refresh := make(chan error, 1)
 	go func() {
 		displayName := "OIDC refresh"
-		updated, refreshErr := oidc.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, &displayName)
+		updated, refreshErr := oidc.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, &displayName, true)
 		if refreshErr == nil && (updated.GlobalRole != domain.GlobalRoleUser || updated.DisplayName == nil || *updated.DisplayName != displayName) {
 			refreshErr = errors.New("OIDC refresh replayed stale administrator role or lost profile patch")
 		}
@@ -259,10 +259,10 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 		t.Fatalf("active bootstrap promotion failed: %+v %v", promoted, err)
 	}
 	staleName := "Stale OIDC name"
-	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", "different-subject", email, &staleName); !errors.Is(resolveErr, repository.ErrInvalidHumanIdentity) {
+	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", "different-subject", email, &staleName, true); !errors.Is(resolveErr, repository.ErrInvalidHumanIdentity) {
 		t.Fatalf("different subject was accepted for bound profile: %v", resolveErr)
 	}
-	bound, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, "changed@example.test", nil)
+	bound, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, "changed@example.test", nil, true)
 	if resolveErr != nil || bound.ID != user.ID || bound.AuthGeneration != 1 || bound.Email != email || bound.DisplayName == nil || *bound.DisplayName != "OIDC refresh" {
 		t.Fatalf("bound subject did not retain the original profile: %+v %v", bound, resolveErr)
 	}
@@ -285,7 +285,7 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 	if _, resolveErr := userService.ResolveHeaderUser(ctx, email, nil); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
 		t.Fatalf("header accepted inactive identity: %v", resolveErr)
 	}
-	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, nil); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
+	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, nil, true); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
 		t.Fatalf("OIDC accepted inactive identity: %v", resolveErr)
 	}
 	if _, issueErr := patService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: user.ID, Name: "Inactive", Scopes: []string{"build:read"}}); !errors.Is(issueErr, repository.ErrInactiveHumanIdentity) {
@@ -308,17 +308,17 @@ func TestPrincipalPersistenceCookieGenerationPostgres(t *testing.T) {
 	users := service.NewUserService(profiles)
 	const issuer = "https://issuer.example"
 	subject := uuid.NewString()
-	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, "unprovisioned@example.test", nil); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
+	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, "unprovisioned@example.test", nil, true); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
 		t.Fatalf("unknown identity was not rejected: %v", resolveErr)
 	}
 	badName := "invalid\x00display name"
-	_, failedBind := profiles.ResolveOIDC(ctx, issuer, subject, owner.Email, &badName, time.Now())
+	_, failedBind := profiles.ResolveOIDC(ctx, issuer, subject, owner.Email, &badName, time.Now(), true)
 	requirePrincipalSQLState(t, failedBind, "22021")
 	var unbound bool
 	if readErr := db.QueryRowContext(ctx, `SELECT oidc_issuer IS NULL AND oidc_subject IS NULL AND display_name IS NULL FROM users WHERE id=$1`, owner.ID).Scan(&unbound); readErr != nil || !unbound {
 		t.Fatalf("failed display-name synchronization was not rolled back: %v", readErr)
 	}
-	bound, err := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil)
+	bound, err := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil, true)
 	if err != nil || bound.ID != owner.ID || bound.AuthGeneration != 1 {
 		t.Fatalf("first binding returned generation %d: %v", bound.AuthGeneration, err)
 	}
@@ -373,7 +373,7 @@ func TestPrincipalPersistenceCookieGenerationPostgres(t *testing.T) {
 	if _, recheckErr := auth.RecheckHumanSession(ctx, oldHeaderRequest); recheckErr == nil {
 		t.Fatal("disabled human retained trusted-header stream authorization")
 	}
-	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
+	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil, true); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
 		t.Fatalf("disabled bound OIDC identity: %v", resolveErr)
 	}
 	if _, resolveErr := users.ResolveHeaderUser(ctx, owner.Email, nil); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
@@ -399,11 +399,62 @@ func TestPrincipalPersistenceCookieGenerationPostgres(t *testing.T) {
 	if _, recheckErr := auth.RecheckHumanSession(ctx, oldHeaderRequest); recheckErr == nil {
 		t.Fatal("reactivation restored old trusted-header stream authorization")
 	}
-	reactivated, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, other.Email, nil)
+	reactivated, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, other.Email, nil, true)
 	if resolveErr != nil || reactivated.ID != owner.ID || reactivated.AuthGeneration != 2 {
 		t.Fatalf("reactivated binding returned generation %d: %v", reactivated.AuthGeneration, resolveErr)
 	}
 	assertCookie(mint(reactivated), http.StatusNoContent)
+}
+
+func TestPrincipalPersistenceOIDCTenantAdmissionPostgres(t *testing.T) {
+	db, ctx := principalTestDB(t)
+	profiles := NewUserRepository(db)
+	users := service.NewUserService(profiles)
+	user := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	const issuer = "https://accounts.google.com"
+	subject := uuid.NewString()
+	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, false); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
+		t.Fatalf("unexpected first-bind denial: %v", resolveErr)
+	}
+	var unbound bool
+	if readErr := db.QueryRowContext(ctx, `SELECT oidc_issuer IS NULL AND oidc_subject IS NULL FROM users WHERE id = $1`, user.ID).Scan(&unbound); readErr != nil || !unbound {
+		t.Fatalf("denied first bind modified the profile: %v", readErr)
+	}
+	if _, bindErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, true); bindErr != nil {
+		t.Fatalf("eligible first bind failed: %v", bindErr)
+	}
+	if _, conflictErr := users.ResolveOIDCUser(ctx, issuer, uuid.NewString(), user.Email, nil, true); !errors.Is(conflictErr, repository.ErrInvalidHumanIdentity) {
+		t.Fatalf("unexpected conflicting bind result: %v", conflictErr)
+	}
+	if _, conflictErr := users.ResolveOIDCUser(ctx, "https://other.example", subject, user.Email, nil, true); !errors.Is(conflictErr, repository.ErrInvalidHumanIdentity) {
+		t.Fatalf("unexpected cross-issuer bind result: %v", conflictErr)
+	}
+	bound, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, "changed@example.test", nil, false)
+	if resolveErr != nil || bound.ID != user.ID || bound.AuthGeneration != user.AuthGeneration || bound.Email != user.Email {
+		t.Fatalf("established binding did not preserve the human: %+v, %v", bound, resolveErr)
+	}
+	var binds int
+	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events
+		WHERE target_principal_id = $1 AND operation = $2 AND outcome = 'success'`, user.ID, domain.AuditHumanOIDCBind).Scan(&binds); readErr != nil || binds != 1 {
+		t.Fatalf("expected exactly one first-bind audit event, got %d: %v", binds, readErr)
+	}
+
+	rejected := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	rejectedID := uuid.MustParse(rejected.ID).String()
+	if _, fixtureErr := db.ExecContext(ctx, `ALTER TABLE audit_events ADD CONSTRAINT test_oidc_bind_audit_rejection
+		CHECK (target_principal_id IS DISTINCT FROM '`+rejectedID+`' OR operation <> '`+string(domain.AuditHumanOIDCBind)+`') NOT VALID`); fixtureErr != nil {
+		t.Fatal(fixtureErr)
+	}
+	t.Cleanup(func() {
+		if _, cleanupErr := db.Exec(`ALTER TABLE audit_events DROP CONSTRAINT test_oidc_bind_audit_rejection`); cleanupErr != nil {
+			t.Error(cleanupErr)
+		}
+	})
+	_, auditErr := users.ResolveOIDCUser(ctx, issuer, uuid.NewString(), rejected.Email, nil, true)
+	requirePrincipalSQLState(t, auditErr, "23514")
+	if readErr := db.QueryRowContext(ctx, `SELECT oidc_issuer IS NULL AND oidc_subject IS NULL FROM users WHERE id = $1`, rejected.ID).Scan(&unbound); readErr != nil || !unbound {
+		t.Fatalf("failed audit did not roll back the first binding: %v", readErr)
+	}
 }
 
 func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {
@@ -425,7 +476,7 @@ func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {
 			}
 			if scenario == "established binding" {
 				secondSubject = firstSubject
-				if bound, bindErr := users.ResolveOIDC(ctx, issuer, firstSubject, first.Email, nil, time.Now()); bindErr != nil || bound.ID != first.ID {
+				if bound, bindErr := users.ResolveOIDC(ctx, issuer, firstSubject, first.Email, nil, time.Now(), true); bindErr != nil || bound.ID != first.ID {
 					t.Fatalf("first binding: %+v, %v", bound, bindErr)
 				}
 				second.Email = "changed@example.test"
@@ -438,7 +489,7 @@ func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {
 				result := make(chan resolution, 1)
 				go func() {
 					name := "OIDC display name"
-					user, resolveErr := NewUserRepository(connection).ResolveOIDC(ctx, issuer, subject, email, &name, time.Now())
+					user, resolveErr := NewUserRepository(connection).ResolveOIDC(ctx, issuer, subject, email, &name, time.Now(), true)
 					result <- resolution{user, resolveErr}
 				}()
 				return result
@@ -537,7 +588,7 @@ func TestPrincipalPersistenceDisableVersusPrincipalWritersPostgres(t *testing.T)
 				writeDone, disableDone := make(chan error, 1), make(chan error, 1)
 				write := func() {
 					if operation == "oidc" {
-						_, resolveErr := NewUserRepository(writerDB).ResolveOIDC(ctx, issuer, subject, target.Email, nil, time.Now())
+						_, resolveErr := NewUserRepository(writerDB).ResolveOIDC(ctx, issuer, subject, target.Email, nil, time.Now(), true)
 						writeDone <- resolveErr
 						return
 					}
@@ -1106,11 +1157,11 @@ type gatedPrincipalLookup struct {
 	release <-chan struct{}
 }
 
-func (gate gatedPrincipalLookup) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
+func (gate gatedPrincipalLookup) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
 	close(gate.loaded)
 	select {
 	case <-gate.release:
-		return gate.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now)
+		return gate.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now, firstBindingAllowed)
 	case <-ctx.Done():
 		return domain.User{}, ctx.Err()
 	}

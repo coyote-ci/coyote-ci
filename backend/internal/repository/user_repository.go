@@ -26,7 +26,7 @@ type UserPatch struct {
 }
 
 type UserRepository interface {
-	ResolveOIDC(context.Context, string, string, string, *string, time.Time) (domain.User, error)
+	ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error)
 	Create(ctx context.Context, user domain.User) (domain.User, error)
 	CreateAudited(ctx context.Context, user domain.User, actor domain.AuditActor) (domain.User, error)
 	GetByID(ctx context.Context, id string) (domain.User, error)

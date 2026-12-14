@@ -123,6 +123,9 @@ auth:
   bootstrapAdminEmails: ""
   oidc:
     issuerURL: ""
+    registrationID: ""
+    googleHostedDomain: ""
+    directoryTenantID: ""
     clientID: ""
     redirectURL: ""
     scopes: openid email profile

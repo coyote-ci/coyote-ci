@@ -3,30 +3,37 @@
 `pipeline.release` is opt-in coordination for immutable application outputs. It
 is separate from artifact-local version channels and Coyote product releases.
 
+This artifact-only example runs in a saved job with artifact collection enabled.
+Use inline YAML or the default `.coyote/pipeline.yml` so the step starts at the
+workspace root. On Kubernetes, enable the artifact helper. This example does not
+require an external image builder.
+
 ```yaml
+version: 1
 pipeline:
+  image: alpine:3.20
   application_version:
     template: "1.4.{build_number}"
   release:
-    artifacts: [api-dist]
-    images: [build-api]
+    artifacts: [api-version]
     auto_channel: latest
 
 artifacts:
-  - name: api-dist
-    path: dist/api.tar.gz
+  - name: api-version
+    path: dist/api-version.txt
 
 steps:
-  - name: build-api
-    image_build:
-      context: .
-      dockerfile: Dockerfile
-      image: example/app/api
+  - name: write version
+    run: mkdir -p dist && printf '%s\n' "$COYOTE_APPLICATION_VERSION" > dist/api-version.txt
+    artifacts:
+      - name: api-version
+        path: dist/api-version.txt
 ```
 
 Release artifact entries reference named, exact-path artifact declarations.
-Image entries reference `image_build` step names and their provider-relative
-logical image path. The expected output set is
+Declare the file at the top level for the release and on its producing step for
+collection. Image entries reference `image_build` step names and require a
+configured [external image builder](kubernetes-execution.md). The expected output set is
 snapshotted after the Build application version resolves and before execution.
 
 A release is `pending`, `complete`, or `failed`. The control plane marks it

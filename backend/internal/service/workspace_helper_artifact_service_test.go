@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/pipeline"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
@@ -322,6 +325,86 @@ func TestWorkspaceHelperArtifactServiceCollectsNonRootProducerArtifact(t *testin
 	if listErr != nil || len(artifacts) != 1 || !hasPersistedArtifact(artifacts, "backend/dist/coyote-server", "step-1") || artifacts[0].Name != "coyote-server" {
 		t.Fatalf("artifacts=%#v err=%v", artifacts, listErr)
 	}
+}
+
+func TestGitHubActionsMigrationGuideArtifactCollection(t *testing.T) {
+	guide, readErr := os.ReadFile(filepath.Join("..", "..", "..", "docs", "guides", "migrate-from-github-actions.md"))
+	if readErr != nil {
+		t.Fatalf("read migration guide: %v", readErr)
+	}
+	_, block, found := strings.Cut(string(guide), "### `.coyote/pipeline.yml`\n\n```yaml\n")
+	if !found {
+		t.Fatal("migration guide is missing its pipeline example")
+	}
+	pipelineYAML, _, found := strings.Cut(block, "\n```")
+	if !found {
+		t.Fatal("migration guide pipeline example has no closing fence")
+	}
+	resolved, loadErr := pipeline.LoadAndResolve([]byte(pipelineYAML))
+	if loadErr != nil {
+		t.Fatalf("load migration guide pipeline: %v", loadErr)
+	}
+	if resolved.Image != "node:24-bookworm-slim" || resolved.Cache != nil || len(resolved.Steps) != 2 {
+		t.Fatalf("unexpected migration pipeline: %+v", resolved)
+	}
+	testStep, packageStep := resolved.Steps[0], resolved.Steps[1]
+	if testStep.Name != "test" || testStep.WorkingDir != "app" || testStep.Run != "npm ci && npm test" || len(testStep.DependsOnNodeIDs) != 0 {
+		t.Fatalf("unexpected test root: %+v", testStep)
+	}
+	if packageStep.Name != "package" || len(packageStep.DependsOnNodeIDs) != 1 || packageStep.DependsOnNodeIDs[0] != testStep.NodeID {
+		t.Fatalf("unexpected package dependency: %+v", packageStep)
+	}
+	const logicalPath = "dist/route-slug-1.0.0.tgz"
+	if len(packageStep.ArtifactDecls) != 1 || packageStep.ArtifactDecls[0].Name != "route-slug" || packageStep.ArtifactDecls[0].Path != logicalPath {
+		t.Fatalf("unexpected package artifacts: %+v", packageStep.ArtifactDecls)
+	}
+
+	ctx := context.Background()
+	workspaceRoot := t.TempDir()
+	output := filepath.Join(workspaceRoot, filepath.FromSlash(logicalPath))
+	if mkdirErr := os.MkdirAll(filepath.Dir(output), 0o755); mkdirErr != nil {
+		t.Fatal(mkdirErr)
+	}
+	if writeErr := os.WriteFile(output, []byte("package fixture"), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+
+	t.Run("local collector", func(t *testing.T) {
+		collector := artifact.NewCollector(artifact.NewFilesystemStore(t.TempDir()))
+		result, collectErr := collector.Collect(ctx, artifact.CollectRequest{
+			BuildID: "build-1", StepID: "step-package", WorkspacePath: workspaceRoot, Patterns: packageStep.ArtifactPaths,
+		})
+		if collectErr != nil || len(result.Artifacts) != 1 || result.Artifacts[0].LogicalPath != logicalPath {
+			t.Fatalf("collection result=%+v err=%v", result, collectErr)
+		}
+	})
+
+	t.Run("kubernetes helper", func(t *testing.T) {
+		harness := newWorkspaceHelperArtifactHarness(t)
+		harness.job.StepIndex, harness.job.NodeID = 1, packageStep.NodeID
+		harness.service.executionJobs = &workspaceHelperCacheExecutionJobFake{job: harness.job}
+		harness.build.PipelineConfigYAML = &pipelineYAML
+		harness.builds.build = harness.build
+		harness.builds.steps = []domain.BuildStep{
+			{ID: "step-1", BuildID: harness.build.ID, StepIndex: 0, Status: domain.BuildStepStatusSuccess},
+			{ID: harness.job.StepID, BuildID: harness.build.ID, StepIndex: 1, Status: domain.BuildStepStatusRunning, WorkingDir: packageStep.WorkingDir, ArtifactPaths: packageStep.ArtifactPaths},
+		}
+		plan, planErr := harness.service.Plan(ctx, "token", harness.job.ID, "pod-uid", true)
+		if planErr != nil || !plan.Collect || len(plan.Scopes) != 1 || !hasArtifactScope(plan.Scopes, harness.job.StepID, logicalPath) {
+			t.Fatalf("helper plan must collect the workspace-root output %q: plan=%+v err=%v", logicalPath, plan, planErr)
+		}
+		payload, readErr := os.ReadFile(output)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if uploadErr := harness.service.Upload(ctx, "token", harness.job.ID, "pod-uid", harness.job.StepID, logicalPath, true, bytes.NewReader(payload)); uploadErr != nil {
+			t.Fatalf("upload package: %v", uploadErr)
+		}
+		artifacts, listErr := harness.artifacts.ListByBuildID(ctx, harness.build.ID)
+		if listErr != nil || len(artifacts) != 1 || !hasPersistedArtifact(artifacts, logicalPath, harness.job.StepID) || artifacts[0].Name != "route-slug" {
+			t.Fatalf("artifacts=%+v err=%v", artifacts, listErr)
+		}
+	})
 }
 
 func TestWorkspaceHelperArtifactServiceRejectsArtifactPathEscapingWorkspace(t *testing.T) {

@@ -122,8 +122,10 @@ steps:
     run: npm ci && npm test
   - name: package
     depends_on: [test]
-    working_dir: app
-    run: mkdir -p ../dist && npm pack --pack-destination ../dist
+    run: >-
+      mkdir -p dist &&
+      (cd app && npm pack --pack-destination ../dist) &&
+      test -s dist/route-slug-1.0.0.tgz
     artifacts:
       - name: route-slug
         path: dist/route-slug-1.0.0.tgz
@@ -137,14 +139,14 @@ steps:
 | `runs-on` and `setup-node` | Alternative: commands run in an execution image with the tools they need. | Use the public Node 24 image with `sh`, Node, and npm. It is not the GitHub-hosted Ubuntu runner. An image tag can move; use an approved digest if you need an immutable environment. |
 | `run` and `working-directory` | Direct: `run` and `working_dir`. | Run npm from `app`. Install and test in one step so the test uses that step's `node_modules`. |
 | Ordered steps and `needs` | Direct for success-based ordering: implicit order or explicit `depends_on`. | `package` waits for `test` to succeed. Omitting `depends_on` gives the same order here. A nonempty list replaces implicit predecessors; `[]` makes a step a root. |
-| `upload-artifact` | Direct for collecting a file, with backend-dependent setup. | Declare the tarball on the producing step. The path is relative to the **workspace root**, not `working_dir`. Kubernetes needs artifact collection enabled separately. Verify that the artifact exists and can be downloaded. |
+| `upload-artifact` | Direct for collecting a file, with backend-dependent setup. | Start `package` at the workspace root and use `cd app` only inside the command. The command checks for the exact tarball under root `dist/`, where both collectors look for it. Kubernetes needs artifact collection enabled separately. Verify that the artifact can be downloaded. |
 | `actions/cache` | Alternative, with backend-dependent setup: Coyote has tool-specific cache presets, not arbitrary Actions cache keys and paths. | Leave caching off. `npm ci` must succeed without a warmed cache. |
 | `on: push` and `pull_request` | Configured on the saved job with an SCM integration, not in pipeline YAML. Event parity is not assumed. | Use **Run Now** or `coyote job run` only. Leave automatic triggers off for this walkthrough. |
 | Other `uses` actions, expression contexts, matrices, and service containers | Unsupported as direct pipeline syntax; no general equivalent is established here. | Replace an action with explicit commands or an appropriate image where possible. Keep the existing workflow for behavior you cannot reproduce. |
 
 **Ordering is not data transfer.** A dependency controls when a step can run. Workspace state is the files the execution backend makes available within a build; do not assume a shared writable directory or a merge of parallel workspaces. This packaging step needs only the committed files in `app`; it neither imports `node_modules` nor consumes generated files from `test`. A cache is optional reuse across executions, not a required input. An artifact is an explicitly collected output for download or separately configured consumption; declaring it does not attach it to a dependent step.
 
-See [Pipeline Language](../reference/pipeline.md) for YAML rules and [Jobs and Pipelines](jobs-and-pipelines.md) for execution settings.
+See [artifact paths in the pipeline reference](../reference/pipeline.md#artifact-paths) for how non-root steps and custom pipeline locations affect collection, and [Jobs and Pipelines](jobs-and-pipelines.md) for execution settings.
 
 ## Commit and configure the saved job
 

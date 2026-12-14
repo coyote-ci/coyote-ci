@@ -6,7 +6,7 @@ For a complete repository-backed example, see [Migrate a GitHub Actions workflow
 
 ## Commands and defaults
 
-Use `version: 1` and a nonempty `steps` list. Optional `pipeline` metadata includes a name and a default container image. Put shared `env` at the **top level**, not under `pipeline`. A shell step has a name and a `run` command (`command` is an alias). A step can override the image and individual environment keys, set `working_dir` relative to the workspace, and bound its runtime with a positive `timeout_seconds`.
+Use `version: 1` and a nonempty `steps` list. Optional `pipeline` metadata includes a name and a default container image. Put shared `env` at the **top level**, not under `pipeline`. A shell step has a name and a `run` command (`command` is an alias). A step can override the image and individual environment keys, set its command directory with `working_dir`, and bound its runtime with a positive `timeout_seconds`.
 
 ```yaml
 version: 1
@@ -23,11 +23,24 @@ steps:
     artifacts: [{name: proof, path: proof.txt}]
 ```
 
-Declare files to collect on their producing step. Artifact paths are workspace-relative; give a named output a concrete path rather than a wildcard. For top-level versioned declarations, `pipeline.application_version` and `pipeline.release`, see [application releases](../../backend/docs/application-releases.md). A step with `image_build` produces an image instead of executing a shell `run`; it is not how you select the container for a command. See [Kubernetes execution](../../backend/docs/kubernetes-execution.md) for backend requirements.
+A step with `image_build` produces an image instead of executing a shell `run`; it is not how you select the container for a command. See [Kubernetes execution](../../backend/docs/kubernetes-execution.md) for backend requirements.
+
+## Artifact paths
+
+The **workspace root** is the root of the build's files, including the repository checkout when there is one. The **effective command directory** is where Coyote starts `run`. For inline YAML and the default `.coyote/pipeline.yml`, `working_dir` is relative to the workspace root. For a custom repository pipeline file such as `services/api/ci.yml`, it is relative to the file's containing directory. Omitting `working_dir` or using `.` starts the command at that base. A shell `cd` changes the command's directory, not the directory recorded by Coyote.
+
+| Declaration | Local collection (including Docker) | Kubernetes artifact helper |
+| --- | --- | --- |
+| Step-level `artifacts` on a producing step | Relative to the workspace root, regardless of `working_dir`. | Relative to the step's effective command directory. |
+| Top-level `artifacts` for build-wide outputs | Relative to the workspace root for inline YAML or the default pipeline path. With a custom pipeline path, relative to its containing directory. | Relative to the workspace root, including with a custom pipeline path. |
+
+Prefer step-level declarations and exact paths for named outputs. For a portable step in inline YAML or the default repository pipeline, start at the workspace root, use `cd` inside `run` if needed, and write the output at the declared workspace-root path. With a custom nested pipeline file or a non-root `working_dir`, check the path rules for the actual backend. On Kubernetes, the operator must also enable artifact collection.
+
+For `pipeline.application_version`, `pipeline.release`, and the top-level declarations used to identify release outputs, see [application releases](../../backend/docs/application-releases.md).
 
 ## Command resource profiles
 
-Put `resource_profile` next to `run` on a command step, including a command inside a group:
+Put `resource_profile` next to `run` on a command step, including a command inside a group. This fragment belongs in a `version: 1` pipeline. To run it, use a Kubernetes worker, a project granted `compute-large`, an image with `make`, and a workspace with a `Makefile` in the command directory:
 
 ```yaml
 steps:
@@ -71,6 +84,8 @@ Omitting `depends_on` retains the implicit ordering. `depends_on: []` makes a st
 Supported presets are `go` (components `go-module` and `go-build`), `node` (component `node`) and `python-uv` (component `python-uv`). For example, `components: {go-build: pull}` on a Go cache restores compiler outputs without publishing them while leaving the module cache on the declaration's policy.
 
 Use a preset to reuse dependencies or tool caches. A cache miss must still produce a correct build. Set `pipeline.cache` for a default; a child's `cache` declaration **replaces the whole default**, it does not merge with it. Set `preset` in each declaration. `policy` controls restore/save: `pull` restores, `push` saves, `pull-push` does both (default), and `off` does neither. `components` overrides policy for a named component of the selected preset.
+
+Run this example in a repository with a Go module and packages to test and vet at the command base. Commit `go.sum` for the Go cache fingerprint when the module has external dependencies. To observe cache reuse, the operator must configure cache storage and, on Kubernetes, enable the trusted cache helpers.
 
 ```yaml
 version: 1

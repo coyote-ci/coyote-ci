@@ -31,7 +31,8 @@ import {
 import type { Build, BuildArtifact, BuildStep } from "../types";
 import { formatCompactTime } from "../utils/time";
 
-vi.mock("../auth-context", () => ({
+vi.mock("../auth-context", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../auth-context")>()),
   useAuth: () => ({
     authMode: "header",
     authStatus: "authenticated",

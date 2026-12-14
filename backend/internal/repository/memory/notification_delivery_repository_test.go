@@ -12,6 +12,47 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
+func TestCanDispatchPrivateDeliveryRequiresUnexpiredStoredClaim(t *testing.T) {
+	ledger := NewNotificationDeliveryRepository()
+	claimedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	expiresAt := claimedAt.Add(time.Minute)
+	owner := "worker"
+	claimed := domain.NotificationDelivery{
+		ID: "private-delivery", Status: domain.NotificationDeliveryStatusSending,
+		ClaimedAt: &claimedAt, ClaimedBy: &owner, ClaimExpiresAt: &expiresAt,
+	}
+	for _, test := range []struct {
+		name   string
+		stored *time.Time
+		now    time.Time
+		want   bool
+	}{
+		{name: "future", stored: &expiresAt, now: expiresAt.Add(-time.Nanosecond), want: true},
+		{name: "at expiry", stored: &expiresAt, now: expiresAt},
+		{name: "past", stored: &expiresAt, now: expiresAt.Add(time.Nanosecond)},
+		{name: "missing in storage", now: claimedAt},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stored := claimed
+			stored.ClaimExpiresAt = test.stored
+			ledger.deliveries[claimed.ID] = stored
+			if allowed, dispatchErr := ledger.CanDispatchPrivateDelivery(context.Background(), claimed, test.now); dispatchErr != nil || allowed != test.want {
+				t.Fatalf("dispatch allowed=%v, want %v: %v", allowed, test.want, dispatchErr)
+			}
+		})
+	}
+	ledger.deliveries[claimed.ID] = claimed
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if allowed, dispatchErr := ledger.CanDispatchPrivateDelivery(canceled, claimed, claimedAt); allowed || !errors.Is(dispatchErr, context.Canceled) {
+		t.Fatalf("canceled dispatch allowed=%v: %v", allowed, dispatchErr)
+	}
+	claimed.ClaimedBy = nil
+	if allowed, dispatchErr := ledger.CanDispatchPrivateDelivery(context.Background(), claimed, claimedAt); allowed || dispatchErr != nil {
+		t.Fatalf("unclaimed dispatch allowed=%v: %v", allowed, dispatchErr)
+	}
+}
+
 func TestNotificationDeliveryRepository_CreateGetUpdateAndErrors(t *testing.T) {
 	repo := NewNotificationDeliveryRepository()
 

@@ -1,4 +1,5 @@
 export type GlobalRole = "admin" | "user";
+export type HumanStatus = "active" | "inactive";
 export type ProjectMemberRole = "owner" | "maintainer" | "viewer";
 
 export interface User {
@@ -6,6 +7,7 @@ export interface User {
   email: string;
   display_name?: string | null;
   global_role: GlobalRole;
+  status: HumanStatus;
   created_at?: string;
   updated_at?: string;
 }
@@ -18,7 +20,7 @@ export interface MeResponse {
   auth_mode: "disabled" | "header" | "oidc";
   auth_method?: "header" | "oidc" | "api_token";
   email_verified: boolean | null;
-  user: User;
+  user: Omit<User, "status"> & { status?: HumanStatus };
 }
 
 export interface AuthConfigResponse {
@@ -77,6 +79,7 @@ export interface ProjectMember {
   user_id: string;
   email?: string;
   display_name?: string | null;
+  status?: HumanStatus;
   role: ProjectMemberRole;
   created_at: string;
   updated_at: string;

@@ -24,6 +24,10 @@ const (
 	AuditHumanUserPromote               AuditOperation = "human_user.promote"
 	AuditHumanUserDemote                AuditOperation = "human_user.demote"
 	AuditHumanUserDeleteAdmin           AuditOperation = "human_user.delete_admin"
+	AuditHumanUserDisable               AuditOperation = "human_user.disable"
+	AuditHumanUserReactivate            AuditOperation = "human_user.reactivate"
+	AuditHumanUserProvision             AuditOperation = "human_user.provision"
+	AuditHumanUserProfileUpdate         AuditOperation = "human_user.profile_update"
 	AuditHumanPATIssue                  AuditOperation = "human_pat.issue"
 	AuditHumanPATRevoke                 AuditOperation = "human_pat.revoke"
 )
@@ -68,6 +72,12 @@ type ServiceAccountDisableAuditMetadata struct {
 	RevokedCredentialCount int64 `json:"revoked_credential_count"`
 }
 
+type HumanUserDisableAuditMetadata struct {
+	RevokedCredentialCount int64 `json:"revoked_credential_count"`
+}
+
+func (HumanUserDisableAuditMetadata) isAuditMetadata() {}
+
 func (ServiceAccountCredentialIssueAuditMetadata) isAuditMetadata()  {}
 func (ServiceAccountCredentialRevokeAuditMetadata) isAuditMetadata() {}
 func (ServiceAccountDisableAuditMetadata) isAuditMetadata()          {}
@@ -78,7 +88,7 @@ func (event AuditEvent) ValidateMetadata() error {
 		if event.Operation == AuditHumanPATRevoke && event.CredentialID != nil && event.Actor.PrincipalID == event.TargetPrincipalID {
 			return nil
 		}
-		if event.Operation == AuditHumanPATRevoke || event.Operation == AuditHumanPATIssue {
+		if event.Operation == AuditHumanPATRevoke || event.Operation == AuditHumanPATIssue || event.Operation == AuditHumanUserDisable {
 			break
 		}
 		if event.Operation != AuditServiceAccountCredentialIssue && event.Operation != AuditServiceAccountCredentialRevoke {
@@ -105,6 +115,10 @@ func (event AuditEvent) ValidateMetadata() error {
 		}
 	case ServiceAccountDisableAuditMetadata:
 		if event.Operation == AuditServiceAccountDisable && metadata.RevokedCredentialCount >= 0 {
+			return nil
+		}
+	case HumanUserDisableAuditMetadata:
+		if event.Operation == AuditHumanUserDisable && metadata.RevokedCredentialCount >= 0 {
 			return nil
 		}
 	case ServiceAccountUpdateAuditMetadata:

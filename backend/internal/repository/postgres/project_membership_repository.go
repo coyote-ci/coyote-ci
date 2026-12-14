@@ -20,6 +20,18 @@ func NewProjectMembershipRepository(db *sql.DB) *ProjectMembershipRepository {
 }
 
 func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership domain.ProjectMembership) (domain.ProjectMembership, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return domain.ProjectMembership{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	principal, lockErr := lockHumanPrincipal(ctx, tx, membership.PrincipalID)
+	if lockErr != nil {
+		return domain.ProjectMembership{}, lockErr
+	}
+	if principal.status != domain.PrincipalStatusActive {
+		return domain.ProjectMembership{}, repository.ErrInactiveHumanIdentity
+	}
 	const query = `
 		INSERT INTO project_memberships (project_id, principal_id, role, created_at, updated_at)
 		SELECT $1, u.id, $3, $4, $5 FROM users u
@@ -31,7 +43,7 @@ func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership dom
 		RETURNING project_id, principal_id, role, created_at, updated_at
 	`
 
-	upserted, err := scanProjectMembership(r.db.QueryRowContext(ctx, query,
+	upserted, err := scanProjectMembership(tx.QueryRowContext(ctx, query,
 		membership.ProjectID,
 		membership.PrincipalID,
 		membership.Role,
@@ -43,6 +55,9 @@ func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership dom
 			return domain.ProjectMembership{}, repository.ErrUserNotFound
 		}
 		return domain.ProjectMembership{}, mapProjectMembershipWriteError(err)
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.ProjectMembership{}, commitErr
 	}
 	return upserted, nil
 }
@@ -98,9 +113,10 @@ func (r *ProjectMembershipRepository) ListByPrincipalID(ctx context.Context, pri
 
 func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, projectID string) (memberships []domain.ProjectMembershipWithUser, err error) {
 	const query = `
-		SELECT pm.project_id, pm.principal_id, pm.role, pm.created_at, pm.updated_at, u.email, u.display_name
+		SELECT pm.project_id, pm.principal_id, pm.role, pm.created_at, pm.updated_at, u.email, u.display_name, p.status
 		FROM project_memberships pm
 		JOIN users u ON u.id = pm.principal_id
+		JOIN principals p ON p.human_profile_id = u.id
 		WHERE pm.project_id = $1
 		ORDER BY u.email ASC, pm.principal_id ASC
 	`
@@ -123,8 +139,8 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 		}
 		memberships = append(memberships, membership)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, rowsErr
 	}
 	return memberships, nil
 }
@@ -178,6 +194,7 @@ func scanProjectMembershipWithUser(scanner rowScanner) (domain.ProjectMembership
 		&membership.UpdatedAt,
 		&membership.Email,
 		&displayName,
+		&membership.PrincipalStatus,
 	)
 	if err != nil {
 		return domain.ProjectMembershipWithUser{}, err

@@ -11,11 +11,12 @@ import (
 
 type NotificationPlanningRepository struct {
 	builds *BuildRepository
+	users  *UserRepository
 	ledger *NotificationDeliveryRepository
 }
 
-func NewNotificationPlanningRepository(builds *BuildRepository, ledger *NotificationDeliveryRepository) *NotificationPlanningRepository {
-	return &NotificationPlanningRepository{builds: builds, ledger: ledger}
+func NewNotificationPlanningRepository(builds *BuildRepository, users *UserRepository) *NotificationPlanningRepository {
+	return &NotificationPlanningRepository{builds: builds, users: users, ledger: users.notificationLedger}
 }
 
 func (r *NotificationPlanningRepository) ListUnplannedBuildIDs(ctx context.Context, after string, limit int) ([]string, error) {
@@ -46,10 +47,21 @@ func (r *NotificationPlanningRepository) CommitNotificationPlan(ctx context.Cont
 	if r.builds.notificationPlans[id] || r.builds.builds[id].Status != status || (status != domain.BuildStatusSuccess && status != domain.BuildStatusFailed) {
 		return false, nil
 	}
+	r.users.mu.RLock()
+	defer r.users.mu.RUnlock()
 	pending := NewNotificationDeliveryRepository()
 	for _, delivery := range deliveries {
 		if err := repository.ValidatePlannedNotification(id, status, delivery); err != nil {
 			return false, err
+		}
+		if delivery.DestinationKind != domain.NotificationDestinationKindSharedTarget {
+			if delivery.RecipientUserID == nil || delivery.PlannedRecipientGeneration <= 0 {
+				continue
+			}
+			user := r.users.users[*delivery.RecipientUserID]
+			if !user.HasValidHumanPrincipal() || user.PrincipalStatus != domain.PrincipalStatusActive || user.AuthGeneration != delivery.PlannedRecipientGeneration {
+				continue
+			}
 		}
 		delivery.ID = ""
 		if _, err := pending.createLocked(delivery); err != nil && err != repository.ErrNotificationDeliveryDuplicate {

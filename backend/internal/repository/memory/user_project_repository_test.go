@@ -63,13 +63,12 @@ func TestUserRepository_CRUDConflictAndOrdering(t *testing.T) {
 		t.Fatalf("unexpected profile: %+v", updated)
 	}
 
-	deleteErr := repo.Delete(ctx, generated.ID, nil)
-	if deleteErr != nil {
-		t.Fatalf("delete generated user: %v", deleteErr)
+	disabled, disableErr := repo.SetHumanStatus(ctx, generated.ID, domain.PrincipalStatusInactive, domain.AuditActor{}, time.Now())
+	if disableErr != nil || disabled.PrincipalStatus != domain.PrincipalStatusInactive {
+		t.Fatalf("disable generated user: %+v, %v", disabled, disableErr)
 	}
-	_, deletedErr := repo.GetByID(ctx, generated.ID)
-	if !errors.Is(deletedErr, repository.ErrUserNotFound) {
-		t.Fatalf("expected deleted user not found, got %v", deletedErr)
+	if repeated, repeatErr := repo.SetHumanStatus(ctx, generated.ID, domain.PrincipalStatusInactive, domain.AuditActor{}, time.Now()); repeatErr != nil || repeated.AuthGeneration != disabled.AuthGeneration || repeated.UpdatedAt != disabled.UpdatedAt {
+		t.Fatalf("repeated disable changed user: %+v, %v", repeated, repeatErr)
 	}
 }
 
@@ -229,16 +228,18 @@ func TestProjectMembershipRepository_ListsAndDeletesMemberships(t *testing.T) {
 		t.Fatalf("expected deleted membership not found, got %v", deletedErr)
 	}
 
-	deleteUserErr := userRepo.Delete(ctx, alice.ID, nil)
-	if deleteUserErr != nil {
-		t.Fatalf("delete alice: %v", deleteUserErr)
+	if _, disableErr := userRepo.SetHumanStatus(ctx, alice.ID, domain.PrincipalStatusInactive, domain.AuditActor{}, time.Now()); disableErr != nil {
+		t.Fatalf("disable alice: %v", disableErr)
 	}
-	afterCascade, afterCascadeErr := membershipRepo.ListByPrincipalID(ctx, alice.ID)
-	if afterCascadeErr != nil {
-		t.Fatalf("list alice memberships after delete: %v", afterCascadeErr)
+	retained, listErr := membershipRepo.ListByPrincipalID(ctx, alice.ID)
+	if listErr != nil || len(retained) != 2 {
+		t.Fatalf("disabled user's retained memberships: %+v, %v", retained, listErr)
 	}
-	if len(afterCascade) != 0 {
-		t.Fatalf("expected user delete to remove memberships, got %+v", afterCascade)
+	if _, grantErr := membershipRepo.Upsert(ctx, retained[0]); !errors.Is(grantErr, repository.ErrInactiveHumanIdentity) {
+		t.Fatalf("inactive grant update: %v", grantErr)
+	}
+	if removeErr := membershipRepo.Delete(ctx, retained[0].ProjectID, alice.ID); removeErr != nil {
+		t.Fatalf("inactive grant removal: %v", removeErr)
 	}
 
 	_, missingProjectErr := membershipRepo.Upsert(ctx, domain.ProjectMembership{ProjectID: "missing", PrincipalID: bob.ID})

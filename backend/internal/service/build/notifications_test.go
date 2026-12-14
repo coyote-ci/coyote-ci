@@ -303,7 +303,7 @@ func TestBuildService_FailBuild_UsesPersistedProvenanceForCommitAuthorNotificati
 	buildRepo := memoryrepo.NewBuildRepository()
 	deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
 	sender := &recordingEmailSender{}
-	userRepo := memoryrepo.NewUserRepository()
+	userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 	preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 	subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
 	user := mustCreateNotificationUser(t, userRepo, "author@example.com")
@@ -388,7 +388,7 @@ func TestBuildService_FailBuild_UsesPersistedProvenanceForCommitAuthorNotificati
 func TestBuildService_FailBuild_SendsCommitAuthorNotificationWhenUserOptedIn(t *testing.T) {
 	buildRepo := memoryrepo.NewBuildRepository()
 	deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
-	userRepo := memoryrepo.NewUserRepository()
+	userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 	preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 	subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
 	sender := &recordingEmailSender{}
@@ -693,7 +693,7 @@ func TestBuildNotificationService_NotifyTerminalBuild(t *testing.T) {
 	t.Run("failed builds can include commit author when enabled", func(t *testing.T) {
 		deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
 		sender := &recordingEmailSender{}
-		userRepo := memoryrepo.NewUserRepository()
+		userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 		preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 		subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
 		authorEmail := "author@example.com"
@@ -716,7 +716,7 @@ func TestBuildNotificationService_NotifyTerminalBuild(t *testing.T) {
 	t.Run("commit author recipient remains distinct from configured shared target", func(t *testing.T) {
 		deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
 		sender := &recordingEmailSender{}
-		userRepo := memoryrepo.NewUserRepository()
+		userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 		preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 		subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
 		authorEmail := "dev@example.com"

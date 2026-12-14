@@ -22,6 +22,9 @@ func (s *BuildNotificationService) sendTerminalNotification(ctx context.Context,
 		var shouldSend bool
 		var err error
 		delivery, shouldSend, err = s.prepareDelivery(ctx, build.ID, eventType, destination)
+		if errors.Is(err, repository.ErrNotificationDeliveryNotFound) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -31,7 +34,7 @@ func (s *BuildNotificationService) sendTerminalNotification(ctx context.Context,
 		var content notificationContent
 		var renderErr error
 		if destination.notificationTargetID != nil || destination.slackWorkspaceIntegrationID != nil {
-			destination, renderErr = s.rehydrateDestination(ctx, destination.deliveryIdentity(build.ID, eventType))
+			destination, renderErr = s.rehydrateDestination(ctx, delivery)
 		}
 		if renderErr == nil {
 			content, renderErr = s.renderNotificationContent(ctx, build, destination.transport)

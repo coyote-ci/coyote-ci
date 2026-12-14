@@ -12,6 +12,82 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
+func TestAPITokenService_MemoryDisablePermanentlyRevokesPATs(t *testing.T) {
+	ctx := context.Background()
+	users := memory.NewUserRepository()
+	tokens := memory.NewAPITokenRepository(users)
+	service := NewAPITokenService(tokens, users)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return now }
+	createUser := func(email string) domain.User {
+		t.Helper()
+		user, createErr := users.Create(ctx, domain.User{Email: email})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		return user
+	}
+	owner := createUser("owner@example.test")
+	other := createUser("other@example.test")
+	issue := func(userID, name string, expiresAt time.Time) CreatedAPIToken {
+		t.Helper()
+		created, createErr := service.CreateAPIToken(ctx, CreateAPITokenInput{
+			UserID: userID, Name: name, Scopes: []string{string(domain.APITokenScopeBuildRead)}, ExpiresAt: &expiresAt,
+		})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		return created
+	}
+	active := issue(owner.ID, "active", now.Add(time.Hour))
+	expired := issue(owner.ID, "expired", now.Add(time.Minute))
+	prior := issue(owner.ID, "previously revoked", now.Add(time.Hour))
+	unaffected := issue(other.ID, "unaffected", now.Add(time.Hour))
+	priorRevokedAt := now
+	if revokeErr := service.RevokeAPIToken(ctx, owner.ID, prior.Token.ID); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	checkAuth := func(token CreatedAPIToken, expected error) {
+		t.Helper()
+		if _, authErr := service.AuthenticateAPIToken(ctx, token.PlaintextToken); !errors.Is(authErr, expected) {
+			t.Fatalf("authenticate %s: got %v, want %v", token.Token.Name, authErr, expected)
+		}
+	}
+	checkAuth(active, nil)
+	now = now.Add(2 * time.Minute)
+	checkAuth(expired, ErrAPITokenExpired)
+	disabledAt := now
+	setStatus := func(status domain.PrincipalStatus) {
+		t.Helper()
+		if _, statusErr := users.SetHumanStatus(ctx, owner.ID, status, domain.AuditActor{}, now); statusErr != nil {
+			t.Fatal(statusErr)
+		}
+	}
+	setStatus(domain.PrincipalStatusInactive)
+	checkAuth(active, ErrAPITokenRevoked)
+	if _, issueErr := service.CreateAPIToken(ctx, CreateAPITokenInput{
+		UserID: owner.ID, Name: "inactive", Scopes: []string{string(domain.APITokenScopeBuildRead)},
+	}); !errors.Is(issueErr, repository.ErrInactiveHumanIdentity) {
+		t.Fatalf("issue while inactive: %v", issueErr)
+	}
+	now = now.Add(time.Minute)
+	setStatus(domain.PrincipalStatusInactive)
+	setStatus(domain.PrincipalStatusActive)
+	checkAuth(active, ErrAPITokenRevoked)
+	checkAuth(expired, ErrAPITokenRevoked)
+	checkAuth(unaffected, nil)
+	checkAuth(issue(owner.ID, "replacement", now.Add(time.Hour)), nil)
+	for _, entry := range []struct {
+		created CreatedAPIToken
+		want    time.Time
+	}{{active, disabledAt}, {expired, disabledAt}, {prior, priorRevokedAt}} {
+		stored, lookupErr := tokens.GetByHash(ctx, entry.created.Token.TokenHash)
+		if lookupErr != nil || stored.RevokedAt == nil || !stored.RevokedAt.Equal(entry.want) || !stored.UpdatedAt.Equal(entry.want) {
+			t.Fatalf("%s: wanted revocation at %v, got %v (updated %v), err %v", entry.created.Token.Name, entry.want, stored.RevokedAt, stored.UpdatedAt, lookupErr)
+		}
+	}
+}
+
 func TestAPITokenService_CreateStoresHashAndReturnsPlaintextOnce(t *testing.T) {
 	ctx := context.Background()
 	userRepo := memory.NewUserRepository()

@@ -57,6 +57,7 @@ type NotificationDelivery struct {
 	DestinationKey              string
 	NotificationTargetID        *string
 	RecipientUserID             *string
+	PlannedRecipientGeneration  int64 `json:"-"`
 	SlackWorkspaceIntegrationID *string
 	Recipient                   string
 	Status                      NotificationDeliveryStatus

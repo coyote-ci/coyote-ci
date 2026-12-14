@@ -88,13 +88,13 @@ func TestUserService_CreateListGetUpdateDelete(t *testing.T) {
 		t.Fatalf("unexpected updated user: %+v", updated)
 	}
 
-	err = service.DeleteUser(context.Background(), created.ID, nil)
-	if err != nil {
-		t.Fatalf("delete user failed: %v", err)
+	disabled, disableErr := service.SetHumanStatus(t.Context(), created.ID, domain.PrincipalStatusInactive, domain.AuditActor{})
+	if disableErr != nil || disabled.ID != created.ID || disabled.AuthGeneration != created.AuthGeneration+1 {
+		t.Fatalf("disable user: %+v, %v", disabled, disableErr)
 	}
-	_, err = service.GetUser(context.Background(), created.ID)
-	if !errors.Is(err, repository.ErrUserNotFound) {
-		t.Fatalf("expected ErrUserNotFound after delete, got %v", err)
+	reactivated, reactivateErr := service.SetHumanStatus(t.Context(), created.ID, domain.PrincipalStatusActive, domain.AuditActor{})
+	if reactivateErr != nil || reactivated.PrincipalStatus != domain.PrincipalStatusActive || reactivated.AuthGeneration != disabled.AuthGeneration {
+		t.Fatalf("reactivate user: %+v, %v", reactivated, reactivateErr)
 	}
 }
 
@@ -107,8 +107,8 @@ func TestUserService_LastActiveHumanAdministratorConflict(t *testing.T) {
 	if _, updateErr := users.UpdateUser(t.Context(), admin.ID, UpdateUserInput{GlobalRole: strPtr("user")}); !errors.Is(updateErr, repository.ErrLastActiveHumanAdministrator) {
 		t.Fatalf("demotion sentinel: %v", updateErr)
 	}
-	if deleteErr := users.DeleteUser(t.Context(), admin.ID, nil); !errors.Is(deleteErr, repository.ErrLastActiveHumanAdministrator) {
-		t.Fatalf("deletion sentinel: %v", deleteErr)
+	if _, disableErr := users.SetHumanStatus(t.Context(), admin.ID, domain.PrincipalStatusInactive, domain.AuditActor{}); !errors.Is(disableErr, repository.ErrLastActiveHumanAdministrator) {
+		t.Fatalf("disable sentinel: %v", disableErr)
 	}
 	if current, getErr := users.GetUser(t.Context(), admin.ID); getErr != nil || current.Email != admin.Email || current.GlobalRole != admin.GlobalRole {
 		t.Fatalf("conflict changed the administrator: %+v, %v", current, getErr)

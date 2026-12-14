@@ -63,6 +63,7 @@ type notificationProjectRepository interface {
 
 type notificationDeliveryRepository interface {
 	AcquireForDelivery(ctx context.Context, input repository.NotificationDeliveryClaimInput) (repository.NotificationDeliveryClaimResult, error)
+	CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery, now time.Time) (bool, error)
 	ListRecoverable(ctx context.Context, input repository.NotificationDeliveryRecoverableScanInput) ([]domain.NotificationDelivery, error)
 	MarkSent(ctx context.Context, input repository.NotificationDeliveryMarkSentInput) (repository.NotificationDeliveryUpdateResult, error)
 	RecordRetryableFailure(ctx context.Context, input repository.NotificationDeliveryRecordFailureInput) (repository.NotificationDeliveryUpdateResult, error)
@@ -79,6 +80,7 @@ type notificationSubscriptionRepository interface {
 
 type notificationUserRepository interface {
 	GetByEmail(ctx context.Context, email string) (domain.User, error)
+	GetByID(ctx context.Context, id string) (domain.User, error)
 }
 
 type notificationPreferenceRepository interface {
@@ -122,6 +124,7 @@ type notificationDestination struct {
 	destinationKey              string
 	notificationTargetID        *string
 	recipientUserID             *string
+	recipientGeneration         int64
 	slackWorkspaceIntegrationID *string
 	recipient                   string
 	emailRecipient              string

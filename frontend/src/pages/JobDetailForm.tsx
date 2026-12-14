@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listSourceCredentials, updateJob } from "../api";
+import { captureAuthCacheSession } from "../auth-context";
 import {
   ManagedBuildImageFields,
   type ManagedBuildImageValue,
@@ -151,8 +152,10 @@ function JobDetailForm({
     onMutate: () => {
       setErrorMessage(null);
       setSuccessMessage("");
+      return captureAuthCacheSession(queryClient);
     },
-    onSuccess: async (updated) => {
+    onSuccess: async (updated, _input, sessionIsCurrent) => {
+      if (!sessionIsCurrent?.()) return;
       queryClient.setQueryData(["job", updated.id], updated);
       onSaved();
       setSuccessMessage("Job saved.");

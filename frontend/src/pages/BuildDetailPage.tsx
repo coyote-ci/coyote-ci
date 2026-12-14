@@ -16,6 +16,7 @@ import {
   getBuildSteps,
   rerunBuild,
 } from "../api";
+import { captureAuthCacheSession } from "../auth-context";
 import { PageHeader } from "../components/PageHeader";
 import { StatusBadge } from "../components/StatusBadge";
 import { BuildArtifactsSection } from "../components/BuildArtifactsSection";
@@ -195,14 +196,16 @@ export function BuildDetailPage() {
 
   const rerunBuildMutation = useMutation({
     mutationFn: () => rerunBuild(id!),
-    onSuccess: async (newBuild) => {
+    onMutate: () => captureAuthCacheSession(queryClient),
+    onSuccess: async (newBuild, _input, sessionIsCurrent) => {
+      if (!sessionIsCurrent?.()) return;
       queryClient.setQueryData(["build", newBuild.id], newBuild);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["build", id] }),
         queryClient.invalidateQueries({ queryKey: ["queue"] }),
         queryClient.invalidateQueries({ queryKey: ["builds"] }),
       ]);
-      navigate(`/builds/${newBuild.id}`);
+      if (sessionIsCurrent()) navigate(`/builds/${newBuild.id}`);
     },
   });
 

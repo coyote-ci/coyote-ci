@@ -58,7 +58,7 @@ func NewServiceAccountHandler(accounts *service.ServiceAccountService, credentia
 // @Router /admin/service-accounts/{id}/credentials [post]
 func (handler *ServiceAccountHandler) IssueCredential(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	input, ok := decodeServiceAccountRequest[api.IssueServiceAccountCredentialRequest](w, r)
+	input, ok := decodeStrictJSONRequest[api.IssueServiceAccountCredentialRequest](w, r)
 	if !ok {
 		return
 	}
@@ -195,7 +195,7 @@ func (handler *ServiceAccountHandler) sameOrigin(r *http.Request) bool {
 // @Failure 400,401,403,409,500,503 {object} api.ErrorResponse
 // @Router /admin/service-accounts [post]
 func (handler *ServiceAccountHandler) Create(w http.ResponseWriter, r *http.Request) {
-	input, ok := decodeServiceAccountRequest[api.CreateServiceAccountRequest](w, r)
+	input, ok := decodeStrictJSONRequest[api.CreateServiceAccountRequest](w, r)
 	if !ok {
 		return
 	}
@@ -258,7 +258,7 @@ func (handler *ServiceAccountHandler) Get(w http.ResponseWriter, r *http.Request
 // @Failure 400,401,403,404,500,503 {object} api.ErrorResponse
 // @Router /admin/service-accounts/{id} [patch]
 func (handler *ServiceAccountHandler) Update(w http.ResponseWriter, r *http.Request) {
-	input, ok := decodeServiceAccountRequest[api.UpdateServiceAccountRequest](w, r)
+	input, ok := decodeStrictJSONRequest[api.UpdateServiceAccountRequest](w, r)
 	if !ok {
 		return
 	}
@@ -284,7 +284,7 @@ func (handler *ServiceAccountHandler) Update(w http.ResponseWriter, r *http.Requ
 // @Failure 400,401,403,404,500,503 {object} api.ErrorResponse
 // @Router /admin/service-accounts/{id}/projects/{projectID} [put]
 func (handler *ServiceAccountHandler) Grant(w http.ResponseWriter, r *http.Request) {
-	input, ok := decodeServiceAccountRequest[api.GrantServiceAccountProjectRequest](w, r)
+	input, ok := decodeStrictJSONRequest[api.GrantServiceAccountProjectRequest](w, r)
 	if !ok {
 		return
 	}
@@ -346,7 +346,7 @@ func serviceAccountActor(r *http.Request) domain.AuditActor {
 	return actor
 }
 
-func decodeServiceAccountRequest[T any](w http.ResponseWriter, r *http.Request) (*T, bool) {
+func decodeStrictJSONRequest[T any](w http.ResponseWriter, r *http.Request) (*T, bool) {
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	var input *T

@@ -310,7 +310,7 @@ func main() {
 	artifactHandler.SetAuthorization(authMode, projectMembershipService)
 	jobHandler.SetAuthorization(authMode, projectMembershipService)
 	projectHandler.SetAuthorization(authMode, projectMembershipService)
-	userHandler := handler.NewUserHandler(userService, authMode)
+	userHandler := handler.NewUserHandler(userService, authMode).WithAdministration(projectMembershipService, cfg.PublicURL)
 	serviceAccountRepo := repositorypostgres.NewServiceAccountRepository(db)
 	serviceAccountService := service.NewServiceAccountService(serviceAccountRepo)
 	credentialService := service.NewServiceAccountCredentialService(serviceAccountRepo, machineCredentials.Enabled, machineCredentials.DefaultLifetime, machineCredentials.MaxLifetime)

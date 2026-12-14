@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -40,7 +41,7 @@ func (r *NotificationDeliveryRepository) ListUnplannedBuildIDs(ctx context.Conte
 }
 
 func (r *NotificationDeliveryRepository) CommitNotificationPlan(ctx context.Context, buildID string, status domain.BuildStatus, deliveries []domain.NotificationDelivery) (bool, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return false, err
 	}
@@ -53,9 +54,38 @@ func (r *NotificationDeliveryRepository) CommitNotificationPlan(ctx context.Cont
 	if err != nil {
 		return false, err
 	}
+	generations := make(map[string]int64)
+	var recipients []string
 	for _, delivery := range deliveries {
 		if validationErr := repository.ValidatePlannedNotification(buildID, status, delivery); validationErr != nil {
 			return false, validationErr
+		}
+		if delivery.DestinationKind != domain.NotificationDestinationKindSharedTarget && delivery.RecipientUserID != nil && delivery.PlannedRecipientGeneration > 0 {
+			id := *delivery.RecipientUserID
+			if _, seen := generations[id]; !seen {
+				generations[id] = 0
+				recipients = append(recipients, id)
+			}
+		}
+	}
+	sort.Strings(recipients)
+	for _, id := range recipients {
+		principal, lockErr := lockHumanPrincipal(ctx, tx, id)
+		if lockErr != nil && !errors.Is(lockErr, repository.ErrUserNotFound) {
+			return false, lockErr
+		}
+		if lockErr == nil && principal.status == domain.PrincipalStatusActive {
+			var generation int64
+			if readErr := tx.QueryRowContext(ctx, `SELECT auth_generation FROM users WHERE id=$1`, id).Scan(&generation); readErr != nil {
+				return false, readErr
+			}
+			generations[id] = generation
+		}
+	}
+	for _, delivery := range deliveries {
+		if delivery.DestinationKind != domain.NotificationDestinationKindSharedTarget && (delivery.RecipientUserID == nil ||
+			delivery.PlannedRecipientGeneration <= 0 || generations[*delivery.RecipientUserID] != delivery.PlannedRecipientGeneration) {
+			continue
 		}
 		_, insertErr := tx.ExecContext(ctx, `INSERT INTO notification_deliveries (
 			id, build_id, event_type, transport, destination_kind, destination_key,

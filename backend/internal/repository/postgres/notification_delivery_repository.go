@@ -160,21 +160,74 @@ const notificationDeliveryRecordFailureQuery = `
 
 const notificationDeliveryAcquireLookupDelay = 10 * time.Millisecond
 
+const notificationDeliverySuppressPrivateFields = `
+	SET status = 'failed_permanent', attempts = GREATEST(attempts, 1), updated_at = $2,
+	    claimed_at = NULL, claim_expires_at = NULL, claimed_by = NULL, next_attempt_at = NULL,
+	    failure_category = 'permanent', failure_reason = $3, last_error = NULL
+`
+
+func suppressPrivateNotificationDeliveries(ctx context.Context, tx *sql.Tx, user domain.User, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `UPDATE notification_deliveries`+notificationDeliverySuppressPrivateFields+`
+		WHERE status IN ('pending', 'retry_waiting', 'sending')
+		  AND destination_kind IN ('personal_email', 'slack_identity')
+		  AND recipient_user_id = $1`, user.ID, now, "inactive_human_recipient")
+	return err
+}
+
+func (r *NotificationDeliveryRepository) CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery, _ time.Time) (bool, error) {
+	var allowed bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM notification_deliveries d
+		JOIN principals p ON p.human_profile_id = d.recipient_user_id
+		WHERE d.id = $1 AND d.status = 'sending' AND d.claimed_by = $2 AND d.claimed_at = $3
+		  AND d.recipient_user_id = $4 AND p.kind = 'human' AND p.status = 'active'
+		  AND d.claim_expires_at > statement_timestamp()
+	)`, delivery.ID, delivery.ClaimedBy, delivery.ClaimedAt, delivery.RecipientUserID).Scan(&allowed)
+	return allowed, err
+}
+
 func (r *NotificationDeliveryRepository) AcquireForDelivery(ctx context.Context, input repository.NotificationDeliveryClaimInput) (repository.NotificationDeliveryClaimResult, error) {
 	delivery, now, claimOwner, claimDuration, err := normalizePostgresNotificationClaimInput(input)
 	if err != nil {
 		return repository.NotificationDeliveryClaimResult{}, err
 	}
 
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return repository.NotificationDeliveryClaimResult{}, err
 	}
 	defer func() {
 		_ = tx.Rollback()
 	}()
+	private := delivery.DestinationKind != domain.NotificationDestinationKindSharedTarget
+	key := []any{delivery.BuildID, delivery.EventType, delivery.Transport, delivery.DestinationKey}
+	var recipientID sql.NullString
+	var ineligibleReason string
+	if private {
+		lookupErr := tx.QueryRowContext(ctx, `SELECT recipient_user_id FROM notification_deliveries
+			WHERE build_id=$1 AND event_type=$2 AND transport=$3 AND destination_key=$4`, key...).Scan(&recipientID)
+		if errors.Is(lookupErr, sql.ErrNoRows) {
+			return repository.NotificationDeliveryClaimResult{}, repository.ErrNotificationDeliveryNotFound
+		}
+		if lookupErr != nil {
+			return repository.NotificationDeliveryClaimResult{}, lookupErr
+		}
+		ineligibleReason = "unresolved_human_recipient"
+		if recipientID.Valid {
+			principal, lockErr := lockHumanPrincipal(ctx, tx, recipientID.String)
+			switch {
+			case errors.Is(lockErr, repository.ErrUserNotFound):
+			case lockErr != nil:
+				return repository.NotificationDeliveryClaimResult{}, lockErr
+			case principal.status != domain.PrincipalStatusActive:
+				ineligibleReason = "inactive_human_recipient"
+			default:
+				ineligibleReason = ""
+			}
+		}
+	}
 
-	if !input.ExistingOnly {
+	if !input.ExistingOnly && !private {
 		if strings.TrimSpace(delivery.ID) == "" {
 			delivery.ID = uuid.NewString()
 		}
@@ -219,10 +272,7 @@ func (r *NotificationDeliveryRepository) AcquireForDelivery(ctx context.Context,
 	existing, err := scanNotificationDelivery(tx.QueryRowContext(
 		ctx,
 		notificationDeliverySelectForClaimQuery,
-		delivery.BuildID,
-		string(delivery.EventType),
-		string(delivery.Transport),
-		delivery.DestinationKey,
+		key...,
 	))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -230,10 +280,21 @@ func (r *NotificationDeliveryRepository) AcquireForDelivery(ctx context.Context,
 		}
 		return repository.NotificationDeliveryClaimResult{}, err
 	}
+	if existing.DestinationKind != delivery.DestinationKind {
+		return repository.NotificationDeliveryClaimResult{}, repository.ErrNotificationDeliveryNotFound
+	}
+	if private && (existing.RecipientUserID == nil || !recipientID.Valid || *existing.RecipientUserID != recipientID.String) {
+		ineligibleReason = "unresolved_human_recipient"
+	}
 
 	claimOutcome := repository.NotificationDeliveryClaimOutcomeFromExisting(existing, now)
 	var updated domain.NotificationDelivery
 	switch {
+	case ineligibleReason != "" && (existing.Status == domain.NotificationDeliveryStatusPending ||
+		existing.Status == domain.NotificationDeliveryStatusRetryWaiting || existing.Status == domain.NotificationDeliveryStatusSending):
+		updated, err = scanNotificationDelivery(tx.QueryRowContext(ctx, `UPDATE notification_deliveries`+
+			notificationDeliverySuppressPrivateFields+`WHERE id = $1 RETURNING `+notificationDeliveryColumns, existing.ID, now, ineligibleReason))
+		claimOutcome = repository.NotificationDeliveryClaimOutcomePermanentlyFailed
 	case existing.Status == domain.NotificationDeliveryStatusSending && claimOutcome == repository.NotificationDeliveryClaimOutcomeAttemptsExhausted:
 		updated, err = scanNotificationDelivery(tx.QueryRowContext(ctx, notificationDeliveryRecordFailureQuery,
 			existing.ID, existing.ClaimedBy, existing.ClaimedAt, domain.NotificationDeliveryStatusFailedExhausted, now, nil,

@@ -1,11 +1,12 @@
 import { createContext, useContext } from "react";
-import type { AuthConfigResponse, MeResponse, User } from "./types/identity";
+import type { QueryClient } from "@tanstack/react-query";
+import type { AuthConfigResponse, MeResponse } from "./types/identity";
 
 export type AuthStatus =
   "loading" | "authenticated" | "unauthenticated" | "error";
 
 export interface AuthContextValue {
-  currentUser: User | null;
+  currentUser: MeResponse["user"] | null;
   authMode: AuthConfigResponse["auth_mode"] | MeResponse["auth_mode"] | null;
   authMethod?: MeResponse["auth_method"];
   authStatus: AuthStatus;
@@ -14,10 +15,21 @@ export interface AuthContextValue {
   loginAvailable: boolean;
   login: () => void;
   logout: () => Promise<void>;
-  refreshCurrentUser: () => Promise<void>;
+  refreshCurrentUser: (options?: { sessionInvalidated: true }) => Promise<void>;
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null);
+
+const cacheSessions = new WeakMap<QueryClient, symbol>();
+
+export function captureAuthCacheSession(client: QueryClient) {
+  const session = cacheSessions.get(client);
+  return () => cacheSessions.get(client) === session;
+}
+
+export function retireAuthCacheSession(client: QueryClient) {
+  cacheSessions.set(client, Symbol());
+}
 
 export function canManageServiceAccounts(auth: AuthContextValue): boolean {
   return (

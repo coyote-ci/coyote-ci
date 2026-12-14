@@ -314,26 +314,39 @@ function ProjectSettingsSection({ id }: { id: string }) {
   });
 
   const { data: users, error: usersError } = useQuery({
-    queryKey: ["users"],
-    queryFn: listUsers,
+    queryKey: ["users", "active"],
+    queryFn: () => listUsers("active"),
   });
 
+  async function refreshMembership(userID: string) {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["projectMembers", id] }),
+      queryClient.invalidateQueries({ queryKey: ["users"] }),
+      queryClient.invalidateQueries({ queryKey: ["user", userID] }),
+      queryClient.invalidateQueries({ queryKey: ["userMemberships", userID] }),
+    ]);
+  }
+
+  async function showMembershipError(error: Error, userID: string) {
+    setMemberError(
+      formatAPIErrorMessage(
+        error,
+        "You do not have permission to manage project members.",
+      ),
+    );
+    if (isAPIErrorStatus(error, 409)) await refreshMembership(userID);
+  }
+
   const addMemberMutation = useMutation({
-    mutationFn: () =>
-      upsertProjectMember(id!, memberUserID.trim(), selectedRole),
+    mutationFn: (userID: string) =>
+      upsertProjectMember(id, userID, selectedRole),
     onMutate: () => setMemberError(null),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["projectMembers", id] });
+    onSuccess: async (_, userID) => {
+      await refreshMembership(userID);
       setMemberUserID("");
       setSelectedRole("viewer");
     },
-    onError: (mutationError) =>
-      setMemberError(
-        formatAPIErrorMessage(
-          mutationError,
-          "You do not have permission to manage project members.",
-        ),
-      ),
+    onError: showMembershipError,
   });
 
   const updateMemberMutation = useMutation({
@@ -343,42 +356,35 @@ function ProjectSettingsSection({ id }: { id: string }) {
     }: {
       userID: string;
       role: ProjectMemberRole;
-    }) => updateProjectMember(id!, userID, role),
+    }) => updateProjectMember(id, userID, role),
     onMutate: () => setMemberError(null),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["projectMembers", id] });
-    },
-    onError: (mutationError) =>
-      setMemberError(
-        formatAPIErrorMessage(
-          mutationError,
-          "You do not have permission to manage project members.",
-        ),
-      ),
+    onSuccess: (_, { userID }) => refreshMembership(userID),
+    onError: (error, { userID }) => showMembershipError(error, userID),
   });
 
   const deleteMemberMutation = useMutation({
-    mutationFn: (userID: string) => deleteProjectMember(id!, userID),
+    mutationFn: (userID: string) => deleteProjectMember(id, userID),
     onMutate: () => setMemberError(null),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["projectMembers", id] });
-    },
-    onError: (mutationError) =>
-      setMemberError(
-        formatAPIErrorMessage(
-          mutationError,
-          "You do not have permission to manage project members.",
-        ),
-      ),
+    onSuccess: (_, userID) => refreshMembership(userID),
+    onError: showMembershipError,
   });
+
+  const inactiveUsers = new Set(
+    members
+      ?.filter((member) => member.status === "inactive")
+      .map((member) => member.user_id),
+  );
+  const selectedUserInactive = inactiveUsers.has(memberUserID.trim());
 
   const onAddMember = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!memberUserID.trim()) {
+    const userID = memberUserID.trim();
+    if (!userID) {
       setMemberError("User ID is required.");
       return;
     }
-    addMemberMutation.mutate();
+    if (selectedUserInactive || addMemberMutation.isPending) return;
+    addMemberMutation.mutate(userID);
   };
 
   return (
@@ -390,7 +396,11 @@ function ProjectSettingsSection({ id }: { id: string }) {
             User suggestions unavailable. Enter a known user ID.
           </p>
         )}
-        {memberError && <p className="error-text">{memberError}</p>}
+        {memberError && (
+          <p className="error-text" role="alert">
+            {memberError}
+          </p>
+        )}
         <form className="queue-build-form" onSubmit={onAddMember}>
           <label htmlFor="project-member-user">User ID</label>
           <input
@@ -402,11 +412,16 @@ function ProjectSettingsSection({ id }: { id: string }) {
             placeholder="Existing user id"
           />
           <datalist id="project-member-users">
-            {users?.map((user) => (
-              <option key={user.id} value={user.id}>
-                {user.email}
-              </option>
-            ))}
+            {users
+              ?.filter(
+                (user) =>
+                  user.status === "active" && !inactiveUsers.has(user.id),
+              )
+              .map((user) => (
+                <option key={user.id} value={user.id}>
+                  {user.email}
+                </option>
+              ))}
           </datalist>
           <label htmlFor="project-member-role">Role</label>
           <select
@@ -421,10 +436,18 @@ function ProjectSettingsSection({ id }: { id: string }) {
             <option value="maintainer">maintainer</option>
             <option value="owner">owner</option>
           </select>
-          <button type="submit" disabled={addMemberMutation.isPending}>
+          <button
+            type="submit"
+            disabled={addMemberMutation.isPending || selectedUserInactive}
+          >
             {addMemberMutation.isPending ? "Adding…" : "Add Member"}
           </button>
         </form>
+        {selectedUserInactive && (
+          <p className="subtle-text">
+            Inactive users cannot receive or change project grants.
+          </p>
+        )}
 
         {membersLoading && <p>Loading members…</p>}
         {membersError && (
@@ -445,6 +468,7 @@ function ProjectSettingsSection({ id }: { id: string }) {
               <tr>
                 <th>User</th>
                 <th>Display Name</th>
+                <th>Status</th>
                 <th>Role</th>
                 <th>Actions</th>
               </tr>
@@ -455,6 +479,13 @@ function ProjectSettingsSection({ id }: { id: string }) {
                   <td>{member.email || member.user_id}</td>
                   <td>{member.display_name || "—"}</td>
                   <td>
+                    {member.status === "inactive"
+                      ? "Inactive"
+                      : member.status === "active"
+                        ? "Active"
+                        : "Unknown"}
+                  </td>
+                  <td>
                     <select
                       aria-label={`Role for ${member.email || member.user_id}`}
                       value={member.role}
@@ -464,7 +495,10 @@ function ProjectSettingsSection({ id }: { id: string }) {
                           role: event.target.value as ProjectMemberRole,
                         })
                       }
-                      disabled={updateMemberMutation.isPending}
+                      disabled={
+                        updateMemberMutation.isPending ||
+                        member.status === "inactive"
+                      }
                     >
                       <option value="viewer">viewer</option>
                       <option value="maintainer">maintainer</option>

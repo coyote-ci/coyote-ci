@@ -1597,6 +1597,11 @@ definitions:
         type: string
       role:
         type: string
+      status:
+        enum:
+        - active
+        - inactive
+        type: string
       updated_at:
         type: string
       user_id:
@@ -2317,7 +2322,8 @@ definitions:
   api.UpdateUserRequest:
     properties:
       display_name:
-        $ref: '#/definitions/api.StringPatch'
+        type: string
+        x-nullable: true
       global_role:
         type: string
     type: object
@@ -2354,6 +2360,11 @@ definitions:
       global_role:
         type: string
       id:
+        type: string
+      status:
+        enum:
+        - active
+        - inactive
         type: string
       updated_at:
         type: string
@@ -5257,7 +5268,8 @@ paths:
       - projects
   /projects/{id}/members:
     get:
-      description: Lists project memberships with basic user fields.
+      description: Lists project memberships with basic human profile fields and active
+        or inactive status.
       parameters:
       - description: Project ID
         in: path
@@ -5358,6 +5370,10 @@ paths:
           description: Not Found
           schema:
             $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Inactive human recipient
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -5403,6 +5419,10 @@ paths:
             $ref: '#/definitions/api.ErrorResponse'
         "404":
           description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Inactive human recipient
           schema:
             $ref: '#/definitions/api.ErrorResponse'
         "500":
@@ -6046,6 +6066,14 @@ paths:
   /users:
     get:
       description: Lists Coyote users.
+      parameters:
+      - description: Human principal status
+        enum:
+        - active
+        - inactive
+        in: query
+        name: status
+        type: string
       produces:
       - application/json
       responses:
@@ -6053,6 +6081,10 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/api.UserListEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
         "403":
           description: Forbidden
           schema:
@@ -6102,36 +6134,6 @@ paths:
       tags:
       - users
   /users/{id}:
-    delete:
-      description: Deletes a user and cascades project memberships in durable storage.
-      parameters:
-      - description: User ID
-        in: path
-        name: id
-        required: true
-        type: string
-      responses:
-        "204":
-          description: No Content
-        "403":
-          description: Forbidden
-          schema:
-            $ref: '#/definitions/api.ErrorResponse'
-        "404":
-          description: Not Found
-          schema:
-            $ref: '#/definitions/api.ErrorResponse'
-        "409":
-          description: Last active human administrator
-          schema:
-            $ref: '#/definitions/api.ErrorResponse'
-        "500":
-          description: Internal Server Error
-          schema:
-            $ref: '#/definitions/api.ErrorResponse'
-      summary: Delete user
-      tags:
-      - users
     get:
       description: Returns one user.
       parameters:
@@ -6207,6 +6209,126 @@ paths:
           schema:
             $ref: '#/definitions/api.ErrorResponse'
       summary: Update user
+      tags:
+      - users
+  /users/{id}/disable:
+    post:
+      description: Disables access and revokes personal credentials without deleting
+        the user. Requires an authenticated human administrator and a same-origin
+        browser request.
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.UserEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Disable a human user
+      tags:
+      - users
+  /users/{id}/memberships:
+    get:
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ProjectMembershipListEnvelope'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List a human user's retained project memberships
+      tags:
+      - users
+  /users/{id}/reactivate:
+    post:
+      description: Restores access without restoring revoked credentials or previous
+        sessions. Requires an authenticated human administrator and a same-origin
+        browser request.
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.UserEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Reactivate a human user
       tags:
       - users
   /webhooks/github/apps/{registrationID}:

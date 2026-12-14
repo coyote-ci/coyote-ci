@@ -30,7 +30,7 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 		t.Fatal(createErr)
 	}
 	t.Cleanup(func() {
-		if deleteErr := users.Delete(context.Background(), userID, nil); deleteErr != nil && !errors.Is(deleteErr, repository.ErrUserNotFound) {
+		if _, deleteErr := db.Exec(`DELETE FROM principals WHERE id=$1`, userID); deleteErr != nil {
 			t.Error(deleteErr)
 		}
 		if _, cleanupErr := db.Exec(`DELETE FROM audit_events WHERE target_principal_id=$1`, userID); cleanupErr != nil {
@@ -110,7 +110,7 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 	if _, authErr := tokens.AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, service.ErrAPITokenRevoked) {
 		t.Fatalf("revoked persisted token: %v", authErr)
 	}
-	if deleteErr := users.Delete(ctx, userID, nil); deleteErr != nil {
+	if _, deleteErr := db.ExecContext(ctx, `DELETE FROM principals WHERE id=$1`, userID); deleteErr != nil {
 		t.Fatal(deleteErr)
 	}
 	if _, lookupErr := repo.GetByHash(ctx, token.TokenHash); !errors.Is(lookupErr, repository.ErrAPITokenNotFound) {
@@ -152,6 +152,7 @@ func TestAPITokenIssuanceLocksPrincipalPostgres(t *testing.T) {
 			if _, isolationErr := issuer.ExecContext(ctx, `SET default_transaction_isolation TO 'read committed'`); isolationErr != nil {
 				t.Fatal(isolationErr)
 			}
+			mutator, mutatorPID := humanAuthTestConnection(t, ctx)
 			blocker, err := db.BeginTx(ctx, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -161,10 +162,17 @@ func TestAPITokenIssuanceLocksPrincipalPostgres(t *testing.T) {
 			if readErr := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); readErr != nil {
 				t.Fatal(readErr)
 			}
-			if _, lockErr := lockHumanPrincipal(ctx, blocker, owner.ID); lockErr != nil {
+			if _, lockErr := blocker.ExecContext(ctx, `LOCK TABLE audit_events IN SHARE MODE`); lockErr != nil {
 				t.Fatal(lockErr)
 			}
 			now := time.Now().UTC()
+			disabled := make(chan error, 1)
+			go func() {
+				_, disableErr := NewUserRepository(mutator).SetHumanStatus(ctx, owner.ID, domain.PrincipalStatusInactive,
+					domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()}, now)
+				disabled <- disableErr
+			}()
+			waitForHumanAuthBlock(t, ctx, db, mutatorPID, blockerPID)
 			tokenID := uuid.NewString()
 			token := domain.APIToken{ID: tokenID, UserID: owner.ID, Name: "lock fixture", Scopes: domain.APITokenScopes(),
 				TokenHash: service.HashAPIToken(tokenID), TokenPrefix: "fixture", CreatedAt: now, UpdatedAt: now}
@@ -183,7 +191,7 @@ func TestAPITokenIssuanceLocksPrincipalPostgres(t *testing.T) {
 			defer poll.Stop()
 			for {
 				var waiting bool
-				if readErr := db.QueryRowContext(ctx, `SELECT $2::int = ANY(pg_blocking_pids($1))`, issuerPID, blockerPID).Scan(&waiting); readErr != nil {
+				if readErr := db.QueryRowContext(ctx, `SELECT $2::int = ANY(pg_blocking_pids($1))`, issuerPID, mutatorPID).Scan(&waiting); readErr != nil {
 					t.Fatal(readErr)
 				}
 				if waiting {
@@ -197,11 +205,11 @@ func TestAPITokenIssuanceLocksPrincipalPostgres(t *testing.T) {
 				case <-poll.C:
 				}
 			}
-			if _, statusErr := blocker.ExecContext(ctx, `UPDATE principals SET status='inactive' WHERE id=$1`, owner.ID); statusErr != nil {
-				t.Fatal(statusErr)
-			}
 			if commitErr := blocker.Commit(); commitErr != nil {
 				t.Fatal(commitErr)
+			}
+			if disableErr := <-disabled; disableErr != nil {
+				t.Fatal(disableErr)
 			}
 			if issueErr := <-result; !errors.Is(issueErr, repository.ErrInactiveHumanIdentity) {
 				t.Fatalf("issuance did not see the committed inactive owner: %v", issueErr)
@@ -254,7 +262,8 @@ func TestAPITokenIssuanceBeforeDeactivationPostgres(t *testing.T) {
 			waitForHumanAuthBlock(t, ctx, db, issuerPID, gatePID)
 			deactivated := make(chan error, 1)
 			go func() {
-				_, mutationErr := mutator.ExecContext(ctx, `UPDATE principals SET status='inactive' WHERE id=$1`, owner.ID)
+				_, mutationErr := NewUserRepository(mutator).SetHumanStatus(ctx, owner.ID, domain.PrincipalStatusInactive,
+					domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()}, now)
 				deactivated <- mutationErr
 			}()
 			waitForHumanAuthBlock(t, ctx, db, mutatorPID, issuerPID)
@@ -269,10 +278,10 @@ func TestAPITokenIssuanceBeforeDeactivationPostgres(t *testing.T) {
 			}
 			repo := NewAPITokenRepository(db)
 			stored, human, readErr := repo.GetByHashWithOwner(ctx, token.TokenHash)
-			if readErr != nil || stored.ID != id || human.ID != owner.ID || human.PrincipalStatus != domain.PrincipalStatusInactive {
+			if readErr != nil || stored.ID != id || stored.RevokedAt == nil || human.ID != owner.ID || human.PrincipalStatus != domain.PrincipalStatusInactive {
 				t.Fatalf("unexpected persisted token/owner snapshot: %v", readErr)
 			}
-			if _, authErr := service.NewAPITokenService(repo, NewUserRepository(db)).AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, service.ErrAPITokenOwnerInvalid) {
+			if _, authErr := service.NewAPITokenService(repo, NewUserRepository(db)).AuthenticateAPIToken(ctx, plaintext); !errors.Is(authErr, service.ErrAPITokenRevoked) {
 				t.Fatalf("inactive owner authenticated: %v", authErr)
 			}
 		})

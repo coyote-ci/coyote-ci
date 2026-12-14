@@ -28,11 +28,12 @@ type UserPatch struct {
 type UserRepository interface {
 	ResolveOIDC(context.Context, string, string, string, *string, time.Time) (domain.User, error)
 	Create(ctx context.Context, user domain.User) (domain.User, error)
+	CreateAudited(ctx context.Context, user domain.User, actor domain.AuditActor) (domain.User, error)
 	GetByID(ctx context.Context, id string) (domain.User, error)
 	GetByEmail(ctx context.Context, email string) (domain.User, error)
 	List(ctx context.Context) ([]domain.User, error)
 	Update(ctx context.Context, id string, patch UserPatch) (domain.User, error)
-	Delete(ctx context.Context, id string, actor *domain.AuditActor) error
+	SetHumanStatus(ctx context.Context, id string, status domain.PrincipalStatus, actor domain.AuditActor, now time.Time) (domain.User, error)
 }
 
 type ProjectMembershipRepository interface {

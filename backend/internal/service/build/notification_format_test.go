@@ -122,7 +122,7 @@ func TestBuildNotificationService_NotifyTerminalBuild_PersonalSlackFailureUsesFa
 	slackClient := &recordingSlackDMClient{}
 	deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
 	subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
-	userRepo := memoryrepo.NewUserRepository()
+	userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 	preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 	identityRepo := memoryrepo.NewUserSlackIdentityRepository()
 	workspaceRepo := memoryrepo.NewSlackWorkspaceIntegrationRepository()
@@ -168,7 +168,7 @@ func TestBuildNotificationService_NotifyTerminalBuild_PersonalSlackFailureFallba
 	slackClient := &recordingSlackDMClient{}
 	deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
 	subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
-	userRepo := memoryrepo.NewUserRepository()
+	userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 	preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 	identityRepo := memoryrepo.NewUserSlackIdentityRepository()
 	workspaceRepo := memoryrepo.NewSlackWorkspaceIntegrationRepository()

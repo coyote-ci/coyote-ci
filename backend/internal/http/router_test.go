@@ -740,9 +740,9 @@ func (repo *userAdministrationAuditSpy) Update(ctx context.Context, id string, p
 	return repo.UserRepository.Update(ctx, id, patch)
 }
 
-func (repo *userAdministrationAuditSpy) Delete(ctx context.Context, id string, actor *domain.AuditActor) error {
-	repo.actor = actor
-	return repo.UserRepository.Delete(ctx, id, actor)
+func (repo *userAdministrationAuditSpy) SetHumanStatus(ctx context.Context, id string, status domain.PrincipalStatus, actor domain.AuditActor, now time.Time) (domain.User, error) {
+	repo.actor = &actor
+	return repo.UserRepository.SetHumanStatus(ctx, id, status, actor, now)
 }
 
 func TestNewRouterHumanAdministratorGuard(t *testing.T) {
@@ -752,7 +752,7 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 	}{
 		{"OIDC", auth.ModeOIDC}, {"PAT", auth.ModeOIDC}, {"header", auth.ModeHeader}, {"disabled", auth.ModeDisabled},
 	} {
-		for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+		for _, method := range []string{http.MethodPatch, http.MethodPost} {
 			t.Run(authCase.name+"/"+method, func(t *testing.T) {
 				repo := &userAdministrationAuditSpy{UserRepository: repositorymemory.NewUserRepository()}
 				users := service.NewUserService(repo)
@@ -789,6 +789,7 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 					req.Header.Set("X-Request-ID", "untrusted-client-id")
 					if cookie != nil {
 						req.AddCookie(cookie)
+						req.Header.Set("Sec-Fetch-Site", "same-origin")
 					}
 					if authCase.mode == auth.ModeHeader {
 						req.Header.Set("X-Coyote-User-Email", admin.Email)
@@ -807,24 +808,31 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 					return response
 				}
 				path := "/api/users/" + admin.ID
-				const demote = `{"global_role":"user"}`
-				request(method, path, demote, true, http.StatusUnauthorized)
-				if bearer != "" {
-					request(method, path, demote, false, http.StatusForbidden)
+				body := `{"global_role":"user"}`
+				if method == http.MethodPost {
+					path += "/disable"
+					body = ""
+				}
+				request(method, path, body, true, http.StatusUnauthorized)
+				if bearer != "" || (authCase.mode == auth.ModeDisabled && method == http.MethodPost) {
+					request(method, path, body, false, http.StatusForbidden)
 					return
 				}
-				conflict := request(method, path, demote, false, http.StatusConflict)
+				if method == http.MethodPost {
+					request(method, path, `{}`, false, http.StatusBadRequest)
+				}
+				conflict := request(method, path, body, false, http.StatusConflict)
 				var payload api.ErrorResponse
 				if decodeErr := json.Unmarshal(conflict.Body.Bytes(), &payload); decodeErr != nil || payload.Error.Code != "conflict" ||
 					payload.Error.Message != "Promote another active human administrator before removing this one." {
 					t.Fatalf("unexpected conflict envelope: %s (%v)", conflict.Body, decodeErr)
 				}
 				request(http.MethodPost, "/api/users", `{"email":"second@example.test","global_role":"admin"}`, false, http.StatusCreated)
-				successStatus, afterStatus := http.StatusOK, http.StatusForbidden
-				if method == http.MethodDelete {
-					successStatus, afterStatus = http.StatusNoContent, http.StatusUnauthorized
+				afterStatus := http.StatusForbidden
+				if method == http.MethodPost {
+					afterStatus = http.StatusUnauthorized
 				}
-				success := request(method, path, demote, false, successStatus)
+				success := request(method, path, body, false, http.StatusOK)
 				if authCase.mode == auth.ModeDisabled {
 					if repo.actor != nil {
 						t.Fatalf("disabled mode fabricated an actor: %+v", repo.actor)
@@ -839,6 +847,77 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 				request(http.MethodGet, "/api/users", "", false, afterStatus)
 			})
 		}
+	}
+}
+
+func TestNewRouterHumanLifecycleContracts(t *testing.T) {
+	profiles := repositorymemory.NewUserRepository()
+	users := service.NewUserService(profiles)
+	projects := repositorymemory.NewProjectRepository(repositorymemory.NewJobRepository())
+	memberships := repositorymemory.NewProjectMembershipRepository(projects, profiles)
+	admin, err := users.CreateUser(t.Context(), service.CreateUserInput{Email: "lifecycle-admin@example.test", GlobalRole: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, createErr := users.CreateUser(t.Context(), service.CreateUserInput{Email: "retained@example.test"})
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	project := uuid.NewString()
+	if _, projectErr := projects.Create(t.Context(), domain.Project{ID: project, Name: "Lifecycle", Slug: "lifecycle"}); projectErr != nil {
+		t.Fatal(projectErr)
+	}
+	owner, ownerErr := users.CreateUser(t.Context(), service.CreateUserInput{Email: "project-owner@example.test"})
+	if ownerErr != nil {
+		t.Fatal(ownerErr)
+	}
+	if _, grantErr := memberships.Upsert(t.Context(), domain.ProjectMembership{ProjectID: project, PrincipalID: owner.ID, Role: domain.ProjectMemberRoleOwner}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	if _, grantErr := memberships.Upsert(t.Context(), domain.ProjectMembership{ProjectID: project, PrincipalID: target.ID, Role: domain.ProjectMemberRoleViewer}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	memberService := service.NewProjectMembershipService(projects, memberships)
+	projectHandler := handler.NewProjectHandler(service.NewProjectService(projects), nil)
+	router := NewRouter(nil, nil, nil, projectHandler, nil, nil, nil, "",
+		WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeHeader}, users)),
+		WithProjectMembershipHandler(handler.NewProjectMembershipHandler(memberService, auth.ModeHeader)),
+		WithUserHandler(handler.NewUserHandler(users, auth.ModeHeader).WithAdministration(memberService, "https://coyote.example.test")))
+	request := func(method, path, email, origin string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("X-Coyote-User-Email", email)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, res.Code, want, res.Body)
+		}
+		return res.Body.String()
+	}
+	path := "/api/users/" + target.ID
+	request(http.MethodPost, path+"/disable", target.Email, "", http.StatusForbidden)
+	request(http.MethodPost, path+"/disable", admin.Email, "https://other.example.test", http.StatusForbidden)
+	request(http.MethodDelete, path, admin.Email, "", http.StatusMethodNotAllowed)
+	if body := request(http.MethodPost, path+"/disable", admin.Email, "https://coyote.example.test", http.StatusOK); !strings.Contains(body, `"status":"inactive"`) {
+		t.Fatalf("disable response has no inactive status: %s", body)
+	}
+	request(http.MethodGet, "/api/users?status=unknown", admin.Email, "", http.StatusBadRequest)
+	if body := request(http.MethodGet, "/api/users?status=inactive", admin.Email, "", http.StatusOK); !strings.Contains(body, target.ID) || strings.Contains(body, admin.ID) {
+		t.Fatalf("unexpected inactive list: %s", body)
+	}
+	if body := request(http.MethodGet, path+"/memberships", admin.Email, "", http.StatusOK); !strings.Contains(body, project) {
+		t.Fatalf("retained membership missing: %s", body)
+	}
+	request(http.MethodGet, "/api/users?status=active", owner.Email, "", http.StatusForbidden)
+	if body := request(http.MethodGet, "/api/projects/"+project+"/members", owner.Email, "", http.StatusOK); !strings.Contains(body, target.ID) || !strings.Contains(body, `"status":"inactive"`) {
+		t.Fatalf("project owner did not receive retained inactive member status: %s", body)
+	}
+	request(http.MethodGet, "/api/users", target.Email, "", http.StatusUnauthorized)
+	if body := request(http.MethodPost, path+"/reactivate", admin.Email, "", http.StatusOK); !strings.Contains(body, `"status":"active"`) {
+		t.Fatalf("reactivate response has no active status: %s", body)
 	}
 }
 

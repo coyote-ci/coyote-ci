@@ -21,7 +21,7 @@ const maxRequestBodySize = 1 << 20 // 1 MiB
 
 func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
-		humanMutation := strings.HasPrefix(r.URL.Path, "/api/users/") && (r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodDelete)
+		humanMutation := (r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/")) && (r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodPost)
 		patMutation := (r.Method == nethttp.MethodPost && r.URL.Path == "/api/me/tokens") ||
 			(r.Method == nethttp.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/me/tokens/"))
 		if humanMutation || patMutation || serviceAccountAdminPath(r.URL.Path) || humanBearerAttempt(r) {
@@ -265,7 +265,9 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 					r.Post("/", cfg.userHandler.CreateUser)
 					r.Get("/{id}", cfg.userHandler.GetUser)
 					r.Patch("/{id}", cfg.userHandler.UpdateUser)
-					r.Delete("/{id}", cfg.userHandler.DeleteUser)
+					r.Post("/{id}/disable", cfg.userHandler.DisableUser)
+					r.Post("/{id}/reactivate", cfg.userHandler.ReactivateUser)
+					r.Get("/{id}/memberships", cfg.userHandler.ListMemberships)
 				})
 			}
 

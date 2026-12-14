@@ -46,7 +46,7 @@ func TestNotificationPlanConfiguredEmailRecoversAfterCommit(t *testing.T) {
 	ctx := context.Background()
 	builds := memory.NewBuildRepository()
 	ledger := memory.NewNotificationDeliveryRepository()
-	plans := memory.NewNotificationPlanningRepository(builds, ledger)
+	plans := memory.NewNotificationPlanningRepository(builds, memory.NewUserRepositoryWithNotificationLedger(ledger))
 	build := domain.Build{ID: "configured-email", Status: domain.BuildStatusFailed}
 	if _, err := builds.Create(ctx, build); err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestNotificationPlanUsesPreferencesUntilCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.notifier.buildRepo = builds
-	fixture.notifier.plans = memory.NewNotificationPlanningRepository(builds, fixture.deliveryRepo)
+	fixture.notifier.plans = memory.NewNotificationPlanningRepository(builds, fixture.userRepo)
 	mustUpsertNotificationPreference(t, fixture.preferenceRepo, fixture.authorUser.ID, true)
 	if _, err := fixture.notifier.planTerminalBuild(ctx, build, domain.NotificationEventTypeBuildFailed); err != nil {
 		t.Fatal(err)
@@ -113,7 +113,7 @@ func TestNotificationPlanRecoveryAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	builds := memory.NewBuildRepository()
 	ledger := memory.NewNotificationDeliveryRepository()
-	plans := memory.NewNotificationPlanningRepository(builds, ledger)
+	plans := memory.NewNotificationPlanningRepository(builds, memory.NewUserRepositoryWithNotificationLedger(ledger))
 	subs := &failingPlanningSubscriptions{memory.NewNotificationSubscriptionRepository(), "a"}
 	sender := &recordingEmailSender{}
 	for id, status := range map[string]domain.BuildStatus{"a": domain.BuildStatusFailed, "b": domain.BuildStatusSuccess, "c": domain.BuildStatusCanceled} {
@@ -151,7 +151,7 @@ func TestNotificationPlanFreezesMembership(t *testing.T) {
 	ctx := context.Background()
 	builds := memory.NewBuildRepository()
 	ledger := memory.NewNotificationDeliveryRepository()
-	plans := memory.NewNotificationPlanningRepository(builds, ledger)
+	plans := memory.NewNotificationPlanningRepository(builds, memory.NewUserRepositoryWithNotificationLedger(ledger))
 	subs := memory.NewNotificationSubscriptionRepository()
 	sender := &recordingEmailSender{}
 	newService := func(enabled bool) *BuildNotificationService {

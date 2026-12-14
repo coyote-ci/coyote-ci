@@ -26,7 +26,7 @@ func TestBuildNotificationService_CommitAuthorSuccessPreferenceDelivery(t *testi
 
 		sender := &recordingEmailSender{}
 		deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
-		userRepo := memoryrepo.NewUserRepository()
+		userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 		preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 		subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
 		authorUser := mustCreateNotificationUser(t, userRepo, authorEmail)
@@ -284,7 +284,7 @@ func TestBuildNotificationService_CommitAuthorPreferenceDelivery(t *testing.T) {
 
 		sender := &recordingEmailSender{}
 		deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
-		userRepo := memoryrepo.NewUserRepository()
+		userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 		preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 		subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
 		user := mustCreateNotificationUser(t, userRepo, authorEmail)

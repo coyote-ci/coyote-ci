@@ -24,10 +24,24 @@ type APITokenRepository struct {
 }
 
 func NewAPITokenRepository(owners apiTokenOwnerReader) *APITokenRepository {
-	return &APITokenRepository{tokens: map[string]domain.APIToken{}, owners: owners}
+	tokens := &APITokenRepository{tokens: map[string]domain.APIToken{}, owners: owners}
+	if local, ok := owners.(*UserRepository); ok {
+		local.mu.Lock()
+		defer local.mu.Unlock()
+		local.apiTokenRepos = append(local.apiTokenRepos, tokens)
+	}
+	return tokens
 }
 
 func (r *APITokenRepository) Create(_ context.Context, token domain.APIToken) (domain.APIToken, error) {
+	if local, ok := r.owners.(*UserRepository); ok {
+		local.mu.RLock()
+		defer local.mu.RUnlock()
+		owner, exists := local.users[token.UserID]
+		if exists && owner.PrincipalStatus != domain.PrincipalStatusActive {
+			return domain.APIToken{}, repository.ErrInactiveHumanIdentity
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -71,18 +85,40 @@ func (r *APITokenRepository) GetByHash(_ context.Context, tokenHash string) (dom
 }
 
 func (r *APITokenRepository) GetByHashWithOwner(ctx context.Context, tokenHash string) (domain.APIToken, domain.User, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, token := range r.tokens {
-		if token.TokenHash == tokenHash {
-			user, err := r.owners.GetByID(ctx, token.UserID)
-			if err != nil {
-				return cloneAPIToken(token), domain.User{}, errors.Join(repository.ErrAPITokenOwnerLookup, err)
-			}
-			return cloneAPIToken(token), user, nil
+	if local, ok := r.owners.(*UserRepository); ok {
+		local.mu.RLock()
+		defer local.mu.RUnlock()
+		token, lookupErr := r.GetByHash(ctx, tokenHash)
+		if lookupErr != nil {
+			return domain.APIToken{}, domain.User{}, lookupErr
+		}
+		owner, exists := local.users[token.UserID]
+		if !exists {
+			return token, domain.User{}, errors.Join(repository.ErrAPITokenOwnerLookup, repository.ErrUserNotFound)
+		}
+		return token, owner, nil
+	}
+	token, lookupErr := r.GetByHash(ctx, tokenHash)
+	if lookupErr != nil {
+		return domain.APIToken{}, domain.User{}, lookupErr
+	}
+	owner, ownerErr := r.owners.GetByID(ctx, token.UserID)
+	if ownerErr != nil {
+		return token, domain.User{}, errors.Join(repository.ErrAPITokenOwnerLookup, ownerErr)
+	}
+	return token, owner, nil
+}
+
+func (r *APITokenRepository) revokeForUser(userID string, revokedAt time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, token := range r.tokens {
+		if token.UserID == userID && token.RevokedAt == nil {
+			token.RevokedAt = &revokedAt
+			token.UpdatedAt = revokedAt
+			r.tokens[id] = token
 		}
 	}
-	return domain.APIToken{}, domain.User{}, repository.ErrAPITokenNotFound
 }
 
 func (r *APITokenRepository) RevokeByID(_ context.Context, userID string, tokenID string, revokedAt time.Time) error {

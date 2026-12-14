@@ -14,14 +14,21 @@ import (
 )
 
 type UserRepository struct {
-	mu          sync.RWMutex
-	users       map[string]domain.User
-	bindings    map[string][2]string
-	memberships *ProjectMembershipRepository
+	mu                 sync.RWMutex
+	users              map[string]domain.User
+	bindings           map[string][2]string
+	notificationLedger *NotificationDeliveryRepository
+	apiTokenRepos      []*APITokenRepository
 }
 
 func NewUserRepository() *UserRepository {
 	return &UserRepository{users: map[string]domain.User{}, bindings: map[string][2]string{}}
+}
+
+func NewUserRepositoryWithNotificationLedger(ledger *NotificationDeliveryRepository) *UserRepository {
+	users := NewUserRepository()
+	users.notificationLedger = ledger
+	return users
 }
 
 func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
@@ -157,27 +164,41 @@ func (r *UserRepository) Update(_ context.Context, id string, patch repository.U
 	return user, nil
 }
 
-func (r *UserRepository) Delete(_ context.Context, id string, _ *domain.AuditActor) error {
-	r.mu.Lock()
+func (r *UserRepository) CreateAudited(ctx context.Context, user domain.User, _ domain.AuditActor) (domain.User, error) {
+	return r.Create(ctx, user)
+}
 
+func (r *UserRepository) SetHumanStatus(_ context.Context, id string, status domain.PrincipalStatus, _ domain.AuditActor, now time.Time) (domain.User, error) {
+	if status != domain.PrincipalStatusActive && status != domain.PrincipalStatusInactive {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	user, ok := r.users[id]
 	if !ok {
-		r.mu.Unlock()
-		return repository.ErrUserNotFound
+		return domain.User{}, repository.ErrUserNotFound
 	}
-	if isActiveHumanAdministrator(user) && !r.hasOtherActiveHumanAdministratorLocked(id) {
-		r.mu.Unlock()
-		return repository.ErrLastActiveHumanAdministrator
+	if user.PrincipalStatus == status {
+		return user, nil
 	}
-	delete(r.users, id)
-	delete(r.bindings, id)
-	memberships := r.memberships
-	r.mu.Unlock()
-
-	if memberships != nil {
-		memberships.deleteByPrincipalID(id)
+	if status == domain.PrincipalStatusInactive {
+		if isActiveHumanAdministrator(user) && !r.hasOtherActiveHumanAdministratorLocked(id) {
+			return domain.User{}, repository.ErrLastActiveHumanAdministrator
+		}
+		user.AuthGeneration++
+		for _, tokens := range r.apiTokenRepos {
+			tokens.revokeForUser(user.ID, now.UTC())
+		}
+		if r.notificationLedger != nil {
+			r.notificationLedger.mu.Lock()
+			defer r.notificationLedger.mu.Unlock()
+			r.notificationLedger.suppressPrivateDeliveriesLocked(user.ID, now)
+		}
 	}
-	return nil
+	user.PrincipalStatus = status
+	user.UpdatedAt = now
+	r.users[id] = user
+	return user, nil
 }
 
 func isActiveHumanAdministrator(user domain.User) bool {
@@ -213,15 +234,11 @@ type ProjectMembershipRepository struct {
 }
 
 func NewProjectMembershipRepository(projects repository.ProjectRepository, users repository.UserRepository) *ProjectMembershipRepository {
-	repo := &ProjectMembershipRepository{
+	return &ProjectMembershipRepository{
 		memberships: map[string]domain.ProjectMembership{},
 		projects:    projects,
 		users:       users,
 	}
-	if userRepo, ok := users.(*UserRepository); ok {
-		userRepo.memberships = repo
-	}
-	return repo
 }
 
 func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership domain.ProjectMembership) (domain.ProjectMembership, error) {
@@ -231,12 +248,23 @@ func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership dom
 		}
 	}
 	if r.users != nil {
-		user, err := r.users.GetByID(ctx, membership.PrincipalID)
+		var user domain.User
+		var err error
+		if local, ok := r.users.(*UserRepository); ok {
+			local.mu.RLock()
+			defer local.mu.RUnlock()
+			user = local.users[membership.PrincipalID]
+		} else {
+			user, err = r.users.GetByID(ctx, membership.PrincipalID)
+		}
 		if err != nil {
 			return domain.ProjectMembership{}, err
 		}
 		if !user.HasValidHumanPrincipal() || user.ID != membership.PrincipalID {
 			return domain.ProjectMembership{}, repository.ErrUserNotFound
+		}
+		if user.PrincipalStatus != domain.PrincipalStatusActive {
+			return domain.ProjectMembership{}, repository.ErrInactiveHumanIdentity
 		}
 	}
 
@@ -307,6 +335,7 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 			ProjectMembership: membership,
 			Email:             user.Email,
 			DisplayName:       user.DisplayName,
+			PrincipalStatus:   user.PrincipalStatus,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -328,17 +357,6 @@ func (r *ProjectMembershipRepository) Delete(_ context.Context, projectID string
 	}
 	delete(r.memberships, key)
 	return nil
-}
-
-func (r *ProjectMembershipRepository) deleteByPrincipalID(principalID string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	for key, membership := range r.memberships {
-		if membership.PrincipalID == principalID {
-			delete(r.memberships, key)
-		}
-	}
 }
 
 func membershipKey(projectID string, principalID string) string {

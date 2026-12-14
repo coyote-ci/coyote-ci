@@ -75,6 +75,25 @@ func deliveryMetricsOrNoop(metrics observability.NotificationDeliveryMetrics) ob
 }
 
 func (s *BuildNotificationService) executeClaimedDelivery(ctx context.Context, delivery domain.NotificationDelivery, destination notificationDestination, content notificationContent, recoveryReason string) (notificationExecutionOutcome, error) {
+	if delivery.DestinationKind == domain.NotificationDestinationKindPersonalEmail || delivery.DestinationKind == domain.NotificationDestinationKindSlackIdentity {
+		if delivery.RecipientUserID != nil && s.userRepo != nil {
+			user, lookupErr := s.userRepo.GetByID(ctx, *delivery.RecipientUserID)
+			if lookupErr != nil && !errors.Is(lookupErr, repository.ErrUserNotFound) {
+				return notificationExecutionOutcomeNone, lookupErr
+			}
+			if lookupErr != nil || user.PrincipalStatus != domain.PrincipalStatusActive {
+				failure := permanentNotificationExecutionFailure("inactive_human_recipient", "private notification recipient is not active", nil)
+				return s.markDeliveryFailed(ctx, delivery, failure, s.now().UTC(), recoveryReason)
+			}
+		}
+		allowed, checkErr := s.deliveryRepo.CanDispatchPrivateDelivery(ctx, delivery, s.now().UTC())
+		if checkErr != nil {
+			return notificationExecutionOutcomeNone, checkErr
+		}
+		if !allowed {
+			return notificationExecutionOutcomeLostClaim, nil
+		}
+	}
 	sendErr := s.sendDestination(ctx, destination, content.subject, content.body, content.slackText, content.personalSlackText)
 	attemptedAt := s.now().UTC()
 	if sendErr != nil {
@@ -255,8 +274,8 @@ func (s *BuildNotificationService) rehydrateSharedEmailDestination(ctx context.C
 }
 
 func (s *BuildNotificationService) rehydratePersonalEmailDestination(ctx context.Context, delivery domain.NotificationDelivery) (notificationDestination, error) {
-	if delivery.NotificationTargetID == nil {
-		return notificationDestination{}, permanentNotificationExecutionFailure("delivery_metadata_invalid", "personal email delivery target reference is missing", nil)
+	if delivery.NotificationTargetID == nil || delivery.RecipientUserID == nil {
+		return notificationDestination{}, permanentNotificationExecutionFailure("delivery_metadata_invalid", "personal email delivery references are missing", nil)
 	}
 	if s.subscriptionRepo == nil {
 		return notificationDestination{}, retryableNotificationExecutionFailure("rehydration_failed", "notification subscription repository is not configured", nil)
@@ -274,7 +293,7 @@ func (s *BuildNotificationService) rehydratePersonalEmailDestination(ctx context
 	if target.Type != domain.NotificationTargetTypeEmail || target.OwnerUserID == nil {
 		return notificationDestination{}, permanentNotificationExecutionFailure("delivery_metadata_invalid", "personal notification target metadata is invalid", nil)
 	}
-	if delivery.RecipientUserID != nil && strings.TrimSpace(*delivery.RecipientUserID) != strings.TrimSpace(*target.OwnerUserID) {
+	if strings.TrimSpace(*delivery.RecipientUserID) != strings.TrimSpace(*target.OwnerUserID) {
 		return notificationDestination{}, permanentNotificationExecutionFailure("personal_email_target_mismatch", "personal notification target no longer matches the persisted user", nil)
 	}
 	destination, err := personalEmailTargetDestination(target)

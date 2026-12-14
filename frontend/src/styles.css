@@ -3216,6 +3216,28 @@ h3 {
   min-width: 0;
 }
 
+.audit-filters {
+  display: grid;
+  gap: 12px;
+}
+
+.audit-filters label {
+  display: grid;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.audit-table-scroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.audit-table-scroll pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 980px) {
   .users-table-scroll {
     max-width: 100%;

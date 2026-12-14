@@ -65,6 +65,8 @@ export {
   revokeServiceAccountCredential,
   updateServiceAccount,
   listProjectMembers,
+  listProjectAuditEvents,
+  listSystemAuditEvents,
   upsertProjectMember,
   updateProjectMember,
   deleteProjectMember,

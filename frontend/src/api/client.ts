@@ -52,6 +52,7 @@ import {
   withCredentials,
 } from "./request";
 export { APIError } from "./request";
+export { listProjectAuditEvents, listSystemAuditEvents } from "./auditClient";
 export {
   artifactDownloadURL,
   buildStepLogStreamURL,
@@ -246,9 +247,11 @@ export async function listUserMemberships(
 
 export async function listProjectMembers(
   projectId: string,
+  signal?: AbortSignal,
 ): Promise<ProjectMember[]> {
   const envelope = await fetchJSON<DataEnvelope<ProjectMemberListResponse>>(
     `/projects/${encodeURIComponent(projectId)}/members`,
+    signal ? { signal } : undefined,
   );
   return envelope.data.members;
 }

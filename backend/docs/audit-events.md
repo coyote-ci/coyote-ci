@@ -1,8 +1,8 @@
 # Administrative and project audit events
 
 Schema 69 extends the existing PostgreSQL `audit_events` ledger. The backend
-provides authenticated REST reads; there is no public, frontend, CLI, or export
-surface.
+provides authenticated REST reads. In the web UI, use **Settings > Audit Log**
+or the **Audit Log** tab in a project. There is no public, CLI, or export surface.
 
 ## Write contract
 

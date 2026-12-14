@@ -82,10 +82,25 @@ type VerifiedDirectoryLink struct {
 	Directory DirectoryIdentity
 }
 
+func (r OIDCRegistration) DirectoryRegistration() (registrationID, tenantID string) {
+	return r.id, r.directoryTenantID
+}
+
+func (r OIDCRegistration) DirectoryIssuers() []string {
+	if r.directoryTenantID == "" {
+		return nil
+	}
+	return []string{r.issuer, "accounts.google.com"}
+}
+
+func (r OIDCRegistration) AcceptsDirectoryBinding(binding OIDCBinding) bool {
+	return r.directoryTenantID != "" && r.acceptsIssuer(binding.Issuer) && strings.TrimSpace(binding.Subject) != ""
+}
+
 func (r OIDCRegistration) AssociateDirectoryIdentity(binding OIDCBinding, verified VerifiedDirectoryLink) (DirectoryIdentity, error) {
 	identity := verified.Directory
-	if !r.acceptsIssuer(binding.Issuer) || strings.TrimSpace(binding.Subject) == "" || binding != verified.OIDC ||
-		r.directoryTenantID == "" || identity.RegistrationID != r.id || identity.TenantID != r.directoryTenantID ||
+	if !r.AcceptsDirectoryBinding(binding) || binding != verified.OIDC ||
+		identity.RegistrationID != r.id || identity.TenantID != r.directoryTenantID ||
 		strings.TrimSpace(identity.Subject) == "" {
 		return DirectoryIdentity{}, errors.New("verified directory identity does not match the OIDC binding and registration")
 	}

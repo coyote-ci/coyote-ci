@@ -30,8 +30,9 @@ type patRecheckContextKey struct{}
 type humanRecheckContextKey struct{}
 
 type humanRecheck struct {
-	resolver UserResolver
-	session  Session
+	resolver   UserResolver
+	session    Session
+	nativeOIDC bool
 }
 type machineUseContextKey struct{}
 
@@ -161,7 +162,8 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 					return
 				}
 				ctx = WithAuthMethod(ctx, MethodOIDC)
-				ctx = context.WithValue(ctx, humanRecheckContextKey{}, humanRecheck{resolver: resolver, session: session})
+				ctx = withOIDCSessionPrincipal(ctx, user, session.Generation)
+				ctx = context.WithValue(ctx, humanRecheckContextKey{}, humanRecheck{resolver: resolver, session: session, nativeOIDC: true})
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
@@ -196,6 +198,10 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 
 func WithUser(ctx context.Context, user domain.User) context.Context {
 	return context.WithValue(ctx, contextKey{}, user)
+}
+
+func withOIDCSessionPrincipal(ctx context.Context, user domain.User, generation int64) context.Context {
+	return context.WithValue(ctx, principalContextKey{}, authorization.NewOIDCSessionPrincipal(user.PrincipalID, user.GlobalRole, generation))
 }
 
 func WithValidatedHuman(ctx context.Context, user domain.User, expectedID string) (context.Context, error) {
@@ -394,6 +400,9 @@ func RecheckHumanSession(ctx context.Context, request *http.Request) (authorizat
 	verified, err := WithValidatedHuman(ctx, user, snapshot.session.UserID)
 	if err != nil {
 		return authorization.Principal{}, err
+	}
+	if snapshot.nativeOIDC {
+		verified = withOIDCSessionPrincipal(verified, user, snapshot.session.Generation)
 	}
 	return PrincipalFromContext(verified)
 }

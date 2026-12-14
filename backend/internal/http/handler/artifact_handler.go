@@ -330,7 +330,7 @@ func (h *ArtifactHandler) filterArtifactsForRead(ctx context.Context, items []do
 	for _, item := range items {
 		projectIDs = append(projectIDs, item.ProjectID)
 	}
-	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, domain.ProjectMemberRoleViewer)
 	if err != nil {
 		return nil, err
 	}
@@ -351,7 +351,7 @@ func (h *ArtifactHandler) filterArtifactRecordsForRead(ctx context.Context, reco
 	for _, record := range records {
 		projectIDs = append(projectIDs, record.Build.ProjectID)
 	}
-	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, domain.ProjectMemberRoleViewer)
 	if err != nil {
 		return nil, err
 	}

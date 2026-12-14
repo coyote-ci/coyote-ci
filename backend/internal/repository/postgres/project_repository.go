@@ -309,6 +309,9 @@ func (r *ProjectRepository) DeleteAudited(ctx context.Context, id string, actor 
 		if project.Slug == domain.DefaultProjectSlug {
 			return false, repository.ErrDefaultProjectDeleteForbidden
 		}
+		if mappingErr := deleteProjectDirectoryMappings(ctx, tx, project.ID, actor, now); mappingErr != nil {
+			return false, mappingErr
+		}
 		if deleteErr := deleteProject(ctx, tx, project.ID); deleteErr != nil {
 			return false, deleteErr
 		}

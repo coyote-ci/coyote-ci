@@ -8,16 +8,9 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
-	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 type projectAuthorizer func(context.Context, auth.ProjectRoleLookup, auth.Mode, authorization.Principal, string) (bool, error)
-type projectMembershipBatchLookup interface {
-	ListProjectMembershipsByPrincipal(context.Context, string) ([]domain.ProjectMembership, error)
-}
-type staticProjectRoleLookup struct {
-	memberships map[string]domain.ProjectMembership
-}
 
 func normalizedAuthMode(mode auth.Mode) auth.Mode {
 	if mode == "" {
@@ -122,7 +115,7 @@ func projectAllowed(ctx context.Context, mode auth.Mode, lookup auth.ProjectRole
 	return check(ctx, lookup, mode, principal, projectID)
 }
 
-func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.ProjectRoleLookup, projectIDs []string, check projectAuthorizer) (map[string]struct{}, error) {
+func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.ProjectRoleLookup, projectIDs []string, minimum domain.ProjectMemberRole) (map[string]struct{}, error) {
 	mode = normalizedAuthMode(mode)
 	if mode == auth.ModeDisabled {
 		return nil, nil
@@ -135,50 +128,5 @@ func allowedProjectsForUser(ctx context.Context, mode auth.Mode, lookup auth.Pro
 		return map[string]struct{}{}, nil
 	}
 
-	uniqueProjectIDs := make(map[string]struct{}, len(projectIDs))
-	for _, projectID := range projectIDs {
-		trimmedProjectID := strings.TrimSpace(projectID)
-		if trimmedProjectID != "" {
-			uniqueProjectIDs[trimmedProjectID] = struct{}{}
-		}
-	}
-	if len(uniqueProjectIDs) == 0 {
-		return map[string]struct{}{}, nil
-	}
-	if principal.IsGlobalAdmin() {
-		return uniqueProjectIDs, nil
-	}
-
-	effectiveLookup := lookup
-	if batchLookup, ok := lookup.(projectMembershipBatchLookup); ok {
-		memberships, err := batchLookup.ListProjectMembershipsByPrincipal(ctx, principal.ID)
-		if err != nil {
-			return nil, err
-		}
-		cachedMemberships := make(map[string]domain.ProjectMembership, len(memberships))
-		for _, membership := range memberships {
-			cachedMemberships[membership.ProjectID] = membership
-		}
-		effectiveLookup = staticProjectRoleLookup{memberships: cachedMemberships}
-	}
-
-	allowed := make(map[string]struct{}, len(uniqueProjectIDs))
-	for projectID := range uniqueProjectIDs {
-		projectAllowed, err := check(ctx, effectiveLookup, mode, principal, projectID)
-		if err != nil {
-			return nil, err
-		}
-		if projectAllowed {
-			allowed[projectID] = struct{}{}
-		}
-	}
-	return allowed, nil
-}
-
-func (s staticProjectRoleLookup) GetProjectMembership(_ context.Context, projectID string, userID string) (domain.ProjectMembership, error) {
-	membership, ok := s.memberships[projectID]
-	if !ok || membership.PrincipalID != userID {
-		return domain.ProjectMembership{}, repository.ErrProjectMembershipNotFound
-	}
-	return membership, nil
+	return authorization.NewAuthorizer(false, lookup).FilterProjectIDs(ctx, principal, projectIDs, minimum)
 }

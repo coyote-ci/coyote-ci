@@ -69,6 +69,7 @@ type routerConfig struct {
 	userHandler               *handler.UserHandler
 	serviceAccountHandler     *handler.ServiceAccountHandler
 	auditHandler              *handler.AuditHandler
+	directoryHandler          *handler.DirectoryHandler
 	serverInfoHandler         *handler.ServerInfoHandler
 	apiTokenHandler           *handler.APITokenHandler
 	projectMembershipHandler  *handler.ProjectMembershipHandler
@@ -107,6 +108,10 @@ func WithServiceAccountHandler(accounts *handler.ServiceAccountHandler) RouterOp
 
 func WithAuditHandler(audit *handler.AuditHandler) RouterOption {
 	return func(cfg *routerConfig) { cfg.auditHandler = audit }
+}
+
+func WithDirectoryHandler(directory *handler.DirectoryHandler) RouterOption {
+	return func(cfg *routerConfig) { cfg.directoryHandler = directory }
 }
 
 func WithNotificationHandler(notificationHandler *handler.NotificationHandler) RouterOption {
@@ -269,6 +274,16 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 			if audit := cfg.auditHandler; audit != nil {
 				r.Get("/admin/audit-events", audit.ListSystem)
 				r.Get("/projects/{id}/audit-events", audit.ListProject)
+			}
+			if directory := cfg.directoryHandler; directory != nil {
+				r.With(directory.RequireAdministrator).Route("/admin/directory", func(r chi.Router) {
+					r.Get("/mappings", directory.List)
+					r.Post("/mappings", directory.Create)
+					r.Patch("/mappings/{id}", directory.Update)
+					r.Delete("/mappings/{id}", directory.Delete)
+					r.Get("/mappings/{id}/status", directory.Status)
+					r.Get("/provenance", directory.Provenance)
+				})
 			}
 			r.Get("/queue", buildHandler.ListQueue)
 			if cfg.workerHandler != nil {

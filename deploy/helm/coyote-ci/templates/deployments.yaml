@@ -37,6 +37,14 @@ spec:
             - {name: COYOTE_WORKSPACE_HELPER_CAPABILITY_SECRET_FILE, value: /var/run/secrets/coyote/workspace-helper-capability-secret}
             - {name: OIDC_CLIENT_SECRET_FILE, value: /var/run/secrets/coyote/oidc-client-secret}
             - {name: SESSION_SECRET_FILE, value: /var/run/secrets/coyote/session-secret}
+            - {name: COYOTE_DIRECTORY_ENABLED, value: {{ .Values.server.directory.enabled | quote }}}
+            {{- if .Values.server.directory.enabled }}
+            - {name: COYOTE_DIRECTORY_GOOGLE_SERVICE_ACCOUNT, value: {{ required "server.directory.googleServiceAccount is required" .Values.server.directory.googleServiceAccount | quote }}}
+            - {name: COYOTE_DIRECTORY_GOOGLE_DELEGATED_ADMIN, value: {{ required "server.directory.googleDelegatedAdmin is required" .Values.server.directory.googleDelegatedAdmin | quote }}}
+            - {name: COYOTE_DIRECTORY_REFRESH_INTERVAL, value: {{ .Values.server.directory.refreshInterval | quote }}}
+            - {name: COYOTE_DIRECTORY_STALE_AFTER, value: {{ .Values.server.directory.staleAfter | quote }}}
+            - {name: COYOTE_DIRECTORY_EXPIRE_AFTER, value: {{ .Values.server.directory.expireAfter | quote }}}
+            {{- end }}
             {{- range $name, $reference := .Values.server.extraEnvSecrets }}
             - name: {{ $name }}
               valueFrom:

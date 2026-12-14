@@ -2591,6 +2591,12 @@ definitions:
     - job.create
     - job.update
     - job.delete
+    - directory_mapping.create
+    - directory_mapping.update
+    - directory_mapping.delete
+    - directory_evidence.confirm
+    - directory_evidence.remove
+    - directory_evidence.expire
     type: string
     x-enum-varnames:
     - AuditServiceAccountCreate
@@ -2645,6 +2651,12 @@ definitions:
     - AuditJobCreate
     - AuditJobUpdate
     - AuditJobDelete
+    - AuditDirectoryMappingCreate
+    - AuditDirectoryMappingUpdate
+    - AuditDirectoryMappingDelete
+    - AuditDirectoryEvidenceConfirm
+    - AuditDirectoryEvidenceRemove
+    - AuditDirectoryEvidenceExpire
   domain.AuditOrigin:
     enum:
     - legacy
@@ -2685,6 +2697,8 @@ definitions:
     - managed_image_version
     - application_release
     - job
+    - directory_mapping
+    - directory_evidence
     type: string
     x-enum-varnames:
     - AuditTargetPrincipal
@@ -2705,6 +2719,8 @@ definitions:
     - AuditTargetManagedImageVersion
     - AuditTargetApplicationRelease
     - AuditTargetJob
+    - AuditTargetDirectoryMapping
+    - AuditTargetDirectoryEvidence
   domain.MembershipAuditMetadata:
     properties:
       after_role:
@@ -2732,6 +2748,90 @@ definitions:
         type: boolean
       visibility_changed:
         type: boolean
+    type: object
+  handler.CreateDirectoryMappingRequest:
+    properties:
+      group_id:
+        type: string
+      project_id:
+        type: string
+      role:
+        allOf:
+        - $ref: '#/definitions/domain.ProjectMemberRole'
+        enum:
+        - viewer
+        - maintainer
+    type: object
+  handler.DirectoryMappingEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/handler.DirectoryMappingResponse'
+    type: object
+  handler.DirectoryMappingResponse:
+    properties:
+      group_id:
+        type: string
+      id:
+        type: string
+      project_id:
+        type: string
+      revision:
+        type: integer
+      role:
+        $ref: '#/definitions/domain.ProjectMemberRole'
+    type: object
+  handler.DirectoryMappingsResponse:
+    properties:
+      enabled:
+        type: boolean
+      mappings:
+        items:
+          $ref: '#/definitions/handler.DirectoryMappingResponse'
+        type: array
+      next_after:
+        type: string
+    type: object
+  handler.DirectoryProvenanceResponse:
+    properties:
+      directory_role:
+        $ref: '#/definitions/domain.ProjectMemberRole'
+      enabled:
+        type: boolean
+      manual_role:
+        $ref: '#/definitions/domain.ProjectMemberRole'
+    type: object
+  handler.DirectoryStatusResponse:
+    properties:
+      expires_at:
+        type: string
+      in_progress:
+        type: boolean
+      next_attempt_at:
+        type: string
+      observed_at:
+        type: string
+      state:
+        enum:
+        - disabled
+        - ineligible
+        - unconfirmed
+        - invalidated
+        - expired
+        - stale
+        - fresh
+        type: string
+    type: object
+  handler.UpdateDirectoryMappingRequest:
+    properties:
+      revision:
+        minimum: 1
+        type: integer
+      role:
+        allOf:
+        - $ref: '#/definitions/domain.ProjectMemberRole'
+        enum:
+        - viewer
+        - maintainer
     type: object
 info:
   contact: {}
@@ -2806,6 +2906,269 @@ paths:
       summary: List system audit events
       tags:
       - audit
+  /admin/directory/mappings:
+    get:
+      parameters:
+      - description: Pagination cursor (next_after from the previous page)
+        in: query
+        name: after
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.DirectoryMappingsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List directory mappings in the active registration
+      tags:
+      - directory
+    post:
+      consumes:
+      - application/json
+      description: Requires an active native OIDC administrator session and a same-origin
+        request.
+      parameters:
+      - description: Mapping with an immutable group ID
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handler.CreateDirectoryMappingRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/handler.DirectoryMappingEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Create a directory mapping
+      tags:
+      - directory
+  /admin/directory/mappings/{id}:
+    delete:
+      description: Requires a same-origin administrator request and the current mapping
+        revision.
+      parameters:
+      - description: Mapping ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Expected revision
+        in: query
+        name: revision
+        required: true
+        type: integer
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Delete a directory mapping
+      tags:
+      - directory
+    patch:
+      consumes:
+      - application/json
+      description: Requires a same-origin administrator request and the current mapping
+        revision.
+      parameters:
+      - description: Mapping ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Role and expected revision
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handler.UpdateDirectoryMappingRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.DirectoryMappingEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Change a directory mapping role
+      tags:
+      - directory
+  /admin/directory/mappings/{id}/status:
+    get:
+      parameters:
+      - description: Mapping ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Local principal ID
+        in: query
+        name: principal_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.DirectoryStatusResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Inspect freshness for a mapping and a single principal
+      tags:
+      - directory
+  /admin/directory/provenance:
+    get:
+      description: Reports the independent grants, not global administrator access
+        or public visibility.
+      parameters:
+      - description: Project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Local principal ID
+        in: query
+        name: principal_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.DirectoryProvenanceResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Inspect manual and native OIDC directory project roles
+      tags:
+      - directory
   /admin/service-accounts:
     get:
       description: Requires an active human OIDC administrator session.

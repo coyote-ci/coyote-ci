@@ -52,6 +52,7 @@ Start with this file, `docs/ai-context/current-priorities.md`, `docs/ai-context/
 
 ## Common change areas
 
+- Directory reconciliation: `backend/internal/platform/googledirectory`, `backend/internal/service/directory_reconciliation.go`, `backend/internal/repository/postgres/directory_mapping_repository.go`, `backend/internal/repository/postgres/directory_reconciliation.go`, `backend/db/migrations/00070_directory_reconciliation.sql`, and `backend/cmd/server/directory.go`. Effective project roles for native OIDC sessions use `backend/internal/authorization/authorizer.go` and `backend/internal/repository/postgres/directory_access.go`. Admin operations are in `backend/internal/http/handler/directory_handler.go`. See `deploy/docs/google-workspace-directory.md` for credential boundaries, settings, and audit semantics.
 - API/handlers: start in `backend/internal/http/handler`, then follow the handler into the owning service.
 - Domain/model concepts: start in `backend/internal/domain`, then inspect the repository and service that own the relevant state transition.
 - Services/business logic: start in `backend/internal/service`. Useful subareas are `service/build`, `service/execution`, `service/worker`, and `service/artifact`.

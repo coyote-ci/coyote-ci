@@ -473,7 +473,7 @@ func (h *BuildHandler) filterBuildsForRead(ctx context.Context, builds []domain.
 	for _, build := range builds {
 		projectIDs = append(projectIDs, build.ProjectID)
 	}
-	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, domain.ProjectMemberRoleViewer)
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +494,7 @@ func (h *BuildHandler) filterQueueEntriesForRead(ctx context.Context, entries []
 	for _, entry := range entries {
 		projectIDs = append(projectIDs, entry.Build.ProjectID)
 	}
-	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	allowedProjects, err := allowedProjectsForUser(ctx, h.authMode, h.projectRoles, projectIDs, domain.ProjectMemberRoleViewer)
 	if err != nil {
 		return nil, err
 	}

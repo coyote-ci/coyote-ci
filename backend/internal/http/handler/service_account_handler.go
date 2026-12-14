@@ -30,6 +30,10 @@ type ServiceAccountHandler struct {
 }
 
 func NewServiceAccountHandler(accounts *service.ServiceAccountService, credentials *service.ServiceAccountCredentialService, mode auth.Mode, oidcRedirectURL string) *ServiceAccountHandler {
+	return &ServiceAccountHandler{accounts: accounts, credentials: credentials, mode: mode, origin: oidcRequestOrigin(oidcRedirectURL)}
+}
+
+func oidcRequestOrigin(oidcRedirectURL string) string {
 	var origin string
 	if redirect, err := url.Parse(oidcRedirectURL); err == nil && redirect.Host != "" && redirect.User == nil &&
 		(redirect.Scheme == "https" || redirect.Scheme == "http") {
@@ -42,7 +46,7 @@ func NewServiceAccountHandler(accounts *service.ServiceAccountService, credentia
 		}
 		origin = (&url.URL{Scheme: redirect.Scheme, Host: host}).String()
 	}
-	return &ServiceAccountHandler{accounts: accounts, credentials: credentials, mode: mode, origin: origin}
+	return origin
 }
 
 // @Summary Issue a service account credential
@@ -164,7 +168,7 @@ func (handler *ServiceAccountHandler) RequireAdministrator(next http.Handler) ht
 			writeErrorJSON(w, http.StatusForbidden, "forbidden", "an OIDC administrator session is required")
 			return
 		}
-		if r.Method != http.MethodGet && !handler.sameOrigin(r) {
+		if r.Method != http.MethodGet && !sameOrigin(r, handler.origin) {
 			writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin request required")
 			return
 		}
@@ -174,13 +178,13 @@ func (handler *ServiceAccountHandler) RequireAdministrator(next http.Handler) ht
 	})
 }
 
-func (handler *ServiceAccountHandler) sameOrigin(r *http.Request) bool {
+func sameOrigin(r *http.Request, origin string) bool {
 	origins, sites := r.Header.Values("Origin"), r.Header.Values("Sec-Fetch-Site")
-	if handler.origin == "" || len(origins) > 1 || len(sites) > 1 || (len(sites) == 1 && sites[0] != "same-origin") {
+	if origin == "" || len(origins) > 1 || len(sites) > 1 || (len(sites) == 1 && sites[0] != "same-origin") {
 		return false
 	}
 	if len(origins) == 1 {
-		return origins[0] == handler.origin
+		return origins[0] == origin
 	}
 	return len(sites) == 1
 }

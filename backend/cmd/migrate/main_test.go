@@ -610,6 +610,56 @@ func TestPostgresAuditLedgerMigration69(t *testing.T) {
 	}
 }
 
+func TestPostgresDirectoryReconciliationMigration70(t *testing.T) {
+	db := migrationDatabase(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 69); upErr != nil {
+		t.Fatal(upErr)
+	}
+	const user = "00000000-0000-4000-8000-000000000070"
+	const project = "00000000-0000-0000-0000-000000000001"
+	seedLegacyHumanAuthentication(t, ctx, db, user, "directory-migration@example.test", service.APITokenPrefix+"migration-70")
+	execSQL := func(query string, args ...any) {
+		t.Helper()
+		if _, execErr := db.ExecContext(ctx, query, args...); execErr != nil {
+			t.Fatal(execErr)
+		}
+	}
+	execSQL(`UPDATE users SET oidc_issuer='https://accounts.google.com', oidc_subject='12345', auth_generation=2 WHERE id=$1`, user)
+	execSQL(`INSERT INTO project_memberships VALUES ($1,$2,'owner',now(),now())`, project, user)
+	snapshot := func() string {
+		t.Helper()
+		var data string
+		if readErr := db.QueryRowContext(ctx, `SELECT jsonb_build_array(to_jsonb(u),to_jsonb(p),to_jsonb(m),to_jsonb(tok))
+			FROM users u JOIN principals p ON p.id=u.id JOIN project_memberships m ON m.principal_id=p.id
+			JOIN api_tokens tok ON tok.user_id=u.id WHERE u.id=$1 AND m.project_id=$2`, user, project).Scan(&data); readErr != nil {
+			t.Fatal(readErr)
+		}
+		return data
+	}
+	before := snapshot()
+	if _, upErr := provider.UpTo(ctx, 70); upErr != nil {
+		t.Fatal(upErr)
+	}
+	if snapshot() != before {
+		t.Fatal("migration changed an existing identity, token, or manual grant")
+	}
+	execSQL(`INSERT INTO directory_registrations VALUES ('google','google_workspace','Cexpected')`)
+	const mappingSQL = `INSERT INTO directory_mappings (id,registration_id,provider,tenant_id,group_id,project_id,role)
+		VALUES (gen_random_uuid(),'google','google_workspace',$1,'immutable-group',$2,$3)`
+	for _, invalid := range []struct{ tenant, role string }{{"Cother", "viewer"}, {"Cexpected", "owner"}} {
+		if _, insertErr := db.ExecContext(ctx, mappingSQL, invalid.tenant, project, invalid.role); insertErr == nil {
+			t.Fatalf("unexpected directory mapping accepted: %+v", invalid)
+		}
+	}
+	execSQL(mappingSQL, "Cexpected", project, "maintainer")
+}
+
 func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()

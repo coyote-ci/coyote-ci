@@ -117,7 +117,7 @@ func (h *BuildHandler) writePATArtifactTriggerDiagnostics(w http.ResponseWriter,
 			projectIDs = append(projectIDs, *view.ConsumerProjectID)
 		}
 	}
-	allowedProjects, roleErr := allowedProjectsForUser(r.Context(), h.authMode, h.projectRoles, projectIDs, auth.CanReadProjectResources)
+	allowedProjects, roleErr := allowedProjectsForUser(r.Context(), h.authMode, h.projectRoles, projectIDs, domain.ProjectMemberRoleViewer)
 	if roleErr != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return

@@ -67,6 +67,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/public/projects/{slug}/builds", "/api/public/projects/{slug}/builds/{buildID}",
 			"/api/admin/service-accounts", "/api/admin/service-accounts/{id}", "/api/admin/service-accounts/{id}/credentials",
 			"/api/admin/audit-events", "/api/projects/{id}/audit-events",
+			"/api/admin/directory/mappings", "/api/admin/directory/mappings/{id}/status", "/api/admin/directory/provenance",
 			"/api/workers", "/api/me/tokens", "/api/users/", "/api/users/{id}", "/api/users/{id}/memberships",
 			"/api/me/slack-identity", "/api/me/notification-targets/email",
 			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",
@@ -78,6 +79,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/projects/{id}/members", "/api/source-credentials/", "/api/source-credentials/{credentialID}",
 		},
 		nethttp.MethodPost: {
+			"/api/admin/directory/mappings",
 			"/auth/logout", "/api/dev/notifications/sample-build",
 			"/api/events/push", "/api/webhooks/github/apps/{registrationID}",
 			"/api/admin/service-accounts", "/api/admin/service-accounts/{id}/disable",
@@ -98,11 +100,13 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/projects/{id}/members/{user_id}", "/api/source-credentials/{credentialID}",
 		},
 		nethttp.MethodPatch: {
+			"/api/admin/directory/mappings/{id}",
 			"/api/admin/service-accounts/{id}", "/api/users/{id}", "/api/me/slack-identity", "/api/settings/integrations/slack",
 			"/api/notification-targets/{targetID}", "/api/notification-subscriptions/{subscriptionID}",
 			"/api/settings/scm/connections/{connectionID}", "/api/projects/{id}", "/api/projects/{id}/members/{user_id}",
 		},
 		nethttp.MethodDelete: {
+			"/api/admin/directory/mappings/{id}",
 			"/api/admin/service-accounts/{id}/projects/{projectID}", "/api/admin/service-accounts/{id}/credentials/{credentialID}",
 			"/api/me/tokens/{token_id}", "/api/me/slack-identity", "/api/settings/integrations/slack",
 			"/api/notification-targets/{targetID}", "/api/notification-subscriptions/{subscriptionID}",

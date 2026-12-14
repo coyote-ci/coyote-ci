@@ -165,11 +165,123 @@ func TestAuthorizerFilterProjectIDsUsesBatchedLookup(t *testing.T) {
 	}
 }
 
+func TestAuthorizerFilterProjectIDsServiceAccount(t *testing.T) {
+	viewer := domain.ProjectMemberRoleViewer
+	principal := Principal{ID: "machine-1", Kind: PrincipalKindServiceAccount, GlobalRole: domain.GlobalRoleUser}
+	lookup := &stubMembershipLookup{batched: true, memberships: map[string]domain.ProjectMembership{
+		"project-viewer": {ProjectID: "project-viewer", PrincipalID: principal.ID, Role: viewer},
+	}}
+	authorizer := NewAuthorizer(false, lookup)
+	projects := []string{"project-viewer", "project-other"}
+	for _, ids := range [][]string{nil, projects} {
+		if _, filterErr := authorizer.FilterProjectIDs(t.Context(), principal, ids, viewer); !errors.Is(filterErr, ErrUnauthenticated) {
+			t.Fatalf("expected operation policy to be required, got %v", filterErr)
+		}
+	}
+	if lookup.listCalls != 0 || lookup.getCalls != 0 {
+		t.Fatal("service account without an operation policy reached membership lookup")
+	}
+	ctx := WithOperationProjectRole(t.Context(), viewer)
+	allowed, err := authorizer.FilterProjectIDs(ctx, principal, projects, viewer)
+	if err != nil {
+		t.Fatalf("filter project IDs failed: %v", err)
+	}
+	if _, ok := allowed["project-viewer"]; !ok || len(allowed) != 1 {
+		t.Fatalf("expected only the manually granted project, got %v", allowed)
+	}
+}
+
 type stubMembershipLookup struct {
 	memberships map[string]domain.ProjectMembership
 	batched     bool
 	getCalls    int
 	listCalls   int
+}
+
+type directoryMembershipLookup struct {
+	*stubMembershipLookup
+	roles map[string]domain.ProjectMemberRole
+	calls int
+}
+
+func (lookup *directoryMembershipLookup) DirectoryProjectRoles(_ context.Context, principalID string, generation int64, projectIDs []string) (map[string]domain.ProjectMemberRole, error) {
+	lookup.calls++
+	if generation != 7 || principalID != "human" {
+		panic("unexpected directory identity")
+	}
+	roles := make(map[string]domain.ProjectMemberRole)
+	for _, id := range projectIDs {
+		roles[id] = lookup.roles[id]
+	}
+	return roles, nil
+}
+
+func TestDirectoryEffectiveProjectRoles(t *testing.T) {
+	viewer, maintainer, owner := domain.ProjectMemberRoleViewer, domain.ProjectMemberRoleMaintainer, domain.ProjectMemberRoleOwner
+	manual := &stubMembershipLookup{batched: true, memberships: map[string]domain.ProjectMembership{
+		"manual":  {ProjectID: "manual", PrincipalID: "human", Role: owner},
+		"overlap": {ProjectID: "overlap", PrincipalID: "human", Role: viewer},
+	}}
+	lookup := &directoryMembershipLookup{stubMembershipLookup: manual, roles: map[string]domain.ProjectMemberRole{
+		"directory": viewer, "overlap": maintainer, "invalid": owner,
+	}}
+	ctx := t.Context()
+	oidc := NewOIDCSessionPrincipal("human", domain.GlobalRoleUser, 7)
+	pat := oidc
+	pat.APIToken = &APITokenIdentity{ID: "fixture"}
+	for _, test := range []struct {
+		name      string
+		lookup    ProjectRoleLookup
+		principal Principal
+		minimum   domain.ProjectMemberRole
+		want      []string
+	}{
+		{"native viewer", lookup, oidc, viewer, []string{"manual", "overlap", "directory"}},
+		{"native maintainer", lookup, oidc, maintainer, []string{"manual", "overlap"}},
+		{"owner stays manual", lookup, oidc, owner, []string{"manual"}},
+		{"trusted header or unverified human", lookup, NewHumanPrincipal("human", domain.GlobalRoleUser), viewer, []string{"manual", "overlap"}},
+		{"PAT", lookup, pat, viewer, []string{"manual", "overlap"}},
+		{"directory disabled", manual, oidc, viewer, []string{"manual", "overlap"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			authorizer := NewAuthorizer(false, test.lookup)
+			ids := []string{"directory", "manual", "overlap", "invalid"}
+			before := lookup.calls
+			visible, err := authorizer.FilterProjectIDs(ctx, test.principal, ids, test.minimum)
+			if err != nil || len(visible) != len(test.want) {
+				t.Fatalf("batch roles: %v, want %v: %v", visible, test.want, err)
+			}
+			wantCalls := 0
+			if test.lookup == lookup && test.principal.IsNativeOIDCSession() && test.minimum != owner {
+				wantCalls = 1
+			}
+			if lookup.calls-before != wantCalls {
+				t.Fatalf("batch directory calls = %d, want %d", lookup.calls-before, wantCalls)
+			}
+			for _, id := range test.want {
+				if _, ok := visible[id]; !ok {
+					t.Fatalf("batch missing %s", id)
+				}
+			}
+			for _, id := range ids {
+				_, want := visible[id]
+				allowed, accessErr := authorizer.CanAccessProject(ctx, test.principal, id, test.minimum)
+				if accessErr != nil || allowed != want {
+					t.Fatalf("point %s = %t, want %t: %v", id, allowed, want, accessErr)
+				}
+			}
+		})
+	}
+	delete(lookup.roles, "overlap")
+	authorizer := NewAuthorizer(false, lookup)
+	if allowed, err := authorizer.CanAccessProject(ctx, oidc, "overlap", viewer); err != nil || !allowed {
+		t.Fatalf("removing directory access removed the manual viewer grant: %v", err)
+	}
+	before := lookup.calls
+	machine := Principal{ID: "human", Kind: PrincipalKindServiceAccount, GlobalRole: domain.GlobalRoleUser, oidcGeneration: 7}
+	if allowed, err := authorizer.CanAccessProject(WithOperationProjectRole(ctx, viewer), machine, "directory", viewer); err != nil || allowed || lookup.calls != before {
+		t.Fatalf("machine inherited directory access: %t, %v", allowed, err)
+	}
 }
 
 func (s *stubMembershipLookup) GetProjectMembership(_ context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {

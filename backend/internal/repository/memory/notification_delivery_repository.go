@@ -29,7 +29,7 @@ func NewNotificationDeliveryRepository() *NotificationDeliveryRepository {
 	}
 }
 
-func (r *NotificationDeliveryRepository) CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery) (bool, error) {
+func (r *NotificationDeliveryRepository) CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery, now time.Time) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -38,7 +38,29 @@ func (r *NotificationDeliveryRepository) CanDispatchPrivateDelivery(ctx context.
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return notificationDeliveryClaimMatches(r.deliveries[delivery.ID], *delivery.ClaimedBy, *delivery.ClaimedAt), nil
+	current := r.deliveries[delivery.ID]
+	return current.ClaimExpiresAt != nil && current.ClaimExpiresAt.After(now) &&
+		notificationDeliveryClaimMatches(current, *delivery.ClaimedBy, *delivery.ClaimedAt), nil
+}
+
+func (r *NotificationDeliveryRepository) suppressPrivateDeliveriesLocked(userID string, now time.Time) {
+	for id, delivery := range r.deliveries {
+		if delivery.RecipientUserID == nil || *delivery.RecipientUserID != userID ||
+			(delivery.DestinationKind != domain.NotificationDestinationKindPersonalEmail && delivery.DestinationKind != domain.NotificationDestinationKindSlackIdentity) {
+			continue
+		}
+		switch delivery.Status {
+		case domain.NotificationDeliveryStatusPending, domain.NotificationDeliveryStatusRetryWaiting, domain.NotificationDeliveryStatusSending:
+			category, reason := domain.NotificationDeliveryFailureCategoryPermanent, "inactive_human_recipient"
+			delivery.Status = domain.NotificationDeliveryStatusFailedPermanent
+			delivery.Attempts = max(delivery.Attempts, 1)
+			delivery.UpdatedAt = now.UTC()
+			delivery.ClaimedAt, delivery.ClaimExpiresAt, delivery.ClaimedBy = nil, nil, nil
+			delivery.NextAttemptAt, delivery.LastError = nil, nil
+			delivery.FailureCategory, delivery.FailureReason = &category, &reason
+			r.deliveries[id] = delivery
+		}
+	}
 }
 
 func (r *NotificationDeliveryRepository) Create(ctx context.Context, delivery domain.NotificationDelivery) (domain.NotificationDelivery, error) {

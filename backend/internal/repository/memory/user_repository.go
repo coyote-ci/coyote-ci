@@ -14,13 +14,21 @@ import (
 )
 
 type UserRepository struct {
-	mu       sync.RWMutex
-	users    map[string]domain.User
-	bindings map[string][2]string
+	mu                 sync.RWMutex
+	users              map[string]domain.User
+	bindings           map[string][2]string
+	notificationLedger *NotificationDeliveryRepository
+	apiTokenRepos      []*APITokenRepository
 }
 
 func NewUserRepository() *UserRepository {
 	return &UserRepository{users: map[string]domain.User{}, bindings: map[string][2]string{}}
+}
+
+func NewUserRepositoryWithNotificationLedger(ledger *NotificationDeliveryRepository) *UserRepository {
+	users := NewUserRepository()
+	users.notificationLedger = ledger
+	return users
 }
 
 func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email string, name *string, now time.Time) (domain.User, error) {
@@ -178,6 +186,14 @@ func (r *UserRepository) SetHumanStatus(_ context.Context, id string, status dom
 			return domain.User{}, repository.ErrLastActiveHumanAdministrator
 		}
 		user.AuthGeneration++
+		for _, tokens := range r.apiTokenRepos {
+			tokens.revokeForUser(user.ID, now.UTC())
+		}
+		if r.notificationLedger != nil {
+			r.notificationLedger.mu.Lock()
+			defer r.notificationLedger.mu.Unlock()
+			r.notificationLedger.suppressPrivateDeliveriesLocked(user.ID, now)
+		}
 	}
 	user.PrincipalStatus = status
 	user.UpdatedAt = now

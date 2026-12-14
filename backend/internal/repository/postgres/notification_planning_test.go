@@ -94,7 +94,7 @@ func TestNotificationPlanHumanDisablePostgres(t *testing.T) {
 	}
 	assertDispatch := func(want bool) {
 		t.Helper()
-		if allowed, checkErr := ledger.CanDispatchPrivateDelivery(ctx, claim); checkErr != nil || allowed != want {
+		if allowed, checkErr := ledger.CanDispatchPrivateDelivery(ctx, claim, now); checkErr != nil || allowed != want {
 			t.Fatalf("private dispatch allowed=%v, want %v: %v", allowed, want, checkErr)
 		}
 	}

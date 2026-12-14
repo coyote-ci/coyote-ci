@@ -174,7 +174,7 @@ func suppressPrivateNotificationDeliveries(ctx context.Context, tx *sql.Tx, user
 	return err
 }
 
-func (r *NotificationDeliveryRepository) CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery) (bool, error) {
+func (r *NotificationDeliveryRepository) CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery, _ time.Time) (bool, error) {
 	var allowed bool
 	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM notification_deliveries d

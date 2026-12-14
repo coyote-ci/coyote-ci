@@ -86,7 +86,7 @@ func (s *BuildNotificationService) executeClaimedDelivery(ctx context.Context, d
 				return s.markDeliveryFailed(ctx, delivery, failure, s.now().UTC(), recoveryReason)
 			}
 		}
-		allowed, checkErr := s.deliveryRepo.CanDispatchPrivateDelivery(ctx, delivery)
+		allowed, checkErr := s.deliveryRepo.CanDispatchPrivateDelivery(ctx, delivery, s.now().UTC())
 		if checkErr != nil {
 			return notificationExecutionOutcomeNone, checkErr
 		}

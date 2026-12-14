@@ -30,14 +30,19 @@ func newTestBuildNotificationService(cfg BuildNotificationConfig) (*BuildNotific
 	}
 	builds := memory.NewBuildRepository()
 	if cfg.PlanningRepo == nil {
-		cfg.PlanningRepo = inlineFixturePlans{memory.NewNotificationPlanningRepository(builds, ledger), builds}
+		users, ok := cfg.UserRepo.(*memory.UserRepository)
+		if !ok {
+			users = memory.NewUserRepositoryWithNotificationLedger(ledger)
+		}
+		cfg.PlanningRepo = inlineFixturePlans{memory.NewNotificationPlanningRepository(builds, users), builds}
 	}
 	return NewBuildNotificationService(cfg)
 }
 
 func newTestNotificationRecoveryDrain(cfg NotificationRecoveryDrainConfig) (*NotificationRecoveryDrain, error) {
 	if cfg.Notifier != nil && cfg.Notifier.plans == nil {
-		cfg.Notifier.plans = memory.NewNotificationPlanningRepository(memory.NewBuildRepository(), memory.NewNotificationDeliveryRepository())
+		users := memory.NewUserRepositoryWithNotificationLedger(memory.NewNotificationDeliveryRepository())
+		cfg.Notifier.plans = memory.NewNotificationPlanningRepository(memory.NewBuildRepository(), users)
 	}
 	return NewNotificationRecoveryDrain(cfg)
 }

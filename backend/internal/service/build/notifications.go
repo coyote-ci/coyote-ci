@@ -63,7 +63,7 @@ type notificationProjectRepository interface {
 
 type notificationDeliveryRepository interface {
 	AcquireForDelivery(ctx context.Context, input repository.NotificationDeliveryClaimInput) (repository.NotificationDeliveryClaimResult, error)
-	CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery) (bool, error)
+	CanDispatchPrivateDelivery(ctx context.Context, delivery domain.NotificationDelivery, now time.Time) (bool, error)
 	ListRecoverable(ctx context.Context, input repository.NotificationDeliveryRecoverableScanInput) ([]domain.NotificationDelivery, error)
 	MarkSent(ctx context.Context, input repository.NotificationDeliveryMarkSentInput) (repository.NotificationDeliveryUpdateResult, error)
 	RecordRetryableFailure(ctx context.Context, input repository.NotificationDeliveryRecordFailureInput) (repository.NotificationDeliveryUpdateResult, error)

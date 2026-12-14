@@ -67,7 +67,7 @@ type scriptedNotificationDeliveryRepo struct {
 	updateFunc                 func(context.Context, domain.NotificationDelivery) (domain.NotificationDelivery, error)
 }
 
-func (r *scriptedNotificationDeliveryRepo) CanDispatchPrivateDelivery(context.Context, domain.NotificationDelivery) (bool, error) {
+func (r *scriptedNotificationDeliveryRepo) CanDispatchPrivateDelivery(context.Context, domain.NotificationDelivery, time.Time) (bool, error) {
 	return true, nil
 }
 
@@ -361,7 +361,7 @@ func newPersonalCommitAuthorNotificationFixture(t *testing.T, opts personalCommi
 	slackClient := &recordingSlackDMClient{}
 	deliveryRepo := memoryrepo.NewNotificationDeliveryRepository()
 	subscriptionRepo := memoryrepo.NewNotificationSubscriptionRepository()
-	userRepo := memoryrepo.NewUserRepository()
+	userRepo := memoryrepo.NewUserRepositoryWithNotificationLedger(deliveryRepo)
 	preferenceRepo := memoryrepo.NewUserNotificationPreferenceRepository()
 	identityRepo := memoryrepo.NewUserSlackIdentityRepository()
 	workspaceRepo := memoryrepo.NewSlackWorkspaceIntegrationRepository()

@@ -111,7 +111,8 @@ export function AuthProvider({
   ]);
 
   useLayoutEffect(() => {
-    if (data !== null) return;
+    if (authStatus !== "unauthenticated") return;
+    retireAuthCacheSession(queryClient);
     queryClient.removeQueries({
       predicate: ({ queryKey }) =>
         queryKey[0] !== authConfigKey[0] &&
@@ -120,7 +121,7 @@ export function AuthProvider({
         ),
     });
     queryClient.getMutationCache().clear();
-  }, [data, queryClient]);
+  }, [authStatus, queryClient]);
 
   const refreshCurrentUser = useCallback(
     async (options?: { sessionInvalidated: true }) => {

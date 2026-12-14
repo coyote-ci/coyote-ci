@@ -21,7 +21,9 @@ const maxRequestBodySize = 1 << 20 // 1 MiB
 
 func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
-		humanMutation := (r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/")) && (r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodPost)
+		humanMutation := (r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/")) &&
+			(r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodPost ||
+				(strings.HasSuffix(r.URL.Path, "/oidc-approval") && (r.Method == nethttp.MethodPut || r.Method == nethttp.MethodDelete)))
 		patMutation := (r.Method == nethttp.MethodPost && r.URL.Path == "/api/me/tokens") ||
 			(r.Method == nethttp.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/me/tokens/"))
 		projectMutation := (r.URL.Path == "/api/projects" || strings.HasPrefix(r.URL.Path, "/api/projects/")) &&
@@ -305,6 +307,12 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 					r.Post("/{id}/disable", cfg.userHandler.DisableUser)
 					r.Post("/{id}/reactivate", cfg.userHandler.ReactivateUser)
 					r.Get("/{id}/memberships", cfg.userHandler.ListMemberships)
+					r.Group(func(r chi.Router) {
+						r.Use(cfg.userHandler.RequireOIDCApprovalAdministrator)
+						r.Get("/{id}/oidc-approval", cfg.userHandler.GetOIDCApproval)
+						r.Put("/{id}/oidc-approval", cfg.userHandler.SetOIDCApproval)
+						r.Delete("/{id}/oidc-approval", cfg.userHandler.RevokeOIDCApproval)
+					})
 				})
 			}
 

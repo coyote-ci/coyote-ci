@@ -660,6 +660,68 @@ func TestPostgresDirectoryReconciliationMigration70(t *testing.T) {
 	execSQL(mappingSQL, "Cexpected", project, "maintainer")
 }
 
+func TestPostgresOIDCAdmissionMigration71(t *testing.T) {
+	db := migrationDatabase(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const user = "00000000-0000-4000-8000-000000000071"
+	const account = "00000000-0000-4000-8000-000000000072"
+	const project = "00000000-0000-0000-0000-000000000001"
+	const mapping = "00000000-0000-4000-8000-000000000073"
+	if _, upErr := provider.UpTo(ctx, 68); upErr != nil {
+		t.Fatal(upErr)
+	}
+	seedLegacyHumanAuthentication(t, ctx, db, user, "existing-admin@example.test", service.APITokenPrefix+"migration-71")
+	seedLegacyAuditServiceAccount(t, ctx, db, user, account, project)
+	if _, upErr := provider.UpTo(ctx, 70); upErr != nil {
+		t.Fatal(upErr)
+	}
+	execSQL := func(query string, args ...any) {
+		t.Helper()
+		if _, execErr := db.ExecContext(ctx, query, args...); execErr != nil {
+			t.Fatal(execErr)
+		}
+	}
+	execSQL(`UPDATE users SET oidc_issuer='accounts.google.com', oidc_subject='real-subject', auth_generation=4 WHERE id=$1`, user)
+	execSQL(`INSERT INTO project_memberships VALUES ($1,$2,'owner',now(),now())`, project, user)
+	execSQL(`INSERT INTO directory_registrations VALUES ('google','google_workspace','Cexpected')`)
+	execSQL(`INSERT INTO directory_mappings (id,registration_id,provider,tenant_id,group_id,project_id,role)
+		VALUES ($1,'google','google_workspace','Cexpected','immutable-group',$2,'viewer')`, mapping, project)
+	execSQL(`INSERT INTO directory_membership_evidence (mapping_id,principal_id,next_attempt_at,mapping_revision,auth_generation,observed_at,expires_at)
+		VALUES ($1,$2,now(),1,4,now(),now()+interval '1 hour')`, mapping, user)
+	tables := []string{"users", "principals", "project_memberships", "api_tokens", "service_accounts", "directory_registrations",
+		"directory_mappings", "directory_membership_evidence", "audit_events"}
+	snapshot := func(table string) string {
+		t.Helper()
+		var data string
+		if readErr := db.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(to_jsonb(record) ORDER BY to_jsonb(record)::text),'[]') FROM `+table+` record`).Scan(&data); readErr != nil {
+			t.Fatal(readErr)
+		}
+		return data
+	}
+	before := make(map[string]string, len(tables))
+	for _, table := range tables {
+		before[table] = snapshot(table)
+	}
+	if _, upErr := provider.UpTo(ctx, 71); upErr != nil {
+		t.Fatal(upErr)
+	}
+	for _, table := range tables {
+		if snapshot(table) != before[table] {
+			t.Errorf("migration changed historical %s", table)
+		}
+	}
+	for _, table := range []string{"oidc_registrations", "oidc_first_binding_approvals"} {
+		if snapshot(table) != "[]" {
+			t.Errorf("migration invented rows in %s", table)
+		}
+	}
+}
+
 func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()

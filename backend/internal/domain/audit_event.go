@@ -33,6 +33,7 @@ const (
 	AuditAudienceProject AuditAudience = "project"
 
 	AuditTargetPrincipal                AuditTargetKind = "principal"
+	AuditTargetOIDCRegistration         AuditTargetKind = "oidc_registration"
 	AuditTargetCredential               AuditTargetKind = "credential"
 	AuditTargetMembership               AuditTargetKind = "project_membership"
 	AuditTargetProject                  AuditTargetKind = "project"
@@ -128,6 +129,9 @@ const (
 	AuditHumanPATIssue                  AuditOperation = "human_pat.issue"
 	AuditHumanPATRevoke                 AuditOperation = "human_pat.revoke"
 	AuditHumanOIDCBind                  AuditOperation = "human_user.oidc_bind"
+	AuditOIDCRegistrationPin            AuditOperation = "oidc_registration.pin"
+	AuditHumanOIDCApprove               AuditOperation = "human_user.oidc_approve"
+	AuditHumanOIDCRevoke                AuditOperation = "human_user.oidc_revoke"
 	AuditProjectMembershipGrant         AuditOperation = "project_membership.grant"
 	AuditProjectMembershipChangeRole    AuditOperation = "project_membership.change_role"
 	AuditProjectMembershipRemove        AuditOperation = "project_membership.remove"
@@ -218,6 +222,16 @@ func (event AuditEvent) Validate() error {
 		AuditHumanUserPromote, AuditHumanUserDemote, AuditHumanUserDeleteAdmin, AuditHumanUserDisable, AuditHumanUserReactivate,
 		AuditHumanUserProvision, AuditHumanUserProfileUpdate, AuditHumanOIDCBind:
 		target = AuditTargetPrincipal
+	case AuditHumanOIDCApprove, AuditHumanOIDCRevoke:
+		target = AuditTargetPrincipal
+		if event.Actor.Origin != AuditOriginOIDC && (event.Operation != AuditHumanOIDCApprove || event.Actor.Origin != AuditOriginBootstrap) {
+			return ErrInvalidAuditEvent
+		}
+	case AuditOIDCRegistrationPin:
+		target = AuditTargetOIDCRegistration
+		if event.Actor.Origin != AuditOriginSystem {
+			return ErrInvalidAuditEvent
+		}
 	case AuditServiceAccountCredentialIssue, AuditServiceAccountCredentialRevoke, AuditHumanPATIssue, AuditHumanPATRevoke:
 		target = AuditTargetCredential
 	case AuditServiceAccountGrant, AuditServiceAccountRemove, AuditProjectMembershipGrant, AuditProjectMembershipChangeRole, AuditProjectMembershipRemove:
@@ -288,7 +302,7 @@ func (event AuditEvent) validTarget() bool {
 		return validAuditID(event.Target.PrincipalID)
 	case AuditTargetProject:
 		return event.Target.PrincipalID == "" && event.Target.ID == event.ProjectID
-	case AuditTargetDirectoryMapping, AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository,
+	case AuditTargetOIDCRegistration, AuditTargetDirectoryMapping, AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository,
 		AuditTargetNotificationSubscription, AuditTargetNotificationTarget, AuditTargetNotificationDefaults, AuditTargetSlackWorkspace,
 		AuditTargetBuild, AuditTargetExecutionJob, AuditTargetArtifact, AuditTargetManagedImageVersion, AuditTargetApplicationRelease, AuditTargetJob:
 		return event.Target.PrincipalID == ""
@@ -299,6 +313,13 @@ func (event AuditEvent) validTarget() bool {
 type AuditMetadata interface {
 	isAuditMetadata()
 }
+
+type OIDCAdmissionAuditMetadata struct {
+	RegistrationID string             `json:"registration_id"`
+	Method         OIDCApprovalMethod `json:"method,omitempty"`
+}
+
+func (OIDCAdmissionAuditMetadata) isAuditMetadata() {}
 
 type AuditDenialReason string
 
@@ -377,6 +398,13 @@ func (ServiceAccountDisableAuditMetadata) isAuditMetadata()          {}
 
 func (event AuditEvent) ValidateMetadata() error {
 	switch metadata := event.Metadata.(type) {
+	case OIDCAdmissionAuditMetadata:
+		if ValidOIDCRegistrationID(metadata.RegistrationID) &&
+			((event.Operation == AuditOIDCRegistrationPin && metadata.Method == "") ||
+				((event.Operation == AuditHumanOIDCApprove || event.Operation == AuditHumanOIDCRevoke) &&
+					(metadata.Method == OIDCVerifiedEmail || metadata.Method == OIDCExactSubject))) {
+			return nil
+		}
 	case AuditDenialMetadata:
 		if event.Outcome == "denied" && ((metadata.Reason == AuditDenialLastAdministrator &&
 			(event.Operation == AuditHumanUserDisable || event.Operation == AuditHumanUserDemote)) ||
@@ -396,6 +424,9 @@ func (event AuditEvent) ValidateMetadata() error {
 			return nil
 		}
 	case nil:
+		if event.Operation == AuditOIDCRegistrationPin || event.Operation == AuditHumanOIDCApprove || event.Operation == AuditHumanOIDCRevoke {
+			return ErrInvalidAuditEvent
+		}
 		if event.Operation == AuditHumanPATRevoke && event.Actor.PrincipalID == event.Target.PrincipalID {
 			return nil
 		}

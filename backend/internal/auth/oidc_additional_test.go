@@ -98,7 +98,7 @@ func TestCoreOSOIDCAuthenticator_Exchange(t *testing.T) {
 	if identity.Email != "user@example.com" {
 		t.Fatalf("expected email user@example.com, got %q", identity.Email)
 	}
-	if identity.RegistrationID != "test-provider" || identity.Issuer != issuer || identity.Subject != "user-1" || !identity.FirstBindingAllowed {
+	if identity.Admission.RegistrationID != "test-provider" || identity.Admission.Tenant != issuer || identity.Issuer != issuer || identity.Subject != "user-1" || !identity.Admission.TenantVerified || identity.Admission.EmailVerified {
 		t.Fatal("verified identity did not use the configured registration")
 	}
 	if identity.DisplayName == nil || *identity.DisplayName != "OIDC User" {
@@ -144,7 +144,7 @@ func TestCoreOSOIDCAuthenticator_GoogleFirstBinding(t *testing.T) {
 				}
 				return
 			}
-			if exchangeErr != nil || identity.Issuer != test.issuer || identity.RegistrationID != "workspace" || identity.FirstBindingAllowed != test.allowed {
+			if exchangeErr != nil || identity.Issuer != test.issuer || identity.Admission.RegistrationID != "workspace" || identity.Admission.Tenant != "example.com" || identity.Admission.TenantVerified != test.allowed {
 				t.Fatalf("unexpected identity or first-bind decision: %+v, %v", identity, exchangeErr)
 			}
 		})

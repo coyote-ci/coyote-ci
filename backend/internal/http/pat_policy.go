@@ -69,6 +69,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/admin/audit-events", "/api/projects/{id}/audit-events",
 			"/api/admin/directory/mappings", "/api/admin/directory/mappings/{id}/status", "/api/admin/directory/provenance",
 			"/api/workers", "/api/me/tokens", "/api/users/", "/api/users/{id}", "/api/users/{id}/memberships",
+			"/api/users/{id}/oidc-approval",
 			"/api/me/slack-identity", "/api/me/notification-targets/email",
 			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",
 			"/api/settings/notifications/defaults", "/api/settings/integrations/slack",
@@ -94,6 +95,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/artifact-trigger-deliveries/{deliveryID}/retry", "/api/jobs/", "/api/projects/", "/api/source-credentials/",
 		},
 		nethttp.MethodPut: {
+			"/api/users/{id}/oidc-approval",
 			"/api/admin/service-accounts/{id}/projects/{projectID}", "/api/me/notification-targets/email",
 			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",
 			"/api/settings/notifications/defaults", "/api/settings/integrations/slack", "/api/jobs/{jobID}",
@@ -106,6 +108,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/settings/scm/connections/{connectionID}", "/api/projects/{id}", "/api/projects/{id}/members/{user_id}",
 		},
 		nethttp.MethodDelete: {
+			"/api/users/{id}/oidc-approval",
 			"/api/admin/directory/mappings/{id}",
 			"/api/admin/service-accounts/{id}/projects/{projectID}", "/api/admin/service-accounts/{id}/credentials/{credentialID}",
 			"/api/me/tokens/{token_id}", "/api/me/slack-identity", "/api/settings/integrations/slack",

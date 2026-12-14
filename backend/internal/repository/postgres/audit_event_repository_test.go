@@ -732,11 +732,12 @@ func TestAuditHumanOriginsAndDenialsPostgres(t *testing.T) {
 	const issuer = "https://private-provider.example"
 	bindRequestID := uuid.NewString()
 	bindCtx := domain.WithAuditRequestID(ctx, bindRequestID)
+	admission := approveOIDCFixture(t, ctx, users, admin.ID, issuer)
 	for range 2 {
-		if _, bindErr := svc.ResolveOIDCUser(bindCtx, issuer, "private-subject", adminEmail, nil, true); bindErr != nil {
+		if _, bindErr := svc.ResolveOIDCUser(bindCtx, issuer, "private-subject", adminEmail, nil, admission); bindErr != nil {
 			t.Fatal(bindErr)
 		}
-		if _, conflictErr := svc.ResolveOIDCUser(bindCtx, issuer, "different-private-subject", adminEmail, nil, true); !errors.Is(conflictErr, repository.ErrInvalidHumanIdentity) {
+		if _, conflictErr := svc.ResolveOIDCUser(bindCtx, issuer, "different-private-subject", adminEmail, nil, admission); !errors.Is(conflictErr, service.ErrUserNotPreauthorized) {
 			t.Fatalf("binding conflict: %v", conflictErr)
 		}
 	}
@@ -746,11 +747,11 @@ func TestAuditHumanOriginsAndDenialsPostgres(t *testing.T) {
 	}
 	assertAuditCount(t, db, ctx, admin.ID, `operation='human_user.provision' AND actor_origin='bootstrap' AND actor_principal_id IS NULL`, 1)
 	assertAuditCount(t, db, ctx, admin.ID, `operation='human_user.oidc_bind' AND outcome='success' AND actor_origin='oidc' AND actor_principal_id=target_principal_id AND metadata='{}'`, 1)
-	assertAuditCount(t, db, ctx, admin.ID, `operation='human_user.oidc_bind' AND outcome='denied' AND actor_origin='system' AND actor_principal_id IS NULL AND metadata='{"reason":"oidc_binding_conflict"}'`, 1)
+	assertAuditCount(t, db, ctx, admin.ID, `operation='human_user.oidc_bind' AND outcome='denied'`, 0)
 	assertAuditCount(t, db, ctx, admin.ID, `operation IN ('human_user.disable','human_user.demote') AND outcome='denied' AND metadata='{"reason":"last_active_administrator"}'`, 2)
-	assertAuditCount(t, db, ctx, admin.ID, `outcome='denied' AND audience='system' AND project_id IS NULL`, 3)
+	assertAuditCount(t, db, ctx, admin.ID, `outcome='denied' AND audience='system' AND project_id IS NULL`, 2)
 	var correlated int
-	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events WHERE target_principal_id=$1 AND request_id=$2`, admin.ID, bindRequestID).Scan(&correlated); readErr != nil || correlated != 2 {
+	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events WHERE target_principal_id=$1 AND request_id=$2`, admin.ID, bindRequestID).Scan(&correlated); readErr != nil || correlated != 1 {
 		t.Fatalf("binding correlation: %d %v", correlated, readErr)
 	}
 

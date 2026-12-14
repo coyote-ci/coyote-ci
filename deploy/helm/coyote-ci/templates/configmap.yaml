@@ -19,6 +19,9 @@ data:
   COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME: {{ .Values.auth.serviceAccountCredentials.defaultLifetime | quote }}
   COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME: {{ .Values.auth.serviceAccountCredentials.maxLifetime | quote }}
   BOOTSTRAP_ADMIN_EMAILS: {{ .Values.auth.bootstrapAdminEmails | quote }}
+  OIDC_BOOTSTRAP_REGISTRATION_ID: {{ .Values.auth.oidc.bootstrapRegistrationID | quote }}
+  OIDC_BOOTSTRAP_TENANT: {{ .Values.auth.oidc.bootstrapTenant | quote }}
+  OIDC_BOOTSTRAP_SUBJECT: {{ .Values.auth.oidc.bootstrapSubject | quote }}
   OIDC_ISSUER_URL: {{ .Values.auth.oidc.issuerURL | quote }}
   OIDC_REGISTRATION_ID: {{ .Values.auth.oidc.registrationID | quote }}
   OIDC_GOOGLE_HOSTED_DOMAIN: {{ .Values.auth.oidc.googleHostedDomain | quote }}

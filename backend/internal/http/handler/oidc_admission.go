@@ -1,0 +1,100 @@
+package handler
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	"github.com/go-chi/chi/v5"
+)
+
+func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		principal, principalErr := auth.PrincipalFromContext(r.Context())
+		if principalErr != nil {
+			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		if h.authMode != auth.ModeOIDC || hasBearerIdentity(r.Context()) || !principal.IsNativeOIDCSession() || !principal.IsGlobalAdmin() {
+			writeErrorJSON(w, http.StatusForbidden, "forbidden", "an OIDC administrator session is required")
+			return
+		}
+		if r.Method != http.MethodGet && !sameOrigin(r, h.publicOrigin) {
+			writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin request required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// @Summary Inspect a human's pending OIDC first-binding approval
+// @Description Requires an active native OIDC global administrator. Returns a null approval if none is pending.
+// @Tags users
+// @Produce json
+// @Param id path string true "Human user ID"
+// @Success 200 {object} api.OIDCFirstBindingApprovalEnvelope
+// @Failure 401,403,404,500 {object} api.ErrorResponse
+// @Router /users/{id}/oidc-approval [get]
+func (h *UserHandler) GetOIDCApproval(w http.ResponseWriter, r *http.Request) {
+	approval, err := h.users.OIDCApproval(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		h.writeUserError(w, err)
+		return
+	}
+	response := api.OIDCFirstBindingApprovalResponse{}
+	if approval != nil {
+		response.Approval = &api.OIDCFirstBindingApproval{RegistrationID: approval.RegistrationID, Tenant: approval.Tenant,
+			Method: string(approval.Method), Issuer: approval.Issuer, Subject: approval.Subject}
+	}
+	writeDataJSON(w, http.StatusOK, response)
+}
+
+// @Summary Authorize a human's first OIDC binding
+// @Description Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.
+// @Tags users
+// @Accept json
+// @Produce json
+// @Param id path string true "Human user ID"
+// @Param approval body api.OIDCFirstBindingApproval true "Approval for the active registration and tenant"
+// @Success 204
+// @Failure 400,401,403,404,409,500 {object} api.ErrorResponse
+// @Router /users/{id}/oidc-approval [put]
+func (h *UserHandler) SetOIDCApproval(w http.ResponseWriter, r *http.Request) {
+	request, ok := decodeStrictJSONRequest[api.OIDCFirstBindingApproval](w, r)
+	if !ok {
+		return
+	}
+	h.mutateOIDCApproval(w, r, &domain.OIDCApproval{OIDCAuthority: domain.OIDCAuthority{RegistrationID: request.RegistrationID,
+		Tenant: request.Tenant}, Method: domain.OIDCApprovalMethod(request.Method), Issuer: request.Issuer, Subject: request.Subject})
+}
+
+// @Summary Revoke a pending OIDC first-binding approval
+// @Description Requires an active native OIDC global administrator and same-origin evidence. Does not remove existing bindings.
+// @Tags users
+// @Produce json
+// @Param id path string true "Human user ID"
+// @Success 204
+// @Failure 401,403,404,500 {object} api.ErrorResponse
+// @Router /users/{id}/oidc-approval [delete]
+func (h *UserHandler) RevokeOIDCApproval(w http.ResponseWriter, r *http.Request) {
+	h.mutateOIDCApproval(w, r, nil)
+}
+
+func (h *UserHandler) mutateOIDCApproval(w http.ResponseWriter, r *http.Request, approval *domain.OIDCApproval) {
+	err := h.users.SetOIDCApproval(r.Context(), chi.URLParam(r, "id"), approval, requestAuditActor(w, r, h.authMode))
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, service.ErrInvalidOIDCApproval):
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, repository.ErrOIDCAlreadyBound), errors.Is(err, repository.ErrOIDCApprovalConflict), errors.Is(err, repository.ErrInactiveHumanIdentity):
+		writeErrorJSON(w, http.StatusConflict, "conflict", err.Error())
+	default:
+		h.writeUserError(w, err)
+	}
+}

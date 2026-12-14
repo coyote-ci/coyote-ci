@@ -6288,6 +6288,179 @@ const docTemplate = `{
                 }
             }
         },
+        "/users/{id}/oidc-approval": {
+            "get": {
+                "description": "Requires an active native OIDC global administrator. Returns a null approval if none is pending.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "Inspect a human's pending OIDC first-binding approval",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Human user ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.OIDCFirstBindingApprovalEnvelope"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "description": "Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "Authorize a human's first OIDC binding",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Human user ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Approval for the active registration and tenant",
+                        "name": "approval",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/api.OIDCFirstBindingApproval"
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Requires an active native OIDC global administrator and same-origin evidence. Does not remove existing bindings.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "Revoke a pending OIDC first-binding approval",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Human user ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/users/{id}/reactivate": {
             "post": {
                 "description": "Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request.",
@@ -8786,6 +8959,56 @@ const docTemplate = `{
                 }
             }
         },
+        "api.OIDCFirstBindingApproval": {
+            "type": "object",
+            "required": [
+                "method",
+                "registration_id",
+                "tenant"
+            ],
+            "properties": {
+                "issuer": {
+                    "type": "string"
+                },
+                "method": {
+                    "type": "string",
+                    "enum": [
+                        "verified_email",
+                        "exact_subject"
+                    ]
+                },
+                "registration_id": {
+                    "type": "string"
+                },
+                "subject": {
+                    "type": "string"
+                },
+                "tenant": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.OIDCFirstBindingApprovalEnvelope": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "$ref": "#/definitions/api.OIDCFirstBindingApprovalResponse"
+                }
+            }
+        },
+        "api.OIDCFirstBindingApprovalResponse": {
+            "type": "object",
+            "properties": {
+                "approval": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/api.OIDCFirstBindingApproval"
+                        }
+                    ],
+                    "x-nullable": true
+                }
+            }
+        },
         "api.PatchMySlackIdentityRequest": {
             "type": "object",
             "properties": {
@@ -10306,6 +10529,9 @@ const docTemplate = `{
                 "human_pat.issue",
                 "human_pat.revoke",
                 "human_user.oidc_bind",
+                "oidc_registration.pin",
+                "human_user.oidc_approve",
+                "human_user.oidc_revoke",
                 "project_membership.grant",
                 "project_membership.change_role",
                 "project_membership.remove",
@@ -10366,6 +10592,9 @@ const docTemplate = `{
                 "AuditHumanPATIssue",
                 "AuditHumanPATRevoke",
                 "AuditHumanOIDCBind",
+                "AuditOIDCRegistrationPin",
+                "AuditHumanOIDCApprove",
+                "AuditHumanOIDCRevoke",
                 "AuditProjectMembershipGrant",
                 "AuditProjectMembershipChangeRole",
                 "AuditProjectMembershipRemove",
@@ -10435,6 +10664,7 @@ const docTemplate = `{
             "type": "string",
             "enum": [
                 "principal",
+                "oidc_registration",
                 "credential",
                 "project_membership",
                 "project",
@@ -10457,6 +10687,7 @@ const docTemplate = `{
             ],
             "x-enum-varnames": [
                 "AuditTargetPrincipal",
+                "AuditTargetOIDCRegistration",
                 "AuditTargetCredential",
                 "AuditTargetMembership",
                 "AuditTargetProject",

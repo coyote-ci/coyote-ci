@@ -3,7 +3,6 @@ package handler
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"errors"
 	"net/http"
 	"strings"
 
@@ -84,29 +83,18 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 	identity, exchangeErr := h.authenticator.Exchange(r.Context(), code, nonce)
 	if exchangeErr != nil {
-		status := http.StatusUnauthorized
-		message := "oidc login failed"
-		if errors.Is(exchangeErr, auth.ErrOIDCEmailRequired) || errors.Is(exchangeErr, service.ErrUserEmailRequired) {
-			message = "email claim is required"
-		} else if errors.Is(exchangeErr, auth.ErrOIDCEmailNotVerified) {
-			message = "email must be verified by the oidc provider"
-		}
-		writeErrorJSON(w, status, "unauthorized", message)
+		writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "oidc login failed")
 		return
 	}
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-ID", requestID)
 	ctx := domain.WithAuditRequestID(r.Context(), requestID)
-	user, resolveErr := h.users.ResolveOIDCUser(ctx, identity.Issuer, identity.Subject, identity.Email, identity.DisplayName, identity.FirstBindingAllowed)
+	user, resolveErr := h.users.ResolveOIDCUser(ctx, identity.Issuer, identity.Subject, identity.Email, identity.DisplayName, identity.Admission)
 	if resolveErr != nil {
 		status := http.StatusInternalServerError
 		code := "internal_error"
 		message := "internal server error"
-		if errors.Is(resolveErr, service.ErrUserEmailRequired) {
-			status = http.StatusUnauthorized
-			code = "unauthorized"
-			message = "email claim is required"
-		} else if service.IsHumanIdentityRejection(resolveErr) {
+		if service.IsHumanIdentityRejection(resolveErr) {
 			status = http.StatusForbidden
 			code = "invite_only"
 			message = "sign-in is invite-only"

@@ -7,11 +7,9 @@ import (
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"golang.org/x/oauth2"
 )
-
-var ErrOIDCEmailRequired = errors.New("oidc email claim is required")
-var ErrOIDCEmailNotVerified = errors.New("oidc email claim is not verified")
 
 type OIDCConfig struct {
 	Registration OIDCRegistrationConfig
@@ -22,12 +20,11 @@ type OIDCConfig struct {
 }
 
 type OIDCIdentity struct {
-	Issuer              string
-	Subject             string
-	Email               string
-	DisplayName         *string
-	RegistrationID      string
-	FirstBindingAllowed bool
+	Issuer      string
+	Subject     string
+	Email       string
+	DisplayName *string
+	Admission   domain.OIDCAdmission
 }
 
 type OIDCAuthenticator interface {
@@ -42,8 +39,8 @@ type CoreOSOIDCAuthenticator struct {
 }
 
 type oidcClaims struct {
-	EmailVerified     *bool           `json:"email_verified"`
-	Email             string          `json:"email"`
+	EmailVerified     json.RawMessage `json:"email_verified"`
+	Email             json.RawMessage `json:"email"`
 	Name              string          `json:"name"`
 	PreferredUsername string          `json:"preferred_username"`
 	HostedDomain      json.RawMessage `json:"hd"`
@@ -125,32 +122,27 @@ func (a *CoreOSOIDCAuthenticator) Exchange(ctx context.Context, code string, non
 	if claimsErr := idToken.Claims(&claims); claimsErr != nil {
 		return OIDCIdentity{}, claimsErr
 	}
-	identity, identityErr := identityFromOIDCClaims(claims)
-	if identityErr != nil {
-		return OIDCIdentity{}, identityErr
-	}
+	identity := identityFromOIDCClaims(claims)
 	if !a.registration.acceptsIssuer(idToken.Issuer) || strings.TrimSpace(idToken.Subject) == "" {
 		return OIDCIdentity{}, errors.New("oidc issuer or subject is invalid")
 	}
 	identity.Issuer, identity.Subject = idToken.Issuer, idToken.Subject
-	identity.RegistrationID = a.registration.id
 	var hostedDomain string
 	if len(claims.HostedDomain) != 0 {
 		_ = json.Unmarshal(claims.HostedDomain, &hostedDomain)
 	}
-	identity.FirstBindingAllowed = a.registration.allowsFirstBinding(identity.Issuer, hostedDomain)
+	var verified bool
+	verifiedClaim := json.Unmarshal(claims.EmailVerified, &verified) == nil && verified
+	identity.Admission = domain.OIDCAdmission{OIDCAuthority: a.registration.Pin().OIDCAuthority,
+		TenantVerified: a.registration.allowsFirstBinding(identity.Issuer, hostedDomain),
+		EmailVerified: a.registration.issuer == googleOIDCIssuer && verifiedClaim &&
+			(strings.HasSuffix(strings.ToLower(identity.Email), "@gmail.com") || googleHostedDomainPattern.MatchString(hostedDomain))}
 	return identity, nil
 }
 
-func identityFromOIDCClaims(claims oidcClaims) (OIDCIdentity, error) {
-	email := strings.TrimSpace(claims.Email)
-	if email == "" {
-		return OIDCIdentity{}, ErrOIDCEmailRequired
-	}
-	if claims.EmailVerified == nil || !*claims.EmailVerified {
-		return OIDCIdentity{}, ErrOIDCEmailNotVerified
-	}
-
+func identityFromOIDCClaims(claims oidcClaims) OIDCIdentity {
+	var email string
+	_ = json.Unmarshal(claims.Email, &email)
 	var displayName *string
 	if name := strings.TrimSpace(claims.Name); name != "" {
 		displayName = &name
@@ -158,5 +150,5 @@ func identityFromOIDCClaims(claims oidcClaims) (OIDCIdentity, error) {
 		displayName = &username
 	}
 
-	return OIDCIdentity{Email: email, DisplayName: displayName}, nil
+	return OIDCIdentity{Email: strings.TrimSpace(email), DisplayName: displayName}
 }

@@ -81,6 +81,9 @@ type Config struct {
 	GitHubStatusToken                      string
 	AuthMode                               string
 	BootstrapAdminEmails                   string
+	OIDCBootstrapRegistrationID            string
+	OIDCBootstrapTenant                    string
+	OIDCBootstrapSubject                   string
 	OIDCIssuerURL                          string
 	OIDCRegistrationID                     string
 	OIDCGoogleHostedDomain                 string
@@ -233,6 +236,9 @@ func Load() Config {
 		GitHubStatusToken:                      getEnv("GITHUB_STATUS_TOKEN", ""),
 		AuthMode:                               getEnv("AUTH_MODE", "disabled"),
 		BootstrapAdminEmails:                   getEnv("BOOTSTRAP_ADMIN_EMAILS", ""),
+		OIDCBootstrapRegistrationID:            getEnv("OIDC_BOOTSTRAP_REGISTRATION_ID", ""),
+		OIDCBootstrapTenant:                    getEnv("OIDC_BOOTSTRAP_TENANT", ""),
+		OIDCBootstrapSubject:                   getEnv("OIDC_BOOTSTRAP_SUBJECT", ""),
 		OIDCIssuerURL:                          getEnv("OIDC_ISSUER_URL", ""),
 		OIDCRegistrationID:                     getEnv("OIDC_REGISTRATION_ID", ""),
 		OIDCGoogleHostedDomain:                 getEnv("OIDC_GOOGLE_HOSTED_DOMAIN", ""),

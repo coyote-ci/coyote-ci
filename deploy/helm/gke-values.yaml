@@ -36,6 +36,8 @@ storage:
 auth:
   bootstrapAdminEmails: bryan.choate@gmail.com
   oidc:
+    bootstrapRegistrationID: default
+    bootstrapTenant: https://accounts.google.com
     issuerURL: https://accounts.google.com
     clientID: 103285386186-l6i66iivpnhsa9a7036k8lleodogkncb.apps.googleusercontent.com
     redirectURL: https://ci.coyote-ci.com/auth/callback

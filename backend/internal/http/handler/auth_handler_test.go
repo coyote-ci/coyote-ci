@@ -38,13 +38,27 @@ func (f *fakeOIDCAuthenticator) Exchange(_ context.Context, _ string, nonce stri
 	if nonce != f.lastNonce {
 		return auth.OIDCIdentity{}, errors.New("nonce mismatch")
 	}
-	return auth.OIDCIdentity{Issuer: "https://issuer.example", Subject: "subject", Email: f.email, DisplayName: f.displayName, FirstBindingAllowed: !f.denyFirstBinding}, nil
+	return auth.OIDCIdentity{Issuer: "https://accounts.google.com", Subject: "subject", Email: f.email, DisplayName: f.displayName,
+		Admission: domain.OIDCAdmission{OIDCAuthority: callbackAuthority, TenantVerified: !f.denyFirstBinding, EmailVerified: true}}, nil
+}
+
+var callbackAuthority = domain.OIDCAuthority{RegistrationID: "google", Tenant: "example.com"}
+
+func callbackUserRepository(t *testing.T) (*memory.UserRepository, domain.OIDCApproval) {
+	t.Helper()
+	repo := memory.NewUserRepository()
+	if pinErr := repo.PinOIDCRegistration(t.Context(), domain.OIDCRegistrationPin{OIDCAuthority: callbackAuthority,
+		Issuer: "https://accounts.google.com", HostedDomain: "example.com"}); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	return repo, domain.OIDCApproval{OIDCAuthority: callbackAuthority, Method: domain.OIDCVerifiedEmail}
 }
 
 func TestAuthHandler_CallbackTenantAdmissionAndBootstrapRecovery(t *testing.T) {
-	users := service.NewUserService(memory.NewUserRepository())
+	repo, approval := callbackUserRepository(t)
+	users := service.NewUserService(repo).WithOIDCAdmission(repo, func(candidate domain.OIDCApproval) bool { return candidate == approval })
 	const email = "admin@example.com"
-	if err := users.BootstrapAdmins(t.Context(), map[string]struct{}{email: {}}); err != nil {
+	if err := users.BootstrapOIDCAdmins(t.Context(), map[string]struct{}{email: {}}, approval); err != nil {
 		t.Fatal(err)
 	}
 	provider := &fakeOIDCAuthenticator{email: email, denyFirstBinding: true}
@@ -69,20 +83,24 @@ func TestAuthHandler_CallbackTenantAdmissionAndBootstrapRecovery(t *testing.T) {
 		t.Fatalf("eligible bootstrap first bind returned %d", response.Code)
 	}
 	provider.denyFirstBinding = true
-	provider.email = "renamed@example.org"
+	provider.email = ""
 	if response := callback(); response.Code != http.StatusFound {
 		t.Fatalf("established recovery admin returned %d", response.Code)
 	}
 }
 
 func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
-	userService := service.NewUserService(callbackSnapshotRepository{UserRepository: memory.NewUserRepository()})
+	repo, approval := callbackUserRepository(t)
+	userService := service.NewUserService(callbackSnapshotRepository{UserRepository: repo})
 	sessions := newTestSessionManager(t)
 	displayName := "Admin User"
 	fakeOIDC := &fakeOIDCAuthenticator{email: "ADMIN@example.com", displayName: &displayName}
 	created, createErr := userService.CreateUser(context.Background(), service.CreateUserInput{Email: "admin@example.com", GlobalRole: "admin"})
 	if createErr != nil {
 		t.Fatalf("preauthorize user failed: %v", createErr)
+	}
+	if approveErr := repo.SetOIDCApproval(t.Context(), created.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
 	}
 	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
@@ -132,8 +150,8 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 
 type callbackSnapshotRepository struct{ repository.UserRepository }
 
-func (repo callbackSnapshotRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
-	user, err := repo.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now, firstBindingAllowed)
+func (repo callbackSnapshotRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
+	user, err := repo.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now, admission)
 	user.AuthGeneration = 7
 	return user, err
 }
@@ -180,10 +198,14 @@ func TestAuthHandler_CallbackRejectsUnknownUserWithoutSession(t *testing.T) {
 }
 
 func TestAuthHandler_CallbackRedirectsConfiguredFrontend(t *testing.T) {
-	userService := service.NewUserService(memory.NewUserRepository())
-	_, createErr := userService.CreateUser(context.Background(), service.CreateUserInput{Email: "user@example.com"})
+	repo, approval := callbackUserRepository(t)
+	userService := service.NewUserService(repo)
+	user, createErr := userService.CreateUser(context.Background(), service.CreateUserInput{Email: "user@example.com"})
 	if createErr != nil {
 		t.Fatalf("preauthorize user failed: %v", createErr)
+	}
+	if approveErr := repo.SetOIDCApproval(t.Context(), user.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
 	}
 	sessions := newTestSessionManager(t)
 	fakeOIDC := &fakeOIDCAuthenticator{email: "user@example.com"}
@@ -258,7 +280,7 @@ func TestAuthHandler_CallbackRequiresStateAndCode(t *testing.T) {
 	}
 }
 
-func TestAuthHandler_CallbackRejectsMissingEmail(t *testing.T) {
+func TestAuthHandler_CallbackRejectsUnapprovedIdentityWithoutEmail(t *testing.T) {
 	userService := service.NewUserService(memory.NewUserRepository())
 	sessions := newTestSessionManager(t)
 	fakeOIDC := &fakeOIDCAuthenticator{}
@@ -273,15 +295,15 @@ func TestAuthHandler_CallbackRejectsMissingEmail(t *testing.T) {
 	}
 	callbackRes := httptest.NewRecorder()
 	h.Callback(callbackRes, callbackReq)
-	if callbackRes.Code != http.StatusUnauthorized {
-		t.Fatalf("expected missing email status %d, got %d", http.StatusUnauthorized, callbackRes.Code)
+	if callbackRes.Code != http.StatusForbidden {
+		t.Fatalf("expected invite-only status %d, got %d", http.StatusForbidden, callbackRes.Code)
 	}
 }
 
-func TestAuthHandler_CallbackRejectsUnverifiedEmail(t *testing.T) {
+func TestAuthHandler_CallbackConcealsProviderError(t *testing.T) {
 	userService := service.NewUserService(memory.NewUserRepository())
 	sessions := newTestSessionManager(t)
-	fakeOIDC := &fakeOIDCAuthenticator{err: auth.ErrOIDCEmailNotVerified}
+	fakeOIDC := &fakeOIDCAuthenticator{err: errors.New("private provider error")}
 	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
 	loginRes := httptest.NewRecorder()
@@ -294,10 +316,10 @@ func TestAuthHandler_CallbackRejectsUnverifiedEmail(t *testing.T) {
 	callbackRes := httptest.NewRecorder()
 	h.Callback(callbackRes, callbackReq)
 	if callbackRes.Code != http.StatusUnauthorized {
-		t.Fatalf("expected unverified email status %d, got %d", http.StatusUnauthorized, callbackRes.Code)
+		t.Fatalf("expected provider failure status %d, got %d", http.StatusUnauthorized, callbackRes.Code)
 	}
-	if !strings.Contains(callbackRes.Body.String(), "verified") {
-		t.Fatalf("expected verified-email error message, got %q", callbackRes.Body.String())
+	if strings.Contains(callbackRes.Body.String(), "private provider error") {
+		t.Fatalf("provider error was exposed: %q", callbackRes.Body.String())
 	}
 }
 

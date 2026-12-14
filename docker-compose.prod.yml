@@ -40,7 +40,7 @@ services:
         case "$$PUSH_EVENT_SECRET" in ''|*[!0-9a-fA-F]*) echo 'expected a hex push event secret' >&2; exit 1;; esac
         export PUSH_EVENT_SECRET
         if [ "$$AUTH_MODE" = oidc ]; then
-          : "$${BOOTSTRAP_ADMIN_EMAILS:?set bootstrap administrator email}" "$${OIDC_CLIENT_ID:?set OIDC client ID}" "$${OIDC_ISSUER_URL:?set OIDC issuer URL}"
+          : "$${OIDC_CLIENT_ID:?set OIDC client ID}" "$${OIDC_ISSUER_URL:?set OIDC issuer URL}"
           case "$$COYOTE_PUBLIC_URL" in https://?*) ;; *) echo 'set an HTTPS public URL' >&2; exit 1;; esac
         fi
         exec /app/server
@@ -54,6 +54,9 @@ services:
       COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME: "${COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME-2160h}"
       COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME: "${COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME-2160h}"
       BOOTSTRAP_ADMIN_EMAILS: ${BOOTSTRAP_ADMIN_EMAILS:-}
+      OIDC_BOOTSTRAP_REGISTRATION_ID: ${OIDC_BOOTSTRAP_REGISTRATION_ID:-}
+      OIDC_BOOTSTRAP_TENANT: ${OIDC_BOOTSTRAP_TENANT:-}
+      OIDC_BOOTSTRAP_SUBJECT: ${OIDC_BOOTSTRAP_SUBJECT:-}
       COYOTE_PUBLIC_URL: ${COYOTE_PUBLIC_URL:-}
       OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
       OIDC_REGISTRATION_ID: ${OIDC_REGISTRATION_ID:-}

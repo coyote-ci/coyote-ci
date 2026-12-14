@@ -132,7 +132,7 @@ func TestUserService_ResolveOIDCUserRequiresPreauthorizedUser(t *testing.T) {
 	userRepo := memory.NewUserRepository()
 	service := NewUserService(userRepo)
 
-	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "unknown@example.com", nil, true)
+	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "unknown@example.com", nil, domain.OIDCAdmission{})
 	if !errors.Is(err, ErrUserNotPreauthorized) {
 		t.Fatalf("expected ErrUserNotPreauthorized, got %v", err)
 	}
@@ -146,14 +146,24 @@ func TestUserService_ResolveOIDCUserRequiresPreauthorizedUser(t *testing.T) {
 }
 
 func TestUserService_ResolveOIDCUserUpdatesDisplayNameWithoutDemoting(t *testing.T) {
-	service := NewUserService(memory.NewUserRepository())
+	repo := memory.NewUserRepository()
+	service := NewUserService(repo)
 	created, err := service.CreateUser(context.Background(), CreateUserInput{Email: "user@example.com", GlobalRole: "user"})
 	if err != nil {
 		t.Fatalf("create user failed: %v", err)
 	}
 	displayName := "Updated User"
+	authority := domain.OIDCAuthority{RegistrationID: "work", Tenant: "https://issuer.example"}
+	approval := domain.OIDCApproval{OIDCAuthority: authority, Method: domain.OIDCExactSubject, Issuer: authority.Tenant, Subject: "subject"}
+	if pinErr := repo.PinOIDCRegistration(t.Context(), domain.OIDCRegistrationPin{OIDCAuthority: authority, Issuer: authority.Tenant}); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	if approveErr := repo.SetOIDCApproval(t.Context(), created.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
+	}
 
-	resolved, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "USER@example.com", &displayName, true)
+	resolved, err := service.ResolveOIDCUser(context.Background(), authority.Tenant, "subject", "", &displayName,
+		domain.OIDCAdmission{OIDCAuthority: authority, TenantVerified: true})
 	if err != nil {
 		t.Fatalf("resolve oidc user failed: %v", err)
 	}
@@ -168,12 +178,12 @@ func TestUserService_ResolveOIDCUserUpdatesDisplayNameWithoutDemoting(t *testing
 	}
 }
 
-func TestUserService_ResolveOIDCUserRequiresEmail(t *testing.T) {
+func TestUserService_ResolveOIDCUserWithoutEvidenceIsNotPreauthorized(t *testing.T) {
 	service := NewUserService(memory.NewUserRepository())
 
-	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", " ", nil, true)
-	if !errors.Is(err, ErrUserEmailRequired) {
-		t.Fatalf("expected ErrUserEmailRequired, got %v", err)
+	_, err := service.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", " ", nil, domain.OIDCAdmission{})
+	if !errors.Is(err, ErrUserNotPreauthorized) {
+		t.Fatalf("expected ErrUserNotPreauthorized, got %v", err)
 	}
 }
 

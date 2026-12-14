@@ -14,6 +14,10 @@ var ErrInvalidHumanIdentity = errors.New("invalid human principal")
 var ErrInactiveHumanIdentity = errors.New("inactive human principal")
 var ErrLastActiveHumanAdministrator = errors.New("cannot remove the last active human administrator")
 var ErrProjectMembershipNotFound = errors.New("project membership not found")
+var ErrOIDCRegistrationConflict = errors.New("OIDC registration conflicts with its durable authority")
+var ErrOIDCApprovalConflict = errors.New("OIDC first-binding approval conflicts with an existing approval or binding")
+var ErrOIDCAlreadyBound = errors.New("human already has an OIDC binding")
+var ErrOIDCApprovalRevoked = errors.New("bootstrap OIDC approval was explicitly revoked")
 
 type UserPatch struct {
 	ExpectedEmail  *string
@@ -26,7 +30,7 @@ type UserPatch struct {
 }
 
 type UserRepository interface {
-	ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error)
+	ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error)
 	Create(ctx context.Context, user domain.User) (domain.User, error)
 	CreateAudited(ctx context.Context, user domain.User, actor domain.AuditActor) (domain.User, error)
 	GetByID(ctx context.Context, id string) (domain.User, error)
@@ -34,6 +38,12 @@ type UserRepository interface {
 	List(ctx context.Context) ([]domain.User, error)
 	Update(ctx context.Context, id string, patch UserPatch) (domain.User, error)
 	SetHumanStatus(ctx context.Context, id string, status domain.PrincipalStatus, actor domain.AuditActor, now time.Time) (domain.User, error)
+}
+
+type OIDCAdmissionRepository interface {
+	PinOIDCRegistration(context.Context, domain.OIDCRegistrationPin) error
+	GetOIDCApproval(context.Context, string) (*domain.OIDCApproval, error)
+	SetOIDCApproval(context.Context, string, *domain.OIDCApproval, domain.AuditActor, time.Time) error
 }
 
 type ProjectMembershipRepository interface {

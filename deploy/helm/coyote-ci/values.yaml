@@ -122,6 +122,9 @@ auth:
   mode: oidc
   bootstrapAdminEmails: ""
   oidc:
+    bootstrapRegistrationID: ""
+    bootstrapTenant: ""
+    bootstrapSubject: ""
     issuerURL: ""
     registrationID: ""
     googleHostedDomain: ""

@@ -24,6 +24,7 @@ or the **Audit Log** tab in a project. There is no public, CLI, or export surfac
 | Mutation | Audience | Allowed details |
 | --- | --- | --- |
 | Human provision, profile change, promotion/demotion, disable/reactivate, first OIDC binding | System | Revoked PAT count for disable |
+| OIDC registration pin, human first-binding approval and revocation | System | Registration ID; approval method for approval/revocation only |
 | Human project membership grant, role change, removal | Project | Applicable before/after roles |
 | Personal PAT issue/revoke | System | Canonical scopes and optional expiry for issuance |
 | Service-account lifecycle and credential mutations | System | Operation-specific change flags, canonical scopes, expiry, or revoked count |

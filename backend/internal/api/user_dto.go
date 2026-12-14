@@ -6,6 +6,22 @@ type CreateUserRequest struct {
 	GlobalRole  string  `json:"global_role,omitempty"`
 }
 
+type OIDCFirstBindingApproval struct {
+	RegistrationID string `json:"registration_id" binding:"required"`
+	Tenant         string `json:"tenant" binding:"required"`
+	Method         string `json:"method" binding:"required" enums:"verified_email,exact_subject"`
+	Issuer         string `json:"issuer,omitempty"`
+	Subject        string `json:"subject,omitempty"`
+}
+
+type OIDCFirstBindingApprovalResponse struct {
+	Approval *OIDCFirstBindingApproval `json:"approval" extensions:"x-nullable"`
+}
+
+type OIDCFirstBindingApprovalEnvelope struct {
+	Data OIDCFirstBindingApprovalResponse `json:"data"`
+}
+
 type UpdateUserRequest struct {
 	DisplayName StringPatch `json:"display_name,omitempty" swaggertype:"primitive,string" extensions:"x-nullable"`
 	GlobalRole  *string     `json:"global_role,omitempty"`

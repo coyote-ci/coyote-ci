@@ -26,7 +26,8 @@ func TestDirectoryReconciliationPostgres(t *testing.T) {
 	now := time.Now().UTC()
 	actor := domain.HumanAuditActor(user.ID, domain.AuditOriginOIDC, uuid.NewString())
 	scope := domain.DirectoryScope{RegistrationID: uuid.NewString(), Provider: "google_workspace", TenantID: "Cexpected"}
-	if _, bindErr := users.ResolveOIDC(ctx, issuer, subject, user.Email, nil, now, true); bindErr != nil {
+	admission := approveOIDCFixture(t, ctx, users, user.ID, issuer)
+	if _, bindErr := users.ResolveOIDC(ctx, issuer, subject, user.Email, nil, now, admission); bindErr != nil {
 		t.Fatal(bindErr)
 	}
 	if pinErr := repo.PinScope(ctx, scope); pinErr != nil {
@@ -339,7 +340,9 @@ func TestDirectoryProjectDeletionPostgres(t *testing.T) {
 		t.Fatal(seedErr)
 	}
 	issuer := "https://directory-" + projectID + ".example"
-	if _, bindErr := NewUserRepository(db).ResolveOIDC(ctx, issuer, uuid.NewString(), member.Email, nil, now, true); bindErr != nil {
+	users := NewUserRepository(db)
+	admission := approveOIDCFixture(t, ctx, users, member.ID, issuer)
+	if _, bindErr := users.ResolveOIDC(ctx, issuer, uuid.NewString(), member.Email, nil, now, admission); bindErr != nil {
 		t.Fatal(bindErr)
 	}
 	attempts, claimErr := repo.ClaimDirectoryAttempts(ctx, scope, []string{issuer}, 1, time.Minute)

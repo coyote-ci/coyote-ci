@@ -6,12 +6,13 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 const defaultOIDCRegistrationID = "default"
 const googleOIDCIssuer = "https://accounts.google.com"
 
-var oidcRegistrationIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 var googleHostedDomainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 var googleWorkspaceCustomerIDPattern = regexp.MustCompile(`^C[0-9a-zA-Z]+$`)
 
@@ -34,7 +35,7 @@ func NewOIDCRegistration(cfg OIDCRegistrationConfig) (OIDCRegistration, error) {
 	if id == "" {
 		id = defaultOIDCRegistrationID
 	}
-	if !oidcRegistrationIDPattern.MatchString(id) {
+	if !domain.ValidOIDCRegistrationID(id) {
 		return OIDCRegistration{}, errors.New("OIDC_REGISTRATION_ID must be a lowercase identifier of at most 63 characters")
 	}
 	issuer := strings.TrimSpace(cfg.IssuerURL)
@@ -64,6 +65,32 @@ func (r OIDCRegistration) acceptsIssuer(issuer string) bool {
 
 func (r OIDCRegistration) allowsFirstBinding(issuer, hostedDomain string) bool {
 	return r.acceptsIssuer(issuer) && (r.googleHostedDomain == "" || r.googleHostedDomain == hostedDomain)
+}
+
+func (r OIDCRegistration) Pin() domain.OIDCRegistrationPin {
+	tenant := r.issuer
+	if r.googleHostedDomain != "" {
+		tenant = r.googleHostedDomain
+	}
+	if r.directoryTenantID != "" {
+		tenant = r.directoryTenantID
+	}
+	return domain.OIDCRegistrationPin{OIDCAuthority: domain.OIDCAuthority{RegistrationID: r.id, Tenant: tenant},
+		Issuer: r.issuer, HostedDomain: r.googleHostedDomain, DirectoryTenant: r.directoryTenantID}
+}
+
+func (r OIDCRegistration) ValidateApproval(approval domain.OIDCApproval) bool {
+	if r.issuer == "" || approval.OIDCAuthority != r.Pin().OIDCAuthority {
+		return false
+	}
+	switch approval.Method {
+	case domain.OIDCVerifiedEmail:
+		return r.issuer == googleOIDCIssuer && approval.Issuer == "" && approval.Subject == ""
+	case domain.OIDCExactSubject:
+		return r.acceptsIssuer(approval.Issuer) && strings.TrimSpace(approval.Subject) != "" && len(approval.Subject) <= 255 &&
+			strings.IndexFunc(approval.Subject, func(char rune) bool { return char < ' ' || char > '~' }) < 0
+	}
+	return false
 }
 
 type OIDCBinding struct {

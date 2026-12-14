@@ -360,12 +360,26 @@ func TestNewRepositoryAwareCheckoutResolver(t *testing.T) {
 }
 
 func TestBootstrapAdminsAtStartup(t *testing.T) {
-	userService := service.NewUserService(memoryrepo.NewUserRepository())
-	if err := bootstrapAdminsAtStartup(context.Background(), userService, map[string]struct{}{"ADMIN@example.com": {}}); err != nil {
+	repo := memoryrepo.NewUserRepository()
+	registration, registrationErr := auth.NewOIDCRegistration(auth.OIDCRegistrationConfig{ID: "work", IssuerURL: "https://issuer.example"})
+	if registrationErr != nil {
+		t.Fatal(registrationErr)
+	}
+	pin := registration.Pin()
+	if pinErr := repo.PinOIDCRegistration(t.Context(), pin); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	userService := service.NewUserService(repo).WithOIDCAdmission(repo, registration.ValidateApproval)
+	emails := auth.ParseBootstrapAdminEmails("ADMIN@example.com")
+	if err := bootstrapAdminsAtStartup(t.Context(), userService, emails, auth.ModeOIDC, registration, config.Config{}); !errors.Is(err, service.ErrInvalidOIDCApproval) {
+		t.Fatalf("unscoped bootstrap: %v", err)
+	}
+	settings := config.Config{OIDCBootstrapRegistrationID: pin.RegistrationID, OIDCBootstrapTenant: pin.Tenant, OIDCBootstrapSubject: "subject"}
+	if err := bootstrapAdminsAtStartup(t.Context(), userService, emails, auth.ModeOIDC, registration, settings); err != nil {
 		t.Fatalf("bootstrap startup provisioning failed: %v", err)
 	}
 
-	user, err := userService.ResolveOIDCUser(context.Background(), "https://issuer.example", "subject", "admin@example.com", nil, true)
+	user, err := userService.ResolveOIDCUser(t.Context(), pin.Issuer, "subject", "", nil, domain.OIDCAdmission{OIDCAuthority: pin.OIDCAuthority, TenantVerified: true})
 	if err != nil {
 		t.Fatalf("resolve bootstrapped admin failed: %v", err)
 	}

@@ -304,6 +304,36 @@ func main() {
 	authMode := auth.ParseMode(cfg.AuthMode)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var registration auth.OIDCRegistration
+	var oidcAuthenticator *auth.CoreOSOIDCAuthenticator
+	if authMode == auth.ModeOIDC {
+		var registrationErr error
+		registration, registrationErr = auth.NewOIDCRegistration(oidcRegistrationConfig(cfg))
+		if registrationErr != nil {
+			log.Fatalf("invalid OIDC registration: %v", registrationErr)
+		}
+		oidcClientSecret, oidcClientSecretErr := cfg.OIDCClientSecretValue()
+		if oidcClientSecretErr != nil {
+			log.Fatalf("failed to resolve OIDC client secret: %v", oidcClientSecretErr)
+		}
+		discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 15*time.Second)
+		var oidcErr error
+		oidcAuthenticator, oidcErr = auth.NewOIDCAuthenticator(discoveryCtx, auth.OIDCConfig{
+			Registration: oidcRegistrationConfig(cfg),
+			ClientID:     cfg.OIDCClientID,
+			ClientSecret: oidcClientSecret,
+			RedirectURL:  cfg.OIDCRedirectURL,
+			Scopes:       auth.ParseOIDCScopes(cfg.OIDCScopes),
+		})
+		cancelDiscovery()
+		if oidcErr != nil {
+			log.Fatalf("failed to configure OIDC: %v", oidcErr)
+		}
+		if pinErr := userRepo.PinOIDCRegistration(ctx, registration.Pin()); pinErr != nil {
+			log.Fatalf("could not pin OIDC registration; verify schema 71 and the configured authority: %v", pinErr)
+		}
+		userService.WithOIDCAdmission(userRepo, registration.ValidateApproval)
+	}
 	directoryReconciler, directoryStore, directoryErr := configureDirectory(ctx, cfg, authMode, db)
 	if directoryErr != nil {
 		log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
@@ -317,7 +347,7 @@ func main() {
 			directoryReconciler.Issuers, directoryReconciler.Stale)
 	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
-	if bootstrapErr := bootstrapAdminsAtStartup(context.Background(), userService, bootstrapAdmins); bootstrapErr != nil {
+	if bootstrapErr := bootstrapAdminsAtStartup(ctx, userService, bootstrapAdmins, authMode, registration, cfg); bootstrapErr != nil {
 		log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
 	}
 	buildHandler.SetAuthorization(authMode, projectRoles)
@@ -388,10 +418,6 @@ func main() {
 		log.Print("WARNING: audit reads unavailable: configure SESSION_SECRET or SESSION_SECRET_FILE")
 	}
 	if authMode == auth.ModeOIDC {
-		oidcClientSecret, oidcClientSecretErr := cfg.OIDCClientSecretValue()
-		if oidcClientSecretErr != nil {
-			log.Fatalf("failed to resolve OIDC client secret: %v", oidcClientSecretErr)
-		}
 		sameSite, sameSiteErr := auth.ParseSameSite(cfg.SessionCookieSameSite)
 		if sameSiteErr != nil {
 			log.Fatalf("invalid session cookie same-site setting: %v", sameSiteErr)
@@ -407,16 +433,6 @@ func main() {
 		}
 		sessionManager = createdSessionManager
 
-		oidcAuthenticator, oidcErr := auth.NewOIDCAuthenticator(context.Background(), auth.OIDCConfig{
-			Registration: oidcRegistrationConfig(cfg),
-			ClientID:     cfg.OIDCClientID,
-			ClientSecret: oidcClientSecret,
-			RedirectURL:  cfg.OIDCRedirectURL,
-			Scopes:       auth.ParseOIDCScopes(cfg.OIDCScopes),
-		})
-		if oidcErr != nil {
-			log.Fatalf("failed to configure OIDC: %v", oidcErr)
-		}
 		authHandler = handler.NewAuthHandler(oidcAuthenticator, sessionManager, userService, handler.AuthHandlerConfig{
 			PostLoginRedirectURL:  cfg.AuthPostLoginRedirectURL,
 			PostLogoutRedirectURL: cfg.AuthPostLogoutRedirectURL,
@@ -654,8 +670,20 @@ func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repo
 	return handler.NewWorkspaceHelperHandler(capabilities), nil
 }
 
-func bootstrapAdminsAtStartup(ctx context.Context, users *service.UserService, emails map[string]struct{}) error {
-	return users.BootstrapAdmins(ctx, emails)
+func bootstrapAdminsAtStartup(ctx context.Context, users *service.UserService, emails map[string]struct{}, mode auth.Mode, registration auth.OIDCRegistration, cfg config.Config) error {
+	if mode != auth.ModeOIDC {
+		return users.BootstrapAdmins(ctx, emails)
+	}
+	if len(emails) == 0 {
+		return nil
+	}
+	pin := registration.Pin()
+	approval := domain.OIDCApproval{OIDCAuthority: domain.OIDCAuthority{
+		RegistrationID: cfg.OIDCBootstrapRegistrationID, Tenant: cfg.OIDCBootstrapTenant}, Method: domain.OIDCVerifiedEmail}
+	if cfg.OIDCBootstrapSubject != "" {
+		approval.Method, approval.Issuer, approval.Subject = domain.OIDCExactSubject, pin.Issuer, cfg.OIDCBootstrapSubject
+	}
+	return users.BootstrapOIDCAdmins(ctx, emails, approval)
 }
 
 type scmStatusBuildStore interface {

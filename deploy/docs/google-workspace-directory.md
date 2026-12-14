@@ -7,15 +7,15 @@ changes a global role, project ownership, or human lifecycle.
 
 ## Prerequisites
 
-1. Apply schema 70. Configure the existing Google OIDC login with
+1. Apply schema 71. Configure the existing Google OIDC login with
    `OIDC_ISSUER_URL=https://accounts.google.com`, an explicit stable
    `OIDC_REGISTRATION_ID`, `OIDC_GOOGLE_HOSTED_DOMAIN`, and the exact immutable
    Workspace `OIDC_DIRECTORY_TENANT_ID` (a `C...` customer ID, not a domain or
    `my_customer`). In Helm these are `auth.oidc` values. Do not reuse a
    registration ID for another customer; the database keeps the original pin
    even after every mapping is deleted. A new registration ID cannot pick up
-   the old mappings. Apply identical settings on all server replicas. For
-   this unreleased change, apply the final schema 70 before running the server.
+   the old mappings. Apply identical settings on all server replicas. Follow
+   the [OIDC admission cutover](../../backend/docs/oidc-provider-registration.md#schema-71-cutover).
 2. Enable the Admin SDK Directory API and IAM Service Account Credentials API
    for the operator-managed Google setup. In the Workspace Admin console,
    authorize the domain-wide delegation service account's OAuth client ID for

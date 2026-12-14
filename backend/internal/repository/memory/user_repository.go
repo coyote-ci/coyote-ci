@@ -17,12 +17,16 @@ type UserRepository struct {
 	mu                 sync.RWMutex
 	users              map[string]domain.User
 	bindings           map[string][2]string
+	registrations      map[string]domain.OIDCRegistrationPin
+	approvals          map[string]domain.OIDCApproval
+	revokedApprovals   map[string]bool
 	notificationLedger *NotificationDeliveryRepository
 	apiTokenRepos      []*APITokenRepository
 }
 
 func NewUserRepository() *UserRepository {
-	return &UserRepository{users: map[string]domain.User{}, bindings: map[string][2]string{}}
+	return &UserRepository{users: map[string]domain.User{}, bindings: map[string][2]string{},
+		registrations: map[string]domain.OIDCRegistrationPin{}, approvals: map[string]domain.OIDCApproval{}, revokedApprovals: map[string]bool{}}
 }
 
 func NewUserRepositoryWithNotificationLedger(ledger *NotificationDeliveryRepository) *UserRepository {
@@ -31,20 +35,27 @@ func NewUserRepositoryWithNotificationLedger(ledger *NotificationDeliveryReposit
 	return users
 }
 
-func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
-	if issuer == "" || subject == "" || email == "" {
+func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
+	if issuer == "" || subject == "" {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	binding := [2]string{issuer, subject}
+	pin := r.registrations[admission.RegistrationID]
+	scopedIssuer := pin.Issuer == issuer || (pin.Issuer == "https://accounts.google.com" && issuer == "accounts.google.com")
 	var user domain.User
 	for id, candidate := range r.users {
 		if r.bindings[id] == binding {
 			user = candidate
 			break
 		}
-		if firstBindingAllowed && candidate.Email == email {
+		if _, bound := r.bindings[id]; bound {
+			continue
+		}
+		approval := r.approvals[id]
+		if scopedIssuer && approval.Matches(admission, issuer, subject, email, candidate.Email) &&
+			(user.ID == "" || approval.Method == domain.OIDCExactSubject) {
 			user = candidate
 		}
 	}
@@ -60,6 +71,7 @@ func (r *UserRepository) ResolveOIDC(_ context.Context, issuer, subject, email s
 		}
 	} else {
 		r.bindings[user.ID] = binding
+		delete(r.approvals, user.ID)
 	}
 	if name != nil && (user.DisplayName == nil || *user.DisplayName != *name) {
 		user.DisplayName = name
@@ -94,6 +106,72 @@ func (r *UserRepository) Create(_ context.Context, user domain.User) (domain.Use
 	}
 	r.users[user.ID] = user
 	return user, nil
+}
+
+func (r *UserRepository) PinOIDCRegistration(_ context.Context, pin domain.OIDCRegistrationPin) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing, ok := r.registrations[pin.RegistrationID]; ok && existing != pin {
+		return repository.ErrOIDCRegistrationConflict
+	}
+	r.registrations[pin.RegistrationID] = pin
+	return nil
+}
+
+func (r *UserRepository) GetOIDCApproval(_ context.Context, id string) (*domain.OIDCApproval, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if approval, ok := r.approvals[id]; ok {
+		return &approval, nil
+	}
+	return nil, nil
+}
+
+func (r *UserRepository) SetOIDCApproval(_ context.Context, id string, approval *domain.OIDCApproval, actor domain.AuditActor, _ time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	user, found := r.users[id]
+	if !found {
+		return repository.ErrUserNotFound
+	}
+	current, exists := r.approvals[id]
+	if approval == nil {
+		if exists {
+			delete(r.approvals, id)
+			r.revokedApprovals[id] = true
+		}
+		return nil
+	}
+	if user.PrincipalStatus != domain.PrincipalStatusActive {
+		return repository.ErrInactiveHumanIdentity
+	}
+	if actor.Origin == domain.AuditOriginBootstrap && user.GlobalRole != domain.GlobalRoleAdmin {
+		return repository.ErrOIDCApprovalConflict
+	}
+	if _, bound := r.bindings[id]; bound {
+		return repository.ErrOIDCAlreadyBound
+	}
+	if r.revokedApprovals[id] && actor.Origin == domain.AuditOriginBootstrap {
+		return repository.ErrOIDCApprovalRevoked
+	}
+	if (exists && current != *approval) || r.registrations[approval.RegistrationID].OIDCAuthority != approval.OIDCAuthority {
+		return repository.ErrOIDCApprovalConflict
+	}
+	if approval.Method == domain.OIDCExactSubject {
+		for _, binding := range r.bindings {
+			if binding == [2]string{approval.Issuer, approval.Subject} {
+				return repository.ErrOIDCApprovalConflict
+			}
+		}
+		for otherID, other := range r.approvals {
+			if otherID != id && other == *approval {
+				return repository.ErrOIDCApprovalConflict
+			}
+		}
+	}
+	r.approvals[id] = *approval
+	delete(r.revokedApprovals, id)
+	return nil
 }
 
 func (r *UserRepository) GetByID(_ context.Context, id string) (domain.User, error) {

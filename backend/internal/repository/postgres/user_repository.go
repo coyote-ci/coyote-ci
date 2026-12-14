@@ -25,8 +25,8 @@ const humanUserColumns = `u.id, u.email, u.display_name, u.created_at, u.updated
 
 const selectHumanUser = `SELECT ` + humanUserColumns + ` FROM users u LEFT JOIN principals p ON p.id = u.id`
 
-func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
-	if issuer == "" || subject == "" || email == "" {
+func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
+	if issuer == "" || subject == "" {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
 	tx, err := r.beginUserMutation(ctx, false)
@@ -35,9 +35,19 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 	}
 	defer func() { _ = tx.Rollback() }()
 	var id string
-	lookupErr := tx.QueryRowContext(ctx, `SELECT id FROM users
-		WHERE (oidc_issuer = $1 AND oidc_subject = $2) OR ($4 AND email = $3)
-		ORDER BY (oidc_issuer = $1 AND oidc_subject = $2) DESC NULLS LAST LIMIT 1`, issuer, subject, email, firstBindingAllowed).Scan(&id)
+	var method string
+	lookupErr := tx.QueryRowContext(ctx, `SELECT id, method FROM (
+		SELECT id, '' AS method, 0 AS priority FROM users WHERE oidc_issuer = $1 AND oidc_subject = $2
+		UNION ALL
+		SELECT u.id, a.method, CASE WHEN a.method = 'exact_subject' THEN 1 ELSE 2 END
+		FROM oidc_first_binding_approvals a JOIN users u ON u.id = a.user_id
+		JOIN oidc_registrations p ON p.id = a.registration_id AND p.tenant = a.tenant
+		WHERE $4 AND a.registration_id = $5 AND a.tenant = $6 AND u.oidc_issuer IS NULL AND NOT a.revoked
+		AND (p.issuer = $1 OR (p.issuer = 'https://accounts.google.com' AND $1 = 'accounts.google.com'))
+		AND ((a.method = 'exact_subject' AND a.issuer = $1 AND a.subject = $2)
+			OR (a.method = 'verified_email' AND $7 AND u.email = $3 AND $3 <> ''))
+		) candidates ORDER BY priority LIMIT 1`, issuer, subject, email, admission.TenantVerified,
+		admission.RegistrationID, admission.Tenant, admission.EmailVerified).Scan(&id, &method)
 	if errors.Is(lookupErr, sql.ErrNoRows) {
 		return domain.User{}, repository.ErrUserNotFound
 	}
@@ -63,12 +73,12 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 			return domain.User{}, repository.ErrInvalidHumanIdentity
 		}
 	} else {
-		if !firstBindingAllowed {
-			return domain.User{}, repository.ErrUserNotFound
+		approval, approvalErr := readOIDCApproval(ctx, tx, id)
+		if approvalErr != nil {
+			return domain.User{}, approvalErr
 		}
-		if currentEmail != email {
-			r.rejectOIDCBinding(ctx, tx, id)
-			return domain.User{}, repository.ErrInvalidHumanIdentity
+		if approval == nil || string(approval.Method) != method || !approval.Matches(admission, issuer, subject, email, currentEmail) {
+			return domain.User{}, repository.ErrUserNotFound
 		}
 		if _, bindErr := tx.ExecContext(ctx, `UPDATE users SET oidc_issuer = $2, oidc_subject = $3 WHERE id = $1`, id, issuer, subject); bindErr != nil {
 			var pgErr *pgconn.PgError
@@ -77,6 +87,9 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 				return domain.User{}, repository.ErrInvalidHumanIdentity
 			}
 			return domain.User{}, bindErr
+		}
+		if _, consumeErr := tx.ExecContext(ctx, `DELETE FROM oidc_first_binding_approvals WHERE user_id = $1`, id); consumeErr != nil {
+			return domain.User{}, consumeErr
 		}
 		actor := domain.HumanAuditActor(id, domain.AuditOriginOIDC, domain.AuditRequestID(ctx))
 		event := domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(id), domain.AuditHumanOIDCBind, now)

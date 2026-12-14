@@ -227,11 +227,12 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 		t.Fatalf("bootstrap did not create one admin: %+v %v", user, err)
 	}
 	loaded, release := make(chan struct{}), make(chan struct{})
+	approveOIDCFixture(t, ctx, users, user.ID, "https://issuer.example")
 	oidc := service.NewUserService(gatedPrincipalLookup{UserRepository: users, loaded: loaded, release: release})
 	refresh := make(chan error, 1)
 	go func() {
 		displayName := "OIDC refresh"
-		updated, refreshErr := oidc.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, &displayName, true)
+		updated, refreshErr := oidc.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, &displayName, oidcFixtureAdmission("https://issuer.example"))
 		if refreshErr == nil && (updated.GlobalRole != domain.GlobalRoleUser || updated.DisplayName == nil || *updated.DisplayName != displayName) {
 			refreshErr = errors.New("OIDC refresh replayed stale administrator role or lost profile patch")
 		}
@@ -259,10 +260,10 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 		t.Fatalf("active bootstrap promotion failed: %+v %v", promoted, err)
 	}
 	staleName := "Stale OIDC name"
-	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", "different-subject", email, &staleName, true); !errors.Is(resolveErr, repository.ErrInvalidHumanIdentity) {
+	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", "different-subject", email, &staleName, oidcFixtureAdmission("https://issuer.example")); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
 		t.Fatalf("different subject was accepted for bound profile: %v", resolveErr)
 	}
-	bound, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, "changed@example.test", nil, true)
+	bound, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, "changed@example.test", nil, domain.OIDCAdmission{})
 	if resolveErr != nil || bound.ID != user.ID || bound.AuthGeneration != 1 || bound.Email != email || bound.DisplayName == nil || *bound.DisplayName != "OIDC refresh" {
 		t.Fatalf("bound subject did not retain the original profile: %+v %v", bound, resolveErr)
 	}
@@ -285,7 +286,7 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 	if _, resolveErr := userService.ResolveHeaderUser(ctx, email, nil); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
 		t.Fatalf("header accepted inactive identity: %v", resolveErr)
 	}
-	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, nil, true); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
+	if _, resolveErr := userService.ResolveOIDCUser(ctx, "https://issuer.example", user.ID, email, nil, domain.OIDCAdmission{}); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
 		t.Fatalf("OIDC accepted inactive identity: %v", resolveErr)
 	}
 	if _, issueErr := patService.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: user.ID, Name: "Inactive", Scopes: []string{"build:read"}}); !errors.Is(issueErr, repository.ErrInactiveHumanIdentity) {
@@ -308,17 +309,18 @@ func TestPrincipalPersistenceCookieGenerationPostgres(t *testing.T) {
 	users := service.NewUserService(profiles)
 	const issuer = "https://issuer.example"
 	subject := uuid.NewString()
-	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, "unprovisioned@example.test", nil, true); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
+	admission := approveOIDCFixture(t, ctx, profiles, owner.ID, issuer)
+	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, "unprovisioned@example.test", nil, admission); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
 		t.Fatalf("unknown identity was not rejected: %v", resolveErr)
 	}
 	badName := "invalid\x00display name"
-	_, failedBind := profiles.ResolveOIDC(ctx, issuer, subject, owner.Email, &badName, time.Now(), true)
+	_, failedBind := profiles.ResolveOIDC(ctx, issuer, subject, owner.Email, &badName, time.Now(), admission)
 	requirePrincipalSQLState(t, failedBind, "22021")
 	var unbound bool
 	if readErr := db.QueryRowContext(ctx, `SELECT oidc_issuer IS NULL AND oidc_subject IS NULL AND display_name IS NULL FROM users WHERE id=$1`, owner.ID).Scan(&unbound); readErr != nil || !unbound {
 		t.Fatalf("failed display-name synchronization was not rolled back: %v", readErr)
 	}
-	bound, err := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil, true)
+	bound, err := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil, admission)
 	if err != nil || bound.ID != owner.ID || bound.AuthGeneration != 1 {
 		t.Fatalf("first binding returned generation %d: %v", bound.AuthGeneration, err)
 	}
@@ -373,7 +375,7 @@ func TestPrincipalPersistenceCookieGenerationPostgres(t *testing.T) {
 	if _, recheckErr := auth.RecheckHumanSession(ctx, oldHeaderRequest); recheckErr == nil {
 		t.Fatal("disabled human retained trusted-header stream authorization")
 	}
-	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil, true); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
+	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, owner.Email, nil, admission); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
 		t.Fatalf("disabled bound OIDC identity: %v", resolveErr)
 	}
 	if _, resolveErr := users.ResolveHeaderUser(ctx, owner.Email, nil); !errors.Is(resolveErr, repository.ErrInactiveHumanIdentity) {
@@ -399,7 +401,7 @@ func TestPrincipalPersistenceCookieGenerationPostgres(t *testing.T) {
 	if _, recheckErr := auth.RecheckHumanSession(ctx, oldHeaderRequest); recheckErr == nil {
 		t.Fatal("reactivation restored old trusted-header stream authorization")
 	}
-	reactivated, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, other.Email, nil, true)
+	reactivated, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, other.Email, nil, admission)
 	if resolveErr != nil || reactivated.ID != owner.ID || reactivated.AuthGeneration != 2 {
 		t.Fatalf("reactivated binding returned generation %d: %v", reactivated.AuthGeneration, resolveErr)
 	}
@@ -413,23 +415,34 @@ func TestPrincipalPersistenceOIDCTenantAdmissionPostgres(t *testing.T) {
 	user := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
 	const issuer = "https://accounts.google.com"
 	subject := uuid.NewString()
-	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, false); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
+	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, oidcFixtureAdmission(issuer)); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
 		t.Fatalf("unexpected first-bind denial: %v", resolveErr)
 	}
 	var unbound bool
 	if readErr := db.QueryRowContext(ctx, `SELECT oidc_issuer IS NULL AND oidc_subject IS NULL FROM users WHERE id = $1`, user.ID).Scan(&unbound); readErr != nil || !unbound {
 		t.Fatalf("denied first bind modified the profile: %v", readErr)
 	}
-	if _, bindErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, true); bindErr != nil {
+	admission := approveOIDCFixture(t, ctx, profiles, user.ID, issuer)
+	for _, wrong := range []domain.OIDCAdmission{
+		{OIDCAuthority: domain.OIDCAuthority{RegistrationID: "wrong", Tenant: admission.Tenant}, TenantVerified: true, EmailVerified: true},
+		{OIDCAuthority: domain.OIDCAuthority{RegistrationID: admission.RegistrationID, Tenant: "wrong"}, TenantVerified: true, EmailVerified: true},
+		{OIDCAuthority: admission.OIDCAuthority, EmailVerified: true},
+		{OIDCAuthority: admission.OIDCAuthority, TenantVerified: true},
+	} {
+		if _, denyErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, wrong); !errors.Is(denyErr, service.ErrUserNotPreauthorized) {
+			t.Fatalf("unexpected first-bind result for mismatched evidence: %v", denyErr)
+		}
+	}
+	if _, bindErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, admission); bindErr != nil {
 		t.Fatalf("eligible first bind failed: %v", bindErr)
 	}
-	if _, conflictErr := users.ResolveOIDCUser(ctx, issuer, uuid.NewString(), user.Email, nil, true); !errors.Is(conflictErr, repository.ErrInvalidHumanIdentity) {
+	if _, conflictErr := users.ResolveOIDCUser(ctx, issuer, uuid.NewString(), user.Email, nil, admission); !errors.Is(conflictErr, service.ErrUserNotPreauthorized) {
 		t.Fatalf("unexpected conflicting bind result: %v", conflictErr)
 	}
-	if _, conflictErr := users.ResolveOIDCUser(ctx, "https://other.example", subject, user.Email, nil, true); !errors.Is(conflictErr, repository.ErrInvalidHumanIdentity) {
+	if _, conflictErr := users.ResolveOIDCUser(ctx, "https://other.example", subject, user.Email, nil, admission); !errors.Is(conflictErr, service.ErrUserNotPreauthorized) {
 		t.Fatalf("unexpected cross-issuer bind result: %v", conflictErr)
 	}
-	bound, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, "changed@example.test", nil, false)
+	bound, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, "", nil, domain.OIDCAdmission{})
 	if resolveErr != nil || bound.ID != user.ID || bound.AuthGeneration != user.AuthGeneration || bound.Email != user.Email {
 		t.Fatalf("established binding did not preserve the human: %+v, %v", bound, resolveErr)
 	}
@@ -440,6 +453,7 @@ func TestPrincipalPersistenceOIDCTenantAdmissionPostgres(t *testing.T) {
 	}
 
 	rejected := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	approveOIDCFixture(t, ctx, profiles, rejected.ID, issuer)
 	rejectedID := uuid.MustParse(rejected.ID).String()
 	if _, fixtureErr := db.ExecContext(ctx, `ALTER TABLE audit_events ADD CONSTRAINT test_oidc_bind_audit_rejection
 		CHECK (target_principal_id IS DISTINCT FROM '`+rejectedID+`' OR operation <> '`+string(domain.AuditHumanOIDCBind)+`') NOT VALID`); fixtureErr != nil {
@@ -450,10 +464,13 @@ func TestPrincipalPersistenceOIDCTenantAdmissionPostgres(t *testing.T) {
 			t.Error(cleanupErr)
 		}
 	})
-	_, auditErr := users.ResolveOIDCUser(ctx, issuer, uuid.NewString(), rejected.Email, nil, true)
+	_, auditErr := users.ResolveOIDCUser(ctx, issuer, uuid.NewString(), rejected.Email, nil, admission)
 	requirePrincipalSQLState(t, auditErr, "23514")
 	if readErr := db.QueryRowContext(ctx, `SELECT oidc_issuer IS NULL AND oidc_subject IS NULL FROM users WHERE id = $1`, rejected.ID).Scan(&unbound); readErr != nil || !unbound {
 		t.Fatalf("failed audit did not roll back the first binding: %v", readErr)
+	}
+	if approval, getErr := profiles.GetOIDCApproval(ctx, rejected.ID); getErr != nil || approval == nil {
+		t.Fatalf("failed audit consumed approval: %v", getErr)
 	}
 }
 
@@ -468,15 +485,17 @@ func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {
 	for _, scenario := range []string{"competing subjects", "competing profiles", "established binding"} {
 		t.Run(scenario, func(t *testing.T) {
 			first := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+			admission := approveOIDCFixture(t, ctx, users, first.ID, issuer)
 			second := first
 			firstSubject, secondSubject := uuid.NewString(), uuid.NewString()
 			if scenario == "competing profiles" {
 				second = createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+				approveOIDCFixture(t, ctx, users, second.ID, issuer)
 				secondSubject = firstSubject
 			}
 			if scenario == "established binding" {
 				secondSubject = firstSubject
-				if bound, bindErr := users.ResolveOIDC(ctx, issuer, firstSubject, first.Email, nil, time.Now(), true); bindErr != nil || bound.ID != first.ID {
+				if bound, bindErr := users.ResolveOIDC(ctx, issuer, firstSubject, first.Email, nil, time.Now(), admission); bindErr != nil || bound.ID != first.ID {
 					t.Fatalf("first binding: %+v, %v", bound, bindErr)
 				}
 				second.Email = "changed@example.test"
@@ -489,7 +508,7 @@ func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {
 				result := make(chan resolution, 1)
 				go func() {
 					name := "OIDC display name"
-					user, resolveErr := NewUserRepository(connection).ResolveOIDC(ctx, issuer, subject, email, &name, time.Now(), true)
+					user, resolveErr := NewUserRepository(connection).ResolveOIDC(ctx, issuer, subject, email, &name, time.Now(), admission)
 					result <- resolution{user, resolveErr}
 				}()
 				return result
@@ -553,6 +572,103 @@ func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {
 	}
 }
 
+func TestPrincipalPersistenceOIDCPinAndApprovalRevocationPostgres(t *testing.T) {
+	db, ctx := principalTestDB(t)
+	users := NewUserRepository(db)
+	user := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	actor := domain.HumanAuditActor(admin.ID, domain.AuditOriginOIDC, uuid.NewString())
+	const issuer = "https://accounts.google.com"
+	registrationID := uuid.NewString()
+	scope := domain.DirectoryScope{RegistrationID: registrationID, Provider: "google_workspace", TenantID: "Cexpected"}
+	if pinErr := NewDirectoryRepository(db).PinScope(ctx, scope); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM directory_registrations WHERE registration_id=$1`, registrationID) })
+	authority := domain.OIDCAuthority{RegistrationID: registrationID, Tenant: scope.TenantID}
+	pin := domain.OIDCRegistrationPin{OIDCAuthority: authority, Issuer: issuer, HostedDomain: "example.test", DirectoryTenant: scope.TenantID}
+	wrong := pin
+	wrong.DirectoryTenant = "Cother"
+	if pinErr := users.PinOIDCRegistration(ctx, wrong); !errors.Is(pinErr, repository.ErrOIDCRegistrationConflict) {
+		t.Fatalf("schema-70 pin conflict: %v", pinErr)
+	}
+	for range 2 {
+		if pinErr := users.PinOIDCRegistration(ctx, pin); pinErr != nil {
+			t.Fatal(pinErr)
+		}
+	}
+	for _, changed := range []domain.OIDCRegistrationPin{
+		{OIDCAuthority: authority, Issuer: "https://other.example", DirectoryTenant: scope.TenantID},
+		{OIDCAuthority: domain.OIDCAuthority{RegistrationID: registrationID, Tenant: "different"}, Issuer: issuer, DirectoryTenant: scope.TenantID},
+	} {
+		if pinErr := users.PinOIDCRegistration(ctx, changed); !errors.Is(pinErr, repository.ErrOIDCRegistrationConflict) {
+			t.Fatalf("changed pin: %v", pinErr)
+		}
+	}
+	var events int
+	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events WHERE operation='oidc_registration.pin'
+		AND metadata = jsonb_build_object('registration_id',$1::text)`, registrationID).Scan(&events); readErr != nil || events != 1 {
+		t.Fatalf("pin audit events: %d, %v", events, readErr)
+	}
+	approval := domain.OIDCApproval{OIDCAuthority: authority, Method: domain.OIDCExactSubject, Issuer: "accounts.google.com", Subject: uuid.NewString()}
+	admission := domain.OIDCAdmission{OIDCAuthority: authority, TenantVerified: true}
+	bootstrap := domain.AuditActor{Origin: domain.AuditOriginBootstrap, RequestID: uuid.NewString()}
+	nonAdmin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	if approveErr := users.SetOIDCApproval(ctx, nonAdmin.ID, &approval, bootstrap, time.Now()); !errors.Is(approveErr, repository.ErrOIDCApprovalConflict) {
+		t.Fatalf("bootstrap approved a non-administrator: %v", approveErr)
+	}
+	if approveErr := users.SetOIDCApproval(ctx, user.ID, &approval, domain.AuditActor{}, time.Now()); !errors.Is(approveErr, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("invalid audit did not fail approval: %v", approveErr)
+	}
+	if pending, readErr := users.GetOIDCApproval(ctx, user.ID); readErr != nil || pending != nil {
+		t.Fatalf("invalid audit persisted approval: %+v, %v", pending, readErr)
+	}
+	for range 2 {
+		if approveErr := users.SetOIDCApproval(ctx, user.ID, &approval, actor, time.Now()); approveErr != nil {
+			t.Fatal(approveErr)
+		}
+	}
+	if _, bindErr := users.ResolveOIDC(ctx, issuer, approval.Subject, user.Email, nil, time.Now(), admission); !errors.Is(bindErr, repository.ErrUserNotFound) {
+		t.Fatalf("exact approval accepted a different issuer spelling: %v", bindErr)
+	}
+	revokeDB, revokePID := humanAuthTestConnection(t, ctx)
+	bindDB, bindPID := humanAuthTestConnection(t, ctx)
+	blocker, blockerPID := holdHumanAuthPrincipal(t, ctx, db, user.ID)
+	defer func() { _ = blocker.Rollback() }()
+	revoked, bound := make(chan error, 1), make(chan error, 1)
+	go func() { revoked <- NewUserRepository(revokeDB).SetOIDCApproval(ctx, user.ID, nil, actor, time.Now()) }()
+	waitForHumanAuthBlock(t, ctx, db, revokePID, blockerPID)
+	go func() {
+		_, bindErr := NewUserRepository(bindDB).ResolveOIDC(ctx, approval.Issuer, approval.Subject, "", nil, time.Now(), admission)
+		bound <- bindErr
+	}()
+	waitForHumanAuthBlock(t, ctx, db, bindPID, blockerPID)
+	if commitErr := blocker.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if revokeErr := <-revoked; revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	if bindErr := <-bound; !errors.Is(bindErr, repository.ErrUserNotFound) {
+		t.Fatalf("callback bypassed committed revocation: %v", bindErr)
+	}
+	if approveErr := users.SetOIDCApproval(ctx, user.ID, &approval, bootstrap, time.Now()); !errors.Is(approveErr, repository.ErrOIDCApprovalRevoked) {
+		t.Fatalf("bootstrap replaced a revoked approval: %v", approveErr)
+	}
+	assertAuditCount(t, db, ctx, user.ID, `operation='human_user.oidc_approve' AND metadata ? 'method'`, 1)
+	assertAuditCount(t, db, ctx, user.ID, `operation='human_user.oidc_revoke' AND metadata->>'method'='exact_subject'`, 1)
+	if approveErr := users.SetOIDCApproval(ctx, user.ID, &approval, actor, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	resolved, bindErr := users.ResolveOIDC(ctx, approval.Issuer, approval.Subject, "", nil, time.Now(), admission)
+	if bindErr != nil || resolved.ID != user.ID || resolved.AuthGeneration != user.AuthGeneration {
+		t.Fatalf("exact-subject bind: %+v, %v", resolved, bindErr)
+	}
+	if pending, readErr := users.GetOIDCApproval(ctx, user.ID); readErr != nil || pending != nil {
+		t.Fatalf("bind did not consume approval: %+v, %v", pending, readErr)
+	}
+}
+
 func TestPrincipalPersistenceDisableVersusPrincipalWritersPostgres(t *testing.T) {
 	for _, operation := range []string{"oidc", "assign", "change_role"} {
 		for _, disableFirst := range []bool{false, true} {
@@ -566,6 +682,10 @@ func TestPrincipalPersistenceDisableVersusPrincipalWritersPostgres(t *testing.T)
 				actor := domain.HumanAuditActor(target.ID, domain.AuditOriginOIDC, uuid.NewString())
 				const issuer = "https://issuer.example"
 				subject := uuid.NewString()
+				var admission domain.OIDCAdmission
+				if operation == "oidc" {
+					admission = approveOIDCFixture(t, ctx, NewUserRepository(db), target.ID, issuer)
+				}
 				projectID := uuid.NewString()
 				grant := domain.ProjectMembership{ProjectID: projectID, PrincipalID: target.ID, Role: domain.ProjectMemberRoleMaintainer}
 				if operation != "oidc" {
@@ -588,7 +708,7 @@ func TestPrincipalPersistenceDisableVersusPrincipalWritersPostgres(t *testing.T)
 				writeDone, disableDone := make(chan error, 1), make(chan error, 1)
 				write := func() {
 					if operation == "oidc" {
-						_, resolveErr := NewUserRepository(writerDB).ResolveOIDC(ctx, issuer, subject, target.Email, nil, time.Now(), true)
+						_, resolveErr := NewUserRepository(writerDB).ResolveOIDC(ctx, issuer, subject, target.Email, nil, time.Now(), admission)
 						writeDone <- resolveErr
 						return
 					}
@@ -1157,11 +1277,11 @@ type gatedPrincipalLookup struct {
 	release <-chan struct{}
 }
 
-func (gate gatedPrincipalLookup) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, firstBindingAllowed bool) (domain.User, error) {
+func (gate gatedPrincipalLookup) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
 	close(gate.loaded)
 	select {
 	case <-gate.release:
-		return gate.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now, firstBindingAllowed)
+		return gate.UserRepository.ResolveOIDC(ctx, issuer, subject, email, name, now, admission)
 	case <-ctx.Done():
 		return domain.User{}, ctx.Err()
 	}
@@ -1174,6 +1294,25 @@ func principalTestDB(t *testing.T) (*sql.DB, context.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	return db, ctx
+}
+
+func oidcFixtureAdmission(issuer string) domain.OIDCAdmission {
+	return domain.OIDCAdmission{OIDCAuthority: domain.OIDCAuthority{
+		RegistrationID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(issuer)).String(), Tenant: issuer}, TenantVerified: true, EmailVerified: true}
+}
+
+func approveOIDCFixture(t *testing.T, ctx context.Context, repo *UserRepository, userID, issuer string) domain.OIDCAdmission {
+	t.Helper()
+	admission := oidcFixtureAdmission(issuer)
+	if pinErr := repo.PinOIDCRegistration(ctx, domain.OIDCRegistrationPin{OIDCAuthority: admission.OIDCAuthority, Issuer: issuer}); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	approval := domain.OIDCApproval{OIDCAuthority: admission.OIDCAuthority, Method: domain.OIDCVerifiedEmail}
+	actor := domain.HumanAuditActor(userID, domain.AuditOriginOIDC, uuid.NewString())
+	if approveErr := repo.SetOIDCApproval(ctx, userID, &approval, actor, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	return admission
 }
 
 func requirePrincipalSQLState(t *testing.T, err error, code string) {

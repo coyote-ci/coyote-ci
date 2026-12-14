@@ -294,6 +294,109 @@ describe("Layout", () => {
     expect(screen.getByText("Checking your Coyote CI session.")).toBeTruthy();
   });
 
+  it("selects a generic configured provider without following external destinations", async () => {
+    mockedGetAuthConfig.mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/login",
+      providers: [
+        {
+          id: "custom",
+          label: "Acme Research SSO",
+          login_url: "/auth/login/custom",
+        },
+        { id: "lab", label: "Lab Accounts", login_url: "/auth/login/lab" },
+        {
+          id: "external",
+          label: "External",
+          login_url: "//external.example/auth/login",
+        },
+        {
+          id: "mismatch",
+          label: "Mismatched registration",
+          login_url: "/auth/login/lab",
+        },
+      ],
+    });
+    mockedGetMe.mockRejectedValue(new APIError(401, "no session"));
+    const { navigate } = renderLayout();
+    const signIn = await screen.findByRole("button", { name: "Sign in" });
+    fireEvent.click(signIn);
+    expect(
+      screen.getByRole("heading", { name: "Choose a sign-in provider" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "External" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Mismatched registration" }),
+    ).toBeNull();
+    expect(navigate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Acme Research SSO" }));
+    expect(navigate).toHaveBeenCalledWith("/auth/login/custom");
+    fireEvent.click(signIn);
+    expect(screen.queryByRole("button", { name: "Lab Accounts" })).toBeNull();
+  });
+
+  it("keeps one-click sign-in for a sole registration and allows retry when navigation fails", async () => {
+    mockedGetAuthConfig.mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/login",
+      providers: [
+        {
+          id: "custom",
+          label: "Single Provider",
+          login_url: "/auth/login/custom",
+        },
+      ],
+    });
+    mockedGetMe.mockRejectedValue(new APIError(401, "no session"));
+    const navigate = vi.fn().mockImplementationOnce(() => {
+      throw new Error("navigation failed");
+    });
+    renderLayout("/projects", navigate);
+    const signIn = await screen.findByRole("button", { name: "Sign in" });
+    fireEvent.click(signIn);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Unable to start sign-in",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Single Provider" }),
+    ).toBeNull();
+    fireEvent.click(signIn);
+    expect(navigate).toHaveBeenLastCalledWith("/auth/login/custom");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("offers retry when no safe OIDC login path is available", async () => {
+    mockedGetAuthConfig.mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "https://external.example/auth/login",
+    });
+    mockedGetMe.mockRejectedValue(new APIError(401, "no session"));
+    const { navigate } = renderLayout();
+    expect(await screen.findByText("Sign-in unavailable")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    expect(navigate).not.toHaveBeenCalled();
+    mockedGetAuthConfig.mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/login",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("button", { name: "Sign in" }),
+    ).toBeVisible();
+  });
+
+  it("does not offer sign-in when authentication configuration fails", async () => {
+    mockedGetAuthConfig.mockRejectedValue(
+      new APIError(503, "configuration unavailable"),
+    );
+    renderLayout();
+    expect(await screen.findByText("Unable to load session")).toBeVisible();
+    expect(
+      screen.getByText("Authentication configuration is unavailable."),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+  });
+
   it("keeps the public shell available without sign-in for header-mode 401", async () => {
     mockedGetAuthConfig.mockResolvedValue({
       auth_mode: "header",

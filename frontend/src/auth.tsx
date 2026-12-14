@@ -11,6 +11,7 @@ import {
 
 const authConfigKey = ["auth-config"] as const;
 const currentUserKey = ["me", "auth-provider"] as const;
+const oidcLoginPath = /^\/auth\/login(?:\/[a-z0-9][a-z0-9._-]*)?$/;
 
 export function AuthProvider({
   children,
@@ -22,7 +23,6 @@ export function AuthProvider({
   const queryClient = useQueryClient();
   const {
     data: authConfig,
-    error: authConfigError,
     isError: isAuthConfigError,
     isPending: isAuthConfigPending,
     refetch: refetchAuthConfig,
@@ -60,16 +60,20 @@ export function AuthProvider({
         authMode: null,
         authStatus: "error" as const,
         currentUser: null,
-        error:
-          authConfigError instanceof Error
-            ? authConfigError
-            : new Error(String(authConfigError)),
+        error: new Error("Authentication configuration is unavailable."),
         loginUrl: null,
       };
     }
 
     const nextAuthMode = authConfig?.auth_mode ?? null;
-    const nextLoginURL = authConfig?.login_url ?? null;
+    const configuredLogin = authConfig?.login_url;
+    const nextLoginURL =
+      nextAuthMode === "oidc" &&
+      authConfig?.providers === undefined &&
+      configuredLogin &&
+      oidcLoginPath.test(configuredLogin)
+        ? configuredLogin
+        : null;
     const nextError =
       queryError instanceof APIError && queryError.status === 401
         ? null
@@ -101,7 +105,6 @@ export function AuthProvider({
     };
   }, [
     authConfig,
-    authConfigError,
     data,
     isAuthConfigError,
     isAuthConfigPending,
@@ -136,11 +139,28 @@ export function AuthProvider({
     [queryClient, refetch, refetchAuthConfig],
   );
 
+  const loginProviders = useMemo(() => {
+    if (authMode !== "oidc" || isAuthConfigError) return [];
+    return (authConfig?.providers ?? []).filter(
+      ({ id, login_url: url }) =>
+        oidcLoginPath.test(url) &&
+        (url === "/auth/login" || url === `/auth/login/${id}`),
+    );
+  }, [authMode, isAuthConfigError, authConfig]);
+
   const login = useCallback(() => {
-    if (loginUrl) {
-      navigate(loginUrl);
-    }
-  }, [loginUrl, navigate]);
+    const destination =
+      loginProviders.length === 1 ? loginProviders[0].login_url : loginUrl;
+    if (destination) navigate(destination);
+  }, [loginProviders, loginUrl, navigate]);
+
+  const loginWithProvider = useCallback(
+    (providerID: string) => {
+      const provider = loginProviders.find(({ id }) => id === providerID);
+      if (provider) navigate(provider.login_url);
+    },
+    [loginProviders, navigate],
+  );
 
   const logout = useCallback(async () => {
     await logoutSession();
@@ -156,8 +176,10 @@ export function AuthProvider({
       authStatus,
       error,
       isGlobalAdmin: currentUser?.global_role === "admin",
-      loginAvailable: loginUrl !== null,
+      loginAvailable: loginProviders.length > 0 || loginUrl !== null,
+      loginProviders,
       login,
+      loginWithProvider,
       logout,
       refreshCurrentUser,
     }),
@@ -168,7 +190,9 @@ export function AuthProvider({
       data?.auth_method,
       error,
       loginUrl,
+      loginProviders,
       login,
+      loginWithProvider,
       logout,
       refreshCurrentUser,
     ],

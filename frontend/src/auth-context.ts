@@ -1,6 +1,10 @@
 import { createContext, useContext } from "react";
 import type { QueryClient } from "@tanstack/react-query";
-import type { AuthConfigResponse, MeResponse } from "./types/identity";
+import type {
+  AuthConfigResponse,
+  AuthProviderOption,
+  MeResponse,
+} from "./types/identity";
 
 export type AuthStatus =
   "loading" | "authenticated" | "unauthenticated" | "error";
@@ -13,7 +17,9 @@ export interface AuthContextValue {
   error: Error | null;
   isGlobalAdmin: boolean;
   loginAvailable: boolean;
+  loginProviders?: AuthProviderOption[];
   login: () => void;
+  loginWithProvider?: (providerID: string) => void;
   logout: () => Promise<void>;
   refreshCurrentUser: (options?: { sessionInvalidated: true }) => Promise<void>;
 }
@@ -44,11 +50,13 @@ export function canReadSystemAudit(auth: AuthContextValue): boolean {
   return canReadAudit(auth) && auth.isGlobalAdmin;
 }
 
-export function canManageDirectoryGroups(auth: AuthContextValue): boolean {
+export function canAdministerNativeOIDC(auth: AuthContextValue): boolean {
   return (
     canManageServiceAccounts(auth) && auth.currentUser?.status === "active"
   );
 }
+
+export const canManageDirectoryGroups = canAdministerNativeOIDC;
 
 export function canManageServiceAccounts(auth: AuthContextValue): boolean {
   return (

@@ -1,4 +1,4 @@
-import { Suspense } from "react";
+import { Suspense, useState } from "react";
 import { Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { AppShell, type AppShellNavigationSection } from "./AppShell";
 import {
@@ -53,11 +53,26 @@ export function Layout() {
     error,
     isGlobalAdmin,
     loginAvailable,
+    loginProviders = [],
     login,
     logout,
     refreshCurrentUser,
   } = auth;
   const isAnonymous = authStatus === "unauthenticated";
+  const [choosingProvider, setChoosingProvider] = useState(false);
+  const [loginFailed, setLoginFailed] = useState(false);
+  const showProviderSelection =
+    isAnonymous && choosingProvider && loginProviders.length > 1;
+
+  function startLogin(providerID?: string) {
+    setLoginFailed(false);
+    try {
+      if (providerID === undefined) login();
+      else auth.loginWithProvider?.(providerID);
+    } catch {
+      setLoginFailed(true);
+    }
+  }
   const showNavigation = authStatus === "authenticated";
   const showUsersLink = authMode === "disabled" || isGlobalAdmin;
   const showTokensLink = authMode !== "disabled";
@@ -125,7 +140,14 @@ export function Layout() {
               <button
                 type="button"
                 className="header-secondary-button"
-                onClick={login}
+                aria-expanded={
+                  loginProviders.length > 1 ? showProviderSelection : undefined
+                }
+                onClick={() => {
+                  if (loginProviders.length > 1)
+                    setChoosingProvider(!choosingProvider);
+                  else startLogin();
+                }}
               >
                 <img src="/coyote-emblem.svg" width="24" height="24" alt="" />
                 Sign in
@@ -145,6 +167,36 @@ export function Layout() {
         </div>
       </header>
       <main className="main">
+        {showProviderSelection && (
+          <div className="auth-panel-shell">
+            <section
+              className="panel auth-state-panel"
+              aria-labelledby="provider-heading"
+            >
+              <h2 id="provider-heading">Choose a sign-in provider</h2>
+              <div className="job-form-actions">
+                {loginProviders.map(({ id, label }) => (
+                  <button type="button" key={id} onClick={() => startLogin(id)}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </section>
+          </div>
+        )}
+        {isAnonymous && loginFailed && (
+          <p role="alert">Unable to start sign-in. Please try again.</p>
+        )}
+        {isAnonymous && authMode === "oidc" && !loginAvailable && (
+          <div className="auth-panel-shell">
+            <AuthStatePanel
+              title="Sign-in unavailable"
+              message="No sign-in provider is available."
+              actionLabel="Retry"
+              onAction={() => void refreshCurrentUser()}
+            />
+          </div>
+        )}
         {authStatus === "loading" && (
           <div className="auth-panel-shell">
             <AuthStatePanel

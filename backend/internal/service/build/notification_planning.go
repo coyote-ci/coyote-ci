@@ -28,6 +28,7 @@ func (s *BuildNotificationService) planTerminalBuild(ctx context.Context, build 
 	deliveries := make([]domain.NotificationDelivery, 0, len(destinations))
 	for _, destination := range destinations {
 		delivery := destination.deliveryIdentity(build.ID, eventType)
+		delivery.PlannedRecipientGeneration = destination.recipientGeneration
 		delivery.Status = domain.NotificationDeliveryStatusPending
 		delivery.MaxAttempts = s.retryPolicy.maxAttempts
 		deliveries = append(deliveries, delivery)
@@ -70,7 +71,10 @@ func (s *BuildNotificationService) resolveTerminalDestinations(ctx context.Conte
 				if destinationErr != nil {
 					return nil, destinationErr
 				}
-				if destination.recipientUserID != nil && s.userRepo != nil {
+				if destination.recipientUserID != nil {
+					if s.userRepo == nil {
+						continue
+					}
 					user, lookupErr := s.userRepo.GetByID(ctx, *destination.recipientUserID)
 					if errors.Is(lookupErr, repository.ErrUserNotFound) {
 						continue
@@ -81,6 +85,7 @@ func (s *BuildNotificationService) resolveTerminalDestinations(ctx context.Conte
 					if user.PrincipalStatus != domain.PrincipalStatusActive {
 						continue
 					}
+					destination.recipientGeneration = user.AuthGeneration
 				}
 				if destination.recipient == "" && destination.emailRecipient == "" && destination.webhookURL == "" {
 					continue
@@ -170,6 +175,9 @@ func (s *BuildNotificationService) resolveCommitAuthorDestinations(ctx context.C
 				destinations = append(destinations, slackDestination)
 			}
 		}
+	}
+	for index := range destinations {
+		destinations[index].recipientGeneration = user.AuthGeneration
 	}
 	return destinations, nil
 }

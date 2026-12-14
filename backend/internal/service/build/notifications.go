@@ -124,6 +124,7 @@ type notificationDestination struct {
 	destinationKey              string
 	notificationTargetID        *string
 	recipientUserID             *string
+	recipientGeneration         int64
 	slackWorkspaceIntegrationID *string
 	recipient                   string
 	emailRecipient              string

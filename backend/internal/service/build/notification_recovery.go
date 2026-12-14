@@ -274,8 +274,8 @@ func (s *BuildNotificationService) rehydrateSharedEmailDestination(ctx context.C
 }
 
 func (s *BuildNotificationService) rehydratePersonalEmailDestination(ctx context.Context, delivery domain.NotificationDelivery) (notificationDestination, error) {
-	if delivery.NotificationTargetID == nil {
-		return notificationDestination{}, permanentNotificationExecutionFailure("delivery_metadata_invalid", "personal email delivery target reference is missing", nil)
+	if delivery.NotificationTargetID == nil || delivery.RecipientUserID == nil {
+		return notificationDestination{}, permanentNotificationExecutionFailure("delivery_metadata_invalid", "personal email delivery references are missing", nil)
 	}
 	if s.subscriptionRepo == nil {
 		return notificationDestination{}, retryableNotificationExecutionFailure("rehydration_failed", "notification subscription repository is not configured", nil)
@@ -293,7 +293,7 @@ func (s *BuildNotificationService) rehydratePersonalEmailDestination(ctx context
 	if target.Type != domain.NotificationTargetTypeEmail || target.OwnerUserID == nil {
 		return notificationDestination{}, permanentNotificationExecutionFailure("delivery_metadata_invalid", "personal notification target metadata is invalid", nil)
 	}
-	if delivery.RecipientUserID != nil && strings.TrimSpace(*delivery.RecipientUserID) != strings.TrimSpace(*target.OwnerUserID) {
+	if strings.TrimSpace(*delivery.RecipientUserID) != strings.TrimSpace(*target.OwnerUserID) {
 		return notificationDestination{}, permanentNotificationExecutionFailure("personal_email_target_mismatch", "personal notification target no longer matches the persisted user", nil)
 	}
 	destination, err := personalEmailTargetDestination(target)

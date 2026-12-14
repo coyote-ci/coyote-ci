@@ -413,7 +413,7 @@ func TestPrincipalPersistenceOIDCTenantAdmissionPostgres(t *testing.T) {
 	profiles := NewUserRepository(db)
 	users := service.NewUserService(profiles)
 	user := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
-	const issuer = "https://accounts.google.com"
+	const issuer = "https://admission-fixture.example"
 	subject := uuid.NewString()
 	if _, resolveErr := users.ResolveOIDCUser(ctx, issuer, subject, user.Email, nil, oidcFixtureAdmission(issuer)); !errors.Is(resolveErr, service.ErrUserNotPreauthorized) {
 		t.Fatalf("unexpected first-bind denial: %v", resolveErr)
@@ -575,11 +575,12 @@ func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {
 func TestPrincipalPersistenceOIDCPinAndApprovalRevocationPostgres(t *testing.T) {
 	db, ctx := principalTestDB(t)
 	users := NewUserRepository(db)
+	registrationID := uuid.NewString()
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM oidc_registrations WHERE id=$1`, registrationID) })
 	user := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
 	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
 	actor := domain.HumanAuditActor(admin.ID, domain.AuditOriginOIDC, uuid.NewString())
 	const issuer = "https://accounts.google.com"
-	registrationID := uuid.NewString()
 	scope := domain.DirectoryScope{RegistrationID: registrationID, Provider: "google_workspace", TenantID: "Cexpected"}
 	if pinErr := NewDirectoryRepository(db).PinScope(ctx, scope); pinErr != nil {
 		t.Fatal(pinErr)

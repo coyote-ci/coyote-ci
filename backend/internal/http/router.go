@@ -196,7 +196,9 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	r.Get("/healthz", handler.Health)
 	if cfg.authHandler != nil {
 		r.Get("/auth/login", cfg.authHandler.Login)
+		r.Get("/auth/login/{registrationID}", cfg.authHandler.Login)
 		r.Get("/auth/callback", cfg.authHandler.Callback)
+		r.Get("/auth/callback/{registrationID}", cfg.authHandler.Callback)
 		r.Post("/auth/logout", cfg.authHandler.Logout)
 	}
 
@@ -293,6 +295,7 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 			}
 
 			if cfg.userHandler != nil {
+				r.With(cfg.userHandler.RequireOIDCApprovalAdministrator).Get("/admin/oidc/registrations", cfg.userHandler.ListOIDCRegistrations)
 				r.Get("/me", cfg.userHandler.GetMe)
 				if cfg.apiTokenHandler != nil {
 					r.Get("/me/tokens", cfg.apiTokenHandler.ListMyTokens)

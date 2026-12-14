@@ -83,6 +83,51 @@ auth:
 EOF
 expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/incomplete-oidc.yaml"
 
+cat >"$temp_dir/oidc-providers.yaml" <<'EOF'
+auth:
+  publicURL: https://ci.example.invalid
+  oidc:
+    issuerURL: ""
+    clientID: ""
+    redirectURL: ""
+    providers:
+      - id: google
+        label: Google
+        issuer: https://accounts.google.com
+        client_id: google-client
+        callback_uri: https://ci.example.invalid/auth/callback
+        clientSecret: {name: oidc-login, key: google-secret}
+      - id: custom
+        label: Engineering SSO
+        issuer: https://id.example.invalid/realm
+        client_id: custom-client
+        callback_uri: https://ci.example.invalid/auth/callback/custom
+        clientSecret: {name: oidc-login, key: custom-secret}
+EOF
+helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" >"$temp_dir/oidc-provider-render.yaml"
+ruby -ryaml -rjson - "$temp_dir/oidc-provider-render.yaml" <<'RUBY'
+documents = YAML.load_stream(File.read(ARGV.fetch(0))).compact
+matches = documents.flat_map do |doc|
+  Array(doc.dig("spec", "template", "spec", "containers")).flat_map do |container|
+    Array(container["env"]).select { |env| env.fetch("name").match?(/^OIDC_PROVIDER/) }.map { |env| [container["name"], env] }
+  end
+end
+abort "OIDC provider configuration must appear only in the server" unless matches.map(&:first) == %w[server server server]
+env = matches.map(&:last).to_h { |entry| [entry.fetch("name"), entry] }
+providers = JSON.parse(env.fetch("OIDC_PROVIDERS").fetch("value"))
+abort "OIDC providers rendered incorrectly" unless providers.map { |provider| provider.fetch("id") } == %w[google custom]
+providers.zip(%w[google-secret custom-secret]).each do |provider, key|
+  abort "expected only a Kubernetes Secret reference" unless !provider.key?("clientSecret") && env.fetch(provider.fetch("client_secret_env")).dig("valueFrom", "secretKeyRef") == {"name" => "oidc-login", "key" => key}
+end
+abort "unused legacy OIDC secret rendered" if File.read(ARGV.fetch(0)).include?("oidc-client-secret")
+RUBY
+sed 's|/auth/callback/custom$|/auth/callback|' "$temp_dir/oidc-providers.yaml" >"$temp_dir/duplicate-callback.yaml"
+if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/duplicate-callback.yaml" >"$temp_dir/duplicate-callback-output" 2>&1; then
+  echo "expected duplicate OIDC callback validation failure" >&2
+  exit 1
+fi
+grep -q 'duplicate OIDC registration ID, issuer or callback URI' "$temp_dir/duplicate-callback-output"
+
 helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" >"$temp_dir/credential-defaults.yaml"
 helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" \
   --set auth.serviceAccountCredentials.enabled=true \

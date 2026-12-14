@@ -63,13 +63,14 @@ func newRESTOperationPolicies() operationPolicies {
 	for method, patterns := range map[string][]string{
 		nethttp.MethodGet: {
 			"/health", "/healthz", "/auth/login", "/auth/callback", "/api/health", "/api/healthz",
+			"/auth/login/{registrationID}", "/auth/callback/{registrationID}",
 			"/api/auth/config", "/api/public/projects", "/api/public/projects/{slug}",
 			"/api/public/projects/{slug}/builds", "/api/public/projects/{slug}/builds/{buildID}",
 			"/api/admin/service-accounts", "/api/admin/service-accounts/{id}", "/api/admin/service-accounts/{id}/credentials",
 			"/api/admin/audit-events", "/api/projects/{id}/audit-events",
 			"/api/admin/directory/mappings", "/api/admin/directory/mappings/{id}/status", "/api/admin/directory/provenance",
 			"/api/workers", "/api/me/tokens", "/api/users/", "/api/users/{id}", "/api/users/{id}/memberships",
-			"/api/users/{id}/oidc-approval",
+			"/api/users/{id}/oidc-approval", "/api/admin/oidc/registrations",
 			"/api/me/slack-identity", "/api/me/notification-targets/email",
 			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",
 			"/api/settings/notifications/defaults", "/api/settings/integrations/slack",
@@ -159,12 +160,13 @@ func (router *operationRouter) patOperationKey(r *nethttp.Request) operationKey 
 func (router *operationRouter) logAccess(next nethttp.Handler) nethttp.Handler {
 	ordinary := middleware.Logger(next)
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
-		if !humanBearerAttempt(r) {
+		if !humanBearerAttempt(r) && r.URL.Path != "/auth/callback" && !strings.HasPrefix(r.URL.Path, "/auth/callback/") {
 			ordinary.ServeHTTP(w, r)
 			return
 		}
 		logRequest := r.Clone(r.Context())
 		logRequest.Host = "[redacted]"
+		logRequest.URL.RawQuery = ""
 		logRequest.RequestURI = router.patOperationKey(r).pattern
 		if logRequest.RequestURI == "" {
 			logRequest.RequestURI = "/[unmatched]"

@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -33,12 +37,15 @@ type OIDCAuthenticator interface {
 }
 
 type CoreOSOIDCAuthenticator struct {
-	oauthConfig  oauth2.Config
-	verifier     *oidc.IDTokenVerifier
-	registration OIDCRegistration
+	oauthConfig           oauth2.Config
+	verifier              *oidc.IDTokenVerifier
+	registration          OIDCRegistration
+	requireResponseIssuer bool
+	httpClient            *http.Client
 }
 
 type oidcClaims struct {
+	AuthorizedParty   json.RawMessage `json:"azp"`
 	EmailVerified     json.RawMessage `json:"email_verified"`
 	Email             json.RawMessage `json:"email"`
 	Name              string          `json:"name"`
@@ -53,19 +60,45 @@ func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthe
 	if strings.TrimSpace(cfg.Registration.IssuerURL) == "" || clientID == "" || clientSecret == "" || redirectURL == "" {
 		return nil, errors.New("OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and OIDC_REDIRECT_URL are required")
 	}
+	scopes := cfg.Scopes
+	if len(scopes) == 0 {
+		scopes = DefaultOIDCScopes()
+	}
+	if !slices.Contains(scopes, oidc.ScopeOpenID) {
+		return nil, errors.New("OIDC scopes must include openid")
+	}
 
 	registration, registrationErr := NewOIDCRegistration(cfg.Registration)
 	if registrationErr != nil {
 		return nil, registrationErr
 	}
-	provider, providerErr := oidc.NewProvider(ctx, registration.issuer)
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 || req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}}
+	provider, providerErr := oidc.NewProvider(oidc.ClientContext(ctx, client), registration.issuer)
 	if providerErr != nil {
-		return nil, providerErr
+		return nil, errors.New("OIDC provider discovery failed")
 	}
-
-	scopes := cfg.Scopes
-	if len(scopes) == 0 {
-		scopes = DefaultOIDCScopes()
+	var metadata struct {
+		ResponseIssuerSupported bool   `json:"authorization_response_iss_parameter_supported"`
+		JWKSURI                 string `json:"jwks_uri"`
+	}
+	if claimsErr := provider.Claims(&metadata); claimsErr != nil {
+		return nil, errors.New("invalid OIDC discovery metadata")
+	}
+	endpoint := provider.Endpoint()
+	for _, raw := range []string{endpoint.AuthURL, endpoint.TokenURL, metadata.JWKSURI} {
+		address, parseErr := url.Parse(raw)
+		if parseErr != nil || address.User != nil || strings.Contains(raw, "#") {
+			return nil, errors.New("invalid OIDC discovery endpoint")
+		}
+		if _, urlErr := oidcHTTPURL(address.Scheme + "://" + address.Host); urlErr != nil ||
+			(address.Scheme == "http" && !strings.HasPrefix(registration.issuer, "http://")) {
+			return nil, errors.New("OIDC discovery endpoints must use HTTPS")
+		}
 	}
 
 	return &CoreOSOIDCAuthenticator{
@@ -73,11 +106,13 @@ func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthe
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
 			RedirectURL:  redirectURL,
-			Endpoint:     provider.Endpoint(),
+			Endpoint:     endpoint,
 			Scopes:       scopes,
 		},
-		verifier:     provider.Verifier(&oidc.Config{ClientID: clientID}),
-		registration: registration,
+		verifier:              provider.Verifier(&oidc.Config{ClientID: clientID}),
+		registration:          registration,
+		requireResponseIssuer: metadata.ResponseIssuerSupported,
+		httpClient:            client,
 	}, nil
 }
 
@@ -101,10 +136,35 @@ func (a *CoreOSOIDCAuthenticator) AuthCodeURL(state string, nonce string) string
 	return a.oauthConfig.AuthCodeURL(state, oidc.Nonce(nonce))
 }
 
+func (a *CoreOSOIDCAuthenticator) AuthorizationURL(state, nonce, verifier string) string {
+	return a.oauthConfig.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier))
+}
+
+func (a *CoreOSOIDCAuthenticator) AcceptsResponseIssuer(issuer string, present bool) bool {
+	if !present {
+		return !a.requireResponseIssuer
+	}
+	return issuer == a.registration.issuer
+}
+
 func (a *CoreOSOIDCAuthenticator) Exchange(ctx context.Context, code string, nonce string) (OIDCIdentity, error) {
-	token, exchangeErr := a.oauthConfig.Exchange(ctx, strings.TrimSpace(code))
+	return a.exchange(ctx, code, nonce)
+}
+
+func (a *CoreOSOIDCAuthenticator) ExchangeAuthorizationCode(ctx context.Context, code, nonce, verifier string) (OIDCIdentity, error) {
+	if nonce == "" || verifier == "" {
+		return OIDCIdentity{}, errors.New("incomplete OIDC login request")
+	}
+	return a.exchange(ctx, code, nonce, oauth2.VerifierOption(verifier))
+}
+
+func (a *CoreOSOIDCAuthenticator) exchange(ctx context.Context, code, nonce string, options ...oauth2.AuthCodeOption) (OIDCIdentity, error) {
+	if a.httpClient != nil {
+		ctx = oidc.ClientContext(ctx, a.httpClient)
+	}
+	token, exchangeErr := a.oauthConfig.Exchange(ctx, code, options...)
 	if exchangeErr != nil {
-		return OIDCIdentity{}, exchangeErr
+		return OIDCIdentity{}, errors.New("OIDC token exchange failed")
 	}
 	rawIDToken, ok := token.Extra("id_token").(string)
 	if !ok || strings.TrimSpace(rawIDToken) == "" {
@@ -112,7 +172,7 @@ func (a *CoreOSOIDCAuthenticator) Exchange(ctx context.Context, code string, non
 	}
 	idToken, verifyErr := a.verifier.Verify(ctx, rawIDToken)
 	if verifyErr != nil {
-		return OIDCIdentity{}, verifyErr
+		return OIDCIdentity{}, errors.New("OIDC ID token verification failed")
 	}
 	if idToken.Nonce != strings.TrimSpace(nonce) {
 		return OIDCIdentity{}, errors.New("oidc nonce mismatch")
@@ -120,7 +180,13 @@ func (a *CoreOSOIDCAuthenticator) Exchange(ctx context.Context, code string, non
 
 	var claims oidcClaims
 	if claimsErr := idToken.Claims(&claims); claimsErr != nil {
-		return OIDCIdentity{}, claimsErr
+		return OIDCIdentity{}, errors.New("invalid OIDC claims")
+	}
+	if len(claims.AuthorizedParty) != 0 || len(idToken.Audience) > 1 {
+		var party string
+		if json.Unmarshal(claims.AuthorizedParty, &party) != nil || party != a.oauthConfig.ClientID {
+			return OIDCIdentity{}, errors.New("invalid OIDC authorized party")
+		}
 	}
 	identity := identityFromOIDCClaims(claims)
 	if !a.registration.acceptsIssuer(idToken.Issuer) || strings.TrimSpace(idToken.Subject) == "" {

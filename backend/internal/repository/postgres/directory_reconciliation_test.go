@@ -20,13 +20,23 @@ func TestDirectoryReconciliationPostgres(t *testing.T) {
 	repo := NewDirectoryRepository(db)
 	replica := NewDirectoryRepository(db)
 	users := NewUserRepository(db)
+	scope := domain.DirectoryScope{RegistrationID: uuid.NewString(), Provider: "google_workspace", TenantID: "Cexpected"}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM oidc_registrations WHERE id=$1`, scope.RegistrationID) })
 	user := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
 	issuer, subject := "https://accounts.google.com", uuid.NewString()
 	const project = "00000000-0000-0000-0000-000000000001"
 	now := time.Now().UTC()
 	actor := domain.HumanAuditActor(user.ID, domain.AuditOriginOIDC, uuid.NewString())
-	scope := domain.DirectoryScope{RegistrationID: uuid.NewString(), Provider: "google_workspace", TenantID: "Cexpected"}
-	admission := approveOIDCFixture(t, ctx, users, user.ID, issuer)
+	authority := domain.OIDCAuthority{RegistrationID: scope.RegistrationID, Tenant: scope.TenantID}
+	if pinErr := users.PinOIDCRegistration(ctx, domain.OIDCRegistrationPin{OIDCAuthority: authority, Issuer: issuer,
+		HostedDomain: "example.test", DirectoryTenant: scope.TenantID}); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	approval := domain.OIDCApproval{OIDCAuthority: authority, Method: domain.OIDCExactSubject, Issuer: issuer, Subject: subject}
+	if approveErr := users.SetOIDCApproval(ctx, user.ID, &approval, actor, now); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	admission := domain.OIDCAdmission{OIDCAuthority: authority, TenantVerified: true}
 	if _, bindErr := users.ResolveOIDC(ctx, issuer, subject, user.Email, nil, now, admission); bindErr != nil {
 		t.Fatal(bindErr)
 	}
@@ -107,6 +117,14 @@ func TestDirectoryReconciliationPostgres(t *testing.T) {
 		roles, lookupErr := replica.EffectiveDirectoryRoles(ctx, lookupScope, []string{issuer}, user.ID, generation, []string{project, uuid.NewString()})
 		if lookupErr != nil || roles[project] != want || len(roles) > 1 {
 			t.Fatalf("effective roles = %v, want %q: %v", roles, want, lookupErr)
+		}
+		if want != "" {
+			execSQL(`UPDATE users SET oidc_issuer='https://unrelated.example' WHERE id=$1`, user.ID)
+			unrelated, unrelatedErr := replica.EffectiveDirectoryRoles(ctx, lookupScope, []string{issuer}, user.ID, generation, []string{project})
+			execSQL(`UPDATE users SET oidc_issuer=$2 WHERE id=$1`, user.ID, issuer)
+			if unrelatedErr != nil || len(unrelated) != 0 {
+				t.Fatalf("unrelated issuer received Google directory roles: %v, %v", unrelated, unrelatedErr)
+			}
 		}
 	}
 

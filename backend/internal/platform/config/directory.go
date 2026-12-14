@@ -10,6 +10,7 @@ import (
 
 type DirectoryConfig struct {
 	Enabled                bool
+	RegistrationID         string
 	ServiceAccount         string
 	DelegatedAdmin         string
 	Refresh, Stale, Expiry time.Duration
@@ -24,6 +25,7 @@ func LoadDirectory() (DirectoryConfig, error) {
 	if !enabled {
 		return settings, nil
 	}
+	settings.RegistrationID = getEnv("COYOTE_DIRECTORY_REGISTRATION_ID", "")
 	settings.ServiceAccount = getEnv("COYOTE_DIRECTORY_GOOGLE_SERVICE_ACCOUNT", "")
 	settings.DelegatedAdmin = getEnv("COYOTE_DIRECTORY_GOOGLE_DELEGATED_ADMIN", "")
 	for _, field := range []struct{ name, value string }{

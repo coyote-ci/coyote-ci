@@ -18,9 +18,13 @@ func (r *UserRepository) PinOIDCRegistration(ctx context.Context, pin domain.OID
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1869177955, hashtext($1))`, pin.Issuer); lockErr != nil {
+		return lockErr
+	}
 	var conflict bool
 	if readErr := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM directory_registrations
-		WHERE registration_id = $1 AND (provider <> 'google_workspace' OR tenant_id <> $2 OR $3 <> 'https://accounts.google.com'))`,
+		WHERE registration_id = $1 AND (provider <> 'google_workspace' OR tenant_id <> $2 OR $3 <> 'https://accounts.google.com'))
+		OR EXISTS (SELECT 1 FROM oidc_registrations WHERE issuer = $3 AND id <> $1)`,
 		pin.RegistrationID, pin.DirectoryTenant, pin.Issuer).Scan(&conflict); readErr != nil {
 		return readErr
 	}

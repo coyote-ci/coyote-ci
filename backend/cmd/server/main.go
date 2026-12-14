@@ -304,11 +304,17 @@ func main() {
 	authMode := auth.ParseMode(cfg.AuthMode)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	registration, oidcAuthenticator, oidcErr := configureOIDCRuntime(ctx, cfg, authMode, userRepo, userService)
+	loginRequests := repositorypostgres.NewOIDCLoginRepository(db)
+	if authMode == auth.ModeOIDC {
+		if cleanupErr := cleanOIDCLoginRequests(ctx, loginRequests); cleanupErr != nil {
+			log.Fatal("could not verify OIDC login request storage; verify database schema 72 and availability")
+		}
+	}
+	oidcLogin, oidcErr := configureOIDCRuntime(ctx, cfg, authMode, userRepo, userService, loginRequests)
 	if oidcErr != nil {
 		log.Fatal(oidcErr)
 	}
-	directoryReconciler, directoryStore, directoryErr := configureDirectory(ctx, cfg, authMode, db)
+	directoryReconciler, directoryStore, directoryErr := configureDirectory(ctx, oidcLogin, db)
 	if directoryErr != nil {
 		log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
 	}
@@ -321,7 +327,11 @@ func main() {
 			directoryReconciler.Issuers, directoryReconciler.Stale)
 	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
-	if bootstrapErr := bootstrapAdminsAtStartup(ctx, userService, bootstrapAdmins, authMode, registration, cfg); bootstrapErr != nil {
+	var bootstrapRegistration auth.OIDCRegistration
+	if oidcLogin != nil {
+		bootstrapRegistration, _ = oidcLogin.Registration(cfg.OIDCBootstrapRegistrationID)
+	}
+	if bootstrapErr := bootstrapAdminsAtStartup(ctx, userService, bootstrapAdmins, authMode, bootstrapRegistration, cfg); bootstrapErr != nil {
 		log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
 	}
 	buildHandler.SetAuthorization(authMode, projectRoles)
@@ -329,11 +339,11 @@ func main() {
 	artifactHandler.SetAuthorization(authMode, projectRoles)
 	jobHandler.SetAuthorization(authMode, projectRoles)
 	projectHandler.SetAuthorization(authMode, projectRoles)
-	userHandler := handler.NewUserHandler(userService, authMode).WithAdministration(projectMembershipService, cfg.PublicURL)
+	userHandler := handler.NewUserHandler(userService, authMode).WithAdministration(projectMembershipService, cfg.PublicURL).WithOIDCLogin(oidcLogin)
 	serviceAccountRepo := repositorypostgres.NewServiceAccountRepository(db)
 	serviceAccountService := service.NewServiceAccountService(serviceAccountRepo)
 	credentialService := service.NewServiceAccountCredentialService(serviceAccountRepo, machineCredentials.Enabled, machineCredentials.DefaultLifetime, machineCredentials.MaxLifetime)
-	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, credentialService, authMode, cfg.OIDCRedirectURL)
+	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, credentialService, authMode, cfg.PublicURL)
 	serverInfoHandler := handler.NewServerInfoHandler()
 	apiTokenHandler := handler.NewAPITokenHandler(apiTokenService).WithPublicOrigin(cfg.PublicURL)
 	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode).WithProjectRoleLookup(projectRoles)
@@ -407,7 +417,7 @@ func main() {
 		}
 		sessionManager = createdSessionManager
 
-		authHandler = handler.NewAuthHandler(oidcAuthenticator, sessionManager, userService, handler.AuthHandlerConfig{
+		authHandler = handler.NewDurableAuthHandler(oidcLogin, sessionManager, userService, handler.AuthHandlerConfig{
 			PostLoginRedirectURL:  cfg.AuthPostLoginRedirectURL,
 			PostLogoutRedirectURL: cfg.AuthPostLogoutRedirectURL,
 		})
@@ -434,7 +444,7 @@ func main() {
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
 		apphttp.WithAuditHandler(handler.NewAuditHandler(auditService, authMode)),
-		apphttp.WithDirectoryHandler(handler.NewDirectoryHandler(directoryAdmin, cfg.OIDCRedirectURL)),
+		apphttp.WithDirectoryHandler(handler.NewDirectoryHandler(directoryAdmin, cfg.PublicURL)),
 		apphttp.WithServiceAccountHandler(serviceAccountHandler),
 		apphttp.WithServerInfoHandler(serverInfoHandler),
 		apphttp.WithAPITokenHandler(apiTokenHandler),
@@ -456,6 +466,9 @@ func main() {
 	go releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run(ctx)
 	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateRESTCredentials(router, mux)}
 	var wg sync.WaitGroup
+	if oidcLogin != nil {
+		wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
+	}
 	if directoryReconciler != nil {
 		wg.Go(func() { directoryReconciler.Run(ctx) })
 	}
@@ -644,36 +657,79 @@ func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repo
 	return handler.NewWorkspaceHelperHandler(capabilities), nil
 }
 
-func configureOIDCRuntime(ctx context.Context, cfg config.Config, mode auth.Mode, admission repository.OIDCAdmissionRepository, users *service.UserService) (auth.OIDCRegistration, *auth.CoreOSOIDCAuthenticator, error) {
+func configureOIDCRuntime(ctx context.Context, cfg config.Config, mode auth.Mode, admission repository.OIDCAdmissionRepository, users *service.UserService, store auth.OIDCLoginStore) (*auth.OIDCLoginFlow, error) {
 	if mode != auth.ModeOIDC {
-		return auth.OIDCRegistration{}, nil, nil
+		return nil, nil
 	}
-	registrationConfig := oidcRegistrationConfig(cfg)
-	registration, err := auth.NewOIDCRegistration(registrationConfig)
+	configured, err := config.LoadOIDCProviders()
 	if err != nil {
-		return auth.OIDCRegistration{}, nil, fmt.Errorf("invalid OIDC registration: %w", err)
+		return nil, err
 	}
-	secret, err := cfg.OIDCClientSecretValue()
+	legacy := len(configured) == 0
+	providers := make([]auth.OIDCProviderConfig, 0, max(1, len(configured)))
+	if legacy {
+		registration := auth.OIDCRegistrationConfig{ID: cfg.OIDCRegistrationID, IssuerURL: cfg.OIDCIssuerURL,
+			GoogleHostedDomain: cfg.OIDCGoogleHostedDomain, DirectoryTenantID: cfg.OIDCDirectoryTenantID}
+		secret, secretErr := cfg.OIDCClientSecretValue()
+		if secretErr != nil {
+			return nil, errors.New("failed to resolve OIDC client secret")
+		}
+		label := "OpenID Connect"
+		if strings.TrimSpace(cfg.OIDCIssuerURL) == "https://accounts.google.com" {
+			label = "Google"
+		}
+		providers = append(providers, auth.OIDCProviderConfig{Label: label, OIDCConfig: auth.OIDCConfig{
+			Registration: registration, ClientID: cfg.OIDCClientID, ClientSecret: secret,
+			RedirectURL: cfg.OIDCRedirectURL, Scopes: auth.ParseOIDCScopes(cfg.OIDCScopes),
+		}})
+	}
+	for index, provider := range configured {
+		secret, secretErr := provider.SecretValue()
+		if secretErr != nil {
+			return nil, fmt.Errorf("OIDC provider %d: %w", index+1, secretErr)
+		}
+		providers = append(providers, auth.OIDCProviderConfig{Label: provider.Label, Revision: provider.Revision, OIDCConfig: auth.OIDCConfig{
+			Registration: auth.OIDCRegistrationConfig{ID: provider.ID, IssuerURL: provider.Issuer,
+				GoogleHostedDomain: provider.GoogleHostedDomain, DirectoryTenantID: provider.DirectoryTenantID},
+			ClientID: provider.ClientID, ClientSecret: secret, RedirectURL: provider.CallbackURI, Scopes: auth.ParseOIDCScopes(provider.Scopes),
+		}})
+	}
+	flow, err := auth.NewOIDCLoginFlow(ctx, providers, cfg.PublicURL, legacy, store)
 	if err != nil {
-		return auth.OIDCRegistration{}, nil, fmt.Errorf("failed to resolve OIDC client secret: %w", err)
+		return nil, fmt.Errorf("failed to configure OIDC: %w", err)
 	}
-	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 15*time.Second)
-	authenticator, err := auth.NewOIDCAuthenticator(discoveryCtx, auth.OIDCConfig{
-		Registration: registrationConfig,
-		ClientID:     cfg.OIDCClientID,
-		ClientSecret: secret,
-		RedirectURL:  cfg.OIDCRedirectURL,
-		Scopes:       auth.ParseOIDCScopes(cfg.OIDCScopes),
+	for _, provider := range flow.Providers() {
+		registration, _ := flow.Registration(provider.ID)
+		if pinErr := admission.PinOIDCRegistration(ctx, registration.Pin()); pinErr != nil {
+			return nil, fmt.Errorf("could not pin OIDC registration %s; verify schema 71 and the configured authority: %w", provider.ID, pinErr)
+		}
+	}
+	users.WithOIDCAdmission(admission, func(approval domain.OIDCApproval) bool {
+		registration, found := flow.Registration(approval.RegistrationID)
+		return found && registration.ValidateApproval(approval)
 	})
-	cancelDiscovery()
-	if err != nil {
-		return auth.OIDCRegistration{}, nil, fmt.Errorf("failed to configure OIDC: %w", err)
+	return flow, nil
+}
+
+func cleanOIDCLoginRequests(ctx context.Context, store *repositorypostgres.OIDCLoginRepository) error {
+	cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return store.DeleteExpired(cleanupCtx)
+}
+
+func runOIDCLoginCleanup(ctx context.Context, store *repositorypostgres.OIDCLoginRepository) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if cleanupErr := cleanOIDCLoginRequests(ctx, store); cleanupErr != nil && ctx.Err() == nil {
+				log.Print("could not clean expired OIDC login requests")
+			}
+		}
 	}
-	if pinErr := admission.PinOIDCRegistration(ctx, registration.Pin()); pinErr != nil {
-		return auth.OIDCRegistration{}, nil, fmt.Errorf("could not pin OIDC registration; verify schema 71 and the configured authority: %w", pinErr)
-	}
-	users.WithOIDCAdmission(admission, registration.ValidateApproval)
-	return registration, authenticator, nil
 }
 
 func bootstrapAdminsAtStartup(ctx context.Context, users *service.UserService, emails map[string]struct{}, mode auth.Mode, registration auth.OIDCRegistration, cfg config.Config) error {

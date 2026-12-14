@@ -1,8 +1,12 @@
 package http
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +17,126 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
+
+type browserOIDCLoginStore struct{ auth.OIDCLoginStore }
+
+func (browserOIDCLoginStore) Create(context.Context, domain.OIDCLoginCorrelation, domain.OIDCLoginSecrets) error {
+	return nil
+}
+
+func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
+	const origin = "https://ci.example.test"
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		issuer := "http://" + req.Host + strings.TrimSuffix(req.URL.Path, "/.well-known/openid-configuration")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
+			"token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys"})
+	}))
+	t.Cleanup(provider.Close)
+	configFor := func(id string) auth.OIDCProviderConfig {
+		return auth.OIDCProviderConfig{Label: "Label " + id, OIDCConfig: auth.OIDCConfig{
+			Registration: auth.OIDCRegistrationConfig{ID: id, IssuerURL: provider.URL + "/" + id},
+			ClientID:     "private-client-id", ClientSecret: "private-client-secret", RedirectURL: origin + "/auth/callback/" + id,
+		}}
+	}
+	profiles := memory.NewUserRepository()
+	users := service.NewUserService(profiles)
+	sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "test fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, createErr := users.CreateUser(t.Context(), service.CreateUserInput{Email: "admin@example.test", GlobalRole: "admin"})
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	retiring, remaining := configFor("retiring"), configFor("remaining")
+	registration, registrationErr := auth.NewOIDCRegistration(retiring.Registration)
+	if registrationErr != nil {
+		t.Fatal(registrationErr)
+	}
+	pin := registration.Pin()
+	if pinErr := profiles.PinOIDCRegistration(t.Context(), pin); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	approval := domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCExactSubject, Issuer: pin.Issuer, Subject: "subject"}
+	if approveErr := profiles.SetOIDCApproval(t.Context(), admin.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	if _, resolveErr := users.ResolveOIDCUser(t.Context(), pin.Issuer, approval.Subject, "", nil, domain.OIDCAdmission{OIDCAuthority: pin.OIDCAuthority, TenantVerified: true}); resolveErr != nil {
+		t.Fatal(resolveErr)
+	}
+	session := httptest.NewRecorder()
+	if sessionErr := sessions.CreateSession(session, admin.ID, admin.AuthGeneration); sessionErr != nil {
+		t.Fatal(sessionErr)
+	}
+	newRouter := func(configs ...auth.OIDCProviderConfig) http.Handler {
+		t.Helper()
+		flow, flowErr := auth.NewOIDCLoginFlow(t.Context(), configs, origin, false, browserOIDCLoginStore{})
+		if flowErr != nil {
+			t.Fatal(flowErr)
+		}
+		return NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
+			&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture",
+			WithUserHandler(handler.NewUserHandler(users, auth.ModeOIDC).WithAdministration(nil, origin).WithOIDCLogin(flow)),
+			WithAuthHandler(handler.NewDurableAuthHandler(flow, sessions, users, handler.AuthHandlerConfig{})),
+			WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeOIDC, Sessions: sessions}, users)))
+	}
+	get := func(router http.Handler, path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, origin+path, nil)
+		for _, cookie := range cookies {
+			request.AddCookie(cookie)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+	before, after := newRouter(retiring, remaining), newRouter(remaining)
+	start := func(path string) (*http.Cookie, string) {
+		t.Helper()
+		response := get(before, path)
+		location, parseErr := url.Parse(response.Header().Get("Location"))
+		cookies := response.Result().Cookies()
+		if response.Code != http.StatusFound || parseErr != nil || len(cookies) != 1 {
+			t.Fatalf("unexpected login result: %d, %v", response.Code, parseErr)
+		}
+		cookie := cookies[0]
+		state := location.Query().Get("state")
+		if cookie.Name != "__Host-coyote_oidc_"+state || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/" || cookie.Domain != "" {
+			t.Fatal("browser binding cookie is not isolated by attempt and host")
+		}
+		return cookie, state
+	}
+	first, firstState := start("/auth/login")
+	second, _ := start("/auth/login/remaining")
+	if first.Name == second.Name || first.Value == second.Value {
+		t.Fatal("parallel attempts share browser bindings")
+	}
+	if response := get(after, "/auth/login/retiring"); response.Code != http.StatusNotFound {
+		t.Fatal("retired registration still starts login")
+	}
+	if response := get(after, "/auth/callback/retiring?state="+firstState+"&code=old", first); response.Code != http.StatusNotFound {
+		t.Fatal("retired registration still accepts callbacks")
+	}
+	config := get(after, "/api/auth/config")
+	var public struct {
+		Data struct {
+			Providers []map[string]string `json:"providers"`
+		} `json:"data"`
+	}
+	if decodeErr := json.Unmarshal(config.Body.Bytes(), &public); decodeErr != nil || config.Code != http.StatusOK ||
+		!reflect.DeepEqual(public.Data.Providers, []map[string]string{{"id": "remaining", "label": "Label remaining", "login_url": "/auth/login/remaining"}}) {
+		t.Fatalf("unexpected public provider response: %s (%v)", config.Body, decodeErr)
+	}
+	const onboarding = "/api/admin/oidc/registrations"
+	if response := get(after, onboarding); response.Code != http.StatusUnauthorized {
+		t.Fatal("onboarding registration details are public")
+	}
+	adminResponse := get(after, onboarding, session.Result().Cookies()[0])
+	if adminResponse.Code != http.StatusOK || !strings.Contains(adminResponse.Body.String(), `"approval_methods":["exact_subject"]`) ||
+		strings.Contains(adminResponse.Body.String(), "private-client") || strings.Contains(adminResponse.Body.String(), "retiring") {
+		t.Fatalf("retired provider invalidated the local admin session or unsafe response: %d %s", adminResponse.Code, adminResponse.Body)
+	}
+}
 
 func TestOIDCApprovalRESTAdministratorBoundaries(t *testing.T) {
 	const origin = "https://coyote.example.test"

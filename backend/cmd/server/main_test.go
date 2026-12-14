@@ -363,13 +363,17 @@ func TestNewRepositoryAwareCheckoutResolver(t *testing.T) {
 	}
 }
 
+type startupOIDCStore struct{ auth.OIDCLoginStore }
+
 func TestConfigureOIDCRuntime(t *testing.T) {
+	t.Setenv("OIDC_PROVIDERS", "")
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path != "/.well-known/openid-configuration" {
+		const discoveryPath = "/.well-known/openid-configuration"
+		if req.URL.Path != discoveryPath && req.URL.Path != "/realm"+discoveryPath {
 			http.NotFound(w, req)
 			return
 		}
-		issuer := "http://" + req.Host
+		issuer := "http://" + req.Host + strings.TrimSuffix(req.URL.Path, discoveryPath)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
@@ -384,9 +388,13 @@ func TestConfigureOIDCRuntime(t *testing.T) {
 	t.Run("successful discovery pins the authority and enables scoped bootstrap", func(t *testing.T) {
 		repo := memoryrepo.NewUserRepository()
 		users := service.NewUserService(repo)
-		registration, authenticator, err := configureOIDCRuntime(t.Context(), settings, auth.ModeOIDC, repo, users)
-		if err != nil || authenticator == nil || registration.Pin().Tenant != provider.URL {
-			t.Fatalf("unexpected OIDC runtime: pin=%+v, authenticator=%t, err=%v", registration.Pin(), authenticator != nil, err)
+		flow, err := configureOIDCRuntime(t.Context(), settings, auth.ModeOIDC, repo, users, startupOIDCStore{})
+		if err != nil || flow == nil {
+			t.Fatalf("unexpected OIDC runtime: %v", err)
+		}
+		registration, found := flow.Registration("work")
+		if !found || registration.Pin().Tenant != provider.URL || flow.Providers()[0].LoginURL != "/auth/login" {
+			t.Fatal("legacy registration or login route changed")
 		}
 		if pinErr := repo.PinOIDCRegistration(t.Context(), otherPin); !errors.Is(pinErr, repository.ErrOIDCRegistrationConflict) {
 			t.Fatalf("successful startup did not reserve registration: %v", pinErr)
@@ -397,12 +405,55 @@ func TestConfigureOIDCRuntime(t *testing.T) {
 		}
 	})
 
+	t.Run("registry pins both issuers and dispatches scoped approvals", func(t *testing.T) {
+		t.Setenv("OIDC_STARTUP_TEST_SECRET", "test-secret")
+		settings.PublicURL = "https://ci.example"
+		registry, marshalErr := json.Marshal([]config.OIDCProvider{
+			{ID: "work", Label: "Work", Issuer: provider.URL, ClientID: "coyote", ClientSecretEnv: "OIDC_STARTUP_TEST_SECRET", CallbackURI: settings.PublicURL + "/auth/callback"},
+			{ID: "custom", Label: "Custom", Issuer: provider.URL + "/realm", ClientID: "coyote", ClientSecretEnv: "OIDC_STARTUP_TEST_SECRET", CallbackURI: settings.PublicURL + "/auth/callback/custom"},
+		})
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		t.Setenv("OIDC_PROVIDERS", string(registry))
+		repo := memoryrepo.NewUserRepository()
+		users := service.NewUserService(repo)
+		flow, err := configureOIDCRuntime(t.Context(), settings, auth.ModeOIDC, repo, users, startupOIDCStore{})
+		if err != nil || flow == nil {
+			t.Fatalf("unexpected OIDC runtime: %v", err)
+		}
+		providers := flow.Providers()
+		if len(providers) != 2 || providers[0].ID != "work" || providers[1].LoginURL != "/auth/login/custom" {
+			t.Fatal("expected active registrations in configuration order")
+		}
+		for _, entry := range providers {
+			registration, found := flow.Registration(entry.ID)
+			if !found {
+				t.Fatalf("registration %s not found", entry.ID)
+			}
+			pin := registration.Pin()
+			conflict := domain.OIDCRegistrationPin{OIDCAuthority: domain.OIDCAuthority{RegistrationID: entry.ID, Tenant: otherPin.Tenant}, Issuer: otherPin.Issuer}
+			if pinErr := repo.PinOIDCRegistration(t.Context(), conflict); !errors.Is(pinErr, repository.ErrOIDCRegistrationConflict) {
+				t.Fatalf("startup did not reserve registration %s: %v", entry.ID, pinErr)
+			}
+			bootstrap := config.Config{OIDCBootstrapRegistrationID: entry.ID, OIDCBootstrapTenant: otherPin.Tenant, OIDCBootstrapSubject: "recovery"}
+			emails := auth.ParseBootstrapAdminEmails(entry.ID + "@example.com")
+			if bootstrapErr := bootstrapAdminsAtStartup(t.Context(), users, emails, auth.ModeOIDC, registration, bootstrap); !errors.Is(bootstrapErr, service.ErrInvalidOIDCApproval) {
+				t.Fatalf("bootstrap accepted an unrelated approval scope for %s: %v", entry.ID, bootstrapErr)
+			}
+			bootstrap.OIDCBootstrapTenant = pin.Tenant
+			if bootstrapErr := bootstrapAdminsAtStartup(t.Context(), users, emails, auth.ModeOIDC, registration, bootstrap); bootstrapErr != nil {
+				t.Fatalf("bootstrap rejected the configured approval scope for %s: %v", entry.ID, bootstrapErr)
+			}
+		}
+	})
+
 	for _, test := range []struct {
 		name      string
 		change    func(*config.Config)
 		wantError string
 	}{
-		{"invalid registration", func(cfg *config.Config) { cfg.OIDCRegistrationID = "INVALID" }, "invalid OIDC registration"},
+		{"invalid registration", func(cfg *config.Config) { cfg.OIDCRegistrationID = "INVALID" }, "OIDC_REGISTRATION_ID"},
 		{"unreadable secret", func(cfg *config.Config) { cfg.OIDCClientSecretFile = filepath.Join(t.TempDir(), "missing") }, "failed to resolve OIDC client secret"},
 		{"failed discovery", func(cfg *config.Config) { cfg.OIDCIssuerURL += "/missing" }, "failed to configure OIDC"},
 	} {
@@ -410,7 +461,7 @@ func TestConfigureOIDCRuntime(t *testing.T) {
 			repo := memoryrepo.NewUserRepository()
 			cfg := settings
 			test.change(&cfg)
-			_, authenticator, err := configureOIDCRuntime(t.Context(), cfg, auth.ModeOIDC, repo, service.NewUserService(repo))
+			authenticator, err := configureOIDCRuntime(t.Context(), cfg, auth.ModeOIDC, repo, service.NewUserService(repo), startupOIDCStore{})
 			if authenticator != nil || err == nil || !strings.Contains(err.Error(), test.wantError) {
 				t.Fatalf("expected %q and no authenticator, got %v, %v", test.wantError, authenticator, err)
 			}
@@ -425,14 +476,14 @@ func TestConfigureOIDCRuntime(t *testing.T) {
 		if pinErr := repo.PinOIDCRegistration(t.Context(), otherPin); pinErr != nil {
 			t.Fatal(pinErr)
 		}
-		_, authenticator, err := configureOIDCRuntime(t.Context(), settings, auth.ModeOIDC, repo, service.NewUserService(repo))
+		authenticator, err := configureOIDCRuntime(t.Context(), settings, auth.ModeOIDC, repo, service.NewUserService(repo), startupOIDCStore{})
 		if authenticator != nil || !errors.Is(err, repository.ErrOIDCRegistrationConflict) {
 			t.Fatalf("expected a registration conflict and no authenticator, got %v, %v", authenticator, err)
 		}
 	})
 
 	t.Run("non-OIDC mode ignores provider settings", func(t *testing.T) {
-		_, authenticator, err := configureOIDCRuntime(t.Context(), config.Config{}, auth.ModeHeader, nil, nil)
+		authenticator, err := configureOIDCRuntime(t.Context(), config.Config{}, auth.ModeHeader, nil, nil, nil)
 		if err != nil || authenticator != nil {
 			t.Fatalf("non-OIDC startup initialized OIDC: %v, %v", authenticator, err)
 		}

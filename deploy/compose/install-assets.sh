@@ -50,7 +50,7 @@ done
 rm "$dest/index.json"
 commit=$(jq -r '.assembly.source.commit' "$dest/manifest.json")
 base=https://raw.githubusercontent.com/coyote-ci/coyote-ci/$commit
-for asset in docker-compose.prod.yml deploy/compose/postgres.yml deploy/compose/evaluation.yml deploy/compose/header.yml deploy/compose/install-assets.sh deploy/compose/site.env.example scripts/prod-smoke.sh deploy/docs/single-host-compose.md; do
+for asset in docker-compose.prod.yml deploy/compose/postgres.yml deploy/compose/evaluation.yml deploy/compose/header.yml deploy/compose/oidc-registry.yml deploy/compose/install-assets.sh deploy/compose/site.env.example scripts/prod-smoke.sh deploy/docs/single-host-compose.md; do
   get "$base/$asset" "$dest/${asset##*/}"
 done
 guide=$dest/single-host-compose.md

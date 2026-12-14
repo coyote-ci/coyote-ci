@@ -114,6 +114,11 @@ func (r *UserRepository) PinOIDCRegistration(_ context.Context, pin domain.OIDCR
 	if existing, ok := r.registrations[pin.RegistrationID]; ok && existing != pin {
 		return repository.ErrOIDCRegistrationConflict
 	}
+	for id, existing := range r.registrations {
+		if id != pin.RegistrationID && existing.Issuer == pin.Issuer {
+			return repository.ErrOIDCRegistrationConflict
+		}
+	}
 	r.registrations[pin.RegistrationID] = pin
 	return nil
 }

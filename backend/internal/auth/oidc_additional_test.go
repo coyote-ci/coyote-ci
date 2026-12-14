@@ -173,6 +173,11 @@ func TestCoreOSOIDCAuthenticator_ExchangeRequiresIDToken(t *testing.T) {
 
 func newTestOIDCProvider(t *testing.T, includeIDToken bool, adjustClaims func(map[string]any)) (string, func()) {
 	t.Helper()
+	return newTestOIDCProtocolProvider(t, includeIDToken, adjustClaims, nil)
+}
+
+func newTestOIDCProtocolProvider(t *testing.T, includeIDToken bool, adjustClaims func(map[string]any), authorizeToken func(*http.Request, map[string]any) bool) (string, func()) {
+	t.Helper()
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate rsa key failed: %v", err)
@@ -186,6 +191,7 @@ func newTestOIDCProvider(t *testing.T, includeIDToken bool, adjustClaims func(ma
 				"authorization_endpoint": serverURL + "/auth",
 				"token_endpoint":         serverURL + "/token",
 				"jwks_uri":               serverURL + "/keys",
+				"authorization_response_iss_parameter_supported": authorizeToken != nil,
 			})
 		case "/keys":
 			writeJSON(t, w, map[string]any{
@@ -217,6 +223,11 @@ func newTestOIDCProvider(t *testing.T, includeIDToken bool, adjustClaims func(ma
 				}
 				if adjustClaims != nil {
 					adjustClaims(claims)
+				}
+				if authorizeToken != nil && !authorizeToken(r, claims) {
+					w.WriteHeader(http.StatusBadRequest)
+					writeJSON(t, w, map[string]string{"error": "invalid_grant"})
+					return
 				}
 				response["id_token"] = signIDToken(t, privateKey, claims)
 			}

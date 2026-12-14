@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -165,6 +166,11 @@ func LoadServiceAccountCredentials(authMode string) (ServiceAccountCredentialCon
 
 func Load() Config {
 	oidcRedirectURL := getEnv("OIDC_REDIRECT_URL", "")
+	publicURL := normalizePublicURL(getEnv("COYOTE_PUBLIC_URL", getEnv("APP_BASE_URL", "")))
+	cookieURL := oidcRedirectURL
+	if strings.TrimSpace(os.Getenv("OIDC_PROVIDERS")) != "" {
+		cookieURL = publicURL
+	}
 	return Config{
 		AppPort:           getEnv("APP_PORT", "8080"),
 		DatabaseURLValue:  getEnv("DATABASE_URL", ""),
@@ -251,7 +257,7 @@ func Load() Config {
 		SessionSecret:                          getEnv("SESSION_SECRET", ""),
 		SessionSecretFile:                      getEnv("SESSION_SECRET_FILE", ""),
 		SessionCookieName:                      getEnv("SESSION_COOKIE_NAME", "coyote_session"),
-		SessionCookieSecure:                    getEnvBool("SESSION_COOKIE_SECURE", defaultSessionCookieSecure(oidcRedirectURL)),
+		SessionCookieSecure:                    getEnvBool("SESSION_COOKIE_SECURE", defaultSessionCookieSecure(cookieURL)),
 		SessionCookieSameSite:                  getEnv("SESSION_COOKIE_SAME_SITE", "lax"),
 		AuthPostLoginRedirectURL:               getEnv("AUTH_POST_LOGIN_REDIRECT_URL", ""),
 		AuthPostLogoutRedirectURL:              getEnv("AUTH_POST_LOGOUT_REDIRECT_URL", ""),
@@ -266,7 +272,7 @@ func Load() Config {
 		SMTPUsername:                           getEnv("SMTP_USERNAME", ""),
 		SMTPPassword:                           getEnv("SMTP_PASSWORD", ""),
 		SMTPFromAddress:                        getEnv("SMTP_FROM_ADDRESS", "coyote-ci@localhost"),
-		PublicURL:                              normalizePublicURL(getEnv("COYOTE_PUBLIC_URL", getEnv("APP_BASE_URL", ""))),
+		PublicURL:                              publicURL,
 	}
 }
 
@@ -398,13 +404,13 @@ func getEnvDuration(key string, fallback time.Duration) time.Duration {
 	return parsed
 }
 
-func defaultSessionCookieSecure(redirectURL string) bool {
-	parsed, parseErr := url.Parse(strings.TrimSpace(redirectURL))
+func defaultSessionCookieSecure(browserURL string) bool {
+	parsed, parseErr := url.Parse(strings.TrimSpace(browserURL))
 	if parseErr != nil || parsed == nil {
 		return true
 	}
 	host := strings.ToLower(parsed.Hostname())
-	if parsed.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
+	if parsed.Scheme == "http" && (host == "localhost" || net.ParseIP(host).IsLoopback()) {
 		return false
 	}
 	return true

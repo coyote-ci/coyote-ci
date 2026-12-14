@@ -24,6 +24,7 @@ type UserHandler struct {
 	memberships  *service.ProjectMembershipService
 	authMode     auth.Mode
 	publicOrigin string
+	oidcLogin    *auth.OIDCLoginFlow
 }
 
 func NewUserHandler(users *service.UserService, authMode auth.Mode) *UserHandler {
@@ -33,6 +34,11 @@ func NewUserHandler(users *service.UserService, authMode auth.Mode) *UserHandler
 func (h *UserHandler) WithAdministration(memberships *service.ProjectMembershipService, publicURL string) *UserHandler {
 	h.memberships = memberships
 	h.publicOrigin = browserPublicOrigin(publicURL)
+	return h
+}
+
+func (h *UserHandler) WithOIDCLogin(flow *auth.OIDCLoginFlow) *UserHandler {
+	h.oidcLogin = flow
 	return h
 }
 
@@ -288,13 +294,23 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 	writeDataJSON(w, http.StatusOK, api.MeResponse{AuthMode: string(h.authMode), AuthMethod: authMethod, EmailVerified: nil, User: toUserResponse(user)})
 }
 
+// @Summary Get public browser authentication configuration
+// @Tags auth
+// @Produce json
+// @Success 200 {object} api.AuthConfigEnvelope
+// @Router /auth/config [get]
 func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, _ *http.Request) {
-	var loginURL *string
+	response := api.AuthConfigResponse{AuthMode: string(h.authMode)}
 	if h.authMode == auth.ModeOIDC {
 		url := "/auth/login"
-		loginURL = &url
+		response.LoginURL = &url
+		if h.oidcLogin != nil {
+			for _, provider := range h.oidcLogin.Providers() {
+				response.Providers = append(response.Providers, api.AuthProvider{ID: provider.ID, Label: provider.Label, LoginURL: provider.LoginURL})
+			}
+		}
 	}
-	writeDataJSON(w, http.StatusOK, api.AuthConfigResponse{AuthMode: string(h.authMode), LoginURL: loginURL})
+	writeDataJSON(w, http.StatusOK, response)
 }
 
 func (h *UserHandler) canManageUsers(r *http.Request) bool {

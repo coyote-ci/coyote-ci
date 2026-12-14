@@ -132,6 +132,7 @@ auth:
     clientID: ""
     redirectURL: ""
     scopes: openid email profile
+    providers: []
   publicURL: ""
   serviceAccountCredentials:
     enabled: false
@@ -141,6 +142,7 @@ auth:
 server:
   directory:
     enabled: false
+    registrationID: ""
     googleServiceAccount: ""
     googleDelegatedAdmin: ""
     refreshInterval: 5m

@@ -34,6 +34,34 @@ type recordingMachineAuthenticator struct {
 	calls int
 }
 
+func TestOIDCCallbackLogOmitsQuery(t *testing.T) {
+	var access bytes.Buffer
+	original := middleware.DefaultLogger
+	t.Cleanup(func() { middleware.DefaultLogger = original })
+	middleware.DefaultLogger = middleware.RequestLogger(&middleware.DefaultLogFormatter{Logger: log.New(&access, "", 0), NoColor: true})
+	authHandler := handler.NewDurableAuthHandler(new(auth.OIDCLoginFlow), nil, nil, handler.AuthHandlerConfig{})
+	router := NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
+		&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture", WithAuthHandler(authHandler))
+	for _, test := range []struct {
+		path, pattern string
+		status        int
+	}{
+		{"/auth/callback", "/auth/callback", http.StatusBadRequest},
+		{"/auth/callback/provider", "/auth/callback/{registrationID}", http.StatusBadRequest},
+		{"/auth/callback/unmatched/private-path", "/[unmatched]", http.StatusNotFound},
+	} {
+		access.Reset()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, test.path+"?code=private-code&state=private-state&error=access_denied&error_description=private-claim", nil))
+		if response.Code != test.status {
+			t.Fatalf("callback %s returned %d, want %d", test.pattern, response.Code, test.status)
+		}
+		if logged := access.String(); strings.Contains(logged, "?") || strings.Contains(logged, "private-") || !strings.Contains(logged, test.pattern+" HTTP/") {
+			t.Fatalf("callback %s log did not contain only the route pattern", test.pattern)
+		}
+	}
+}
+
 func TestWorkspaceBearerOperationDispatch(t *testing.T) {
 	const (
 		basePath     = "/api/internal/workspace-helper/"

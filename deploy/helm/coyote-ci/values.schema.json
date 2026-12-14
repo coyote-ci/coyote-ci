@@ -49,7 +49,25 @@
         }
       }
     },
-    "auth": {"type": "object", "required": ["mode", "bootstrapAdminEmails", "oidc", "publicURL", "serviceAccountCredentials"], "properties": {"mode": {"type": "string", "enum": ["oidc"]}, "bootstrapAdminEmails": {"type": "string"}, "publicURL": {"type": "string", "pattern": "^https://"}, "oidc": {"type": "object", "required": ["issuerURL", "clientID", "redirectURL"], "properties": {"issuerURL": {"type": "string", "pattern": "^https://"}, "clientID": {"type": "string", "minLength": 1}, "redirectURL": {"type": "string", "pattern": "^https://"}, "bootstrapRegistrationID": {"type": "string", "pattern": "^([a-z0-9][a-z0-9_-]{0,62})?$"}, "bootstrapTenant": {"type": "string"}, "bootstrapSubject": {"type": "string", "maxLength": 255}}}, "serviceAccountCredentials": {"type": "object", "required": ["enabled", "defaultLifetime", "maxLifetime"], "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "defaultLifetime": {"type": "string", "minLength": 1}, "maxLifetime": {"type": "string", "minLength": 1}}}}},
+    "auth": {
+      "type": "object", "required": ["mode", "bootstrapAdminEmails", "oidc", "publicURL", "serviceAccountCredentials"],
+      "properties": {
+        "mode": {"type": "string", "enum": ["oidc"]}, "bootstrapAdminEmails": {"type": "string"}, "publicURL": {"type": "string", "pattern": "^https://"},
+        "oidc": {"type": "object", "properties": {
+          "issuerURL": {"type": "string", "pattern": "^(|https://.+)$"}, "clientID": {"type": "string"}, "redirectURL": {"type": "string", "pattern": "^(|https://.+)$"},
+          "bootstrapRegistrationID": {"type": "string", "pattern": "^([a-z0-9][a-z0-9_-]{0,62})?$"}, "bootstrapTenant": {"type": "string"}, "bootstrapSubject": {"type": "string", "maxLength": 255},
+          "providers": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+            "required": ["id", "label", "issuer", "client_id", "callback_uri", "clientSecret"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"}, "label": {"type": "string", "minLength": 1, "maxLength": 128},
+              "issuer": {"type": "string", "pattern": "^https://"}, "client_id": {"type": "string", "minLength": 1}, "callback_uri": {"type": "string", "pattern": "^https://"},
+              "clientSecret": {"$ref": "#/definitions/secretRef"}, "scopes": {"type": "string"}, "revision": {"type": "string"},
+              "google_hosted_domain": {"type": "string"}, "directory_tenant_id": {"type": "string"}
+            }}}
+        }},
+        "serviceAccountCredentials": {"type": "object", "required": ["enabled", "defaultLifetime", "maxLifetime"], "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "defaultLifetime": {"type": "string", "minLength": 1}, "maxLifetime": {"type": "string", "minLength": 1}}}
+      }
+    },
     "execution": {
       "type": "object", "additionalProperties": false, "required": ["profiles"],
       "properties": {"profiles": {
@@ -103,6 +121,7 @@
       "extraEnvSecrets": {"$ref": "#/definitions/envSecrets"}, "replicas": {"type": "integer", "minimum": 0}, "replicasManagedExternally": {"type": "boolean"},
       "directory": {"type": "object", "additionalProperties": false, "properties": {
         "enabled": {"type": "boolean"}, "googleServiceAccount": {"type": "string"}, "googleDelegatedAdmin": {"type": "string"},
+        "registrationID": {"type": "string", "pattern": "^([a-z0-9][a-z0-9_-]{0,62})?$"},
         "refreshInterval": {"type": "string", "minLength": 1}, "staleAfter": {"type": "string", "minLength": 1}, "expireAfter": {"type": "string", "minLength": 1}
       }}
     }},

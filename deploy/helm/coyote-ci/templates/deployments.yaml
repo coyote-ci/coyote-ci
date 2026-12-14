@@ -22,6 +22,7 @@ spec:
       annotations:
         coyote-ci/profiles-digest: {{ .Values.execution.profiles | toJson | sha256sum | quote }}
         coyote-ci/service-account-credentials-digest: {{ .Values.auth.serviceAccountCredentials | toJson | sha256sum | quote }}
+        coyote-ci/oidc-config-digest: {{ list .Values.auth .Values.server.directory | toJson | sha256sum | quote }}
     spec:
       serviceAccountName: {{ .Values.serviceAccounts.server.name }}
       {{- if eq .Values.storage.provider "filesystem" }}
@@ -35,10 +36,20 @@ spec:
           env:
             - {name: DATABASE_URL_FILE, value: /var/run/secrets/coyote/database-url}
             - {name: COYOTE_WORKSPACE_HELPER_CAPABILITY_SECRET_FILE, value: /var/run/secrets/coyote/workspace-helper-capability-secret}
+            {{- if .Values.auth.oidc.providers }}
+            - {name: OIDC_PROVIDERS, value: {{ include "coyote-ci.oidcProviders" . | quote }}}
+            {{- range $index, $provider := .Values.auth.oidc.providers }}
+            - name: {{ printf "OIDC_PROVIDER_%d_SECRET" $index }}
+              valueFrom:
+                secretKeyRef: {{- toYaml $provider.clientSecret | nindent 18 }}
+            {{- end }}
+            {{- else }}
             - {name: OIDC_CLIENT_SECRET_FILE, value: /var/run/secrets/coyote/oidc-client-secret}
+            {{- end }}
             - {name: SESSION_SECRET_FILE, value: /var/run/secrets/coyote/session-secret}
             - {name: COYOTE_DIRECTORY_ENABLED, value: {{ .Values.server.directory.enabled | quote }}}
             {{- if .Values.server.directory.enabled }}
+            - {name: COYOTE_DIRECTORY_REGISTRATION_ID, value: {{ .Values.server.directory.registrationID | quote }}}
             - {name: COYOTE_DIRECTORY_GOOGLE_SERVICE_ACCOUNT, value: {{ required "server.directory.googleServiceAccount is required" .Values.server.directory.googleServiceAccount | quote }}}
             - {name: COYOTE_DIRECTORY_GOOGLE_DELEGATED_ADMIN, value: {{ required "server.directory.googleDelegatedAdmin is required" .Values.server.directory.googleDelegatedAdmin | quote }}}
             - {name: COYOTE_DIRECTORY_REFRESH_INTERVAL, value: {{ .Values.server.directory.refreshInterval | quote }}}

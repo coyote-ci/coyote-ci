@@ -1,0 +1,7 @@
+services:
+  server:
+    environment:
+      OIDC_CLIENT_SECRET_FILE: !reset null
+    secrets: !override [database_url, session, push_event]
+secrets:
+  oidc_client: !reset null

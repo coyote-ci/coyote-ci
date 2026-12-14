@@ -345,6 +345,31 @@ definitions:
       principal_id:
         type: string
     type: object
+  api.AuthConfigEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.AuthConfigResponse'
+    type: object
+  api.AuthConfigResponse:
+    properties:
+      auth_mode:
+        type: string
+      login_url:
+        type: string
+      providers:
+        items:
+          $ref: '#/definitions/api.AuthProvider'
+        type: array
+    type: object
+  api.AuthProvider:
+    properties:
+      id:
+        type: string
+      label:
+        type: string
+      login_url:
+        type: string
+    type: object
   api.BuildArtifactResponse:
     properties:
       artifact_type:
@@ -1592,6 +1617,28 @@ definitions:
         allOf:
         - $ref: '#/definitions/api.OIDCFirstBindingApproval'
         x-nullable: true
+    type: object
+  api.OIDCOnboardingRegistration:
+    properties:
+      approval_methods:
+        items:
+          type: string
+        type: array
+      id:
+        type: string
+      issuer:
+        type: string
+      label:
+        type: string
+      tenant:
+        type: string
+    type: object
+  api.OIDCOnboardingRegistrationsEnvelope:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/api.OIDCOnboardingRegistration'
+        type: array
     type: object
   api.PatchMySlackIdentityRequest:
     properties:
@@ -3209,6 +3256,28 @@ paths:
       summary: Inspect manual and native OIDC directory project roles
       tags:
       - directory
+  /admin/oidc/registrations:
+    get:
+      description: Requires an active native OIDC global administrator. Returns authority
+        and first-binding methods, not OAuth credentials.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.OIDCOnboardingRegistrationsEnvelope'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List active OIDC registrations for onboarding
+      tags:
+      - users
   /admin/service-accounts:
     get:
       description: Requires an active human OIDC administrator session.
@@ -4048,6 +4117,18 @@ paths:
       summary: List persisted artifact instances
       tags:
       - artifacts
+  /auth/config:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.AuthConfigEnvelope'
+      summary: Get public browser authentication configuration
+      tags:
+      - auth
   /builds:
     get:
       description: Lists builds sorted by newest first with optional pagination and

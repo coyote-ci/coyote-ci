@@ -1,0 +1,201 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"golang.org/x/oauth2"
+)
+
+type testOIDCLoginStore struct {
+	mu       sync.Mutex
+	requests map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets
+}
+
+func (store *testOIDCLoginStore) Create(_ context.Context, key domain.OIDCLoginCorrelation, secrets domain.OIDCLoginSecrets) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.requests[key] = secrets
+	return nil
+}
+
+func (store *testOIDCLoginStore) Consume(_ context.Context, key domain.OIDCLoginCorrelation) (domain.OIDCLoginSecrets, bool, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	secrets, found := store.requests[key]
+	delete(store.requests, key)
+	return secrets, found, nil
+}
+
+func oidcTestConfig(id, issuer, route string) OIDCProviderConfig {
+	return OIDCProviderConfig{Label: id, OIDCConfig: OIDCConfig{Registration: OIDCRegistrationConfig{ID: id, IssuerURL: issuer},
+		ClientID: "client-id", ClientSecret: "client-secret", RedirectURL: "https://ci.example/auth/callback" + route}}
+}
+
+func TestOIDCRegistryValidation(t *testing.T) {
+	first := oidcTestConfig("default", googleOIDCIssuer, "")
+	second := oidcTestConfig("custom", "https://id.example/realm", "/custom")
+	providers, err := ValidateOIDCProviders([]OIDCProviderConfig{first}, "", true)
+	if err != nil || providers[0].Info.LoginURL != "/auth/login" || providers[0].CallbackURI != first.RedirectURL {
+		t.Fatalf("unexpected legacy Google configuration: %v", err)
+	}
+	providers, err = ValidateOIDCProviders([]OIDCProviderConfig{first, second}, "https://ci.example", false)
+	if err != nil || providers[0].Info.LoginURL != "/auth/login/default" || providers[1].Info.LoginURL != "/auth/login/custom" {
+		t.Fatalf("unexpected multi-provider configuration: %v", err)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*OIDCProviderConfig)
+	}{
+		{"duplicate ID", func(cfg *OIDCProviderConfig) { cfg.Registration.ID = "default" }},
+		{"duplicate issuer", func(cfg *OIDCProviderConfig) { cfg.Registration.IssuerURL = googleOIDCIssuer }},
+		{"duplicate callback", func(cfg *OIDCProviderConfig) { cfg.RedirectURL = first.RedirectURL }},
+		{"missing ID", func(cfg *OIDCProviderConfig) { cfg.Registration.ID = "" }},
+		{"unknown scope set", func(cfg *OIDCProviderConfig) { cfg.Scopes = []string{"email"} }},
+		{"cross origin callback", func(cfg *OIDCProviderConfig) { cfg.RedirectURL = "https://elsewhere.example/auth/callback/custom" }},
+		{"nonlocal HTTP issuer", func(cfg *OIDCProviderConfig) { cfg.Registration.IssuerURL = "http://id.example" }},
+		{"directory on unrelated provider", func(cfg *OIDCProviderConfig) { cfg.Registration.DirectoryTenantID = "C123" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := second
+			test.change(&candidate)
+			if _, validateErr := ValidateOIDCProviders([]OIDCProviderConfig{first, candidate}, "https://ci.example", false); validateErr == nil {
+				t.Fatal("accepted invalid registry")
+			}
+		})
+	}
+}
+
+func TestOIDCLoginFlowCorrelationAndProtocol(t *testing.T) {
+	var exchanges atomic.Int32
+	issuer, stop := newTestOIDCProtocolProvider(t, true, nil, func(request *http.Request, claims map[string]any) bool {
+		exchanges.Add(1)
+		code := strings.Split(request.FormValue("code"), ".")
+		if len(code) != 2 || request.FormValue("redirect_uri") != "https://ci.example/auth/callback/custom" ||
+			oauth2.S256ChallengeFromVerifier(request.FormValue("code_verifier")) != code[1] {
+			return false
+		}
+		claims["nonce"] = code[0]
+		return true
+	})
+	t.Cleanup(stop)
+	otherIssuer, stopOther := newTestOIDCProvider(t, true, nil)
+	t.Cleanup(stopOther)
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	configs := []OIDCProviderConfig{oidcTestConfig("other", otherIssuer, "/other"), oidcTestConfig("custom", issuer, "/custom")}
+	newFlow := func(configs []OIDCProviderConfig) *OIDCLoginFlow {
+		t.Helper()
+		flow, err := NewOIDCLoginFlow(t.Context(), configs, "https://ci.example", false, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return flow
+	}
+	flow := newFlow(configs)
+	begin := func() (OIDCLoginStart, url.Values) {
+		t.Helper()
+		attempt, err := flow.Begin(t.Context(), "/auth/login/custom")
+		if err != nil {
+			t.Fatal(err)
+		}
+		authorization, parseErr := url.Parse(attempt.URL)
+		if parseErr != nil {
+			t.Fatal(parseErr)
+		}
+		query := authorization.Query()
+		if query.Get("state") != attempt.State || query.Get("code_challenge_method") != "S256" || query.Get("response_type") != "code" ||
+			query.Get("scope") != "openid email profile" || !ValidOIDCLoginToken(query.Get("code_challenge")) {
+			t.Fatal("authorization request did not use default OIDC authorization code + PKCE")
+		}
+		values := []string{attempt.State, attempt.BrowserBinding, query.Get("nonce"), query.Get("code_challenge")}
+		slices.Sort(values)
+		if len(slices.Compact(values)) != 4 {
+			t.Fatal("login request values were not independent")
+		}
+		return attempt, url.Values{"state": {attempt.State}, "iss": {issuer}, "code": {query.Get("nonce") + "." + query.Get("code_challenge")}}
+	}
+	reject := func(replica *OIDCLoginFlow, path, cookie string, response url.Values, want error) {
+		t.Helper()
+		before := exchanges.Load()
+		if _, err := replica.Complete(t.Context(), path, cookie, response); !errors.Is(err, want) || exchanges.Load() != before {
+			t.Fatalf("callback result = %v, expected %v without token exchange", err, want)
+		}
+	}
+	const callback = "/auth/callback/custom"
+	first, firstResponse := begin()
+	second, secondResponse := begin()
+	reject(flow, "/auth/callback/other", first.BrowserBinding, firstResponse, ErrOIDCInvalidCallback)
+	reject(flow, callback, second.BrowserBinding, firstResponse, ErrOIDCInvalidCallback)
+	retired := newFlow(configs[:1])
+	reject(retired, callback, first.BrowserBinding, firstResponse, ErrOIDCProviderUnavailable)
+	drifted := slices.Clone(configs)
+	drifted[1].ClientID = "replacement-client"
+	reject(newFlow(drifted), callback, first.BrowserBinding, firstResponse, ErrOIDCInvalidCallback)
+	for _, attempt := range []struct {
+		start OIDCLoginStart
+		query url.Values
+	}{{first, firstResponse}, {second, secondResponse}} {
+		identity, err := flow.Complete(t.Context(), callback, attempt.start.BrowserBinding, attempt.query)
+		if err != nil || identity.Issuer != issuer || identity.Admission.RegistrationID != "custom" || identity.Admission.EmailVerified {
+			t.Fatalf("generic login failed or trusted an unapproved email claim: %v", err)
+		}
+		reject(flow, callback, attempt.start.BrowserBinding, attempt.query, ErrOIDCInvalidCallback)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(url.Values)
+		want   error
+	}{
+		{"provider error", func(query url.Values) { query.Set("error", "access_denied"); query.Del("code") }, ErrOIDCLoginFailed},
+		{"missing advertised issuer", func(query url.Values) { query.Del("iss") }, ErrOIDCInvalidCallback},
+		{"wrong response issuer", func(query url.Values) { query.Set("iss", otherIssuer) }, ErrOIDCInvalidCallback},
+		{"repeated code", func(query url.Values) { query.Add("code", "duplicate") }, ErrOIDCInvalidCallback},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempt, response := begin()
+			originalCode := response.Get("code")
+			test.change(response)
+			reject(flow, callback, attempt.BrowserBinding, response, test.want)
+			replay := url.Values{"state": {attempt.State}, "iss": {issuer}, "code": {originalCode}}
+			reject(flow, callback, attempt.BrowserBinding, replay, ErrOIDCInvalidCallback)
+		})
+	}
+}
+
+func TestOIDCAuthorizationCodeTokenValidation(t *testing.T) {
+	for _, test := range []struct {
+		name, claim string
+		value       any
+		accepted    bool
+	}{
+		{"nonce", "nonce", "wrong", false},
+		{"issuer", "iss", "https://elsewhere.example", false},
+		{"audience", "aud", "wrong", false},
+		{"multiple audiences require authorized party", "aud", []string{"client-id", "other"}, false},
+		{"authorized party for single audience", "azp", "other", false},
+		{"valid authorized party", "azp", "client-id", true},
+		{"malformed authorized party", "azp", nil, false},
+		{"empty subject", "sub", "", false},
+		{"expired", "exp", 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			issuer, stop := newTestOIDCProvider(t, true, func(claims map[string]any) { claims[test.claim] = test.value })
+			t.Cleanup(stop)
+			provider, err := NewOIDCAuthenticator(t.Context(), oidcTestConfig("test", issuer, "/test").OIDCConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, exchangeErr := provider.ExchangeAuthorizationCode(t.Context(), "code", "nonce-1", oauth2.GenerateVerifier()); (exchangeErr == nil) != test.accepted {
+				t.Fatalf("token accepted = %t, expected %t", exchangeErr == nil, test.accepted)
+			}
+		})
+	}
+}

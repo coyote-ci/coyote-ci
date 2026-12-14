@@ -13,7 +13,11 @@ import {
   removeServiceAccountProject,
   updateServiceAccount,
 } from "../api";
-import { canManageServiceAccounts, useAuth } from "../auth-context";
+import {
+  canManageServiceAccounts,
+  captureAuthCacheSession,
+  useAuth,
+} from "../auth-context";
 import { PageHeader } from "../components/PageHeader";
 import type {
   ServiceAccount,
@@ -229,6 +233,7 @@ function AccountDirectory() {
 
 function AccountDetail({ id }: { id: string }) {
   const client = useQueryClient();
+  const sessionIsCurrent = captureAuthCacheSession(client);
   const detailKey = [...accountListKey, id] as const;
   const credentialKey = [...detailKey, "credentials"] as const;
   const detail = useQuery({
@@ -238,6 +243,7 @@ function AccountDetail({ id }: { id: string }) {
   const account = detail.data;
 
   function acceptAccount(updated: ServiceAccount) {
+    if (!sessionIsCurrent()) return Promise.resolve();
     client.setQueryData<ServiceAccountDetail>(
       detailKey,
       (current) => current && { ...current, ...updated },

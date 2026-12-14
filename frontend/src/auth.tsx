@@ -4,6 +4,7 @@ import { APIError, getAuthConfig, getMe, logoutSession } from "./api";
 import type { MeResponse } from "./types/identity";
 import {
   AuthContext,
+  retireAuthCacheSession,
   type AuthContextValue,
   type AuthStatus,
 } from "./auth-context";
@@ -124,6 +125,7 @@ export function AuthProvider({
   const refreshCurrentUser = useCallback(
     async (options?: { sessionInvalidated: true }) => {
       if (options?.sessionInvalidated) {
+        retireAuthCacheSession(queryClient);
         await queryClient.cancelQueries();
         queryClient.setQueryData<MeResponse | null>(currentUserKey, null);
         return;

@@ -58,6 +58,14 @@ const inactive: User = {
   status: "inactive",
 };
 
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  const promise = new Promise<Value>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
 function AuthState() {
   const { currentUser, authStatus } = useAuth();
   return <output aria-label="Session">{currentUser?.id ?? authStatus}</output>;
@@ -477,6 +485,68 @@ describe("UsersPage", () => {
       ).toBeUndefined();
     },
   );
+
+  it("discards delayed private results across self-disable and fresh authentication", async () => {
+    const current = { ...admin, id: "current-admin" };
+    const fresh = { ...admin, id: "fresh-admin", email: "fresh@example.com" };
+    const created = { ...inactive, id: "late-user", status: "active" } as const;
+    const pendingCreate = deferred<User>();
+    const pendingQuery = deferred<string>();
+    const queryKey = ["projectMembers", "pending-project"];
+    mockedListUsers.mockResolvedValueOnce([current]).mockResolvedValue([fresh]);
+    mockedCreateUser.mockReturnValueOnce(pendingCreate.promise);
+    vi.mocked(disableUser).mockResolvedValueOnce({
+      ...current,
+      status: "inactive",
+    });
+    const client = renderPage();
+    const disable = await screen.findByRole("button", { name: "Disable" });
+
+    const privateQuery = client.fetchQuery({
+      queryKey,
+      queryFn: () => pendingQuery.promise,
+    });
+    const canceled = expect(privateQuery).rejects.toMatchObject({
+      name: "Error",
+    });
+    fireEvent.change(screen.getByLabelText("Email"), {
+      target: { value: created.email },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create User" }));
+    await waitFor(() => expect(mockedCreateUser).toHaveBeenCalled());
+    const oldMutation = client.getMutationCache().getAll()[0];
+    expect(oldMutation.state.status).toBe("pending");
+    fireEvent.click(disable);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm disable" }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("Session")).toHaveTextContent(
+        "unauthenticated",
+      ),
+    );
+    await canceled;
+    expect(screen.queryByRole("table", { name: "User accounts" })).toBeNull();
+    expect(client.getMutationCache().getAll()).toHaveLength(0);
+    expect(client.getQueryState(queryKey)).toBeUndefined();
+    await act(async () => pendingQuery.resolve("retired project membership"));
+    expect(client.getQueryState(queryKey)).toBeUndefined();
+
+    vi.mocked(getMe).mockResolvedValue({
+      auth_mode: "oidc",
+      auth_method: "oidc",
+      email_verified: null,
+      user: fresh,
+    });
+    await act(async () =>
+      client.invalidateQueries({ queryKey: ["me", "auth-provider"] }),
+    );
+    expect(await screen.findByText(fresh.email)).toBeVisible();
+    const listCount = mockedListUsers.mock.calls.length;
+    await act(async () => pendingCreate.resolve(created));
+    await waitFor(() => expect(oldMutation.state.status).toBe("success"));
+    expect(client.getQueryData(["user", created.id])).toBeUndefined();
+    expect(mockedListUsers).toHaveBeenCalledTimes(listCount);
+  });
 
   it("inspects retained inactive memberships and links available projects", async () => {
     mockedListUsers.mockResolvedValueOnce([inactive]);

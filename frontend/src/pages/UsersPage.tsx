@@ -8,7 +8,7 @@ import {
   reactivateUser,
   updateUser,
 } from "../api";
-import { useAuth } from "../auth-context";
+import { captureAuthCacheSession, useAuth } from "../auth-context";
 import type { GlobalRole, HumanStatus, User } from "../types/identity";
 import { formatTime } from "../utils/time";
 import { UserMemberships } from "./UsersPage.sections";
@@ -62,10 +62,16 @@ function UsersAdministration() {
     queryFn: () => listUsers(status === "all" ? undefined : status),
   });
 
+  function startProfileMutation() {
+    setErrorMessage(null);
+    return captureAuthCacheSession(queryClient);
+  }
+
   const createMutation = useMutation({
     mutationFn: (input: Parameters<typeof createUser>[0]) => createUser(input),
-    onMutate: () => setErrorMessage(null),
-    onSuccess: async (created) => {
+    onMutate: startProfileMutation,
+    onSuccess: async (created, _input, sessionIsCurrent) => {
+      if (!sessionIsCurrent?.()) return;
       await refreshUserData(created);
       setEmail("");
       setDisplayName("");
@@ -89,10 +95,11 @@ function UsersAdministration() {
       user: User;
       input: Parameters<typeof updateUser>[1];
     }) => updateUser(user.id, input),
-    onMutate: () => setErrorMessage(null),
-    onSuccess: async (updated) => {
+    onMutate: startProfileMutation,
+    onSuccess: async (updated, _input, sessionIsCurrent) => {
+      if (!sessionIsCurrent?.()) return;
       await refreshUserData(updated);
-      if (updated.id === auth.currentUser?.id) {
+      if (sessionIsCurrent() && updated.id === auth.currentUser?.id) {
         await auth.refreshCurrentUser();
       }
       setNotice(`Updated ${updated.email}.`);
@@ -109,7 +116,9 @@ function UsersAdministration() {
   const lifecycleMutation = useMutation({
     mutationFn: ({ user, action }: LifecycleAction) =>
       action === "disable" ? disableUser(user.id) : reactivateUser(user.id),
-    onSuccess: async (updated) => {
+    onMutate: () => captureAuthCacheSession(queryClient),
+    onSuccess: async (updated, _action, sessionIsCurrent) => {
+      if (!sessionIsCurrent?.()) return;
       if (
         updated.id === auth.currentUser?.id &&
         updated.status === "inactive"

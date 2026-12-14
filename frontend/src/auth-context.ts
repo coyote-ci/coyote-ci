@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { QueryClient } from "@tanstack/react-query";
 import type { AuthConfigResponse, MeResponse } from "./types/identity";
 
 export type AuthStatus =
@@ -18,6 +19,17 @@ export interface AuthContextValue {
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null);
+
+const cacheSessions = new WeakMap<QueryClient, symbol>();
+
+export function captureAuthCacheSession(client: QueryClient) {
+  const session = cacheSessions.get(client);
+  return () => cacheSessions.get(client) === session;
+}
+
+export function retireAuthCacheSession(client: QueryClient) {
+  cacheSessions.set(client, Symbol());
+}
 
 export function canManageServiceAccounts(auth: AuthContextValue): boolean {
   return (

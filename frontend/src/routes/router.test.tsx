@@ -22,6 +22,9 @@ import {
   listWorkers,
 } from "../api";
 import { installMockLocalStorage } from "../test/browserMocks";
+import { listDirectoryMappings } from "../api/directoryClient";
+
+vi.mock("../api/directoryClient", () => ({ listDirectoryMappings: vi.fn() }));
 
 vi.mock("../api", async () => {
   const actual = await vi.importActual<typeof import("../api")>("../api");
@@ -338,5 +341,84 @@ describe("service account routes", () => {
     expect(router.state.location.pathname).toBe("/projects");
     expect(listServiceAccounts).not.toHaveBeenCalled();
     expect(getServiceAccount).not.toHaveBeenCalled();
+  });
+});
+
+describe("directory group settings route", () => {
+  const path = "/settings/directory-groups";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    installMockLocalStorage();
+    installMatchMedia(false);
+    vi.mocked(getAuthConfig).mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/login",
+    });
+    vi.mocked(listProjects).mockResolvedValue([]);
+    vi.mocked(listPublicProjects).mockResolvedValue([]);
+    vi.mocked(listDirectoryMappings).mockResolvedValue({
+      enabled: true,
+      mappings: [],
+    });
+  });
+
+  it.each([
+    ["oidc", "oidc", "admin", "active", true],
+    ["oidc", "oidc", "admin", "inactive", false],
+    ["oidc", "oidc", "admin", undefined, false],
+    ["oidc", "oidc", "user", "active", false],
+    ["oidc", "api_token", "admin", "active", false],
+    ["oidc", undefined, "admin", "active", false],
+    ["header", "header", "admin", "active", false],
+    ["disabled", undefined, "admin", "active", false],
+  ] as const)(
+    "guards Settings navigation and direct entry (%s, %s, %s, %s)",
+    async (mode, method, role, status, allowed) => {
+      vi.mocked(getMe).mockResolvedValue({
+        auth_mode: mode,
+        auth_method: method,
+        email_verified: null,
+        user: {
+          id: "admin-id",
+          email: "admin@example.com",
+          global_role: role,
+          status,
+        },
+      });
+      renderRouter([path]);
+      await screen.findByRole("heading", { name: "Directory Groups" });
+      if (allowed) {
+        expect(
+          await screen.findByText("No directory mappings on this page."),
+        ).toBeVisible();
+        expect(
+          screen.getByRole("link", {
+            name: "Directory Groups",
+            current: "page",
+          }),
+        ).toHaveAttribute("href", path);
+        expect(listDirectoryMappings).toHaveBeenCalledOnce();
+      } else {
+        expect(
+          screen.queryByRole("link", { name: "Directory Groups" }),
+        ).toBeNull();
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "An active native OIDC global administrator session is required.",
+        );
+        expect(listDirectoryMappings).not.toHaveBeenCalled();
+        expect(listProjects).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("does not query private data on anonymous direct entry", async () => {
+    vi.mocked(getMe).mockRejectedValue(
+      new APIError(401, "authentication required"),
+    );
+    const router = renderRouter([path]);
+    await screen.findByRole("heading", { name: "Public Projects" });
+    expect(router.state.location.pathname).toBe("/projects");
+    expect(listDirectoryMappings).not.toHaveBeenCalled();
   });
 });

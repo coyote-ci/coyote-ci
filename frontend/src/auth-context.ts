@@ -44,6 +44,12 @@ export function canReadSystemAudit(auth: AuthContextValue): boolean {
   return canReadAudit(auth) && auth.isGlobalAdmin;
 }
 
+export function canManageDirectoryGroups(auth: AuthContextValue): boolean {
+  return (
+    canManageServiceAccounts(auth) && auth.currentUser?.status === "active"
+  );
+}
+
 export function canManageServiceAccounts(auth: AuthContextValue): boolean {
   return (
     auth.authStatus === "authenticated" &&

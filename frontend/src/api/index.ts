@@ -98,6 +98,14 @@ export {
   deleteNotificationSubscription,
 } from "./client";
 export {
+  createDirectoryMapping,
+  deleteDirectoryMapping,
+  getDirectoryProvenance,
+  getDirectoryStatus,
+  listDirectoryMappings,
+  updateDirectoryMapping,
+} from "./directoryClient";
+export {
   buildGitHubAppWebhookURL,
   createGitHubApp,
   createGitHubConnection,

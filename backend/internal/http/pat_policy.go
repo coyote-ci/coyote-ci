@@ -77,7 +77,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/projects/{id}/members", "/api/source-credentials/", "/api/source-credentials/{credentialID}",
 		},
 		nethttp.MethodPost: {
-			"/auth/logout", "/api/dev/notifications/sample-build", "/api/internal/workspace-helper/capabilities",
+			"/auth/logout", "/api/dev/notifications/sample-build",
 			"/api/events/push", "/api/webhooks/github/apps/{registrationID}",
 			"/api/admin/service-accounts", "/api/admin/service-accounts/{id}/disable",
 			"/api/admin/service-accounts/{id}/reactivate", "/api/admin/service-accounts/{id}/credentials",
@@ -120,6 +120,7 @@ func newRESTOperationPolicies() operationPolicies {
 }
 
 var workspaceBearerOperations = map[operationKey]struct{}{
+	{nethttp.MethodPost, "/api/internal/workspace-helper/capabilities"}:                {},
 	{nethttp.MethodPost, "/api/internal/workspace-helper/prepare"}:                     {},
 	{nethttp.MethodPost, "/api/internal/workspace-helper/publish"}:                     {},
 	{nethttp.MethodPost, "/api/internal/workspace-helper/cache/restore"}:               {},

@@ -3,7 +3,9 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -12,20 +14,164 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 type recordingMachineAuthenticator struct {
 	calls int
+}
+
+func TestWorkspaceBearerOperationDispatch(t *testing.T) {
+	const (
+		basePath     = "/api/internal/workspace-helper/"
+		projected    = "projected.workload.token"
+		humanPAT     = "coyote_test"
+		exchangeBody = `{"execution_job_id":"job-1","pod_uid":"pod-1","role":"publish"}`
+	)
+	builds := repositorymemory.NewBuildRepository()
+	build, err := builds.Create(t.Context(), domain.Build{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, expiry := "active-claim", time.Now().Add(time.Hour)
+	jobs := &routerWorkspaceJobs{job: domain.ExecutionJob{
+		ID: "job-1", BuildID: build.ID, StepID: "step-1", Status: domain.ExecutionJobStatusRunning,
+		ClaimToken: &claim, ClaimExpiresAt: &expiry,
+	}}
+	verifier := &routerWorkloadVerifier{projected: projected, identity: service.VerifiedWorkloadIdentity{
+		Namespace: "ci", JobUID: "job-uid", ExecutionJobID: jobs.job.ID, PodUID: "pod-1",
+		ClaimDigest: domain.ExecutionJobClaimDigest(claim),
+	}}
+	capabilities, err := service.NewWorkspaceHelperCapabilityService(jobs, builds, verifier, strings.Repeat("a", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := handler.NewWorkspaceHelperHandler(capabilities)
+	helper.SetPublishService(routerWorkspacePublisher{capabilities})
+	machine := &recordingMachineAuthenticator{}
+	patCalls := 0
+	patAuth := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			patCalls++
+			if token, _ := auth.BearerToken(r); token != humanPAT {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			user := domain.User{ID: "human-1", PrincipalID: "human-1", PrincipalKind: domain.PrincipalKindHuman,
+				PrincipalStatus: domain.PrincipalStatusActive, GlobalRole: domain.GlobalRoleUser}
+			ctx, identityErr := auth.WithValidatedHuman(r.Context(), user, user.ID)
+			if identityErr != nil {
+				t.Fatal(identityErr)
+			}
+			ctx = auth.WithAuthMethod(ctx, auth.MethodAPIToken)
+			next.ServeHTTP(w, r.WithContext(auth.WithAuthenticatedAPIToken(ctx, "pat-id", nil)))
+		})
+	}
+	router := NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
+		&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "test-secret",
+		WithWorkspaceHelperHandler(helper), WithAuthMiddleware(patAuth), WithMachineCredentials(machine))
+	post := func(operation, token, body, pod string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, basePath+operation, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Coyote-Execution-Job-ID", jobs.job.ID)
+		request.Header.Set("Coyote-Pod-UID", pod)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+	for _, testCase := range []struct {
+		name, token, body string
+		wantVerifier      bool
+	}{
+		{"invalid workload", "invalid.workload.token", exchangeBody, true},
+		{"valid workload for a different pod", projected, strings.Replace(exchangeBody, "pod-1", "pod-2", 1), true},
+		{"human PAT", humanPAT, exchangeBody, true},
+		{"machine credential", domain.ServiceAccountCredentialPrefix + strings.Repeat("a", 43), exchangeBody, false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			verifier.lastToken = ""
+			response := post("capabilities", testCase.token, testCase.body, "pod-1")
+			if response.Code != http.StatusUnauthorized || strings.Contains(response.Body.String(), `"capability"`) {
+				t.Fatalf("expected rejection without issuance, got %d: %s", response.Code, response.Body)
+			}
+			if (verifier.lastToken == testCase.token) != testCase.wantVerifier || machine.calls != 0 || jobs.binding.PodUID != "" {
+				t.Fatal("credential reached the wrong verifier or bound an execution")
+			}
+		})
+	}
+	response := post("capabilities", projected, exchangeBody, "pod-1")
+	if response.Code != http.StatusCreated {
+		t.Fatalf("expected workload capability issuance, got %d: %s", response.Code, response.Body)
+	}
+	var result struct {
+		Data api.WorkspaceHelperCapabilityExchangeResponse `json:"data"`
+	}
+	if decodeErr := json.Unmarshal(response.Body.Bytes(), &result); decodeErr != nil || result.Data.Capability == "" {
+		t.Fatalf("expected an issued capability, decode error: %v", decodeErr)
+	}
+	if published := post("publish", result.Data.Capability, "archive", "pod-1"); published.Code != http.StatusOK {
+		t.Fatalf("expected downstream publish, got %d: %s", published.Code, published.Body)
+	}
+	if rejected := post("publish", result.Data.Capability, "archive", "pod-2"); rejected.Code != http.StatusUnauthorized {
+		t.Fatalf("expected downstream rejection for wrong pod, got %d: %s", rejected.Code, rejected.Body)
+	}
+	if patCalls != 0 {
+		t.Fatalf("workspace bearer operations invoked PAT authentication %d times", patCalls)
+	}
+}
+
+type routerWorkloadVerifier struct {
+	projected, lastToken string
+	identity             service.VerifiedWorkloadIdentity
+}
+
+func (verifier *routerWorkloadVerifier) VerifyWorkspaceHelper(_ context.Context, token, _, _ string, _ domain.WorkspaceHelperRole) (service.VerifiedWorkloadIdentity, error) {
+	verifier.lastToken = token
+	if token != verifier.projected {
+		return service.VerifiedWorkloadIdentity{}, service.ErrWorkspaceHelperUnauthorized
+	}
+	return verifier.identity, nil
+}
+
+type routerWorkspaceJobs struct {
+	repository.ExecutionJobRepository
+	job     domain.ExecutionJob
+	binding repository.WorkloadBinding
+}
+
+func (jobs *routerWorkspaceJobs) GetJobByID(context.Context, string) (domain.ExecutionJob, error) {
+	return jobs.job, nil
+}
+
+func (jobs *routerWorkspaceJobs) BindWorkload(_ context.Context, _ string, binding repository.WorkloadBinding, launch string) (string, error) {
+	digest, err := repository.WorkloadClaim(jobs.job, jobs.binding, binding, launch, time.Now())
+	if err == nil {
+		jobs.binding = binding
+	}
+	return digest, err
+}
+
+type routerWorkspacePublisher struct {
+	capabilities *service.WorkspaceHelperCapabilityService
+}
+
+func (publisher routerWorkspacePublisher) Publish(ctx context.Context, capability, job, pod string, _ io.Reader) (domain.WorkspaceRevision, error) {
+	_, err := publisher.capabilities.Authorize(ctx, capability, job, pod, domain.WorkspaceHelperRolePublish)
+	digest, size := "fixture-digest", int64(len("archive"))
+	return domain.WorkspaceRevision{ID: "revision-1", ContentDigest: &digest, SizeBytes: &size}, err
 }
 
 func TestPATPolicyLogsUseRouteAndTrustedCorrelation(t *testing.T) {

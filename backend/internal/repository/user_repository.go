@@ -37,9 +37,9 @@ type UserRepository interface {
 }
 
 type ProjectMembershipRepository interface {
-	Upsert(ctx context.Context, membership domain.ProjectMembership) (domain.ProjectMembership, error)
+	Upsert(ctx context.Context, membership domain.ProjectMembership, actor ...domain.AuditActor) (domain.ProjectMembership, error)
 	Get(ctx context.Context, projectID string, principalID string) (domain.ProjectMembership, error)
 	ListByPrincipalID(ctx context.Context, principalID string) ([]domain.ProjectMembership, error)
 	ListByProjectID(ctx context.Context, projectID string) ([]domain.ProjectMembershipWithUser, error)
-	Delete(ctx context.Context, projectID string, principalID string) error
+	Delete(ctx context.Context, projectID string, principalID string, actor ...domain.AuditActor) error
 }

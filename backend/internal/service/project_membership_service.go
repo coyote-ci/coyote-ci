@@ -26,6 +26,7 @@ type UpsertProjectMembershipInput struct {
 	ProjectID   string
 	PrincipalID string
 	Role        string
+	AuditActor  domain.AuditActor
 }
 
 func (s *ProjectMembershipService) UpsertProjectMembership(ctx context.Context, input UpsertProjectMembershipInput) (domain.ProjectMembership, error) {
@@ -49,7 +50,7 @@ func (s *ProjectMembershipService) UpsertProjectMembership(ctx context.Context, 
 		Role:        role,
 		CreatedAt:   now,
 		UpdatedAt:   now,
-	})
+	}, input.AuditActor)
 }
 
 func (s *ProjectMembershipService) GetProjectMembership(ctx context.Context, projectID string, principalID string) (domain.ProjectMembership, error) {
@@ -77,7 +78,7 @@ func (s *ProjectMembershipService) ListProjectMembers(ctx context.Context, proje
 	return s.memberships.ListByProjectID(ctx, trimmedProjectID)
 }
 
-func (s *ProjectMembershipService) DeleteProjectMembership(ctx context.Context, projectID string, principalID string) error {
+func (s *ProjectMembershipService) DeleteProjectMembership(ctx context.Context, projectID string, principalID string, actor domain.AuditActor) error {
 	trimmedProjectID := strings.TrimSpace(projectID)
 	trimmedUserID := strings.TrimSpace(principalID)
 	if trimmedProjectID == "" {
@@ -86,7 +87,7 @@ func (s *ProjectMembershipService) DeleteProjectMembership(ctx context.Context, 
 	if trimmedUserID == "" {
 		return repository.ErrUserNotFound
 	}
-	return s.memberships.Delete(ctx, trimmedProjectID, trimmedUserID)
+	return s.memberships.Delete(ctx, trimmedProjectID, trimmedUserID, actor)
 }
 
 func normalizeProjectMemberRole(value string) (domain.ProjectMemberRole, error) {

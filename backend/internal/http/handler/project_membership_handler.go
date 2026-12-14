@@ -109,6 +109,7 @@ func (h *ProjectMembershipHandler) upsertProjectMember(w http.ResponseWriter, r 
 		ProjectID:   projectID,
 		PrincipalID: strings.TrimSpace(chi.URLParam(r, "user_id")),
 		Role:        req.Role,
+		AuditActor:  requestAuditActor(w, r, h.authMode),
 	})
 	if err != nil {
 		h.writeMembershipError(w, err)
@@ -134,7 +135,7 @@ func (h *ProjectMembershipHandler) DeleteProjectMember(w http.ResponseWriter, r 
 		return
 	}
 
-	if err := h.memberships.DeleteProjectMembership(r.Context(), projectID, strings.TrimSpace(chi.URLParam(r, "user_id"))); err != nil {
+	if err := h.memberships.DeleteProjectMembership(r.Context(), projectID, strings.TrimSpace(chi.URLParam(r, "user_id")), requestAuditActor(w, r, h.authMode)); err != nil {
 		h.writeMembershipError(w, err)
 		return
 	}

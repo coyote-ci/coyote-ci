@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -19,7 +20,7 @@ func NewProjectMembershipRepository(db *sql.DB) *ProjectMembershipRepository {
 	return &ProjectMembershipRepository{db: db}
 }
 
-func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership domain.ProjectMembership) (domain.ProjectMembership, error) {
+func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership domain.ProjectMembership, actors ...domain.AuditActor) (domain.ProjectMembership, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return domain.ProjectMembership{}, err
@@ -31,6 +32,14 @@ func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership dom
 	}
 	if principal.status != domain.PrincipalStatusActive {
 		return domain.ProjectMembership{}, repository.ErrInactiveHumanIdentity
+	}
+	previous, lookupErr := scanProjectMembership(tx.QueryRowContext(ctx, `SELECT project_id,principal_id,role,created_at,updated_at
+		FROM project_memberships WHERE project_id=$1 AND principal_id=$2 FOR UPDATE`, membership.ProjectID, membership.PrincipalID))
+	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+		return domain.ProjectMembership{}, lookupErr
+	}
+	if lookupErr == nil && previous.Role == membership.Role {
+		return previous, nil
 	}
 	const query = `
 		INSERT INTO project_memberships (project_id, principal_id, role, created_at, updated_at)
@@ -55,6 +64,16 @@ func (r *ProjectMembershipRepository) Upsert(ctx context.Context, membership dom
 			return domain.ProjectMembership{}, repository.ErrUserNotFound
 		}
 		return domain.ProjectMembership{}, mapProjectMembershipWriteError(err)
+	}
+	if len(actors) != 0 {
+		operation := domain.AuditProjectMembershipGrant
+		if lookupErr == nil {
+			operation = domain.AuditProjectMembershipChangeRole
+		}
+		if auditErr := appendMembershipAudit(ctx, tx, actors[0], upserted, operation,
+			domain.MembershipAuditMetadata{Before: previous.Role, After: upserted.Role}); auditErr != nil {
+			return domain.ProjectMembership{}, auditErr
+		}
 	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return domain.ProjectMembership{}, commitErr
@@ -145,24 +164,45 @@ func (r *ProjectMembershipRepository) ListByProjectID(ctx context.Context, proje
 	return memberships, nil
 }
 
-func (r *ProjectMembershipRepository) Delete(ctx context.Context, projectID string, principalID string) error {
+func (r *ProjectMembershipRepository) Delete(ctx context.Context, projectID string, principalID string, actors ...domain.AuditActor) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, lockErr := lockHumanPrincipal(ctx, tx, principalID); lockErr != nil {
+		if errors.Is(lockErr, repository.ErrUserNotFound) {
+			return repository.ErrProjectMembershipNotFound
+		}
+		return lockErr
+	}
 	const query = `
 		DELETE FROM project_memberships
 		WHERE project_id = $1 AND principal_id = $2
 		AND EXISTS (SELECT 1 FROM users WHERE users.id = $2)
+		RETURNING project_id, principal_id, role, created_at, updated_at
 	`
-	result, err := r.db.ExecContext(ctx, query, projectID, principalID)
+	removed, err := scanProjectMembership(tx.QueryRowContext(ctx, query, projectID, principalID))
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrProjectMembershipNotFound
+		}
 		return err
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return err
+	if len(actors) != 0 {
+		if auditErr := appendMembershipAudit(ctx, tx, actors[0], removed, domain.AuditProjectMembershipRemove,
+			domain.MembershipAuditMetadata{Before: removed.Role}); auditErr != nil {
+			return auditErr
+		}
 	}
-	if rowsAffected == 0 {
-		return repository.ErrProjectMembershipNotFound
-	}
-	return nil
+	return tx.Commit()
+}
+
+func appendMembershipAudit(ctx context.Context, tx *sql.Tx, actor domain.AuditActor, membership domain.ProjectMembership,
+	operation domain.AuditOperation, metadata domain.MembershipAuditMetadata) error {
+	event := domain.NewAuditEvent(actor, domain.MembershipAuditTarget(membership.PrincipalID), operation, time.Now())
+	event.ProjectID, event.Audience, event.Metadata = membership.ProjectID, domain.AuditAudienceProject, metadata
+	return appendAuditEvent(ctx, tx, event)
 }
 
 func scanProjectMembership(scanner rowScanner) (domain.ProjectMembership, error) {

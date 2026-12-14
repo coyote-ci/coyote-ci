@@ -41,6 +41,12 @@ func (s *BuildService) replayResources(build domain.Build, step domain.BuildStep
 	return snapshot, nil
 }
 
+func (s *BuildService) canAdmitAuditedReplay(ctx context.Context) bool {
+	_, attributed := domain.AuditActorFromContext(ctx)
+	_, atomic := s.buildRepo.(queuedPlanWriter)
+	return attributed && atomic
+}
+
 func (s *BuildService) admitReplay(ctx context.Context, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
 	writer, ok := s.buildRepo.(queuedPlanWriter)
 	if !ok {

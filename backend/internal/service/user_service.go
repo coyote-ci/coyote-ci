@@ -129,12 +129,14 @@ func (s *UserService) BootstrapAdmins(ctx context.Context, emails map[string]str
 		if normalizedEmail == "" {
 			continue
 		}
+		actor := domain.AuditActor{Origin: domain.AuditOriginBootstrap, RequestID: uuid.NewString()}
 
 		user, err := s.users.GetByEmail(ctx, normalizedEmail)
 		if errors.Is(err, repository.ErrUserNotFound) {
 			_, createErr := s.CreateUser(ctx, CreateUserInput{
 				Email:      normalizedEmail,
 				GlobalRole: string(domain.GlobalRoleAdmin),
+				AuditActor: &actor,
 			})
 			if createErr == nil {
 				continue
@@ -163,7 +165,7 @@ func (s *UserService) BootstrapAdmins(ctx context.Context, emails map[string]str
 		}
 
 		role := domain.GlobalRoleAdmin
-		if _, updateErr := s.users.Update(ctx, user.ID, repository.UserPatch{ExpectedEmail: &normalizedEmail, GlobalRole: &role, UpdatedAt: s.now().UTC(), RequireActive: true}); errors.Is(updateErr, repository.ErrInactiveHumanIdentity) {
+		if _, updateErr := s.users.Update(ctx, user.ID, repository.UserPatch{ExpectedEmail: &normalizedEmail, GlobalRole: &role, UpdatedAt: s.now().UTC(), RequireActive: true, AuditActor: &actor}); errors.Is(updateErr, repository.ErrInactiveHumanIdentity) {
 			log.Printf("bootstrap skipped inactive human principal %s", user.ID)
 		} else if updateErr != nil {
 			return updateErr

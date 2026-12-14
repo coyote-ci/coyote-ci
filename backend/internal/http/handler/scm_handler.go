@@ -117,7 +117,7 @@ func (h *SCMHandler) CreateGitHubAppRegistration(w http.ResponseWriter, r *http.
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	registration, err := h.admin.CreateGitHubAppRegistration(r.Context(), service.CreateGitHubAppRegistrationInput{
+	registration, err := h.admin.CreateGitHubAppRegistration(requestAuditContext(w, r, h.authMode), service.CreateGitHubAppRegistrationInput{
 		AppID:               req.AppID,
 		DisplayName:         req.DisplayName,
 		APIBaseURL:          req.APIBaseURL,
@@ -172,7 +172,7 @@ func (h *SCMHandler) CreateGitHubAppInstallationConnection(w http.ResponseWriter
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	connection, err := h.admin.CreateGitHubAppInstallationConnection(r.Context(), service.CreateGitHubAppInstallationConnectionInput{
+	connection, err := h.admin.CreateGitHubAppInstallationConnection(requestAuditContext(w, r, h.authMode), service.CreateGitHubAppInstallationConnectionInput{
 		AppRegistrationID: req.AppRegistrationID,
 		DisplayName:       req.DisplayName,
 		Enabled:           req.Enabled,
@@ -209,7 +209,7 @@ func (h *SCMHandler) PatchConnection(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	connection, err := h.admin.SetConnectionEnabled(r.Context(), strings.TrimSpace(chi.URLParam(r, "connectionID")), req.Enabled)
+	connection, err := h.admin.SetConnectionEnabled(requestAuditContext(w, r, h.authMode), strings.TrimSpace(chi.URLParam(r, "connectionID")), req.Enabled)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -267,7 +267,7 @@ func (h *SCMHandler) CreateRegisteredRepository(w http.ResponseWriter, r *http.R
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	repositoryRegistration, err := h.admin.CreateRegisteredRepository(r.Context(), service.CreateSCMRepositoryRegistrationInput{
+	repositoryRegistration, err := h.admin.CreateRegisteredRepository(requestAuditContext(w, r, h.authMode), service.CreateSCMRepositoryRegistrationInput{
 		ConnectionID:         req.ConnectionID,
 		ProviderRepositoryID: req.ProviderRepositoryID,
 		Owner:                req.Owner,
@@ -296,7 +296,7 @@ func (h *SCMHandler) RefreshRegisteredRepository(w http.ResponseWriter, r *http.
 	if !h.authorizeAdmin(w, r) {
 		return
 	}
-	repositoryRegistration, err := h.admin.RefreshRegisteredRepository(r.Context(), strings.TrimSpace(chi.URLParam(r, "repositoryID")))
+	repositoryRegistration, err := h.admin.RefreshRegisteredRepository(requestAuditContext(w, r, h.authMode), strings.TrimSpace(chi.URLParam(r, "repositoryID")))
 	if err != nil {
 		h.writeError(w, err)
 		return

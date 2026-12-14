@@ -233,6 +233,7 @@ func TestMachineOperationRouteInventory(t *testing.T) {
 		&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "test-secret",
 		WithMachineCredentials(authenticator), WithAuthHandler(&handler.AuthHandler{}), WithUserHandler(&handler.UserHandler{}),
 		WithServiceAccountHandler(&handler.ServiceAccountHandler{}), WithNotificationHandler(handler.NewNotificationHandler(&fakeSampleBuildEmailSender{})),
+		WithAuditHandler(&handler.AuditHandler{}),
 		WithServerInfoHandler(&handler.ServerInfoHandler{}), WithAPITokenHandler(&handler.APITokenHandler{}),
 		WithProjectMembershipHandler(&handler.ProjectMembershipHandler{}), WithWorkerHandler(&handler.WorkerHandler{}),
 		WithWorkspaceHelperHandler(&handler.WorkspaceHelperHandler{}), WithSCMHandler(&handler.SCMHandler{}),

@@ -28,6 +28,14 @@ func (s *JobService) attachManagedImageConfig(ctx context.Context, job *domain.J
 }
 
 func (s *JobService) upsertManagedImageConfig(ctx context.Context, job domain.Job, input *ManagedImageConfigInput) (domain.JobManagedImageConfig, error) {
+	config, err := s.prepareManagedImageConfig(ctx, job, input)
+	if err != nil {
+		return domain.JobManagedImageConfig{}, err
+	}
+	return s.managedImageConfigs.UpsertByJobID(ctx, config)
+}
+
+func (s *JobService) prepareManagedImageConfig(ctx context.Context, job domain.Job, input *ManagedImageConfigInput) (domain.JobManagedImageConfig, error) {
 	if s.managedImageConfigs == nil || s.credentials == nil {
 		return domain.JobManagedImageConfig{}, ErrJobManagedImageConfigNotConfigured
 	}
@@ -55,7 +63,7 @@ func (s *JobService) upsertManagedImageConfig(ctx context.Context, job domain.Jo
 	if err := validateManagedImageConfig(config); err != nil {
 		return domain.JobManagedImageConfig{}, err
 	}
-	return s.managedImageConfigs.UpsertByJobID(ctx, config)
+	return config, nil
 }
 
 func (s *JobService) patchManagedImageConfig(ctx context.Context, job domain.Job, patch *ManagedImageConfigPatch) (*domain.JobManagedImageConfig, error) {
@@ -78,11 +86,52 @@ func (s *JobService) patchManagedImageConfig(ctx context.Context, job domain.Job
 		return nil, ErrJobManagedImageConfigNotConfigured
 	}
 
-	current, err := s.managedImageConfigs.GetByJobID(ctx, job.ID)
+	if err := s.attachManagedImageConfig(ctx, &job); err != nil {
+		return nil, err
+	}
+	if credentialErr := s.validateManagedImagePatchCredential(ctx, patch); credentialErr != nil {
+		return nil, credentialErr
+	}
+	next, err := s.prepareManagedImagePatch(job, patch)
 	if err != nil {
-		if !errors.Is(err, repository.ErrJobManagedImageConfigNotFound) {
-			return nil, err
-		}
+		return nil, err
+	}
+	updated, err := s.managedImageConfigs.UpsertByJobID(ctx, *next)
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+func (s *JobService) validateManagedImagePatchCredential(ctx context.Context, patch *ManagedImageConfigPatch) error {
+	if patch == nil || (patch.Enabled != nil && !*patch.Enabled) || patch.WriteCredentialID == nil {
+		return nil
+	}
+	if s.credentials == nil {
+		return ErrJobManagedImageConfigNotConfigured
+	}
+	credentialID := strings.TrimSpace(*patch.WriteCredentialID)
+	if credentialID == "" {
+		return ErrJobManagedImageWriteCredentialIDRequired
+	}
+	_, err := s.credentials.GetByID(ctx, credentialID)
+	return err
+}
+
+func (s *JobService) prepareManagedImagePatch(job domain.Job, patch *ManagedImageConfigPatch) (*domain.JobManagedImageConfig, error) {
+	if s.managedImageConfigs == nil {
+		return nil, ErrJobManagedImageConfigNotConfigured
+	}
+	if patch == nil || (patch.Enabled != nil && !*patch.Enabled) {
+		return nil, nil
+	}
+	if s.credentials == nil {
+		return nil, ErrJobManagedImageConfigNotConfigured
+	}
+	var current domain.JobManagedImageConfig
+	if job.ManagedImageConfig != nil {
+		current = *job.ManagedImageConfig
+	} else {
 		current = domain.JobManagedImageConfig{
 			ID:                uuid.NewString(),
 			JobID:             job.ID,
@@ -104,14 +153,7 @@ func (s *JobService) patchManagedImageConfig(ctx context.Context, job domain.Job
 		current.PipelinePath = strings.TrimSpace(*patch.PipelinePath)
 	}
 	if patch.WriteCredentialID != nil {
-		credentialID := strings.TrimSpace(*patch.WriteCredentialID)
-		if credentialID == "" {
-			return nil, ErrJobManagedImageWriteCredentialIDRequired
-		}
-		if _, credentialErr := s.credentials.GetByID(ctx, credentialID); credentialErr != nil {
-			return nil, credentialErr
-		}
-		current.WriteCredentialID = credentialID
+		current.WriteCredentialID = strings.TrimSpace(*patch.WriteCredentialID)
 	}
 	if patch.BotBranchPrefix != nil {
 		current.BotBranchPrefix = strings.TrimSpace(*patch.BotBranchPrefix)
@@ -127,11 +169,7 @@ func (s *JobService) patchManagedImageConfig(ctx context.Context, job domain.Job
 	if validateErr := validateManagedImageConfig(current); validateErr != nil {
 		return nil, validateErr
 	}
-	updated, err := s.managedImageConfigs.UpsertByJobID(ctx, current)
-	if err != nil {
-		return nil, err
-	}
-	return &updated, nil
+	return &current, nil
 }
 
 func validateManagedImageConfig(config domain.JobManagedImageConfig) error {

@@ -14,14 +14,32 @@ import (
 )
 
 type SCMRepositoryRegistrationRepository struct {
-	db *sql.DB
+	db           *sql.DB
+	requireAudit bool
 }
 
 func NewSCMRepositoryRegistrationRepository(db *sql.DB) *SCMRepositoryRegistrationRepository {
 	return &SCMRepositoryRegistrationRepository{db: db}
 }
 
+func NewAuditedSCMRepositoryRegistrationRepository(db *sql.DB) *SCMRepositoryRegistrationRepository {
+	return &SCMRepositoryRegistrationRepository{db: db, requireAudit: true}
+}
+
 func (r *SCMRepositoryRegistrationRepository) Create(ctx context.Context, registration domain.SCMRepositoryRegistration) (domain.SCMRepositoryRegistration, error) {
+	if !r.requireAudit {
+		return insertSCMRepository(ctx, r.db, registration)
+	}
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.SCMRepositoryRegistration, error) {
+		created, err := insertSCMRepository(ctx, tx, registration)
+		if err != nil {
+			return domain.SCMRepositoryRegistration{}, err
+		}
+		return created, appendResourceAudit(ctx, tx, domain.AuditTargetSCMRepository, created.ID, "", domain.AuditSCMRepositoryCreate, created.CreatedAt, domain.AuditAudienceSystem)
+	})
+}
+
+func insertSCMRepository(ctx context.Context, db projectQuerier, registration domain.SCMRepositoryRegistration) (domain.SCMRepositoryRegistration, error) {
 	const query = `
 		INSERT INTO scm_registered_repositories (
 			id, connection_id, provider_repository_id, owner_name, repository_name, full_name, clone_url, web_url, default_branch, archived, disabled, metadata_refreshed_at, created_at, updated_at
@@ -29,7 +47,7 @@ func (r *SCMRepositoryRegistrationRepository) Create(ctx context.Context, regist
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id, connection_id, provider_repository_id, owner_name, repository_name, full_name, clone_url, web_url, default_branch, archived, disabled, metadata_refreshed_at, created_at, updated_at
 	`
-	created, err := scanSCMRepositoryRegistration(r.db.QueryRowContext(ctx, query,
+	created, err := scanSCMRepositoryRegistration(db.QueryRowContext(ctx, query,
 		registration.ID,
 		registration.ConnectionID,
 		registration.ProviderRepositoryID,
@@ -150,6 +168,41 @@ func (r *SCMRepositoryRegistrationRepository) GetByConnectionIDAndProviderReposi
 }
 
 func (r *SCMRepositoryRegistrationRepository) Update(ctx context.Context, registration domain.SCMRepositoryRegistration) (domain.SCMRepositoryRegistration, error) {
+	return updateSCMRepository(ctx, r.db, registration)
+}
+
+func (r *SCMRepositoryRegistrationRepository) RefreshAudited(ctx context.Context, registration domain.SCMRepositoryRegistration) (domain.SCMRepositoryRegistration, error) {
+	if !r.requireAudit {
+		return updateSCMRepository(ctx, r.db, registration)
+	}
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.SCMRepositoryRegistration, error) {
+		current, readErr := scanSCMRepositoryRegistration(tx.QueryRowContext(ctx, `
+			SELECT id, connection_id, provider_repository_id, owner_name, repository_name, full_name, clone_url, web_url,
+				default_branch, archived, disabled, metadata_refreshed_at, created_at, updated_at
+			FROM scm_registered_repositories WHERE id=$1 FOR UPDATE`, registration.ID))
+		if errors.Is(readErr, sql.ErrNoRows) {
+			return domain.SCMRepositoryRegistration{}, repository.ErrSCMRepositoryRegistrationNotFound
+		}
+		if readErr != nil {
+			return domain.SCMRepositoryRegistration{}, readErr
+		}
+		if current.ConnectionID != registration.ConnectionID || current.ProviderRepositoryID != registration.ProviderRepositoryID {
+			return domain.SCMRepositoryRegistration{}, domain.ErrInvalidAuditEvent
+		}
+		updated, err := updateSCMRepository(ctx, tx, registration)
+		if err != nil {
+			return domain.SCMRepositoryRegistration{}, err
+		}
+		if current.Owner == updated.Owner && current.Name == updated.Name && current.FullName == updated.FullName &&
+			current.CloneURL == updated.CloneURL && current.WebURL == updated.WebURL && sameProjectDescription(current.DefaultBranch, updated.DefaultBranch) &&
+			current.Archived == updated.Archived && current.Disabled == updated.Disabled {
+			return updated, nil
+		}
+		return updated, appendResourceAudit(ctx, tx, domain.AuditTargetSCMRepository, updated.ID, "", domain.AuditSCMRepositoryRefresh, updated.UpdatedAt, domain.AuditAudienceSystem)
+	})
+}
+
+func updateSCMRepository(ctx context.Context, db projectQuerier, registration domain.SCMRepositoryRegistration) (domain.SCMRepositoryRegistration, error) {
 	const query = `
 		UPDATE scm_registered_repositories
 		SET connection_id = $2,
@@ -167,7 +220,7 @@ func (r *SCMRepositoryRegistrationRepository) Update(ctx context.Context, regist
 		WHERE id = $1
 		RETURNING id, connection_id, provider_repository_id, owner_name, repository_name, full_name, clone_url, web_url, default_branch, archived, disabled, metadata_refreshed_at, created_at, updated_at
 	`
-	updated, err := scanSCMRepositoryRegistration(r.db.QueryRowContext(ctx, query,
+	updated, err := scanSCMRepositoryRegistration(db.QueryRowContext(ctx, query,
 		registration.ID,
 		registration.ConnectionID,
 		registration.ProviderRepositoryID,

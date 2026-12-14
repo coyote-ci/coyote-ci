@@ -1,13 +1,108 @@
 package domain
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/google/uuid"
+)
+
+type AuditActorKind string
+type AuditOrigin string
+type AuditAudience string
+type AuditTargetKind string
+
+var ErrInvalidAuditEvent = errors.New("invalid audit event")
+
+const (
+	AuditActorHuman   AuditActorKind = "human"
+	AuditActorMachine AuditActorKind = "service_account"
+
+	AuditOriginLegacy        AuditOrigin = "legacy"
+	AuditOriginOIDC          AuditOrigin = "oidc"
+	AuditOriginTrustedHeader AuditOrigin = "trusted_header"
+	AuditOriginHumanPAT      AuditOrigin = "human_pat"
+	AuditOriginMachine       AuditOrigin = "machine_credential"
+	AuditOriginBootstrap     AuditOrigin = "bootstrap"
+	AuditOriginAuthDisabled  AuditOrigin = "auth_disabled"
+	AuditOriginSystem        AuditOrigin = "system"
+
+	AuditAudienceSystem  AuditAudience = "system"
+	AuditAudienceProject AuditAudience = "project"
+
+	AuditTargetPrincipal                AuditTargetKind = "principal"
+	AuditTargetCredential               AuditTargetKind = "credential"
+	AuditTargetMembership               AuditTargetKind = "project_membership"
+	AuditTargetProject                  AuditTargetKind = "project"
+	AuditTargetSourceCredential         AuditTargetKind = "source_credential"
+	AuditTargetSCMApp                   AuditTargetKind = "scm_app_registration"
+	AuditTargetSCMConnection            AuditTargetKind = "scm_connection"
+	AuditTargetSCMRepository            AuditTargetKind = "scm_repository"
+	AuditTargetNotificationSubscription AuditTargetKind = "notification_subscription"
+	AuditTargetNotificationTarget       AuditTargetKind = "notification_target"
+	AuditTargetNotificationDefaults     AuditTargetKind = "notification_defaults"
+	AuditTargetSlackWorkspace           AuditTargetKind = "slack_workspace_integration"
+	AuditTargetBuild                    AuditTargetKind = "build"
+	AuditTargetExecutionJob             AuditTargetKind = "execution_job"
+	AuditTargetArtifact                 AuditTargetKind = "artifact"
+	AuditTargetManagedImageVersion      AuditTargetKind = "managed_image_version"
+	AuditTargetApplicationRelease       AuditTargetKind = "application_release"
+	AuditTargetJob                      AuditTargetKind = "job"
 )
 
 type AuditActor struct {
+	PrincipalID  string
+	Kind         AuditActorKind
+	Origin       AuditOrigin
+	CredentialID string
+	RequestID    string
+}
+
+type auditRequestIDKey struct{}
+type auditActorKey struct{}
+
+func WithAuditActor(ctx context.Context, actor AuditActor) context.Context {
+	return context.WithValue(ctx, auditActorKey{}, actor)
+}
+
+func AuditActorFromContext(ctx context.Context) (AuditActor, bool) {
+	actor, found := ctx.Value(auditActorKey{}).(AuditActor)
+	return actor, found
+}
+
+func WithAuditRequestID(ctx context.Context, requestID string) context.Context {
+	return context.WithValue(ctx, auditRequestIDKey{}, requestID)
+}
+
+func AuditRequestID(ctx context.Context) string {
+	if requestID, ok := ctx.Value(auditRequestIDKey{}).(string); ok && validAuditID(requestID) {
+		return requestID
+	}
+	return uuid.NewString()
+}
+
+func HumanAuditActor(principalID string, origin AuditOrigin, requestID string) AuditActor {
+	return AuditActor{PrincipalID: principalID, Kind: AuditActorHuman, Origin: origin, RequestID: requestID}
+}
+
+type AuditTarget struct {
+	Kind        AuditTargetKind
+	ID          string
 	PrincipalID string
-	RequestID   string
+}
+
+func PrincipalAuditTarget(id string) AuditTarget {
+	return AuditTarget{Kind: AuditTargetPrincipal, ID: id, PrincipalID: id}
+}
+
+func CredentialAuditTarget(principalID, credentialID string) AuditTarget {
+	return AuditTarget{Kind: AuditTargetCredential, ID: credentialID, PrincipalID: principalID}
+}
+
+func MembershipAuditTarget(principalID string) AuditTarget {
+	return AuditTarget{Kind: AuditTargetMembership, ID: principalID, PrincipalID: principalID}
 }
 
 type AuditOperation string
@@ -30,21 +125,197 @@ const (
 	AuditHumanUserProfileUpdate         AuditOperation = "human_user.profile_update"
 	AuditHumanPATIssue                  AuditOperation = "human_pat.issue"
 	AuditHumanPATRevoke                 AuditOperation = "human_pat.revoke"
+	AuditHumanOIDCBind                  AuditOperation = "human_user.oidc_bind"
+	AuditProjectMembershipGrant         AuditOperation = "project_membership.grant"
+	AuditProjectMembershipChangeRole    AuditOperation = "project_membership.change_role"
+	AuditProjectMembershipRemove        AuditOperation = "project_membership.remove"
+	AuditProjectCreate                  AuditOperation = "project.create"
+	AuditProjectUpdate                  AuditOperation = "project.update"
+	AuditProjectDelete                  AuditOperation = "project.delete"
+	AuditSourceCredentialCreate         AuditOperation = "source_credential.create"
+	AuditSourceCredentialUpdate         AuditOperation = "source_credential.update"
+	AuditSourceCredentialDelete         AuditOperation = "source_credential.delete"
+	AuditSCMAppCreate                   AuditOperation = "scm_app_registration.create"
+	AuditSCMConnectionCreate            AuditOperation = "scm_connection.create"
+	AuditSCMConnectionChange            AuditOperation = "scm_connection.update"
+	AuditSCMRepositoryCreate            AuditOperation = "scm_repository.create"
+	AuditSCMRepositoryRefresh           AuditOperation = "scm_repository.refresh"
+	AuditNotificationSubscriptionCreate AuditOperation = "notification_subscription.create"
+	AuditNotificationSubscriptionUpdate AuditOperation = "notification_subscription.update"
+	AuditNotificationSubscriptionDelete AuditOperation = "notification_subscription.delete"
+	AuditNotificationTargetCreate       AuditOperation = "notification_target.create"
+	AuditNotificationTargetUpdate       AuditOperation = "notification_target.update"
+	AuditNotificationTargetDelete       AuditOperation = "notification_target.delete"
+	AuditNotificationDefaultsUpdate     AuditOperation = "notification_defaults.update"
+	AuditSlackWorkspaceConnect          AuditOperation = "slack_workspace_integration.connect"
+	AuditSlackWorkspaceUpdate           AuditOperation = "slack_workspace_integration.update"
+	AuditSlackWorkspaceDisconnect       AuditOperation = "slack_workspace_integration.disconnect"
+	AuditBuildCancel                    AuditOperation = "build.cancel"
+	AuditBuildReplay                    AuditOperation = "build.replay"
+	AuditExecutionJobRetry              AuditOperation = "execution_job.retry"
+	AuditArtifactAssignVersion          AuditOperation = "artifact.assign_version"
+	AuditArtifactPromoteChannel         AuditOperation = "artifact.promote_channel"
+	AuditManagedImageAssignVersion      AuditOperation = "managed_image_version.assign_version"
+	AuditApplicationReleasePromote      AuditOperation = "application_release.promote_stable"
+	AuditJobCreate                      AuditOperation = "job.create"
+	AuditJobUpdate                      AuditOperation = "job.update"
+	AuditJobDelete                      AuditOperation = "job.delete"
 )
 
 type AuditEvent struct {
-	Actor             AuditActor
-	TargetPrincipalID string
-	Operation         AuditOperation
-	Outcome           string
-	OccurredAt        time.Time
-	ProjectID         *string
-	CredentialID      *string
-	Metadata          AuditMetadata
+	Actor      AuditActor
+	Target     AuditTarget
+	Operation  AuditOperation
+	Outcome    string
+	Audience   AuditAudience
+	OccurredAt time.Time
+	ProjectID  string
+	Metadata   AuditMetadata
+}
+
+func NewAuditEvent(actor AuditActor, target AuditTarget, operation AuditOperation, now time.Time) AuditEvent {
+	return AuditEvent{Actor: actor, Target: target, Operation: operation, Outcome: "success", Audience: AuditAudienceSystem, OccurredAt: now.UTC()}
+}
+
+func (actor AuditActor) valid() bool {
+	if !validAuditID(actor.RequestID) {
+		return false
+	}
+	switch actor.Origin {
+	case AuditOriginOIDC, AuditOriginTrustedHeader:
+		return actor.Kind == AuditActorHuman && validAuditID(actor.PrincipalID) && actor.CredentialID == ""
+	case AuditOriginHumanPAT:
+		return actor.Kind == AuditActorHuman && validAuditID(actor.PrincipalID) && validAuditID(actor.CredentialID)
+	case AuditOriginMachine:
+		return actor.Kind == AuditActorMachine && validAuditID(actor.PrincipalID) && validAuditID(actor.CredentialID)
+	case AuditOriginBootstrap, AuditOriginAuthDisabled, AuditOriginSystem:
+		return actor.Kind == "" && actor.PrincipalID == "" && actor.CredentialID == ""
+	}
+	return false
+}
+
+func validAuditID(id string) bool {
+	parsed, err := uuid.Parse(id)
+	return err == nil && parsed != uuid.Nil && parsed.String() == id
+}
+
+func (event AuditEvent) Validate() error {
+	if !event.Actor.valid() || !validAuditID(event.Target.ID) || event.OccurredAt.IsZero() {
+		return fmt.Errorf("%w: invalid attribution", ErrInvalidAuditEvent)
+	}
+	var target AuditTargetKind
+	var project, projectAudience bool
+	switch event.Operation {
+	case AuditServiceAccountCreate, AuditServiceAccountUpdate, AuditServiceAccountDisable, AuditServiceAccountReactivate,
+		AuditHumanUserPromote, AuditHumanUserDemote, AuditHumanUserDeleteAdmin, AuditHumanUserDisable, AuditHumanUserReactivate,
+		AuditHumanUserProvision, AuditHumanUserProfileUpdate, AuditHumanOIDCBind:
+		target = AuditTargetPrincipal
+	case AuditServiceAccountCredentialIssue, AuditServiceAccountCredentialRevoke, AuditHumanPATIssue, AuditHumanPATRevoke:
+		target = AuditTargetCredential
+	case AuditServiceAccountGrant, AuditServiceAccountRemove, AuditProjectMembershipGrant, AuditProjectMembershipChangeRole, AuditProjectMembershipRemove:
+		target, project, projectAudience = AuditTargetMembership, true, true
+	case AuditProjectCreate, AuditProjectUpdate, AuditProjectDelete:
+		target, project, projectAudience = AuditTargetProject, true, event.Operation != AuditProjectDelete
+	case AuditSourceCredentialCreate, AuditSourceCredentialUpdate, AuditSourceCredentialDelete:
+		target = AuditTargetSourceCredential
+	case AuditSCMAppCreate:
+		target = AuditTargetSCMApp
+	case AuditSCMConnectionCreate, AuditSCMConnectionChange:
+		target = AuditTargetSCMConnection
+	case AuditSCMRepositoryCreate, AuditSCMRepositoryRefresh:
+		target = AuditTargetSCMRepository
+	case AuditNotificationSubscriptionCreate, AuditNotificationSubscriptionUpdate, AuditNotificationSubscriptionDelete:
+		target, project, projectAudience = AuditTargetNotificationSubscription, true, true
+	case AuditNotificationTargetCreate, AuditNotificationTargetUpdate, AuditNotificationTargetDelete:
+		target = AuditTargetNotificationTarget
+	case AuditNotificationDefaultsUpdate:
+		target = AuditTargetNotificationDefaults
+	case AuditSlackWorkspaceConnect, AuditSlackWorkspaceUpdate, AuditSlackWorkspaceDisconnect:
+		target = AuditTargetSlackWorkspace
+	case AuditBuildCancel, AuditBuildReplay:
+		target, project, projectAudience = AuditTargetBuild, true, true
+	case AuditExecutionJobRetry:
+		target, project, projectAudience = AuditTargetExecutionJob, true, true
+	case AuditArtifactAssignVersion, AuditArtifactPromoteChannel:
+		target, project, projectAudience = AuditTargetArtifact, true, true
+	case AuditManagedImageAssignVersion:
+		target, project, projectAudience = AuditTargetManagedImageVersion, true, true
+	case AuditApplicationReleasePromote:
+		target, project, projectAudience = AuditTargetApplicationRelease, true, true
+	case AuditJobCreate, AuditJobUpdate, AuditJobDelete:
+		target, project, projectAudience = AuditTargetJob, true, true
+	default:
+		return fmt.Errorf("%w: unknown operation", ErrInvalidAuditEvent)
+	}
+	if event.Target.Kind != target || !event.validTarget() ||
+		(project && !validAuditID(event.ProjectID)) || (!project && event.ProjectID != "") ||
+		(projectAudience && event.Audience != AuditAudienceProject) || (!projectAudience && event.Audience != AuditAudienceSystem) {
+		return fmt.Errorf("%w: invalid target or audience", ErrInvalidAuditEvent)
+	}
+	if event.Outcome == "denied" {
+		if _, ok := event.Metadata.(AuditDenialMetadata); !ok {
+			return fmt.Errorf("%w: missing denial reason", ErrInvalidAuditEvent)
+		}
+	} else if event.Outcome != "success" {
+		return fmt.Errorf("%w: invalid outcome", ErrInvalidAuditEvent)
+	}
+	if err := event.ValidateMetadata(); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidAuditEvent, err)
+	}
+	return nil
+}
+
+func (event AuditEvent) validTarget() bool {
+	switch event.Target.Kind {
+	case AuditTargetPrincipal, AuditTargetMembership:
+		return event.Target.ID == event.Target.PrincipalID
+	case AuditTargetCredential:
+		return validAuditID(event.Target.PrincipalID)
+	case AuditTargetProject:
+		return event.Target.PrincipalID == "" && event.Target.ID == event.ProjectID
+	case AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository,
+		AuditTargetNotificationSubscription, AuditTargetNotificationTarget, AuditTargetNotificationDefaults, AuditTargetSlackWorkspace,
+		AuditTargetBuild, AuditTargetExecutionJob, AuditTargetArtifact, AuditTargetManagedImageVersion, AuditTargetApplicationRelease, AuditTargetJob:
+		return event.Target.PrincipalID == ""
+	}
+	return false
 }
 
 type AuditMetadata interface {
 	isAuditMetadata()
+}
+
+type AuditDenialReason string
+
+const (
+	AuditDenialLastAdministrator AuditDenialReason = "last_active_administrator"
+	AuditDenialOIDCConflict      AuditDenialReason = "oidc_binding_conflict"
+)
+
+type AuditDenialMetadata struct {
+	Reason AuditDenialReason `json:"reason"`
+}
+
+func (AuditDenialMetadata) isAuditMetadata() {}
+
+type MembershipAuditMetadata struct {
+	Before ProjectMemberRole `json:"before_role,omitempty"`
+	After  ProjectMemberRole `json:"after_role,omitempty"`
+}
+
+func (MembershipAuditMetadata) isAuditMetadata() {}
+
+type ProjectUpdateAuditMetadata struct {
+	NameChanged        bool `json:"name_changed,omitempty"`
+	SlugChanged        bool `json:"slug_changed,omitempty"`
+	DescriptionChanged bool `json:"description_changed,omitempty"`
+	VisibilityChanged  bool `json:"visibility_changed,omitempty"`
+}
+
+func (ProjectUpdateAuditMetadata) isAuditMetadata() {}
+
+func validAuditProjectRole(role ProjectMemberRole) bool {
+	return role == ProjectMemberRoleOwner || role == ProjectMemberRoleMaintainer || role == ProjectMemberRoleViewer
 }
 
 type ServiceAccountUpdateAuditMetadata struct {
@@ -84,18 +355,32 @@ func (ServiceAccountDisableAuditMetadata) isAuditMetadata()          {}
 
 func (event AuditEvent) ValidateMetadata() error {
 	switch metadata := event.Metadata.(type) {
-	case nil:
-		if event.Operation == AuditHumanPATRevoke && event.CredentialID != nil && event.Actor.PrincipalID == event.TargetPrincipalID {
+	case AuditDenialMetadata:
+		if event.Outcome == "denied" && ((metadata.Reason == AuditDenialLastAdministrator &&
+			(event.Operation == AuditHumanUserDisable || event.Operation == AuditHumanUserDemote)) ||
+			(metadata.Reason == AuditDenialOIDCConflict && event.Operation == AuditHumanOIDCBind && event.Actor.Origin == AuditOriginSystem)) {
 			return nil
 		}
-		if event.Operation == AuditHumanPATRevoke || event.Operation == AuditHumanPATIssue || event.Operation == AuditHumanUserDisable {
+	case MembershipAuditMetadata:
+		if (event.Operation == AuditProjectMembershipGrant && metadata.Before == "" && validAuditProjectRole(metadata.After)) ||
+			(event.Operation == AuditProjectMembershipChangeRole && validAuditProjectRole(metadata.Before) && validAuditProjectRole(metadata.After) && metadata.Before != metadata.After) ||
+			(event.Operation == AuditProjectMembershipRemove && validAuditProjectRole(metadata.Before) && metadata.After == "") {
+			return nil
+		}
+	case nil:
+		if event.Operation == AuditHumanPATRevoke && event.Actor.PrincipalID == event.Target.PrincipalID {
+			return nil
+		}
+		if event.Operation == AuditHumanPATRevoke || event.Operation == AuditHumanPATIssue || event.Operation == AuditHumanUserDisable ||
+			event.Operation == AuditProjectMembershipGrant || event.Operation == AuditProjectMembershipChangeRole || event.Operation == AuditProjectMembershipRemove ||
+			event.Operation == AuditProjectUpdate {
 			break
 		}
 		if event.Operation != AuditServiceAccountCredentialIssue && event.Operation != AuditServiceAccountCredentialRevoke {
 			return nil
 		}
 	case HumanPATIssueAuditMetadata:
-		if event.Operation == AuditHumanPATIssue && event.CredentialID != nil && event.Actor.PrincipalID == event.TargetPrincipalID &&
+		if event.Operation == AuditHumanPATIssue && event.Actor.PrincipalID == event.Target.PrincipalID &&
 			len(metadata.Scopes) > 0 && len(metadata.Scopes) <= len(apiTokenScopeOrder) && (metadata.ExpiresAt == nil || metadata.ExpiresAt.After(event.OccurredAt)) {
 			for index, scope := range metadata.Scopes {
 				if !IsAPITokenScope(scope) || (index > 0 && metadata.Scopes[index-1] >= scope) {
@@ -105,12 +390,12 @@ func (event AuditEvent) ValidateMetadata() error {
 			return nil
 		}
 	case ServiceAccountCredentialIssueAuditMetadata:
-		if event.Operation == AuditServiceAccountCredentialIssue && event.CredentialID != nil &&
+		if event.Operation == AuditServiceAccountCredentialIssue &&
 			ValidServiceAccountCredentialScopes(metadata.Scopes) && metadata.ExpiresAt.After(event.OccurredAt) {
 			return nil
 		}
 	case ServiceAccountCredentialRevokeAuditMetadata:
-		if event.Operation == AuditServiceAccountCredentialRevoke && event.CredentialID != nil {
+		if event.Operation == AuditServiceAccountCredentialRevoke {
 			return nil
 		}
 	case ServiceAccountDisableAuditMetadata:
@@ -123,6 +408,10 @@ func (event AuditEvent) ValidateMetadata() error {
 		}
 	case ServiceAccountUpdateAuditMetadata:
 		if event.Operation == AuditServiceAccountUpdate {
+			return nil
+		}
+	case ProjectUpdateAuditMetadata:
+		if event.Operation == AuditProjectUpdate && metadata != (ProjectUpdateAuditMetadata{}) {
 			return nil
 		}
 	}

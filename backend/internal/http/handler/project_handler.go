@@ -94,6 +94,7 @@ func (h *ProjectHandler) CreateProject(w http.ResponseWriter, r *http.Request) {
 		Slug:        req.Slug,
 		Description: req.Description,
 		IsPublic:    req.IsPublic,
+		AuditActor:  requestAuditActor(w, r, normalizedAuthMode(h.authMode)),
 	})
 	if err != nil {
 		h.writeProjectError(w, err)
@@ -165,6 +166,7 @@ func (h *ProjectHandler) UpdateProject(w http.ResponseWriter, r *http.Request) {
 		Slug:        req.Slug,
 		Description: service.OptionalStringPatch{Set: req.Description.Set, Value: req.Description.Value},
 		IsPublic:    req.IsPublic,
+		AuditActor:  requestAuditActor(w, r, normalizedAuthMode(h.authMode)),
 	})
 	if err != nil {
 		h.writeProjectError(w, err)
@@ -189,7 +191,7 @@ func (h *ProjectHandler) DeleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
-	if err := h.projects.DeleteProject(r.Context(), id); err != nil {
+	if err := h.projects.DeleteProjectAudited(r.Context(), id, requestAuditActor(w, r, normalizedAuthMode(h.authMode))); err != nil {
 		h.writeProjectError(w, err)
 		return
 	}

@@ -833,13 +833,14 @@ func TestNewRouterHumanAdministratorGuard(t *testing.T) {
 					afterStatus = http.StatusUnauthorized
 				}
 				success := request(method, path, body, false, http.StatusOK)
+				requestID := success.Header().Get("X-Request-ID")
 				if authCase.mode == auth.ModeDisabled {
-					if repo.actor != nil {
-						t.Fatalf("disabled mode fabricated an actor: %+v", repo.actor)
+					if uuid.Validate(requestID) != nil || repo.actor == nil || repo.actor.Origin != domain.AuditOriginAuthDisabled ||
+						repo.actor.PrincipalID != "" || repo.actor.Kind != "" || repo.actor.CredentialID != "" || repo.actor.RequestID != requestID {
+						t.Fatalf("disabled mode audit attribution: got %+v, want no identity and response request ID %q", repo.actor, requestID)
 					}
 					afterStatus = http.StatusOK
 				} else {
-					requestID := success.Header().Get("X-Request-ID")
 					if uuid.Validate(requestID) != nil || repo.actor == nil || repo.actor.PrincipalID != admin.ID || repo.actor.RequestID != requestID {
 						t.Fatalf("audit attribution did not use the server request ID and active principal: %+v, response ID %q", repo.actor, requestID)
 					}

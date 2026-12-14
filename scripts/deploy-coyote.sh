@@ -15,6 +15,8 @@ Options:
                        then deploy the version reported by the publisher.
   --dry-run            Validate and preview without deploying (NOTE: with
                        --build, publishing still occurs).
+  --force-conflicts    Allow Helm to take ownership of conflicting fields
+                       during server-side apply (opt-in recovery only).
   --approve-online-upgrade
                        Approve pending migrations for this target upgrade after
                        reviewing compatibility with all running consumers.
@@ -50,6 +52,7 @@ log() { printf '\n==> %s\n' "$*" >&2; }
 VERSION=''
 BUILD=''
 DRY_RUN=false
+FORCE_CONFLICTS=false
 ONLINE_UPGRADE_APPROVED=false
 MAINTENANCE_ACKNOWLEDGED=false
 while (($#)); do
@@ -59,6 +62,7 @@ while (($#)); do
       if [[ "$1" == --version ]]; then VERSION="$2"; else BUILD="$2"; fi
       shift 2 ;;
     --dry-run) DRY_RUN=true; shift ;;
+    --force-conflicts) FORCE_CONFLICTS=true; shift ;;
     --approve-online-upgrade) ONLINE_UPGRADE_APPROVED=true; shift ;;
     --acknowledge-maintenance) MAINTENANCE_ACKNOWLEDGED=true; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -162,6 +166,11 @@ HELM_ARGS=(
   --set "migration.onlineUpgradeApproved=$ONLINE_UPGRADE_APPROVED"
   --set "migration.maintenanceAcknowledged=$MAINTENANCE_ACKNOWLEDGED"
 )
+
+if [[ "$FORCE_CONFLICTS" == true ]]; then
+  log 'WARNING: Helm may take ownership of conflicting fields from other field managers.'
+  HELM_ARGS+=(--force-conflicts)
+fi
 
 log 'Running Helm server-side dry run (output retained privately only on failure)'
 if ! helm upgrade "${HELM_ARGS[@]}" --dry-run=server --hide-secret > "$WORK_DIR/dry-run.txt" 2>&1; then

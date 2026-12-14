@@ -1,0 +1,77 @@
+package domain
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func TestAuditEventAttributionAndMetadata(t *testing.T) {
+	principal, target, credential, project, requestID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC()
+	actor := HumanAuditActor(principal, AuditOriginTrustedHeader, requestID)
+	member := NewAuditEvent(actor, MembershipAuditTarget(target), AuditProjectMembershipChangeRole, now)
+	member.ProjectID, member.Audience = project, AuditAudienceProject
+	member.Metadata = MembershipAuditMetadata{Before: ProjectMemberRoleViewer, After: ProjectMemberRoleOwner}
+	pat := NewAuditEvent(actor, CredentialAuditTarget(principal, credential), AuditHumanPATIssue, now)
+	pat.Metadata = HumanPATIssueAuditMetadata{Scopes: []APITokenScope{APITokenScopeArtifactRead, APITokenScopeBuildLogs}}
+	bootstrap := NewAuditEvent(AuditActor{Origin: AuditOriginBootstrap, RequestID: requestID}, PrincipalAuditTarget(target), AuditHumanUserProvision, now)
+	for _, event := range []AuditEvent{member, pat, bootstrap} {
+		if err := event.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name   string
+		base   AuditEvent
+		change func(*AuditEvent)
+	}{
+		{"caller credential on interactive actor", pat, func(e *AuditEvent) { e.Actor.CredentialID = credential }},
+		{"fabricated bootstrap principal", bootstrap, func(e *AuditEvent) { e.Actor.PrincipalID = principal }},
+		{"forged request correlation", pat, func(e *AuditEvent) { e.Actor.RequestID = "Bearer sensitive" }},
+		{"legacy producer", pat, func(e *AuditEvent) { e.Actor.Origin = AuditOriginLegacy }},
+		{"wrong resource kind", pat, func(e *AuditEvent) { e.Target = PrincipalAuditTarget(credential) }},
+		{"wrong PAT owner", pat, func(e *AuditEvent) { e.Target.PrincipalID = target }},
+		{"scope secret", pat, func(e *AuditEvent) { e.Metadata = HumanPATIssueAuditMetadata{Scopes: []APITokenScope{"secret"}} }},
+		{"role secret", member, func(e *AuditEvent) {
+			e.Metadata = MembershipAuditMetadata{Before: "https://private.example", After: ProjectMemberRoleOwner}
+		}},
+		{"missing project", member, func(e *AuditEvent) { e.ProjectID = "" }},
+		{"denied project event", member, func(e *AuditEvent) { e.Outcome = "denied" }},
+		{"privileged project event", bootstrap, func(e *AuditEvent) { e.ProjectID, e.Audience = project, AuditAudienceProject }},
+		{"untrusted denial reason", bootstrap, func(e *AuditEvent) { e.Outcome, e.Metadata = "denied", AuditDenialMetadata{Reason: "provider error"} }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			event := test.base
+			test.change(&event)
+			if err := event.Validate(); !errors.Is(err, ErrInvalidAuditEvent) {
+				t.Fatalf("expected typed rejection: %v", err)
+			}
+		})
+	}
+}
+
+func TestAuditProjectResourceContract(t *testing.T) {
+	projectID := uuid.NewString()
+	actor := AuditActor{Origin: AuditOriginAuthDisabled, RequestID: uuid.NewString()}
+	event := NewAuditEvent(actor, AuditTarget{Kind: AuditTargetProject, ID: projectID}, AuditProjectUpdate, time.Now())
+	event.ProjectID, event.Audience = projectID, AuditAudienceProject
+	event.Metadata = ProjectUpdateAuditMetadata{VisibilityChanged: true}
+	if err := event.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*AuditEvent){
+		func(event *AuditEvent) { event.Target.PrincipalID = uuid.NewString() },
+		func(event *AuditEvent) { event.ProjectID = uuid.NewString() },
+		func(event *AuditEvent) { event.Metadata = ProjectUpdateAuditMetadata{} },
+		func(event *AuditEvent) { event.Operation, event.Metadata = AuditProjectDelete, nil },
+	} {
+		invalid := event
+		change(&invalid)
+		if err := invalid.Validate(); !errors.Is(err, ErrInvalidAuditEvent) {
+			t.Fatalf("expected typed rejection: %v", err)
+		}
+	}
+}

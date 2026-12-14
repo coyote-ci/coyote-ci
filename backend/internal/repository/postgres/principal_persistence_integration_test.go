@@ -42,11 +42,11 @@ func TestPrincipalPersistenceLifecyclePostgres(t *testing.T) {
 	brokenEmail := uuid.NewString() + "@example.test"
 	brokenActor := domain.AuditActor{PrincipalID: created.ID}
 	_, failedProvision := userService.CreateUser(ctx, service.CreateUserInput{Email: brokenEmail, AuditActor: &brokenActor})
-	requirePrincipalSQLState(t, failedProvision, "23514")
+	requireInvalidAuditEvent(t, failedProvision)
 	if _, readErr := users.GetByEmail(ctx, brokenEmail); !errors.Is(readErr, repository.ErrUserNotFound) {
 		t.Fatalf("failed audit did not roll back provisioning: %v", readErr)
 	}
-	actor := domain.AuditActor{PrincipalID: created.ID, RequestID: uuid.NewString()}
+	actor := domain.HumanAuditActor(created.ID, domain.AuditOriginOIDC, uuid.NewString())
 	other, createErr := userService.CreateUser(ctx, service.CreateUserInput{Email: uuid.NewString() + "@example.test", AuditActor: &actor})
 	if createErr != nil {
 		t.Fatal(createErr)
@@ -196,6 +196,7 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 	users := NewUserRepository(db)
 	userService := service.NewUserService(users)
 	email := uuid.NewString() + "@example.test"
+	t.Cleanup(func() { clearAuditHumanFixture(t, db, email) })
 	ready := make(chan struct{}, 2)
 	gate := make(chan struct{})
 	bootstrap := service.NewUserService(gatedPrincipalCreate{UserRepository: users, ready: ready, release: gate})
@@ -225,7 +226,6 @@ func TestPrincipalPersistenceRefreshAndBootstrapPostgres(t *testing.T) {
 	if err != nil || user.GlobalRole != domain.GlobalRoleAdmin {
 		t.Fatalf("bootstrap did not create one admin: %+v %v", user, err)
 	}
-	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM principals WHERE id=$1`, user.ID) })
 	loaded, release := make(chan struct{}), make(chan struct{})
 	oidc := service.NewUserService(gatedPrincipalLookup{UserRepository: users, loaded: loaded, release: release})
 	refresh := make(chan error, 1)
@@ -362,7 +362,7 @@ func TestPrincipalPersistenceCookieGenerationPostgres(t *testing.T) {
 	if _, recheckErr := auth.RecheckHumanSession(ctx, oldHeaderRequest); recheckErr != nil {
 		t.Fatal(recheckErr)
 	}
-	actor := domain.AuditActor{PrincipalID: other.ID, RequestID: uuid.NewString()}
+	actor := domain.HumanAuditActor(other.ID, domain.AuditOriginOIDC, uuid.NewString())
 	if _, mutationErr := profiles.SetHumanStatus(ctx, owner.ID, domain.PrincipalStatusInactive, actor, time.Now()); mutationErr != nil {
 		t.Fatal(mutationErr)
 	}
@@ -512,7 +512,7 @@ func TestPrincipalPersistenceDisableVersusPrincipalWritersPostgres(t *testing.T)
 			t.Run(operation+"/"+order, func(t *testing.T) {
 				db, ctx := principalTestDB(t)
 				target := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
-				actor := domain.AuditActor{PrincipalID: target.ID, RequestID: uuid.NewString()}
+				actor := domain.HumanAuditActor(target.ID, domain.AuditOriginOIDC, uuid.NewString())
 				const issuer = "https://issuer.example"
 				subject := uuid.NewString()
 				projectID := uuid.NewString()
@@ -694,8 +694,8 @@ func TestPrincipalPersistenceAdministratorProtectionPostgres(t *testing.T) {
 	assertAdministratorPopulation(t, ctx, db, 1)
 
 	second := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
-	actor := domain.AuditActor{PrincipalID: first.ID, RequestID: uuid.NewString()}
-	otherActor := domain.AuditActor{PrincipalID: second.ID, RequestID: uuid.NewString()}
+	actor := domain.HumanAuditActor(first.ID, domain.AuditOriginOIDC, uuid.NewString())
+	otherActor := domain.HumanAuditActor(second.ID, domain.AuditOriginOIDC, uuid.NewString())
 	brokenActor := domain.AuditActor{PrincipalID: first.ID}
 	admin, user := domain.GlobalRoleAdmin, domain.GlobalRoleUser
 	name := "Must roll back"
@@ -766,9 +766,9 @@ func TestPrincipalPersistenceAdministratorProtectionPostgres(t *testing.T) {
 	}
 	patch.AuditActor = &brokenActor
 	_, auditUpdateErr := users.Update(ctx, first.ID, patch)
-	requirePrincipalSQLState(t, auditUpdateErr, "23514")
+	requireInvalidAuditEvent(t, auditUpdateErr)
 	_, auditDisableErr := users.SetHumanStatus(ctx, first.ID, domain.PrincipalStatusInactive, brokenActor, time.Now())
-	requirePrincipalSQLState(t, auditDisableErr, "23514")
+	requireInvalidAuditEvent(t, auditDisableErr)
 	assertUnchanged()
 	assertAdministratorPopulation(t, ctx, db, 2)
 
@@ -816,7 +816,8 @@ func TestPrincipalPersistenceAdministratorProtectionPostgres(t *testing.T) {
 	rows, err := db.QueryContext(ctx, `SELECT actor_principal_id,target_principal_id,operation,request_id,outcome,
 		metadata=CASE WHEN operation='human_user.disable' THEN '{"revoked_credential_count":2}'::jsonb ELSE '{}'::jsonb END
 		AND project_id IS NULL AND credential_id IS NULL
-		FROM audit_events WHERE target_principal_id IN ($1,$2) ORDER BY occurred_at`, first.ID, second.ID)
+		FROM audit_events WHERE target_principal_id IN ($1,$2) AND request_id IN ($3,$4) AND outcome='success'
+		ORDER BY occurred_at`, first.ID, second.ID, actor.RequestID, otherActor.RequestID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -883,7 +884,7 @@ func TestPrincipalPersistenceAdministratorConcurrencyPostgres(t *testing.T) {
 				}
 				if operation == "reactivate" {
 					candidate := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
-					actor := domain.AuditActor{PrincipalID: candidate.ID, RequestID: uuid.NewString()}
+					actor := domain.HumanAuditActor(candidate.ID, domain.AuditOriginOIDC, uuid.NewString())
 					users := NewUserRepository(db)
 					if _, disableErr := users.SetHumanStatus(ctx, candidate.ID, domain.PrincipalStatusInactive, actor, time.Now()); disableErr != nil {
 						t.Fatal(disableErr)
@@ -1020,7 +1021,7 @@ func runAdministratorMutation(ctx context.Context, db *sql.DB, target domain.Use
 	case "bootstrap-create", "bootstrap-promote":
 		return service.NewUserService(users).BootstrapAdmins(ctx, map[string]struct{}{target.Email: {}})
 	case "provision":
-		actor := domain.AuditActor{PrincipalID: provisionActorID, RequestID: uuid.NewString()}
+		actor := domain.HumanAuditActor(provisionActorID, domain.AuditOriginOIDC, uuid.NewString())
 		_, err := service.NewUserService(users).CreateUser(ctx, service.CreateUserInput{Email: target.Email, GlobalRole: string(role), AuditActor: &actor})
 		return err
 	case "disable", "reactivate":
@@ -1028,7 +1029,7 @@ func runAdministratorMutation(ctx context.Context, db *sql.DB, target domain.Use
 		if operation == "reactivate" {
 			status = domain.PrincipalStatusActive
 		}
-		_, err := users.SetHumanStatus(ctx, target.ID, status, domain.AuditActor{PrincipalID: target.ID, RequestID: uuid.NewString()}, time.Now())
+		_, err := users.SetHumanStatus(ctx, target.ID, status, domain.HumanAuditActor(target.ID, domain.AuditOriginOIDC, uuid.NewString()), time.Now())
 		return err
 	case "demote":
 		role = domain.GlobalRoleUser
@@ -1089,11 +1090,11 @@ type gatedPrincipalCreate struct {
 	release <-chan struct{}
 }
 
-func (gate gatedPrincipalCreate) Create(ctx context.Context, user domain.User) (domain.User, error) {
+func (gate gatedPrincipalCreate) CreateAudited(ctx context.Context, user domain.User, actor domain.AuditActor) (domain.User, error) {
 	gate.ready <- struct{}{}
 	select {
 	case <-gate.release:
-		return gate.UserRepository.Create(ctx, user)
+		return gate.UserRepository.CreateAudited(ctx, user, actor)
 	case <-ctx.Done():
 		return domain.User{}, ctx.Err()
 	}
@@ -1129,5 +1130,12 @@ func requirePrincipalSQLState(t *testing.T, err error, code string) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != code {
 		t.Fatalf("expected SQLSTATE %s, got %v", code, err)
+	}
+}
+
+func requireInvalidAuditEvent(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("expected invalid audit event, got %v", err)
 	}
 }

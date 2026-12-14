@@ -195,14 +195,12 @@ func (r *ArtifactLabelRepository) ListReleaseVersionsByJobID(ctx context.Context
 }
 
 func (r *ArtifactLabelRepository) CreateForArtifacts(ctx context.Context, params repository.CreateArtifactLabelsParams) ([]domain.VersionTag, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) ([]domain.VersionTag, error) {
+		return r.createForArtifacts(ctx, tx, params, false)
+	})
+}
 
+func (r *ArtifactLabelRepository) createForArtifacts(ctx context.Context, tx *sql.Tx, params repository.CreateArtifactLabelsParams, audited bool) ([]domain.VersionTag, error) {
 	targets, err := r.resolveTargets(ctx, tx, strings.TrimSpace(params.JobID), params.ArtifactIDs)
 	if err != nil {
 		return nil, err
@@ -211,21 +209,18 @@ func (r *ArtifactLabelRepository) CreateForArtifacts(ctx context.Context, params
 	for _, target := range targets {
 		switch params.Kind {
 		case domain.VersionTagKindVersion:
-			tag, createErr := r.insertArtifactVersion(ctx, tx, strings.TrimSpace(params.JobID), target, strings.TrimSpace(params.Value))
+			tag, createErr := r.insertArtifactVersion(ctx, tx, strings.TrimSpace(params.JobID), target, strings.TrimSpace(params.Value), audited)
 			if createErr != nil {
 				return nil, createErr
 			}
 			created = append(created, tag)
 		case domain.VersionTagKindChannel:
-			tag, createErr := r.upsertArtifactChannel(ctx, tx, strings.TrimSpace(params.JobID), target, strings.TrimSpace(params.Value))
+			tag, createErr := r.upsertArtifactChannel(ctx, tx, strings.TrimSpace(params.JobID), target, strings.TrimSpace(params.Value), audited)
 			if createErr != nil {
 				return nil, createErr
 			}
 			created = append(created, tag)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
 	}
 	return created, nil
 }
@@ -297,7 +292,7 @@ func (r *ArtifactLabelRepository) resolveTargets(ctx context.Context, tx *sql.Tx
 	return selected, nil
 }
 
-func (r *ArtifactLabelRepository) insertArtifactVersion(ctx context.Context, tx *sql.Tx, jobID string, target artifactLabelTarget, value string) (domain.VersionTag, error) {
+func (r *ArtifactLabelRepository) insertArtifactVersion(ctx context.Context, tx *sql.Tx, jobID string, target artifactLabelTarget, value string, audited bool) (domain.VersionTag, error) {
 	const query = `
 		INSERT INTO artifact_versions (id, package_id, artifact_id, version_text, created_at)
 		VALUES ($1, $2, $3, $4, NOW())
@@ -320,6 +315,11 @@ func (r *ArtifactLabelRepository) insertArtifactVersion(ctx context.Context, tx 
 			return domain.VersionTag{}, repository.ErrVersionTagConflict
 		}
 		return domain.VersionTag{}, err
+	}
+	if audited {
+		if auditErr := appendArtifactAudit(ctx, tx, artifactID, domain.AuditArtifactAssignVersion, createdAt); auditErr != nil {
+			return domain.VersionTag{}, auditErr
+		}
 	}
 	return toArtifactVersionTag(createdID, jobID, domain.VersionTagKindVersion, value, artifactID, createdAt), nil
 }
@@ -344,7 +344,7 @@ func (r *ArtifactLabelRepository) loadArtifactVersion(ctx context.Context, tx *s
 	return id, artifactID, createdAt, nil
 }
 
-func (r *ArtifactLabelRepository) upsertArtifactChannel(ctx context.Context, tx *sql.Tx, jobID string, target artifactLabelTarget, value string) (domain.VersionTag, error) {
+func (r *ArtifactLabelRepository) upsertArtifactChannel(ctx context.Context, tx *sql.Tx, jobID string, target artifactLabelTarget, value string, audited bool) (domain.VersionTag, error) {
 	const selectQuery = `
 		SELECT id, current_artifact_id, created_at, updated_at
 		FROM artifact_channels
@@ -360,22 +360,28 @@ func (r *ArtifactLabelRepository) upsertArtifactChannel(ctx context.Context, tx 
 		if !errors.Is(err, sql.ErrNoRows) {
 			return domain.VersionTag{}, err
 		}
-		const insertQuery = `
+		insertQuery := `
 			INSERT INTO artifact_channels (id, package_id, channel_name, current_artifact_id, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, NOW(), NOW())
-			RETURNING id, current_artifact_id, updated_at
-		`
+			VALUES ($1, $2, $3, $4, NOW(), NOW())`
+		if audited {
+			insertQuery += ` ON CONFLICT (package_id, channel_name) DO NOTHING`
+		}
+		insertQuery += ` RETURNING id, current_artifact_id, updated_at`
 		channelID = uuid.NewString()
-		if err := tx.QueryRowContext(ctx, insertQuery, channelID, target.PackageID, value, target.ArtifactID).Scan(&channelID, &currentArtifactID, &updatedAt); err != nil {
-			if isUniqueViolation(err) {
+		insertErr := tx.QueryRowContext(ctx, insertQuery, channelID, target.PackageID, value, target.ArtifactID).Scan(&channelID, &currentArtifactID, &updatedAt)
+		if insertErr == nil {
+			tag := toArtifactVersionTag(channelID, jobID, domain.VersionTagKindChannel, value, currentArtifactID, updatedAt)
+			return tag, r.recordChannelMove(ctx, tx, target, value, nil, updatedAt, audited)
+		}
+		if !errors.Is(insertErr, sql.ErrNoRows) {
+			if isUniqueViolation(insertErr) {
 				return domain.VersionTag{}, repository.ErrVersionTagConflict
 			}
-			return domain.VersionTag{}, err
-		}
-		if insertErr := r.insertChannelEvent(ctx, tx, target.PackageID, value, nil, target.ArtifactID); insertErr != nil {
 			return domain.VersionTag{}, insertErr
 		}
-		return toArtifactVersionTag(channelID, jobID, domain.VersionTagKindChannel, value, currentArtifactID, updatedAt), nil
+		if loadErr := tx.QueryRowContext(ctx, selectQuery, target.PackageID, value).Scan(&channelID, &currentArtifactID, &createdAt, &updatedAt); loadErr != nil {
+			return domain.VersionTag{}, loadErr
+		}
 	}
 	if currentArtifactID == target.ArtifactID {
 		return toArtifactVersionTag(channelID, jobID, domain.VersionTagKindChannel, value, currentArtifactID, updatedAt), nil
@@ -391,12 +397,27 @@ func (r *ArtifactLabelRepository) upsertArtifactChannel(ctx context.Context, tx 
 	if err := tx.QueryRowContext(ctx, updateQuery, target.PackageID, value, target.ArtifactID).Scan(&channelID, &currentArtifactID, &updatedAt); err != nil {
 		return domain.VersionTag{}, err
 	}
-	if insertErr := r.insertChannelEvent(ctx, tx, target.PackageID, value, &previousArtifactID, target.ArtifactID); insertErr != nil {
-		return domain.VersionTag{}, insertErr
-	}
-	return toArtifactVersionTag(channelID, jobID, domain.VersionTagKindChannel, value, currentArtifactID, updatedAt), nil
+	tag := toArtifactVersionTag(channelID, jobID, domain.VersionTagKindChannel, value, currentArtifactID, updatedAt)
+	return tag, r.recordChannelMove(ctx, tx, target, value, &previousArtifactID, updatedAt, audited)
 }
 
+func (r *ArtifactLabelRepository) recordChannelMove(ctx context.Context, tx *sql.Tx, target artifactLabelTarget, value string, previous *string, now time.Time, audited bool) error {
+	if err := r.insertChannelEvent(ctx, tx, target.PackageID, value, previous, target.ArtifactID); err != nil {
+		return err
+	}
+	if !audited {
+		return nil
+	}
+	return appendArtifactAudit(ctx, tx, target.ArtifactID, domain.AuditArtifactPromoteChannel, now)
+}
+
+func appendArtifactAudit(ctx context.Context, tx *sql.Tx, artifactID string, operation domain.AuditOperation, now time.Time) error {
+	var projectID string
+	if err := tx.QueryRowContext(ctx, `SELECT b.project_id FROM build_artifacts a JOIN builds b ON b.id=a.build_id WHERE a.id=$1`, artifactID).Scan(&projectID); err != nil {
+		return err
+	}
+	return appendResourceAudit(ctx, tx, domain.AuditTargetArtifact, artifactID, projectID, operation, now, domain.AuditAudienceProject)
+}
 func (r *ArtifactLabelRepository) insertChannelEvent(ctx context.Context, tx *sql.Tx, packageID string, value string, previousArtifactID *string, newArtifactID string) error {
 	const query = `
 		INSERT INTO artifact_channel_events (id, package_id, channel_name, previous_artifact_id, new_artifact_id, created_at)

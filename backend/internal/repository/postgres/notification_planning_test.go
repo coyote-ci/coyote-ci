@@ -40,7 +40,7 @@ func TestNotificationPlanHumanDisablePostgres(t *testing.T) {
 	db, ctx := principalTestDB(t)
 	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
 	owner := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
-	actor := domain.AuditActor{PrincipalID: admin.ID, RequestID: uuid.NewString()}
+	actor := domain.HumanAuditActor(admin.ID, domain.AuditOriginOIDC, uuid.NewString())
 	users, ledger, tokens := NewUserRepository(db), NewNotificationDeliveryRepository(db), NewAPITokenRepository(db)
 	now := time.Now().UTC()
 	for _, expiresAt := range []time.Time{now.Add(-time.Hour), now.Add(time.Hour)} {
@@ -101,7 +101,7 @@ func TestNotificationPlanHumanDisablePostgres(t *testing.T) {
 	assertDispatch(true)
 	brokenActor := domain.AuditActor{PrincipalID: admin.ID}
 	_, rollbackErr := users.SetHumanStatus(ctx, owner.ID, domain.PrincipalStatusInactive, brokenActor, now)
-	requirePrincipalSQLState(t, rollbackErr, "23514")
+	requireInvalidAuditEvent(t, rollbackErr)
 	assertDispatch(true)
 	if current, readErr := tokens.ListByUserID(ctx, owner.ID); readErr != nil || len(current) != 2 || current[0].RevokedAt != nil || current[1].RevokedAt != nil {
 		t.Fatalf("audit rollback changed credentials: %v", readErr)
@@ -244,7 +244,7 @@ func TestNotificationPlanHumanLockOrderPostgres(t *testing.T) {
 			}
 			disable := func() {
 				_, disableErr := NewUserRepository(disableDB).SetHumanStatus(ctx, owner.ID, domain.PrincipalStatusInactive,
-					domain.AuditActor{PrincipalID: admin.ID, RequestID: uuid.NewString()}, time.Now())
+					domain.HumanAuditActor(admin.ID, domain.AuditOriginOIDC, uuid.NewString()), time.Now())
 				disableResult <- disableErr
 			}
 			if planFirst {

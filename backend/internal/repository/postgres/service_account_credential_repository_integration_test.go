@@ -22,7 +22,7 @@ func TestMachineCredentialLifecyclePostgres(t *testing.T) {
 	db, ctx := principalTestDB(t)
 	accounts := NewServiceAccountRepository(db)
 	independent := NewServiceAccountRepository(db)
-	actor := domain.AuditActor{PrincipalID: uuid.NewString(), RequestID: uuid.NewString()}
+	actor := domain.HumanAuditActor(uuid.NewString(), domain.AuditOriginOIDC, uuid.NewString())
 	brokenAudit := domain.AuditActor{PrincipalID: actor.PrincipalID}
 	accountID, unrelatedID := uuid.NewString(), uuid.NewString()
 	t.Cleanup(func() {

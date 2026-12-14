@@ -25,11 +25,11 @@ func (r bootstrapUserRepository) GetByEmail(ctx context.Context, email string) (
 	return r.UserRepository.GetByEmail(ctx, email)
 }
 
-func (r bootstrapUserRepository) Create(ctx context.Context, user domain.User) (domain.User, error) {
+func (r bootstrapUserRepository) CreateAudited(ctx context.Context, user domain.User, actor domain.AuditActor) (domain.User, error) {
 	if r.create != nil {
 		return r.create(ctx, user)
 	}
-	return r.UserRepository.Create(ctx, user)
+	return r.UserRepository.CreateAudited(ctx, user, actor)
 }
 
 func (r bootstrapUserRepository) Update(ctx context.Context, id string, patch repository.UserPatch) (domain.User, error) {
@@ -359,7 +359,7 @@ func TestProjectMembershipService_AddUpdateListDelete(t *testing.T) {
 		t.Fatalf("unexpected members: %+v", members)
 	}
 
-	err = membershipService.DeleteProjectMembership(ctx, project.ID, user.ID)
+	err = membershipService.DeleteProjectMembership(ctx, project.ID, user.ID, domain.AuditActor{})
 	if err != nil {
 		t.Fatalf("delete membership failed: %v", err)
 	}

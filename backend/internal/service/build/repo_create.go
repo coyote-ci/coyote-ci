@@ -27,6 +27,7 @@ type CreateRepoBuildInput struct {
 	PipelinePath       string
 	Trigger            *CreateBuildTriggerInput
 	RepositoryIdentity *domain.RepositoryIdentitySnapshot
+	PersistInitialJob  InitialJobBuildWriter
 }
 
 const pipelineFilePath = ".coyote/pipeline.yml"
@@ -142,7 +143,7 @@ func (s *BuildService) CreateBuildFromRepo(ctx context.Context, input CreateRepo
 	}
 	build = domain.NormalizeBuildMetadata(build)
 
-	queuedBuild, err := s.persistPipelineBuild(ctx, build, steps, input.Trigger)
+	queuedBuild, err := s.persistPipelineBuild(ctx, build, steps, input.Trigger, input.PersistInitialJob)
 	if err != nil {
 		return domain.Build{}, err
 	}

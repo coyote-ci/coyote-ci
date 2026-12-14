@@ -43,7 +43,7 @@ func (h *NotificationHandler) CreateSubscription(w http.ResponseWriter, r *http.
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	subscription, err := h.admin.CreateSubscription(r.Context(), service.CreateNotificationSubscriptionInput{
+	subscription, err := h.admin.CreateSubscription(requestAuditContext(w, r, h.authMode), service.CreateNotificationSubscriptionInput{
 		TargetID:  req.TargetID,
 		ProjectID: req.ProjectID,
 		JobID:     req.JobID,
@@ -66,7 +66,7 @@ func (h *NotificationHandler) UpdateSubscription(w http.ResponseWriter, r *http.
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	subscription, err := h.admin.UpdateSubscription(r.Context(), strings.TrimSpace(chi.URLParam(r, "subscriptionID")), service.UpdateNotificationSubscriptionInput{
+	subscription, err := h.admin.UpdateSubscription(requestAuditContext(w, r, h.authMode), strings.TrimSpace(chi.URLParam(r, "subscriptionID")), service.UpdateNotificationSubscriptionInput{
 		Enabled: req.Enabled,
 	})
 	if err != nil {
@@ -80,7 +80,7 @@ func (h *NotificationHandler) DeleteSubscription(w http.ResponseWriter, r *http.
 	if !h.authorizeAdmin(w, r) {
 		return
 	}
-	if err := h.admin.DeleteSubscription(r.Context(), strings.TrimSpace(chi.URLParam(r, "subscriptionID"))); err != nil {
+	if err := h.admin.DeleteSubscription(requestAuditContext(w, r, h.authMode), strings.TrimSpace(chi.URLParam(r, "subscriptionID"))); err != nil {
 		h.writeNotificationError(w, err)
 		return
 	}

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -305,13 +306,41 @@ func (h *UserHandler) canManageUsers(r *http.Request) bool {
 }
 
 func (h *UserHandler) administratorAuditActor(w http.ResponseWriter, r *http.Request) *domain.AuditActor {
-	if h.authMode == auth.ModeDisabled {
-		return nil
-	}
-	principal, _ := auth.PrincipalFromContext(r.Context())
+	actor := requestAuditActor(w, r, h.authMode)
+	return &actor
+}
+
+func requestAuditActor(w http.ResponseWriter, r *http.Request, mode auth.Mode) domain.AuditActor {
 	requestID := middleware.GetReqID(r.Context())
 	w.Header().Set("X-Request-ID", requestID)
-	return &domain.AuditActor{PrincipalID: principal.ID, RequestID: requestID}
+	if mode == auth.ModeDisabled {
+		return domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: requestID}
+	}
+	principal, _ := auth.PrincipalFromContext(r.Context())
+	method, _ := auth.CurrentAuthMethod(r.Context())
+	if method == auth.MethodAPIToken {
+		credential, found := auth.CurrentCredential(r.Context())
+		if found && credential.Kind == auth.CredentialHumanPAT && principal.APIToken != nil && principal.APIToken.ID == credential.ID {
+			actor := domain.HumanAuditActor(principal.ID, domain.AuditOriginHumanPAT, requestID)
+			actor.CredentialID = credential.ID
+			return actor
+		}
+	}
+	return domain.HumanAuditActor(principal.ID, interactiveAuditOrigin(method), requestID)
+}
+
+func requestAuditContext(w http.ResponseWriter, r *http.Request, mode auth.Mode) context.Context {
+	return domain.WithAuditActor(r.Context(), requestAuditActor(w, r, normalizedAuthMode(mode)))
+}
+
+func interactiveAuditOrigin(method auth.Method) domain.AuditOrigin {
+	switch method {
+	case auth.MethodOIDC:
+		return domain.AuditOriginOIDC
+	case auth.MethodHeader:
+		return domain.AuditOriginTrustedHeader
+	}
+	return ""
 }
 
 func (h *UserHandler) writeUserError(w http.ResponseWriter, err error) {

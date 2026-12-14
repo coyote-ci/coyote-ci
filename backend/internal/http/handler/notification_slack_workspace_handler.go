@@ -84,7 +84,7 @@ func (h *NotificationHandler) PutSlackWorkspaceIntegration(w http.ResponseWriter
 	if req.ReplaceExisting != nil {
 		replace = *req.ReplaceExisting
 	}
-	integration, err := h.slackAdmin.Connect(r.Context(), service.ConnectSlackWorkspaceIntegrationInput{
+	integration, err := h.slackAdmin.Connect(requestAuditContext(w, r, h.authMode), service.ConnectSlackWorkspaceIntegrationInput{
 		BotToken:        req.BotToken,
 		ReplaceExisting: replace,
 	})
@@ -122,7 +122,7 @@ func (h *NotificationHandler) PatchSlackWorkspaceIntegration(w http.ResponseWrit
 		return
 	}
 
-	integration, err := h.slackAdmin.SetEnabled(r.Context(), req.Enabled)
+	integration, err := h.slackAdmin.SetEnabled(requestAuditContext(w, r, h.authMode), req.Enabled)
 	if err != nil {
 		h.writeSlackWorkspaceIntegrationError(w, err)
 		return
@@ -174,7 +174,7 @@ func (h *NotificationHandler) DeleteSlackWorkspaceIntegration(w http.ResponseWri
 		return
 	}
 
-	if err := h.slackAdmin.Disconnect(r.Context()); err != nil {
+	if err := h.slackAdmin.Disconnect(requestAuditContext(w, r, h.authMode)); err != nil {
 		h.writeSlackWorkspaceIntegrationError(w, err)
 		return
 	}

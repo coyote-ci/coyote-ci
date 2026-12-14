@@ -168,7 +168,7 @@ func (h *VersionTagHandler) CreateJobVersionTags(w http.ResponseWriter, r *http.
 		}
 		req.Kind = string(kind)
 	}
-	tags, err := h.service.CreateVersionTags(r.Context(), jobID, versiontagsvc.CreateVersionTagsInput{
+	tags, err := h.service.CreateOperatorVersionTags(requestAuditContext(w, r, h.authMode), jobID, versiontagsvc.CreateVersionTagsInput{
 		Kind:                   req.Kind,
 		Version:                req.Version,
 		ArtifactIDs:            req.ArtifactIDs,

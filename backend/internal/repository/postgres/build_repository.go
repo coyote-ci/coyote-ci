@@ -229,6 +229,22 @@ func (r *BuildRepository) CreateQueuedPlan(ctx context.Context, build domain.Bui
 		return domain.Build{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	created, err := insertQueuedPlan(ctx, tx, build, steps, jobs, outputs)
+	if err != nil {
+		return domain.Build{}, err
+	}
+	if _, explicit := domain.AuditActorFromContext(ctx); explicit && created.RerunOfBuildID != nil {
+		if auditErr := appendReplayAudit(ctx, tx, created, jobs); auditErr != nil {
+			return domain.Build{}, auditErr
+		}
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.Build{}, commitErr
+	}
+	return created, nil
+}
+
+func insertQueuedPlan(ctx context.Context, tx *sql.Tx, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
 	created, err := insertQueuedBuild(ctx, tx, build, steps)
 	if err != nil {
 		return domain.Build{}, err
@@ -239,10 +255,26 @@ func (r *BuildRepository) CreateQueuedPlan(ctx context.Context, build domain.Bui
 	if outputsErr := insertExecutionOutputs(ctx, tx, outputs); outputsErr != nil {
 		return domain.Build{}, outputsErr
 	}
-	if commitErr := tx.Commit(); commitErr != nil {
-		return domain.Build{}, commitErr
-	}
 	return created, nil
+}
+
+func appendReplayAudit(ctx context.Context, tx *sql.Tx, created domain.Build, jobs []domain.ExecutionJob) error {
+	sourceID := *created.RerunOfBuildID
+	var projectID string
+	if err := tx.QueryRowContext(ctx, `SELECT project_id FROM builds WHERE id=$1`, sourceID).Scan(&projectID); err != nil {
+		return err
+	}
+	if projectID != created.ProjectID {
+		return domain.ErrInvalidAuditEvent
+	}
+	if len(jobs) == 1 && jobs[0].RetryOfJobID != nil {
+		var jobID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM build_jobs WHERE id=$1 AND build_id=$2`, *jobs[0].RetryOfJobID, sourceID).Scan(&jobID); err != nil {
+			return err
+		}
+		return appendResourceAudit(ctx, tx, domain.AuditTargetExecutionJob, jobID, projectID, domain.AuditExecutionJobRetry, created.CreatedAt, domain.AuditAudienceProject)
+	}
+	return appendResourceAudit(ctx, tx, domain.AuditTargetBuild, sourceID, projectID, domain.AuditBuildReplay, created.CreatedAt, domain.AuditAudienceProject)
 }
 
 func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {

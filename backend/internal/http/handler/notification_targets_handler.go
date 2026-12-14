@@ -127,7 +127,7 @@ func (h *NotificationHandler) CreateTarget(w http.ResponseWriter, r *http.Reques
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	target, err := h.admin.CreateTarget(r.Context(), service.CreateNotificationTargetInput{
+	target, err := h.admin.CreateTarget(requestAuditContext(w, r, h.authMode), service.CreateNotificationTargetInput{
 		Type:       req.Type,
 		Name:       req.Name,
 		Address:    req.Address,
@@ -154,7 +154,7 @@ func (h *NotificationHandler) UpdateTarget(w http.ResponseWriter, r *http.Reques
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	target, err := h.admin.UpdateTarget(r.Context(), strings.TrimSpace(chi.URLParam(r, "targetID")), service.UpdateNotificationTargetInput{
+	target, err := h.admin.UpdateTarget(requestAuditContext(w, r, h.authMode), strings.TrimSpace(chi.URLParam(r, "targetID")), service.UpdateNotificationTargetInput{
 		Name:       req.Name,
 		Address:    req.Address,
 		WebhookURL: req.WebhookURL,
@@ -171,7 +171,7 @@ func (h *NotificationHandler) DeleteTarget(w http.ResponseWriter, r *http.Reques
 	if !h.authorizeAdmin(w, r) {
 		return
 	}
-	if err := h.admin.DeleteTarget(r.Context(), strings.TrimSpace(chi.URLParam(r, "targetID"))); err != nil {
+	if err := h.admin.DeleteTarget(requestAuditContext(w, r, h.authMode), strings.TrimSpace(chi.URLParam(r, "targetID"))); err != nil {
 		h.writeNotificationError(w, err)
 		return
 	}

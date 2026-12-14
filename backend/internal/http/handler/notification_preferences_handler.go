@@ -71,7 +71,7 @@ func (h *NotificationHandler) SetNotificationDefaults(w http.ResponseWriter, r *
 		return
 	}
 
-	state, err := h.admin.SetNotificationDefaults(r.Context(), req.DefaultCommitAuthorFailureEmailEnabled, req.DefaultCommitAuthorSuccessEmailEnabled)
+	state, err := h.admin.SetNotificationDefaults(requestAuditContext(w, r, h.authMode), req.DefaultCommitAuthorFailureEmailEnabled, req.DefaultCommitAuthorSuccessEmailEnabled)
 	if err != nil {
 		h.writeNotificationError(w, err)
 		return

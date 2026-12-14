@@ -12,11 +12,16 @@ import (
 )
 
 type SlackWorkspaceIntegrationRepository struct {
-	db *sql.DB
+	db    *sql.DB
+	audit bool
 }
 
 func NewSlackWorkspaceIntegrationRepository(db *sql.DB) *SlackWorkspaceIntegrationRepository {
 	return &SlackWorkspaceIntegrationRepository{db: db}
+}
+
+func NewAuditedSlackWorkspaceIntegrationRepository(db *sql.DB) *SlackWorkspaceIntegrationRepository {
+	return &SlackWorkspaceIntegrationRepository{db: db, audit: true}
 }
 
 const slackWorkspaceIntegrationColumns = `id::text, workspace_id, workspace_name, workspace_url, bot_id, authed_user_id, app_id, bot_token_secret, enabled, connected_at, last_tested_at, last_test_succeeded, created_at, updated_at, (SELECT COUNT(*) FROM user_slack_identities WHERE slack_workspace_integration_id = slack_workspace_integrations.id)::int AS linked_identity_count`
@@ -104,6 +109,9 @@ func (r *SlackWorkspaceIntegrationRepository) ConnectOrReplace(ctx context.Conte
 			}
 			return domain.SlackWorkspaceIntegration{}, createErr
 		}
+		if auditErr := r.appendAudit(ctx, tx, created.ID, domain.AuditSlackWorkspaceConnect, created.CreatedAt); auditErr != nil {
+			return domain.SlackWorkspaceIntegration{}, auditErr
+		}
 		if commitErr := tx.Commit(); commitErr != nil {
 			return domain.SlackWorkspaceIntegration{}, commitErr
 		}
@@ -113,6 +121,12 @@ func (r *SlackWorkspaceIntegrationRepository) ConnectOrReplace(ctx context.Conte
 
 	if existing.WorkspaceID != candidate.WorkspaceID && !replaceDifferentWorkspace {
 		return domain.SlackWorkspaceIntegration{}, repository.ErrSlackWorkspaceIntegrationReplaceRequired
+	}
+	if r.audit && existing.WorkspaceID == candidate.WorkspaceID && existing.BotTokenSecret == candidate.BotTokenSecret &&
+		sameProjectDescription(existing.WorkspaceName, candidate.WorkspaceName) && sameProjectDescription(existing.WorkspaceURL, candidate.WorkspaceURL) &&
+		sameProjectDescription(existing.BotID, candidate.BotID) && sameProjectDescription(existing.AuthedUserID, candidate.AuthedUserID) &&
+		sameProjectDescription(existing.AppID, candidate.AppID) {
+		return existing, nil
 	}
 	if existing.WorkspaceID != candidate.WorkspaceID {
 		linkedCount, countErr := countLinkedSlackIdentitiesTx(ctx, tx, existing.ID)
@@ -160,6 +174,9 @@ func (r *SlackWorkspaceIntegrationRepository) ConnectOrReplace(ctx context.Conte
 		}
 		return domain.SlackWorkspaceIntegration{}, updateErr
 	}
+	if auditErr := r.appendAudit(ctx, tx, updated.ID, domain.AuditSlackWorkspaceConnect, updated.UpdatedAt); auditErr != nil {
+		return domain.SlackWorkspaceIntegration{}, auditErr
+	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return domain.SlackWorkspaceIntegration{}, commitErr
 	}
@@ -168,6 +185,27 @@ func (r *SlackWorkspaceIntegrationRepository) ConnectOrReplace(ctx context.Conte
 }
 
 func (r *SlackWorkspaceIntegrationRepository) SetEnabled(ctx context.Context, enabled bool, updatedAt time.Time) (domain.SlackWorkspaceIntegration, error) {
+	if r.audit {
+		return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.SlackWorkspaceIntegration, error) {
+			current, err := scanSlackWorkspaceIntegration(tx.QueryRowContext(ctx, `SELECT `+slackWorkspaceIntegrationColumns+`
+				FROM slack_workspace_integrations WHERE singleton = TRUE FOR UPDATE`))
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.SlackWorkspaceIntegration{}, repository.ErrSlackWorkspaceIntegrationNotFound
+			}
+			if err != nil || current.Enabled == enabled {
+				return current, err
+			}
+			updated, updateErr := setSlackWorkspaceEnabled(ctx, tx, enabled, updatedAt)
+			if updateErr != nil {
+				return domain.SlackWorkspaceIntegration{}, updateErr
+			}
+			return updated, r.appendAudit(ctx, tx, updated.ID, domain.AuditSlackWorkspaceUpdate, updatedAt)
+		})
+	}
+	return setSlackWorkspaceEnabled(ctx, r.db, enabled, updatedAt)
+}
+
+func setSlackWorkspaceEnabled(ctx context.Context, db projectQuerier, enabled bool, updatedAt time.Time) (domain.SlackWorkspaceIntegration, error) {
 	const query = `
 		UPDATE slack_workspace_integrations
 		SET enabled = $1,
@@ -176,7 +214,7 @@ func (r *SlackWorkspaceIntegrationRepository) SetEnabled(ctx context.Context, en
 		RETURNING ` + slackWorkspaceIntegrationColumns + `
 	`
 
-	integration, err := scanSlackWorkspaceIntegration(r.db.QueryRowContext(ctx, query, enabled, updatedAt))
+	integration, err := scanSlackWorkspaceIntegration(db.QueryRowContext(ctx, query, enabled, updatedAt))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.SlackWorkspaceIntegration{}, repository.ErrSlackWorkspaceIntegrationNotFound
@@ -246,11 +284,21 @@ func (r *SlackWorkspaceIntegrationRepository) Delete(ctx context.Context) error 
 	if rows == 0 {
 		return repository.ErrSlackWorkspaceIntegrationNotFound
 	}
+	if auditErr := r.appendAudit(ctx, tx, integration.ID, domain.AuditSlackWorkspaceDisconnect, time.Now()); auditErr != nil {
+		return auditErr
+	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return commitErr
 	}
 	committed = true
 	return nil
+}
+
+func (r *SlackWorkspaceIntegrationRepository) appendAudit(ctx context.Context, tx *sql.Tx, id string, op domain.AuditOperation, now time.Time) error {
+	if !r.audit {
+		return nil
+	}
+	return appendResourceAudit(ctx, tx, domain.AuditTargetSlackWorkspace, id, "", op, now, domain.AuditAudienceSystem)
 }
 
 type slackWorkspaceIntegrationScanner interface {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,8 +24,8 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 	users := NewUserRepository(db)
 	repo := NewAPITokenRepository(db)
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	userID, tokenID := uuid.NewString(), uuid.NewString()
-	actor := domain.AuditActor{PrincipalID: userID, RequestID: uuid.NewString()}
+	userID, tokenID := "a"+uuid.NewString()[1:], "a"+uuid.NewString()[1:]
+	actor := domain.HumanAuditActor(userID, domain.AuditOriginOIDC, uuid.NewString())
 	broken := domain.AuditActor{PrincipalID: userID}
 	if _, createErr := users.Create(ctx, domain.User{ID: userID, Email: userID + "@example.test", GlobalRole: domain.GlobalRoleUser, CreatedAt: now, UpdatedAt: now}); createErr != nil {
 		t.Fatal(createErr)
@@ -41,7 +42,7 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 	token := domain.APIToken{ID: tokenID, UserID: userID, Name: "audit fixture", Scopes: domain.APITokenScopes(),
 		TokenHash: service.HashAPIToken(plaintext), TokenPrefix: "fixture", CreatedAt: now, UpdatedAt: now}
 	_, issueErr := repo.CreateAudited(ctx, token, broken)
-	requirePrincipalSQLState(t, issueErr, "23514")
+	requireInvalidAuditEvent(t, issueErr)
 	if _, lookupErr := repo.GetByHash(ctx, token.TokenHash); !errors.Is(lookupErr, repository.ErrAPITokenNotFound) {
 		t.Fatal("failed audit must roll back issuance")
 	}
@@ -94,13 +95,16 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 	if _, updateErr := db.ExecContext(ctx, `UPDATE principals SET global_role='user' WHERE id=$1`, userID); updateErr != nil {
 		t.Fatal(updateErr)
 	}
-	requirePrincipalSQLState(t, repo.RevokeAudited(ctx, userID, tokenID, now.Add(time.Second), broken), "23514")
+	requireInvalidAuditEvent(t, repo.RevokeAudited(ctx, userID, tokenID, now.Add(time.Second), broken))
 	if persisted, lookupErr := repo.GetByHash(ctx, token.TokenHash); lookupErr != nil || persisted.RevokedAt != nil {
 		t.Fatal("failed audit must roll back revocation")
 	}
 	completed := make(chan error, 2)
+	uppercaseUserID, uppercaseTokenID := strings.ToUpper(userID), strings.ToUpper(tokenID)
 	for range 2 {
-		go func() { completed <- repo.RevokeAudited(ctx, userID, tokenID, now.Add(time.Second), actor) }()
+		go func() {
+			completed <- repo.RevokeAudited(ctx, uppercaseUserID, uppercaseTokenID, now.Add(time.Second), actor)
+		}()
 	}
 	for range 2 {
 		if revokeErr := <-completed; revokeErr != nil {
@@ -121,7 +125,7 @@ func TestAPITokenAuditedLifecyclePostgres(t *testing.T) {
 	}
 	var issuedCount, revokedCount, total int
 	if lookupErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE operation='human_pat.issue' AND metadata='{"scopes":["artifact:read","build:cancel","build:logs","build:read","build:run","channel:promote","project:read","version:assign"]}'::jsonb),
-		COUNT(*) FILTER (WHERE operation='human_pat.revoke' AND metadata='{}'::jsonb), COUNT(*)
+		COUNT(*) FILTER (WHERE operation='human_pat.revoke' AND target_id=$2 AND metadata='{}'::jsonb), COUNT(*)
 		FROM audit_events WHERE actor_principal_id=$1 AND target_principal_id=$1 AND credential_id=$2 AND request_id=$3 AND outcome='success'`,
 		userID, tokenID, actor.RequestID).Scan(&issuedCount, &revokedCount, &total); lookupErr != nil || issuedCount != 1 || revokedCount != 1 || total != 2 {
 		t.Fatalf("expected one surviving event per operation, got issue=%d revoke=%d total=%d: %v", issuedCount, revokedCount, total, lookupErr)
@@ -169,7 +173,7 @@ func TestAPITokenIssuanceLocksPrincipalPostgres(t *testing.T) {
 			disabled := make(chan error, 1)
 			go func() {
 				_, disableErr := NewUserRepository(mutator).SetHumanStatus(ctx, owner.ID, domain.PrincipalStatusInactive,
-					domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()}, now)
+					domain.HumanAuditActor(owner.ID, domain.AuditOriginOIDC, uuid.NewString()), now)
 				disabled <- disableErr
 			}()
 			waitForHumanAuthBlock(t, ctx, db, mutatorPID, blockerPID)
@@ -181,7 +185,7 @@ func TestAPITokenIssuanceLocksPrincipalPostgres(t *testing.T) {
 				repo := NewAPITokenRepository(issuer)
 				var issueErr error
 				if audited {
-					_, issueErr = repo.CreateAudited(ctx, token, domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()})
+					_, issueErr = repo.CreateAudited(ctx, token, domain.HumanAuditActor(owner.ID, domain.AuditOriginOIDC, uuid.NewString()))
 				} else {
 					_, issueErr = repo.Create(ctx, token)
 				}
@@ -252,7 +256,7 @@ func TestAPITokenIssuanceBeforeDeactivationPostgres(t *testing.T) {
 			go func() {
 				repo := NewAPITokenRepository(issuer)
 				if audited {
-					_, issueErr := repo.CreateAudited(ctx, token, domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()})
+					_, issueErr := repo.CreateAudited(ctx, token, domain.HumanAuditActor(owner.ID, domain.AuditOriginOIDC, uuid.NewString()))
 					issued <- issueErr
 					return
 				}
@@ -263,7 +267,7 @@ func TestAPITokenIssuanceBeforeDeactivationPostgres(t *testing.T) {
 			deactivated := make(chan error, 1)
 			go func() {
 				_, mutationErr := NewUserRepository(mutator).SetHumanStatus(ctx, owner.ID, domain.PrincipalStatusInactive,
-					domain.AuditActor{PrincipalID: owner.ID, RequestID: uuid.NewString()}, now)
+					domain.HumanAuditActor(owner.ID, domain.AuditOriginOIDC, uuid.NewString()), now)
 				deactivated <- mutationErr
 			}()
 			waitForHumanAuthBlock(t, ctx, db, mutatorPID, issuerPID)

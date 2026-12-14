@@ -366,7 +366,14 @@ func moveChannel(ctx context.Context, tx *sql.Tx, release domain.ApplicationRele
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO application_channel_events (id, channel_id, previous_release_id, new_release_id, actor_user_id, reason) VALUES ($1,$2,$3,$4,$5,$6)`, uuid.NewString(), channelID.String, nullableSQLString(prior), release.ID, actorUserID, reason)
-	return err
+	if err != nil || name != "stable" {
+		return err
+	}
+	if _, explicit := domain.AuditActorFromContext(ctx); !explicit {
+		return nil
+	}
+	return appendResourceAudit(ctx, tx, domain.AuditTargetApplicationRelease, release.ID, release.ProjectID,
+		domain.AuditApplicationReleasePromote, time.Now(), domain.AuditAudienceProject)
 }
 
 func (r *ApplicationReleaseRepository) listOutputs(ctx context.Context, releaseID string) ([]domain.ApplicationReleaseOutput, error) {

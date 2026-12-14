@@ -272,6 +272,11 @@ func (s *SCMAdminService) RefreshRegisteredRepository(ctx context.Context, id st
 	}
 	now := s.now().UTC()
 	updated := mapGitHubRepositoryRegistration(registration.ID, registration.ConnectionID, resolvedRepository, registration.CreatedAt, now, now)
+	if audited, ok := s.repositories.(interface {
+		RefreshAudited(context.Context, domain.SCMRepositoryRegistration) (domain.SCMRepositoryRegistration, error)
+	}); ok {
+		return audited.RefreshAudited(ctx, updated)
+	}
 	return s.repositories.Update(ctx, updated)
 }
 

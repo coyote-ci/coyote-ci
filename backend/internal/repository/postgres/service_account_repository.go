@@ -161,7 +161,8 @@ func (repo *ServiceAccountRepository) GrantViewer(ctx context.Context, id string
 			return domain.ProjectMembership{}, mapProjectMembershipWriteError(err)
 		}
 		event := serviceAccountEvent(actor, id, domain.AuditServiceAccountGrant, now)
-		event.ProjectID = &projectID
+		event.Target = domain.MembershipAuditTarget(id)
+		event.ProjectID, event.Audience = projectID, domain.AuditAudienceProject
 		return grant, appendAuditEvent(ctx, tx, event)
 	})
 }
@@ -180,7 +181,8 @@ func (repo *ServiceAccountRepository) RemoveGrant(ctx context.Context, id string
 			return false, countErr
 		}
 		event := serviceAccountEvent(actor, id, domain.AuditServiceAccountRemove, now)
-		event.ProjectID = &projectID
+		event.Target = domain.MembershipAuditTarget(id)
+		event.ProjectID, event.Audience = projectID, domain.AuditAudienceProject
 		return true, appendAuditEvent(ctx, tx, event)
 	})
 	return err
@@ -233,5 +235,5 @@ func serviceAccountTransaction[T any](ctx context.Context, db *sql.DB, mutate fu
 }
 
 func serviceAccountEvent(actor domain.AuditActor, id string, operation domain.AuditOperation, now time.Time) domain.AuditEvent {
-	return domain.AuditEvent{Actor: actor, TargetPrincipalID: id, Operation: operation, Outcome: "success", OccurredAt: now}
+	return domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(id), operation, now)
 }

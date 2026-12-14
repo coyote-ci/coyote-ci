@@ -64,7 +64,7 @@ func (s *BuildService) RetryJob(ctx context.Context, jobID string) (RetryJobResu
 	if snapshotErr != nil {
 		return RetryJobResult{}, snapshotErr
 	}
-	if snapshot != nil {
+	if snapshot != nil || s.canAdmitAuditedReplay(ctx) {
 		job := cloneRetryJobAttempt(failedJob, newBuild.ID, newStep, now)
 		outputs, outputErr := s.outputsForReplay(ctx, map[string]string{failedJob.ID: job.ID}, newBuild.ID)
 		if outputErr != nil {
@@ -260,7 +260,7 @@ func (s *BuildService) RerunBuild(ctx context.Context, buildID string) (domain.B
 		profiled = profiled || snapshot != nil
 		newSteps = append(newSteps, step)
 	}
-	if profiled {
+	if profiled || s.canAdmitAuditedReplay(ctx) {
 		jobs, planErr := s.executionPlanner.Plan(newBuild, newSteps, s.resolveExecutionImage(newBuild))
 		if planErr != nil {
 			return domain.Build{}, planErr

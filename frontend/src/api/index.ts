@@ -1,4 +1,12 @@
 export {
+  listOIDCRegistrations,
+  readOIDCApproval,
+  writeOIDCApproval,
+  type ApprovalMethod,
+  type OIDCApproval,
+} from "./oidcApprovalClient";
+
+export {
   APIError,
   formatAPIErrorMessage,
   isAPIErrorStatus,

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
   fireEvent,
@@ -25,6 +25,7 @@ import {
   listUsers,
   reactivateUser,
   updateUser,
+  type OIDCApproval,
 } from "../api";
 
 vi.mock("../api", async () => {
@@ -67,8 +68,15 @@ function deferred<Value>() {
 }
 
 function AuthState() {
-  const { currentUser, authStatus } = useAuth();
-  return <output aria-label="Session">{currentUser?.id ?? authStatus}</output>;
+  const { currentUser, authStatus, refreshCurrentUser } = useAuth();
+  return (
+    <>
+      <output aria-label="Session">{currentUser?.id ?? authStatus}</output>
+      <button onClick={() => void refreshCurrentUser()}>
+        Refresh test session
+      </button>
+    </>
+  );
 }
 
 function renderPage(mode: "oidc" | "header" | "disabled" = "oidc") {
@@ -603,4 +611,333 @@ describe("UsersPage", () => {
       expect(listProjects).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("OIDC first-binding approvals", () => {
+  const path = `/api/users/${admin.id}/oidc-approval`;
+  const registration = {
+    id: "research",
+    label: "Research SSO",
+    issuer: "https://id.example",
+    tenant: "research-scope",
+    approval_methods: ["verified_email", "exact_subject"],
+  };
+  const emailApproval: OIDCApproval = {
+    registration_id: registration.id,
+    tenant: registration.tenant,
+    method: "verified_email",
+  };
+
+  function mockApprovalAPI(initial: OIDCApproval | null = null) {
+    let approval = initial;
+    const state = {
+      registrations: [registration],
+      readError: 0,
+      registrationsError: 0,
+      writeError: 0,
+      writeMessage: "invalid OIDC approval for the active registration",
+      delayedWrite: undefined as Promise<Response> | undefined,
+      delayedRead: undefined as Promise<Response> | undefined,
+    };
+    const fail = (status: number, message: string) =>
+      Response.json(
+        {
+          error: {
+            code: status === 409 ? "conflict" : "invalid_request",
+            message,
+          },
+        },
+        { status },
+      );
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url, init) => {
+        if (url === "/api/admin/oidc/registrations") {
+          return state.registrationsError
+            ? fail(state.registrationsError, "registrations unavailable")
+            : Response.json({ data: state.registrations });
+        }
+        if (url !== path) throw new Error(`Unexpected request: ${String(url)}`);
+        if (init?.method === "PUT" || init?.method === "DELETE") {
+          if (state.delayedWrite) return state.delayedWrite;
+          if (state.writeError)
+            return fail(state.writeError, state.writeMessage);
+          approval =
+            init.method === "DELETE" ? null : JSON.parse(String(init.body));
+          return new Response(null, { status: 204 });
+        }
+        if (state.delayedRead) return state.delayedRead;
+        return state.readError
+          ? fail(state.readError, "approval unavailable")
+          : Response.json({ data: { approval } });
+      });
+    return { state, fetchMock };
+  }
+
+  async function openApprovals() {
+    fireEvent.click(
+      await screen.findByRole("button", { name: "OIDC approval" }),
+    );
+    return within(
+      screen.getByRole("region", { name: `OIDC approval for ${admin.email}` }),
+    );
+  }
+
+  function selectRegistration(panel: ReturnType<typeof within>) {
+    fireEvent.change(
+      panel.getByLabelText("Registration and onboarding scope"),
+      { target: { value: registration.id } },
+    );
+  }
+
+  function submitEmail(panel: ReturnType<typeof within>) {
+    selectRegistration(panel);
+    fireEvent.change(panel.getByLabelText("Approval method"), {
+      target: { value: "verified_email" },
+    });
+    fireEvent.click(panel.getByRole("button", { name: "Create approval" }));
+  }
+
+  beforeEach(() => vi.mocked(listUsers).mockResolvedValue([admin]));
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(["header", "disabled"] as const)(
+    "keeps manual Users access without approval administration in %s mode",
+    async (mode) => {
+      const { fetchMock } = mockApprovalAPI();
+      renderPage(mode);
+      expect(
+        await screen.findByRole("table", { name: "User accounts" }),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "OIDC approval" }),
+      ).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("creates a verified-email approval, revokes it, and replaces it with an independently verified exact subject", async () => {
+    const { fetchMock } = mockApprovalAPI();
+    renderPage();
+    const panel = await openApprovals();
+    expect(await panel.findByText("No pending approval")).toBeVisible();
+    expect(panel.getByText(/does not indicate whether/)).toBeVisible();
+    expect(
+      await panel.findByRole("option", {
+        name: /Research SSO.*research-scope/,
+      }),
+    ).toBeVisible();
+    submitEmail(panel);
+    expect(await panel.findByText("Awaiting first binding")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(
+      path,
+      expect.objectContaining({
+        method: "PUT",
+        credentials: "include",
+        body: JSON.stringify(emailApproval),
+      }),
+    );
+
+    fireEvent.click(panel.getByRole("button", { name: "Revoke approval" }));
+    fireEvent.click(panel.getByRole("button", { name: "Cancel revoke" }));
+    expect(panel.queryByRole("button", { name: "Confirm revoke" })).toBeNull();
+    fireEvent.click(panel.getByRole("button", { name: "Revoke approval" }));
+    fireEvent.click(panel.getByRole("button", { name: "Confirm revoke" }));
+    expect(await panel.findByText("No pending approval")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(path, {
+      method: "DELETE",
+      credentials: "include",
+    });
+
+    selectRegistration(panel);
+    fireEvent.change(panel.getByLabelText("Exact subject"), {
+      target: { value: "Case-Sensitive-Subject" },
+    });
+    const create = panel.getByRole("button", { name: "Create approval" });
+    const verified = panel.getByRole("checkbox", {
+      name: /independently verified/,
+    });
+    expect(create).toBeDisabled();
+    fireEvent.click(verified);
+    fireEvent.change(panel.getByLabelText("Exact issuer"), {
+      target: { value: "https://other.example" },
+    });
+    expect(create).toBeDisabled();
+    fireEvent.change(panel.getByLabelText("Exact issuer"), {
+      target: { value: registration.issuer },
+    });
+    fireEvent.click(verified);
+    fireEvent.click(create);
+    expect(await panel.findByText("Case-Sensitive-Subject")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(
+      path,
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({
+          registration_id: registration.id,
+          tenant: registration.tenant,
+          method: "exact_subject",
+          issuer: registration.issuer,
+          subject: "Case-Sensitive-Subject",
+        }),
+      }),
+    );
+    fireEvent.click(panel.getByRole("button", { name: "Close approval" }));
+    expect(
+      screen.queryByRole("region", { name: /OIDC approval for/ }),
+    ).toBeNull();
+  });
+
+  it("keeps retired approvals revocable even when registration discovery fails", async () => {
+    const { state } = mockApprovalAPI(emailApproval);
+    state.registrations = [];
+    state.registrationsError = 503;
+    renderPage();
+    const panel = await openApprovals();
+    expect(await panel.findByText("Awaiting first binding")).toBeVisible();
+    state.registrationsError = 0;
+    fireEvent.click(
+      await panel.findByRole("button", { name: "Retry registrations" }),
+    );
+    expect(
+      await panel.findByText(/scope, or method is no longer available/),
+    ).toBeVisible();
+    fireEvent.click(panel.getByRole("button", { name: "Revoke approval" }));
+    fireEvent.click(panel.getByRole("button", { name: "Confirm revoke" }));
+    expect(
+      await panel.findByText(
+        "No OIDC registrations are available for onboarding.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("only offers backend-supported methods regardless of provider labels", async () => {
+    const { state } = mockApprovalAPI();
+    state.registrations = [
+      {
+        ...registration,
+        label: "Verified email corporate SSO",
+        approval_methods: ["exact_subject", "future_method"],
+      },
+    ];
+    renderPage();
+    const panel = await openApprovals();
+    await panel.findByRole("option", { name: /Verified email corporate SSO/ });
+    selectRegistration(panel);
+    expect(panel.queryByRole("option", { name: "Verified email" })).toBeNull();
+    expect(panel.getByLabelText("Exact issuer")).toHaveValue(
+      registration.issuer,
+    );
+  });
+
+  it.each([
+    [400, "invalid OIDC approval for the active registration"],
+    [409, "human already has an OIDC binding"],
+  ] as const)(
+    "shows the backend's %s decision and refreshes the approval without claiming a pending binding",
+    async (status, message) => {
+      const { state, fetchMock } = mockApprovalAPI();
+      state.writeError = status;
+      state.writeMessage = message;
+      renderPage();
+      const panel = await openApprovals();
+      await panel.findByRole("option", { name: /Research SSO/ });
+      submitEmail(panel);
+      expect(await panel.findByRole("alert")).toHaveTextContent(message);
+      expect(panel.queryByText("Awaiting first binding")).toBeNull();
+      await waitFor(() =>
+        expect(
+          fetchMock.mock.calls.filter(
+            ([url, init]) => url === path && !init?.method,
+          ),
+        ).toHaveLength(2),
+      );
+    },
+  );
+
+  it("hides private approval details when the backend denies a write", async () => {
+    const { state } = mockApprovalAPI(emailApproval);
+    state.writeError = 403;
+    renderPage();
+    const panel = await openApprovals();
+    await panel.findByText("Awaiting first binding");
+    fireEvent.click(panel.getByRole("button", { name: "Revoke approval" }));
+    fireEvent.click(panel.getByRole("button", { name: "Confirm revoke" }));
+    expect(await panel.findByRole("alert")).toHaveTextContent(
+      "An active OIDC administrator session is required.",
+    );
+    expect(panel.queryByText("Awaiting first binding")).toBeNull();
+    expect(screen.getByRole("table", { name: "User accounts" })).toBeVisible();
+  });
+
+  it("aborts a private read when the administrator loses permission", async () => {
+    const { state, fetchMock } = mockApprovalAPI();
+    const lateRead = deferred<Response>();
+    state.delayedRead = lateRead.promise;
+    const client = renderPage();
+    await openApprovals();
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        path,
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    );
+    vi.mocked(getMe).mockResolvedValue({
+      auth_mode: "oidc",
+      auth_method: "oidc",
+      email_verified: null,
+      user: { ...admin, id: "current-admin", global_role: "user" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh test session" }),
+    );
+    expect(
+      await screen.findByText("Global administrator access is required."),
+    ).toBeVisible();
+    const signal = fetchMock.mock.calls.find(([url]) => url === path)?.[1]
+      ?.signal;
+    expect(signal?.aborted).toBe(true);
+    await act(async () =>
+      lateRead.resolve(Response.json({ data: { approval: emailApproval } })),
+    );
+    expect(
+      client.getQueryData(["oidc-approval", "current-admin", admin.id]),
+    ).toBeUndefined();
+  });
+
+  it("does not refetch or restore private approvals after a pending mutation outlives its session", async () => {
+    const { state, fetchMock } = mockApprovalAPI();
+    const lateWrite = deferred<Response>();
+    state.delayedWrite = lateWrite.promise;
+    const client = renderPage();
+    const panel = await openApprovals();
+    await panel.findByRole("option", { name: /Research SSO/ });
+    submitEmail(panel);
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        path,
+        expect.objectContaining({ method: "PUT" }),
+      ),
+    );
+    vi.mocked(getMe).mockRejectedValue(
+      new APIError(401, "authentication required"),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh test session" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Session")).toHaveTextContent(
+        "unauthenticated",
+      ),
+    );
+    const calls = fetchMock.mock.calls.length;
+    await act(async () =>
+      lateWrite.resolve(new Response(null, { status: 204 })),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(calls);
+    expect(client.getQueriesData({ queryKey: ["oidc-approval"] })).toEqual([]);
+    expect(client.getQueriesData({ queryKey: ["oidc-registrations"] })).toEqual(
+      [],
+    );
+  });
 });

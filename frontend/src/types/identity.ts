@@ -26,6 +26,13 @@ export interface MeResponse {
 export interface AuthConfigResponse {
   auth_mode: "disabled" | "header" | "oidc";
   login_url: string | null;
+  providers?: AuthProviderOption[];
+}
+
+export interface AuthProviderOption {
+  id: string;
+  label: string;
+  login_url: string;
 }
 
 export interface APIToken {

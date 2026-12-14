@@ -78,10 +78,14 @@ export async function postNoBodyJSON<TResponse>(
 }
 
 export async function deleteNoContent(path: string): Promise<void> {
-  const res = await fetch(
-    `${BASE}${path}`,
-    withCredentials({ method: "DELETE" }),
-  );
+  return requestNoContent(path, { method: "DELETE" });
+}
+
+export async function requestNoContent(
+  path: string,
+  init: RequestInit,
+): Promise<void> {
+  const res = await fetch(`${BASE}${path}`, withCredentials(init));
   if (!res.ok) {
     const body = await res.text();
     const { message, code } = parseAPIErrorBody(body);

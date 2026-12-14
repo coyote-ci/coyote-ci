@@ -8,10 +8,15 @@ import {
   reactivateUser,
   updateUser,
 } from "../api";
-import { captureAuthCacheSession, useAuth } from "../auth-context";
+import {
+  canAdministerNativeOIDC,
+  captureAuthCacheSession,
+  useAuth,
+} from "../auth-context";
 import type { GlobalRole, HumanStatus, User } from "../types/identity";
 import { formatTime } from "../utils/time";
 import { UserMemberships } from "./UsersPage.sections";
+import { UserOIDCApproval } from "./UsersPage.oidc.sections";
 
 const forbidden = "You do not have permission to manage users.";
 type LifecycleAction = { user: User; action: "disable" | "reactivate" };
@@ -38,11 +43,13 @@ function UsersAdministration() {
   const [status, setStatus] = useState<HumanStatus | "all">("all");
   const [confirmation, setConfirmation] = useState<LifecycleAction>();
   const [selectedID, setSelectedID] = useState<string>();
+  const [approvalUserID, setApprovalUserID] = useState<string>();
   const submitting = useRef(false);
   const lifecycleAvailable =
     auth.currentUser !== null &&
     ((auth.authMode === "oidc" && auth.authMethod === "oidc") ||
       (auth.authMode === "header" && auth.authMethod === "header"));
+  const approvalsAvailable = canAdministerNativeOIDC(auth);
 
   async function refreshUserData(user: User) {
     queryClient.setQueryData(["user", user.id], user);
@@ -61,6 +68,8 @@ function UsersAdministration() {
     queryKey: ["users", status],
     queryFn: () => listUsers(status === "all" ? undefined : status),
   });
+  const approvalUser =
+    approvalsAvailable && users?.find(({ id }) => id === approvalUserID);
 
   function startProfileMutation() {
     setErrorMessage(null);
@@ -325,6 +334,14 @@ function UsersAdministration() {
           onClose={() => setSelectedID(undefined)}
         />
       )}
+      {approvalUser && (
+        <UserOIDCApproval
+          key={approvalUser.id}
+          user={approvalUser}
+          administratorID={auth.currentUser?.id}
+          onClose={() => setApprovalUserID(undefined)}
+        />
+      )}
       {users && users.length > 0 && (
         <div className="users-table-scroll">
           <table className="table" aria-label="User accounts">
@@ -369,6 +386,11 @@ function UsersAdministration() {
                       ? () => setSelectedID(user.id)
                       : undefined
                   }
+                  onApproval={
+                    approvalsAvailable
+                      ? () => setApprovalUserID(user.id)
+                      : undefined
+                  }
                   disabled={updateMutation.isPending || Boolean(confirmation)}
                 />
               ))}
@@ -382,6 +404,7 @@ function UsersAdministration() {
 
 function UserRow({
   user,
+  onApproval,
   onSave,
   onLifecycle,
   onInspect,
@@ -394,6 +417,7 @@ function UserRow({
   ) => void;
   onLifecycle?: () => void;
   onInspect?: () => void;
+  onApproval?: () => void;
   disabled: boolean;
 }) {
   const [displayName, setDisplayName] = useState<string>();
@@ -478,6 +502,15 @@ function UserRow({
               onClick={onInspect}
             >
               Memberships
+            </button>
+          )}
+          {onApproval && (
+            <button
+              type="button"
+              className="table-action-button"
+              onClick={onApproval}
+            >
+              OIDC approval
             </button>
           )}
           {onLifecycle && (

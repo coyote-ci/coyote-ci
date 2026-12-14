@@ -141,7 +141,7 @@ describe("AuthProvider", () => {
       expect(screen.getByText("Status: error")).toBeTruthy();
       expect(screen.getByText("User: none")).toBeTruthy();
       expect(
-        screen.getByText("Error: failed to load auth config"),
+        screen.getByText("Error: Authentication configuration is unavailable."),
       ).toBeTruthy();
     });
   });

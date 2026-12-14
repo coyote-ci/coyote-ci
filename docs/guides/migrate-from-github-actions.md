@@ -201,3 +201,5 @@ tar -xOzf route-slug-1.0.0.tgz package/index.js | cmp - app/index.js
 ```
 
 The archive should contain `package/index.js` and `package/package.json`, not `node_modules` or test files. `cmp` should exit zero with no output. Record the source SHA, Coyote build ID, successful test, and download result before calling the manual migration validated. Keep GitHub Actions enabled until the Coyote migration has been validated; automatic SCM triggers and production cutover are a separate step.
+
+Next, follow [Connect a GitHub App and cut over CI](github-app-integration.md) to link this saved job, pilot automatic builds alongside GitHub Actions, and decide whether Coyote can replace a required status.

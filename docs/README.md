@@ -8,6 +8,7 @@
 | Install Coyote | [Kubernetes with Helm](../deploy/helm/README.md) or [single-host Docker Compose](../deploy/docs/single-host-compose.md) |
 | Secure, monitor, upgrade or restore a site | [Production operations](../deploy/docs/operations.md) |
 | Save a job, author a pipeline, reuse dependencies | [Jobs and pipelines](guides/jobs-and-pipelines.md) |
+| Migrate GitHub Actions CI or enable GitHub App triggers | [Manual migration](guides/migrate-from-github-actions.md), [GitHub App integration and cutover](guides/github-app-integration.md) |
 | Investigate a failure or receive notifications | [Builds and notifications](guides/builds-and-notifications.md) |
 | Find, version and release build outputs | [Artifacts and releases](guides/artifacts-and-releases.md) |
 | Automate a run or give an agent diagnostic access | [Agent workflows](guides/agent-workflows.md) |

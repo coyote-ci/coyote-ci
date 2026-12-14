@@ -53,7 +53,15 @@ func (service *DirectoryAdministration) Create(ctx context.Context, projectID, g
 	if !service.Enabled() {
 		return domain.DirectoryMapping{}, ErrDirectoryDisabled
 	}
-	if groupID == "" || len(groupID) > 256 || strings.ContainsAny(groupID, "@\x00 \t\r\n") || !domain.IsDirectoryProjectRole(role) {
+	invalidGroupID := strings.IndexFunc(groupID, func(char rune) bool {
+		switch {
+		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z', char >= '0' && char <= '9', char == '_', char == '-':
+			return false
+		default:
+			return true
+		}
+	}) >= 0
+	if groupID == "" || len(groupID) > 256 || invalidGroupID || !domain.IsDirectoryProjectRole(role) {
 		return domain.DirectoryMapping{}, ErrInvalidDirectoryMapping
 	}
 	return service.store.CreateMapping(ctx, domain.DirectoryMapping{DirectoryScope: service.scope, GroupID: groupID, ProjectID: projectID, Role: role}, actor, time.Now().UTC())

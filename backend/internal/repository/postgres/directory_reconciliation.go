@@ -23,6 +23,7 @@ func (repo *DirectoryRepository) ClaimDirectoryAttempts(ctx context.Context, sco
 		       AND (e.lease_until IS NULL OR e.lease_until <= statement_timestamp())))
 		ORDER BY COALESCE(e.next_attempt_at, '-infinity'),m.id,p.id LIMIT $5
 		FOR SHARE OF m SKIP LOCKED
+		FOR KEY SHARE OF p SKIP LOCKED
 	), claimed AS (
 		INSERT INTO directory_membership_evidence AS e (mapping_id,principal_id,attempt_id,lease_until,next_attempt_at)
 		SELECT mapping_id,principal_id,gen_random_uuid(),statement_timestamp()+$6*interval '1 microsecond',statement_timestamp()
@@ -56,6 +57,13 @@ func (repo *DirectoryRepository) ClaimDirectoryAttempts(ctx context.Context, sco
 func (repo *DirectoryRepository) FinishDirectoryAttempt(ctx context.Context, attempt domain.DirectoryAttempt, verdict domain.DirectoryVerdict,
 	refresh, stale, lifetime time.Duration) (bool, error) {
 	return auditTransaction(ctx, repo.db, func(tx *sql.Tx) (bool, error) {
+		principal, lockErr := lockHumanPrincipal(ctx, tx, attempt.PrincipalID)
+		if errors.Is(lockErr, repository.ErrUserNotFound) {
+			return false, nil
+		}
+		if lockErr != nil {
+			return false, lockErr
+		}
 		mapping := attempt.Mapping
 		var exists bool
 		err := tx.QueryRowContext(ctx, `SELECT true FROM directory_mappings WHERE id=$1 AND revision=$2
@@ -66,13 +74,6 @@ func (repo *DirectoryRepository) FinishDirectoryAttempt(ctx context.Context, att
 		}
 		if err != nil {
 			return false, err
-		}
-		principal, lockErr := lockHumanPrincipal(ctx, tx, attempt.PrincipalID)
-		if errors.Is(lockErr, repository.ErrUserNotFound) {
-			return false, nil
-		}
-		if lockErr != nil {
-			return false, lockErr
 		}
 		var generation int64
 		var issuer, subject sql.NullString

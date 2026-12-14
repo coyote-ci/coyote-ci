@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -107,6 +108,23 @@ func TestDirectoryReconciliationPostgres(t *testing.T) {
 			t.Fatalf("effective roles = %v, want %q: %v", roles, want, lookupErr)
 		}
 	}
+
+	t.Run("skip locked principal before inserting evidence", func(t *testing.T) {
+		tx, beginErr := db.BeginTx(ctx, nil)
+		if beginErr != nil {
+			t.Fatal(beginErr)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, lockErr := lockHumanPrincipal(ctx, tx, user.ID); lockErr != nil {
+			t.Fatal(lockErr)
+		}
+		claimCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		attempts, claimErr := replica.ClaimDirectoryAttempts(claimCtx, scope, []string{issuer}, 1, time.Minute)
+		if claimErr != nil || len(attempts) != 0 {
+			t.Fatalf("claim should skip the locked principal: got %d attempts, err=%v", len(attempts), claimErr)
+		}
+	})
 
 	var wg sync.WaitGroup
 	results := make(chan []domain.DirectoryAttempt, 2)
@@ -292,6 +310,8 @@ func TestDirectoryProjectDeletionPostgres(t *testing.T) {
 	projects, repo := NewProjectRepository(db), NewDirectoryRepository(db)
 	owner := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
 	cleanupAdministratorTestUser(t, db, owner.ID)
+	member := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	cleanupAdministratorTestUser(t, db, member.ID)
 	actor := domain.HumanAuditActor(owner.ID, domain.AuditOriginOIDC, uuid.NewString())
 	now := time.Now().UTC()
 	projectID := uuid.NewString()
@@ -315,11 +335,88 @@ func TestDirectoryProjectDeletionPostgres(t *testing.T) {
 	}
 	if _, seedErr := db.ExecContext(ctx, `INSERT INTO directory_membership_evidence
 		(mapping_id,principal_id,next_attempt_at,mapping_revision,auth_generation,observed_at,expires_at)
-		VALUES($1,$2,$3,1,1,$3,$4)`, mapping.ID, owner.ID, now, now.Add(30*time.Minute)); seedErr != nil {
+		VALUES($1,$2,$3,1,1,$3,$4)`, mapping.ID, member.ID, now, now.Add(30*time.Minute)); seedErr != nil {
 		t.Fatal(seedErr)
 	}
-	if deleteErr := projects.DeleteAudited(ctx, projectID, actor, now); deleteErr != nil {
+	issuer := "https://directory-" + projectID + ".example"
+	if _, bindErr := NewUserRepository(db).ResolveOIDC(ctx, issuer, uuid.NewString(), member.Email, nil, now, true); bindErr != nil {
+		t.Fatal(bindErr)
+	}
+	attempts, claimErr := repo.ClaimDirectoryAttempts(ctx, scope, []string{issuer}, 1, time.Minute)
+	if claimErr != nil || len(attempts) != 1 {
+		t.Fatalf("expected one directory attempt, got %d: %v", len(attempts), claimErr)
+	}
+
+	operationCtx, cancel := context.WithCancel(ctx)
+	var operations sync.WaitGroup
+	defer func() {
+		cancel()
+		operations.Wait()
+	}()
+	gate, gateErr := db.BeginTx(operationCtx, nil)
+	if gateErr != nil {
+		t.Fatal(gateErr)
+	}
+	defer func() { _ = gate.Rollback() }()
+	var gatePID int
+	if lockErr := gate.QueryRowContext(operationCtx, `SELECT pg_backend_pid() FROM projects WHERE id=$1 FOR UPDATE`, projectID).Scan(&gatePID); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	start := func(run func() error) <-chan error {
+		result := make(chan error, 1)
+		operations.Go(func() { result <- run() })
+		return result
+	}
+	waitBlocked := func(name string, blockerPID int, queryPattern string, result <-chan error) int {
+		t.Helper()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case early := <-result:
+				t.Fatalf("%s completed before blocking: %v", name, early)
+			case <-operationCtx.Done():
+				t.Fatalf("waiting for %s to block: %v", name, operationCtx.Err())
+			case <-ticker.C:
+				var waiterPID int
+				if readErr := db.QueryRowContext(operationCtx, `WITH RECURSIVE waiters(pid) AS (
+					SELECT $1::int
+					UNION SELECT a.pid FROM pg_stat_activity a JOIN waiters w ON w.pid=ANY(pg_blocking_pids(a.pid))
+				) SELECT COALESCE(min(a.pid),0) FROM pg_stat_activity a JOIN waiters USING(pid)
+				WHERE a.pid<>$1 AND a.query LIKE $2`, blockerPID, queryPattern).Scan(&waiterPID); readErr != nil {
+					t.Fatalf("inspect %s wait: %v", name, readErr)
+				}
+				if waiterPID != 0 {
+					return waiterPID
+				}
+			}
+		}
+	}
+	deleted := start(func() error { return projects.DeleteAudited(operationCtx, projectID, actor, now) })
+	waitBlocked("project deletion", gatePID, "%FROM projects%FOR UPDATE%", deleted)
+	upserted := start(func() error {
+		_, upsertErr := NewProjectMembershipRepository(db).Upsert(operationCtx, domain.ProjectMembership{
+			ProjectID: projectID, PrincipalID: member.ID, Role: domain.ProjectMemberRoleViewer, CreatedAt: now, UpdatedAt: now,
+		}, actor)
+		return upsertErr
+	})
+	membershipPID := waitBlocked("membership creation", gatePID, "%INSERT INTO project_memberships%", upserted)
+	finished := start(func() error {
+		_, finishErr := repo.FinishDirectoryAttempt(operationCtx, attempts[0], domain.DirectoryPresent, 5*time.Minute, 15*time.Minute, 30*time.Minute)
+		return finishErr
+	})
+	waitBlocked("directory finish", membershipPID, "%", finished)
+	if unlockErr := gate.Rollback(); unlockErr != nil {
+		t.Fatal(unlockErr)
+	}
+	if deleteErr := <-deleted; deleteErr != nil {
 		t.Fatal(deleteErr)
+	}
+	if upsertErr := <-upserted; !errors.Is(upsertErr, repository.ErrProjectNotFound) {
+		t.Errorf("membership creation should see the deleted project: %v", upsertErr)
+	}
+	if finishErr := <-finished; finishErr != nil {
+		t.Errorf("directory finish should skip the deleted mapping: %v", finishErr)
 	}
 	var deletes, retractions, mappings int
 	if queryErr := db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE operation='directory_mapping.delete'),

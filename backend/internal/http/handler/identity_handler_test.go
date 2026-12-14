@@ -113,6 +113,70 @@ func TestProjectMembershipHandler_HeaderModeAuthorization(t *testing.T) {
 	}
 }
 
+type membershipDirectoryRoles struct {
+	*service.ProjectMembershipService
+	roles map[string]domain.ProjectMemberRole
+}
+
+func (lookup membershipDirectoryRoles) DirectoryProjectRoles(context.Context, string, int64, []string) (map[string]domain.ProjectMemberRole, error) {
+	return lookup.roles, nil
+}
+
+func TestProjectMembershipHandler_DirectoryRoles(t *testing.T) {
+	ctx := context.Background()
+	projectRepo := memory.NewProjectRepository(memory.NewJobRepository())
+	userRepo := memory.NewUserRepository()
+	memberships := service.NewProjectMembershipService(projectRepo, memory.NewProjectMembershipRepository(projectRepo, userRepo))
+	now := time.Now().UTC()
+	project, err := projectRepo.Create(ctx, domain.Project{ID: "project-1", Name: "Platform", Slug: "platform", CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, createErr := userRepo.Create(ctx, domain.User{ID: "owner-1", Email: "owner@example.com", GlobalRole: domain.GlobalRoleUser})
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	caller, createErr := userRepo.Create(ctx, domain.User{ID: "caller-1", Email: "caller@example.com", GlobalRole: domain.GlobalRoleUser})
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	if _, upsertErr := memberships.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: project.ID, PrincipalID: owner.ID, Role: "owner"}); upsertErr != nil {
+		t.Fatal(upsertErr)
+	}
+	sessions, sessionErr := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "test fixture"})
+	if sessionErr != nil {
+		t.Fatal(sessionErr)
+	}
+	cookie := httptest.NewRecorder()
+	if cookieErr := sessions.CreateSession(cookie, caller.ID, caller.AuthGeneration); cookieErr != nil {
+		t.Fatal(cookieErr)
+	}
+	middleware := auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeOIDC, Sessions: sessions}, service.NewUserService(userRepo))
+	for _, role := range []domain.ProjectMemberRole{domain.ProjectMemberRoleViewer, domain.ProjectMemberRoleMaintainer} {
+		t.Run(string(role), func(t *testing.T) {
+			lookup := membershipDirectoryRoles{ProjectMembershipService: memberships, roles: map[string]domain.ProjectMemberRole{project.ID: role}}
+			handler := NewProjectMembershipHandler(memberships, auth.ModeOIDC).WithProjectRoleLookup(lookup)
+			listReq := addURLParams(httptest.NewRequest(http.MethodGet, "/projects/project-1/members", nil), map[string]string{"id": project.ID})
+			listReq.AddCookie(cookie.Result().Cookies()[0])
+			listRes := httptest.NewRecorder()
+			middleware(http.HandlerFunc(handler.ListProjectMembers)).ServeHTTP(listRes, listReq)
+			body := listRes.Body.String()
+			if listRes.Code != http.StatusOK || !strings.Contains(body, owner.Email) || strings.Contains(body, caller.Email) {
+				t.Fatalf("expected only manual members, got %d %s", listRes.Code, body)
+			}
+
+			writeReq := addURLParams(httptest.NewRequest(http.MethodPut, "/projects/project-1/members/owner-1", strings.NewReader(`{"role":"viewer"}`)),
+				map[string]string{"id": project.ID, "user_id": owner.ID})
+			writeReq.AddCookie(cookie.Result().Cookies()[0])
+			writeRes := httptest.NewRecorder()
+			middleware(http.HandlerFunc(handler.UpsertProjectMember)).ServeHTTP(writeRes, writeReq)
+			if writeRes.Code != http.StatusForbidden {
+				t.Fatalf("expected directory role to be denied membership writes, got %d %s", writeRes.Code, writeRes.Body.String())
+			}
+		})
+	}
+}
+
 func TestProjectMembershipHandler_MissingProjectErrors(t *testing.T) {
 	ctx := context.Background()
 	projectRepo := memory.NewProjectRepository(memory.NewJobRepository())

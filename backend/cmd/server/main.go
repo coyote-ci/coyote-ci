@@ -332,7 +332,7 @@ func main() {
 	serviceAccountHandler := handler.NewServiceAccountHandler(serviceAccountService, credentialService, authMode, cfg.OIDCRedirectURL)
 	serverInfoHandler := handler.NewServerInfoHandler()
 	apiTokenHandler := handler.NewAPITokenHandler(apiTokenService).WithPublicOrigin(cfg.PublicURL)
-	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode)
+	projectMembershipHandler := handler.NewProjectMembershipHandler(projectMembershipService, authMode).WithProjectRoleLookup(projectRoles)
 	versionTagHandler := handler.NewVersionTagHandler(versionTagService, jobService, artifactService, versionTagRepo)
 	versionTagHandler.SetAuthorization(authMode, projectRoles)
 	credentialHandler := handler.NewSourceCredentialHandler(sourceCredentialService)

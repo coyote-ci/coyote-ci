@@ -676,10 +676,12 @@ describe("OIDC first-binding approvals", () => {
 
   async function openApprovals() {
     fireEvent.click(
-      await screen.findByRole("button", { name: "OIDC approval" }),
+      await screen.findByRole("button", { name: "Sign-in approval" }),
     );
     return within(
-      screen.getByRole("region", { name: `OIDC approval for ${admin.email}` }),
+      await screen.findByRole("region", {
+        name: `Sign-in approval for ${admin.email}`,
+      }),
     );
   }
 
@@ -710,7 +712,7 @@ describe("OIDC first-binding approvals", () => {
         await screen.findByRole("table", { name: "User accounts" }),
       ).toBeVisible();
       expect(
-        screen.queryByRole("button", { name: "OIDC approval" }),
+        screen.queryByRole("button", { name: "Sign-in approval" }),
       ).toBeNull();
       expect(fetchMock).not.toHaveBeenCalled();
     },
@@ -784,8 +786,104 @@ describe("OIDC first-binding approvals", () => {
     );
     fireEvent.click(panel.getByRole("button", { name: "Close approval" }));
     expect(
-      screen.queryByRole("region", { name: /OIDC approval for/ }),
+      screen.queryByRole("region", { name: /Sign-in approval for/ }),
     ).toBeNull();
+  });
+
+  it("approves only a verified canonical GitHub ID without rounding or inheriting OIDC form state", async () => {
+    const { state, fetchMock } = mockApprovalAPI();
+    const namespace = "urn:coyote:identity:github.com";
+    state.registrations = [
+      registration,
+      {
+        ...registration,
+        id: "google",
+        label: "Google",
+        issuer: "https://accounts.google.com",
+      },
+      {
+        id: "github",
+        label: "GitHub",
+        issuer: namespace,
+        tenant: namespace,
+        approval_methods: ["exact_subject", "verified_email"],
+        ...{ kind: "github" },
+      },
+    ];
+    renderPage();
+    const panel = await openApprovals();
+    await panel.findByRole("option", { name: /GitHub/ });
+    expect(panel.getByRole("option", { name: /Research SSO/ })).toBeVisible();
+    expect(panel.getByRole("option", { name: /Google/ })).toBeVisible();
+    const provider = panel.getByLabelText("Registration and onboarding scope");
+    fireEvent.change(provider, { target: { value: "google" } });
+    fireEvent.change(panel.getByLabelText("Exact issuer"), {
+      target: { value: "https://override.example" },
+    });
+    fireEvent.change(panel.getByLabelText("Exact subject"), {
+      target: { value: "not-a-github-id" },
+    });
+    fireEvent.click(panel.getByRole("checkbox"));
+    fireEvent.change(provider, { target: { value: "github" } });
+    expect(panel.getByLabelText("GitHub user ID")).toHaveValue("");
+    expect(panel.queryByLabelText("Exact issuer")).toBeNull();
+    expect(panel.queryByRole("option", { name: "Verified email" })).toBeNull();
+    expect(panel.getByRole("checkbox")).not.toBeChecked();
+    const create = panel.getByRole("button", { name: "Create approval" });
+    for (const invalid of [
+      "0",
+      "-1",
+      "01",
+      " 123",
+      "123 ",
+      "1e4",
+      "1.5",
+      "octocat",
+      "9223372036854775808",
+    ]) {
+      fireEvent.change(panel.getByLabelText("GitHub user ID"), {
+        target: { value: invalid },
+      });
+      fireEvent.click(panel.getByRole("checkbox"));
+      expect(create).toBeDisabled();
+    }
+    fireEvent.change(panel.getByLabelText("GitHub user ID"), {
+      target: { value: "9007199254740993" },
+    });
+    fireEvent.click(panel.getByRole("checkbox"));
+    expect(create).toBeEnabled();
+    fireEvent.change(provider, { target: { value: "google" } });
+    expect(panel.getByLabelText("Exact issuer")).toHaveValue(
+      "https://accounts.google.com",
+    );
+    expect(panel.getByLabelText("Exact subject")).toHaveValue("");
+    expect(panel.getByRole("option", { name: "Verified email" })).toBeVisible();
+    fireEvent.change(provider, { target: { value: "github" } });
+    const subject = "9223372036854775807";
+    fireEvent.change(panel.getByLabelText("GitHub user ID"), {
+      target: { value: subject },
+    });
+    expect(create).toBeDisabled();
+    fireEvent.click(panel.getByRole("checkbox"));
+    fireEvent.click(create);
+    expect(await panel.findByText(subject)).toBeVisible();
+    expect(panel.getByText("GitHub user ID")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(
+      path,
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({
+          registration_id: "github",
+          tenant: namespace,
+          method: "exact_subject",
+          issuer: namespace,
+          subject,
+        }),
+      }),
+    );
+    fireEvent.click(panel.getByRole("button", { name: "Revoke approval" }));
+    fireEvent.click(panel.getByRole("button", { name: "Confirm revoke" }));
+    expect(await panel.findByText("No pending approval")).toBeVisible();
   });
 
   it("keeps retired approvals revocable even when registration discovery fails", async () => {
@@ -806,9 +904,37 @@ describe("OIDC first-binding approvals", () => {
     fireEvent.click(panel.getByRole("button", { name: "Confirm revoke" }));
     expect(
       await panel.findByText(
-        "No OIDC registrations are available for onboarding.",
+        "No sign-in registrations are available for onboarding.",
       ),
     ).toBeVisible();
+  });
+
+  it("does not offer first-binding approval for a disabled user when GitHub is available", async () => {
+    const { state, fetchMock } = mockApprovalAPI();
+    state.registrations = [
+      {
+        ...registration,
+        id: "github",
+        label: "GitHub",
+        ...{ kind: "github" },
+        issuer: "urn:coyote:identity:github.com",
+        tenant: "urn:coyote:identity:github.com",
+        approval_methods: ["exact_subject"],
+      },
+    ];
+    vi.mocked(listUsers).mockResolvedValue([{ ...admin, status: "inactive" }]);
+    renderPage();
+    fireEvent.change(await screen.findByRole("combobox", { name: /status/i }), {
+      target: { value: "inactive" },
+    });
+    const panel = await openApprovals();
+    expect(
+      await panel.findByText("Only active users can receive an approval."),
+    ).toBeVisible();
+    expect(panel.queryByRole("button", { name: "Create approval" })).toBeNull();
+    expect(
+      fetchMock.mock.calls.some(([, init]) => init?.method === "PUT"),
+    ).toBe(false);
   });
 
   it("only offers backend-supported methods regardless of provider labels", async () => {
@@ -864,7 +990,7 @@ describe("OIDC first-binding approvals", () => {
     fireEvent.click(panel.getByRole("button", { name: "Revoke approval" }));
     fireEvent.click(panel.getByRole("button", { name: "Confirm revoke" }));
     expect(await panel.findByRole("alert")).toHaveTextContent(
-      "An active OIDC administrator session is required.",
+      "An active native administrator session is required.",
     );
     expect(panel.queryByText("Awaiting first binding")).toBeNull();
     expect(screen.getByRole("table", { name: "User accounts" })).toBeVisible();

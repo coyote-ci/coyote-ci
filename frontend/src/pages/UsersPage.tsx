@@ -510,7 +510,7 @@ function UserRow({
               className="table-action-button"
               onClick={onApproval}
             >
-              OIDC approval
+              Sign-in approval
             </button>
           )}
           {onLifecycle && (

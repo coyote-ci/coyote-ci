@@ -70,3 +70,25 @@ func TestOIDCProviderSecretValue(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadHelmOIDCProviders(t *testing.T) {
+	rendered := os.Getenv("COYOTE_TEST_HELM_OIDC_PROVIDERS")
+	if rendered == "" {
+		t.Skip("run make helm-schema-test to supply the rendered registry")
+	}
+	t.Setenv("OIDC_PROVIDERS", rendered)
+	providers, err := LoadOIDCProviders()
+	if err != nil || len(providers) != 3 {
+		t.Fatalf("load rendered provider registry: %v", err)
+	}
+	if providers[0].Kind != "" || providers[1].Kind != "oidc" || providers[2].Kind != "github" ||
+		providers[2].Issuer != "" || providers[2].Scopes != nil || providers[2].CallbackURI != "https://ci.example.invalid/auth/callback/github" {
+		t.Fatal("rendered registry changed the provider kinds or GitHub settings")
+	}
+	for _, provider := range providers {
+		t.Setenv(provider.ClientSecretEnv, "fixture-secret")
+		if secret, secretErr := provider.SecretValue(); secretErr != nil || secret != "fixture-secret" {
+			t.Fatalf("resolve rendered secret reference for %s: %v", provider.ID, secretErr)
+		}
+	}
+}

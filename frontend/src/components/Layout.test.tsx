@@ -365,6 +365,41 @@ describe("Layout", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("offers Google and GitHub alongside generic OIDC using configured labels and URLs", async () => {
+    mockedGetAuthConfig.mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/login",
+      providers: [
+        {
+          id: "google",
+          label: "Google Workspace",
+          login_url: "/auth/login/google",
+        },
+        {
+          id: "research",
+          label: "Research SSO",
+          login_url: "/auth/login/research",
+        },
+        {
+          id: "contributors",
+          label: "GitHub Contributors",
+          login_url: "/auth/login/contributors",
+        },
+      ],
+    });
+    mockedGetMe.mockRejectedValue(new APIError(401, "no session"));
+    const { navigate } = renderLayout();
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    expect(
+      screen.getByRole("button", { name: "Google Workspace" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Research SSO" })).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "GitHub Contributors" }),
+    );
+    expect(navigate).toHaveBeenCalledWith("/auth/login/contributors");
+  });
+
   it("offers retry when no safe OIDC login path is available", async () => {
     mockedGetAuthConfig.mockResolvedValue({
       auth_mode: "oidc",

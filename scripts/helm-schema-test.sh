@@ -28,6 +28,7 @@ expect_template_failure() {
 
 require_command helm
 require_command ruby
+require_command go
 
 control_values="$repo_root/deploy/helm/examples/gke-staging-control-plane-values.yaml"
 production_control_values="$repo_root/deploy/helm/examples/gke-production-control-plane-values.yaml"
@@ -98,29 +99,50 @@ auth:
         callback_uri: https://ci.example.invalid/auth/callback
         clientSecret: {name: oidc-login, key: google-secret}
       - id: custom
+        kind: oidc
         label: Engineering SSO
         issuer: https://id.example.invalid/realm
         client_id: custom-client
         callback_uri: https://ci.example.invalid/auth/callback/custom
         clientSecret: {name: oidc-login, key: custom-secret}
+      - id: github
+        kind: github
+        label: GitHub
+        client_id: github-client
+        callback_uri: https://ci.example.invalid/auth/callback/github
+        clientSecret: {name: oidc-login, key: github-secret}
 EOF
 helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" >"$temp_dir/oidc-provider-render.yaml"
-ruby -ryaml -rjson - "$temp_dir/oidc-provider-render.yaml" <<'RUBY'
+ruby -ryaml -rjson - "$temp_dir/oidc-provider-render.yaml" >"$temp_dir/providers.json" <<'RUBY'
 documents = YAML.load_stream(File.read(ARGV.fetch(0))).compact
 matches = documents.flat_map do |doc|
   Array(doc.dig("spec", "template", "spec", "containers")).flat_map do |container|
     Array(container["env"]).select { |env| env.fetch("name").match?(/^OIDC_PROVIDER/) }.map { |env| [container["name"], env] }
   end
 end
-abort "OIDC provider configuration must appear only in the server" unless matches.map(&:first) == %w[server server server]
+abort "OIDC provider configuration must appear only in the server" unless matches.map(&:first) == %w[server server server server]
 env = matches.map(&:last).to_h { |entry| [entry.fetch("name"), entry] }
 providers = JSON.parse(env.fetch("OIDC_PROVIDERS").fetch("value"))
-abort "OIDC providers rendered incorrectly" unless providers.map { |provider| provider.fetch("id") } == %w[google custom]
-providers.zip(%w[google-secret custom-secret]).each do |provider, key|
+abort "OIDC providers rendered incorrectly" unless providers.map { |provider| provider.fetch("id") } == %w[google custom github]
+abort "provider kinds changed" unless providers.map { |provider| provider["kind"] } == [nil, "oidc", "github"]
+providers.zip(%w[google-secret custom-secret github-secret]).each do |provider, key|
   abort "expected only a Kubernetes Secret reference" unless !provider.key?("clientSecret") && env.fetch(provider.fetch("client_secret_env")).dig("valueFrom", "secretKeyRef") == {"name" => "oidc-login", "key" => key}
 end
 abort "unused legacy OIDC secret rendered" if File.read(ARGV.fetch(0)).include?("oidc-client-secret")
+puts env.fetch("OIDC_PROVIDERS").fetch("value")
 RUBY
+COYOTE_TEST_HELM_OIDC_PROVIDERS="$(<"$temp_dir/providers.json")" go -C "$repo_root/backend" test -count=1 ./internal/platform/config -run '^TestLoadHelmOIDCProviders$'
+
+for setting in 'issuer: https://github.com' 'scopes: ""' 'google_hosted_domain: example.invalid' 'directory_tenant_id: C123' 'client_secret_file: /run/secret'; do
+  awk -v setting="$setting" '{ print; if ($0 ~ /kind: github/) print "        " setting }' "$temp_dir/oidc-providers.yaml" >"$temp_dir/invalid-github.yaml"
+  expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-github.yaml"
+done
+for replacement in 's|kind: github|kind: unknown|' 's|/auth/callback/github$|/auth/callback/unrelated|' '/client_id: github-client/d' '/key: github-secret/d' 's|id: github|id: ""|'; do
+  sed "$replacement" "$temp_dir/oidc-providers.yaml" >"$temp_dir/invalid-github.yaml"
+  expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-github.yaml"
+done
+sed -e 's|/auth/callback$|/auth/callback/google|' -e 's|/auth/callback/github$|/auth/callback|' "$temp_dir/oidc-providers.yaml" >"$temp_dir/invalid-github.yaml"
+expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-github.yaml"
 sed 's|/auth/callback/custom$|/auth/callback|' "$temp_dir/oidc-providers.yaml" >"$temp_dir/duplicate-callback.yaml"
 if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/duplicate-callback.yaml" >"$temp_dir/duplicate-callback-output" 2>&1; then
   echo "expected duplicate OIDC callback validation failure" >&2

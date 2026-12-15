@@ -132,6 +132,8 @@ auth:
     clientID: ""
     redirectURL: ""
     scopes: openid email profile
+    # Omitted kind means oidc. A github entry uses a named callback, client_id,
+    # and clientSecret (name/key), with no issuer, scopes, or Google settings.
     providers: []
   publicURL: ""
   serviceAccountCredentials:

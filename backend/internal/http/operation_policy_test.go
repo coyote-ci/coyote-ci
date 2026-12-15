@@ -47,7 +47,7 @@ func TestOIDCCallbackLogOmitsQuery(t *testing.T) {
 		status        int
 	}{
 		{"/auth/callback", "/auth/callback", http.StatusBadRequest},
-		{"/auth/callback/provider", "/auth/callback/{registrationID}", http.StatusBadRequest},
+		{"/auth/callback/github", "/auth/callback/{registrationID}", http.StatusBadRequest},
 		{"/auth/callback/unmatched/private-path", "/[unmatched]", http.StatusNotFound},
 	} {
 		access.Reset()

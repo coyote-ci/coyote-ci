@@ -49,6 +49,7 @@ func TestOIDCRegistryValidation(t *testing.T) {
 		t.Fatalf("unexpected legacy Google configuration: %v", err)
 	}
 	legacyRevision := providers[0].Revision
+	first.Kind = ProviderKindOIDC
 	providers, err = ValidateOIDCProviders([]OIDCProviderConfig{first, second}, "https://ci.example", false)
 	if err != nil || providers[0].Info.LoginURL != "/auth/login/default" || providers[1].Info.LoginURL != "/auth/login/custom" {
 		t.Fatalf("unexpected multi-provider configuration: %v", err)
@@ -77,6 +78,78 @@ func TestOIDCRegistryValidation(t *testing.T) {
 				t.Fatal("accepted invalid registry")
 			}
 		})
+	}
+}
+
+func TestGitHubRegistryAndApproval(t *testing.T) {
+	const origin = "https://ci.example"
+	github := oidcTestConfig("github", "", "/github")
+	github.Kind = ProviderKindGitHub
+	registrations, err := ValidateOIDCProviders([]OIDCProviderConfig{github}, origin, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration := registrations[0]
+	pin := registration.Pin()
+	if registration.Kind() != ProviderKindGitHub || pin.Issuer != githubIdentityNamespace || pin.Tenant != githubIdentityNamespace || registration.Info.LoginURL != "/auth/login/github" || len(registration.DirectoryIssuers()) != 0 {
+		t.Fatalf("unexpected GitHub registration: %+v", registration)
+	}
+	for _, change := range []func(*OIDCProviderConfig){
+		func(cfg *OIDCProviderConfig) { cfg.ClientID = "other-client" },
+		func(cfg *OIDCProviderConfig) { cfg.Revision = "new-epoch" },
+	} {
+		changed := github
+		change(&changed)
+		updated, updateErr := ValidateOIDCProviders([]OIDCProviderConfig{changed}, origin, false)
+		if updateErr != nil || updated[0].Revision == registration.Revision || updated[0].Pin() != pin {
+			t.Fatalf("configuration change did not invalidate attempts without changing the pin: %v", updateErr)
+		}
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*OIDCProviderConfig)
+	}{
+		{"kind", func(cfg *OIDCProviderConfig) { cfg.Kind = "unknown" }},
+		{"unnamed", func(cfg *OIDCProviderConfig) { cfg.Registration.ID = "" }},
+		{"issuer", func(cfg *OIDCProviderConfig) { cfg.Registration.IssuerURL = googleOIDCIssuer }},
+		{"OIDC kind cannot reserve GitHub namespace", func(cfg *OIDCProviderConfig) {
+			cfg.Kind, cfg.Registration.IssuerURL = ProviderKindOIDC, githubIdentityNamespace
+		}},
+		{"scope", func(cfg *OIDCProviderConfig) { cfg.Scopes = []string{"openid"} }},
+		{"directory domain", func(cfg *OIDCProviderConfig) { cfg.Registration.GoogleHostedDomain = "example.com" }},
+		{"directory tenant", func(cfg *OIDCProviderConfig) { cfg.Registration.DirectoryTenantID = "C123" }},
+		{"no secret", func(cfg *OIDCProviderConfig) { cfg.ClientSecret = " " }},
+		{"no client", func(cfg *OIDCProviderConfig) { cfg.ClientID = " " }},
+		{"unnamed callback", func(cfg *OIDCProviderConfig) { cfg.RedirectURL = origin + "/auth/callback" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := github
+			test.change(&candidate)
+			if _, invalidErr := ValidateOIDCProviders([]OIDCProviderConfig{candidate}, origin, false); invalidErr == nil {
+				t.Fatal("accepted invalid provider")
+			}
+		})
+	}
+	if _, legacyErr := ValidateOIDCProviders([]OIDCProviderConfig{github}, origin, true); legacyErr == nil {
+		t.Fatal("accepted GitHub in legacy mode")
+	}
+	approval := domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCExactSubject, Issuer: pin.Issuer, Subject: "9223372036854775807"}
+	if !registration.ValidateApproval(approval) {
+		t.Fatal("rejected a canonical int64 subject")
+	}
+	for _, subject := range []string{"", "0", "-1", "+1", "01", "1.0", " 1", "1 ", "9223372036854775808", "octocat"} {
+		approval.Subject = subject
+		if registration.ValidateApproval(approval) {
+			t.Fatalf("accepted invalid approval subject %q", subject)
+		}
+	}
+	approval.Subject, approval.Issuer = "1", googleOIDCIssuer
+	if registration.ValidateApproval(approval) {
+		t.Fatal("accepted an overridden namespace")
+	}
+	approval.Method, approval.Subject, approval.Issuer = domain.OIDCVerifiedEmail, "", ""
+	if registration.ValidateApproval(approval) {
+		t.Fatal("accepted verified-email admission for GitHub")
 	}
 }
 

@@ -90,7 +90,9 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 		router.ServeHTTP(response, request)
 		return response
 	}
-	before, after := newRouter(retiring, remaining), newRouter(remaining)
+	github := configFor("github")
+	github.Kind, github.Registration.IssuerURL = auth.ProviderKindGitHub, ""
+	before, after := newRouter(retiring, remaining, github), newRouter(remaining, github)
 	start := func(path string) (*http.Cookie, string) {
 		t.Helper()
 		response := get(before, path)
@@ -124,7 +126,10 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 		} `json:"data"`
 	}
 	if decodeErr := json.Unmarshal(config.Body.Bytes(), &public); decodeErr != nil || config.Code != http.StatusOK ||
-		!reflect.DeepEqual(public.Data.Providers, []map[string]string{{"id": "remaining", "label": "Label remaining", "login_url": "/auth/login/remaining"}}) {
+		!reflect.DeepEqual(public.Data.Providers, []map[string]string{
+			{"id": "remaining", "label": "Label remaining", "login_url": "/auth/login/remaining"},
+			{"id": "github", "label": "Label github", "login_url": "/auth/login/github"},
+		}) {
 		t.Fatalf("unexpected public provider response: %s (%v)", config.Body, decodeErr)
 	}
 	const onboarding = "/api/admin/oidc/registrations"
@@ -132,7 +137,8 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 		t.Fatal("onboarding registration details are public")
 	}
 	adminResponse := get(after, onboarding, session.Result().Cookies()[0])
-	if adminResponse.Code != http.StatusOK || !strings.Contains(adminResponse.Body.String(), `"approval_methods":["exact_subject"]`) ||
+	if adminResponse.Code != http.StatusOK || !strings.Contains(adminResponse.Body.String(), `"id":"github","kind":"github"`) ||
+		!strings.Contains(adminResponse.Body.String(), `"id":"remaining","kind":"oidc"`) || !strings.Contains(adminResponse.Body.String(), `"approval_methods":["exact_subject"]`) ||
 		strings.Contains(adminResponse.Body.String(), "private-client") || strings.Contains(adminResponse.Body.String(), "retiring") {
 		t.Fatalf("retired provider invalidated the local admin session or unsafe response: %d %s", adminResponse.Code, adminResponse.Body)
 	}
@@ -140,12 +146,14 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 
 func TestOIDCApprovalRESTAdministratorBoundaries(t *testing.T) {
 	const origin = "https://coyote.example.test"
-	const issuer = "https://issuer.example.test"
 	repo := memory.NewUserRepository()
-	registration, err := auth.NewOIDCRegistration(auth.OIDCRegistrationConfig{ID: "work", IssuerURL: issuer})
+	registrations, err := auth.ValidateOIDCProviders([]auth.OIDCProviderConfig{{Kind: auth.ProviderKindGitHub, Label: "GitHub", OIDCConfig: auth.OIDCConfig{
+		Registration: auth.OIDCRegistrationConfig{ID: "github"}, ClientID: "private-client", ClientSecret: "private-secret", RedirectURL: origin + "/auth/callback/github",
+	}}}, origin, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registration := registrations[0]
 	if pinErr := repo.PinOIDCRegistration(t.Context(), registration.Pin()); pinErr != nil {
 		t.Fatal(pinErr)
 	}
@@ -169,13 +177,14 @@ func TestOIDCApprovalRESTAdministratorBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := "/api/users/" + member.ID + "/oidc-approval"
-	const body = `{"registration_id":"work","tenant":"https://issuer.example.test","method":"exact_subject","issuer":"https://issuer.example.test","subject":"test-subject"}`
+	const body = `{"registration_id":"github","tenant":"urn:coyote:identity:github.com","method":"exact_subject","issuer":"urn:coyote:identity:github.com","subject":"123"}`
 	for _, test := range []struct {
 		name, method, origin, bearer string
 		actor                        domain.User
 		mode                         auth.Mode
 		status                       int
 		contains                     string
+		requestBody                  string
 	}{
 		{name: "anonymous", method: http.MethodGet, mode: auth.ModeOIDC, status: 401},
 		{name: "inactive admin", method: http.MethodGet, actor: inactive, mode: auth.ModeOIDC, status: 401},
@@ -186,8 +195,11 @@ func TestOIDCApprovalRESTAdministratorBoundaries(t *testing.T) {
 		{name: "missing origin", method: http.MethodPut, actor: admin, mode: auth.ModeOIDC, status: 403},
 		{name: "foreign origin", method: http.MethodDelete, actor: admin, mode: auth.ModeOIDC, origin: "https://other.example.test", status: 403},
 		{name: "initially no approval", method: http.MethodGet, actor: admin, mode: auth.ModeOIDC, status: 200, contains: `"approval":null`},
+		{name: "reject malformed GitHub subject", method: http.MethodPut, actor: admin, mode: auth.ModeOIDC, origin: origin, status: 400, requestBody: strings.Replace(body, `"123"`, `"0123"`, 1)},
+		{name: "reject overridden GitHub issuer", method: http.MethodPut, actor: admin, mode: auth.ModeOIDC, origin: origin, status: 400, requestBody: strings.Replace(body, `"issuer":"urn:coyote:identity:github.com"`, `"issuer":"https://accounts.google.com"`, 1)},
+		{name: "reject GitHub verified email", method: http.MethodPut, actor: admin, mode: auth.ModeOIDC, origin: origin, status: 400, requestBody: `{"registration_id":"github","tenant":"urn:coyote:identity:github.com","method":"verified_email"}`},
 		{name: "approve", method: http.MethodPut, actor: admin, mode: auth.ModeOIDC, origin: origin, status: 204},
-		{name: "inspect", method: http.MethodGet, actor: admin, mode: auth.ModeOIDC, status: 200, contains: `"subject":"test-subject"`},
+		{name: "inspect", method: http.MethodGet, actor: admin, mode: auth.ModeOIDC, status: 200, contains: `"subject":"123"`},
 		{name: "revoke", method: http.MethodDelete, actor: admin, mode: auth.ModeOIDC, origin: origin, status: 204},
 		{name: "revoked approval hidden", method: http.MethodGet, actor: admin, mode: auth.ModeOIDC, status: 200, contains: `"approval":null`},
 	} {
@@ -196,7 +208,11 @@ func TestOIDCApprovalRESTAdministratorBoundaries(t *testing.T) {
 				&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture",
 				WithUserHandler(handler.NewUserHandler(users, test.mode).WithAdministration(nil, origin)),
 				WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: test.mode, Sessions: sessions}, users)))
-			request := httptest.NewRequest(test.method, path, strings.NewReader(body))
+			requestBody := test.requestBody
+			if requestBody == "" {
+				requestBody = body
+			}
+			request := httptest.NewRequest(test.method, path, strings.NewReader(requestBody))
 			if test.actor.ID != "" {
 				cookie := httptest.NewRecorder()
 				if sessionErr := sessions.CreateSession(cookie, test.actor.ID, test.actor.AuthGeneration); sessionErr != nil {

@@ -30,9 +30,10 @@ func TestLoadOIDCProviders(t *testing.T) {
 	if providers, loadErr := LoadOIDCProviders(); loadErr != nil || providers != nil {
 		t.Fatal("empty registry must select the legacy configuration")
 	}
-	t.Setenv("OIDC_PROVIDERS", `[{"id":"custom","client_secret_env":"OIDC_TEST_SECRET"},{"id":"other","client_secret_file":"/run/secrets/other"}]`)
+	t.Setenv("OIDC_PROVIDERS", `[{"id":"custom","kind":"oidc","client_secret_env":"OIDC_TEST_SECRET"},{"id":"github","kind":"github","client_secret_file":"/run/secrets/github"}]`)
 	providers, err := LoadOIDCProviders()
-	if err != nil || len(providers) != 2 || providers[0].ID != "custom" || providers[0].ClientSecretEnv != "OIDC_TEST_SECRET" || providers[1].ID != "other" || providers[1].ClientSecretFile != "/run/secrets/other" {
+	if err != nil || len(providers) != 2 || providers[0].ID != "custom" || providers[0].Kind != "oidc" || providers[0].ClientSecretEnv != "OIDC_TEST_SECRET" ||
+		providers[1].ID != "github" || providers[1].Kind != "github" || providers[1].ClientSecretFile != "/run/secrets/github" || providers[1].Scopes != nil {
 		t.Fatal("expected registry order and secret references to be preserved")
 	}
 }

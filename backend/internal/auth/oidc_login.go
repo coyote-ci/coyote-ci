@@ -70,11 +70,18 @@ func NewOIDCLoginFlow(ctx context.Context, configs []OIDCProviderConfig, publicU
 	flow := &OIDCLoginFlow{store: store, loginPaths: map[string]int{"/auth/login": 0}, callbackPaths: make(map[string]int),
 		secureCookies: strings.HasPrefix(registrations[0].CallbackURI, "https://"), legacy: legacy}
 	for index, registration := range registrations {
-		discoveryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		provider, providerErr := NewOIDCAuthenticator(discoveryCtx, configs[index].OIDCConfig)
-		cancel()
-		if providerErr != nil {
-			return nil, fmt.Errorf("OIDC provider %s: %w", registration.Info.ID, providerErr)
+		cfg := configs[index].OIDCConfig
+		var provider loginProvider
+		if registration.Kind() == ProviderKindGitHub {
+			provider = newGitHubOAuthProvider(cfg.ClientID, cfg.ClientSecret, registration.CallbackURI, registration.Pin().OIDCAuthority)
+		} else {
+			discoveryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			var providerErr error
+			provider, providerErr = NewOIDCAuthenticator(discoveryCtx, cfg)
+			cancel()
+			if providerErr != nil {
+				return nil, fmt.Errorf("OIDC provider %s: %w", registration.Info.ID, providerErr)
+			}
 		}
 		callback, _ := url.Parse(registration.CallbackURI)
 		flow.loginPaths[registration.Info.LoginURL] = index

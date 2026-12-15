@@ -405,12 +405,13 @@ func TestConfigureOIDCRuntime(t *testing.T) {
 		}
 	})
 
-	t.Run("registry pins both issuers and dispatches scoped approvals", func(t *testing.T) {
+	t.Run("registry pins all authorities and restricts bootstrap to OIDC", func(t *testing.T) {
 		t.Setenv("OIDC_STARTUP_TEST_SECRET", "test-secret")
 		settings.PublicURL = "https://ci.example"
 		registry, marshalErr := json.Marshal([]config.OIDCProvider{
 			{ID: "work", Label: "Work", Issuer: provider.URL, ClientID: "coyote", ClientSecretEnv: "OIDC_STARTUP_TEST_SECRET", CallbackURI: settings.PublicURL + "/auth/callback"},
 			{ID: "custom", Label: "Custom", Issuer: provider.URL + "/realm", ClientID: "coyote", ClientSecretEnv: "OIDC_STARTUP_TEST_SECRET", CallbackURI: settings.PublicURL + "/auth/callback/custom"},
+			{Kind: "github", ID: "github", Label: "GitHub", ClientID: "github-client", ClientSecretEnv: "OIDC_STARTUP_TEST_SECRET", CallbackURI: settings.PublicURL + "/auth/callback/github"},
 		})
 		if marshalErr != nil {
 			t.Fatal(marshalErr)
@@ -423,7 +424,7 @@ func TestConfigureOIDCRuntime(t *testing.T) {
 			t.Fatalf("unexpected OIDC runtime: %v", err)
 		}
 		providers := flow.Providers()
-		if len(providers) != 2 || providers[0].ID != "work" || providers[1].LoginURL != "/auth/login/custom" {
+		if len(providers) != 3 || providers[0].ID != "work" || providers[1].LoginURL != "/auth/login/custom" || providers[2].LoginURL != "/auth/login/github" {
 			t.Fatal("expected active registrations in configuration order")
 		}
 		for _, entry := range providers {
@@ -442,6 +443,13 @@ func TestConfigureOIDCRuntime(t *testing.T) {
 				t.Fatalf("bootstrap accepted an unrelated approval scope for %s: %v", entry.ID, bootstrapErr)
 			}
 			bootstrap.OIDCBootstrapTenant = pin.Tenant
+			if entry.ID == "github" {
+				bootstrap.OIDCBootstrapSubject = "123"
+				if bootstrapErr := bootstrapAdminsAtStartup(t.Context(), users, emails, auth.ModeOIDC, registration, bootstrap); !errors.Is(bootstrapErr, service.ErrInvalidOIDCApproval) {
+					t.Fatalf("bootstrap accepted GitHub exact subject: %v", bootstrapErr)
+				}
+				continue
+			}
 			if bootstrapErr := bootstrapAdminsAtStartup(t.Context(), users, emails, auth.ModeOIDC, registration, bootstrap); bootstrapErr != nil {
 				t.Fatalf("bootstrap rejected the configured approval scope for %s: %v", entry.ID, bootstrapErr)
 			}

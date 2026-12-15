@@ -508,14 +508,14 @@ const docTemplate = `{
         },
         "/admin/oidc/registrations": {
             "get": {
-                "description": "Requires an active native OIDC global administrator. Returns authority and first-binding methods, not OAuth credentials.",
+                "description": "Requires an active native browser-session global administrator. Returns provider kind, authority and first-binding methods, not OAuth credentials.",
                 "produces": [
                     "application/json"
                 ],
                 "tags": [
                     "users"
                 ],
-                "summary": "List active OIDC registrations for onboarding",
+                "summary": "List active sign-in registrations for onboarding",
                 "responses": {
                     "200": {
                         "description": "OK",
@@ -6392,7 +6392,7 @@ const docTemplate = `{
                 }
             },
             "put": {
-                "description": "Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.",
+                "description": "Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.\nGitHub supports exact_subject only, with the fixed urn:coyote:identity:github.com issuer and tenant and a canonical positive decimal int64 subject.",
                 "consumes": [
                     "application/json"
                 ],
@@ -9113,6 +9113,13 @@ const docTemplate = `{
                 },
                 "issuer": {
                     "type": "string"
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": [
+                        "oidc",
+                        "github"
+                    ]
                 },
                 "label": {
                     "type": "string"

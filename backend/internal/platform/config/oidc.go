@@ -9,17 +9,18 @@ import (
 )
 
 type OIDCProvider struct {
-	ID                 string `json:"id"`
-	Label              string `json:"label"`
-	Issuer             string `json:"issuer"`
-	ClientID           string `json:"client_id"`
-	ClientSecretEnv    string `json:"client_secret_env"`
-	ClientSecretFile   string `json:"client_secret_file"`
-	Scopes             string `json:"scopes"`
-	CallbackURI        string `json:"callback_uri"`
-	GoogleHostedDomain string `json:"google_hosted_domain"`
-	DirectoryTenantID  string `json:"directory_tenant_id"`
-	Revision           string `json:"revision"`
+	Kind               string  `json:"kind"`
+	ID                 string  `json:"id"`
+	Label              string  `json:"label"`
+	Issuer             string  `json:"issuer"`
+	ClientID           string  `json:"client_id"`
+	ClientSecretEnv    string  `json:"client_secret_env"`
+	ClientSecretFile   string  `json:"client_secret_file"`
+	Scopes             *string `json:"scopes,omitempty"`
+	CallbackURI        string  `json:"callback_uri"`
+	GoogleHostedDomain string  `json:"google_hosted_domain"`
+	DirectoryTenantID  string  `json:"directory_tenant_id"`
+	Revision           string  `json:"revision"`
 }
 
 func LoadOIDCProviders() ([]OIDCProvider, error) {

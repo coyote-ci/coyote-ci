@@ -688,10 +688,14 @@ func configureOIDCRuntime(ctx context.Context, cfg config.Config, mode auth.Mode
 		if secretErr != nil {
 			return nil, fmt.Errorf("OIDC provider %d: %w", index+1, secretErr)
 		}
-		providers = append(providers, auth.OIDCProviderConfig{Label: provider.Label, Revision: provider.Revision, OIDCConfig: auth.OIDCConfig{
+		var scopes []string
+		if provider.Scopes != nil {
+			scopes = auth.ParseOIDCScopes(*provider.Scopes)
+		}
+		providers = append(providers, auth.OIDCProviderConfig{Kind: provider.Kind, Label: provider.Label, Revision: provider.Revision, OIDCConfig: auth.OIDCConfig{
 			Registration: auth.OIDCRegistrationConfig{ID: provider.ID, IssuerURL: provider.Issuer,
 				GoogleHostedDomain: provider.GoogleHostedDomain, DirectoryTenantID: provider.DirectoryTenantID},
-			ClientID: provider.ClientID, ClientSecret: secret, RedirectURL: provider.CallbackURI, Scopes: auth.ParseOIDCScopes(provider.Scopes),
+			ClientID: provider.ClientID, ClientSecret: secret, RedirectURL: provider.CallbackURI, Scopes: scopes,
 		}})
 	}
 	flow, err := auth.NewOIDCLoginFlow(ctx, providers, cfg.PublicURL, legacy, store)
@@ -738,6 +742,9 @@ func bootstrapAdminsAtStartup(ctx context.Context, users *service.UserService, e
 	}
 	if len(emails) == 0 {
 		return nil
+	}
+	if registration.Kind() != auth.ProviderKindOIDC {
+		return service.ErrInvalidOIDCApproval
 	}
 	pin := registration.Pin()
 	approval := domain.OIDCApproval{OIDCAuthority: domain.OIDCAuthority{

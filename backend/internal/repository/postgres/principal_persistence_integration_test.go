@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
@@ -472,6 +473,118 @@ func TestPrincipalPersistenceOIDCTenantAdmissionPostgres(t *testing.T) {
 	if approval, getErr := profiles.GetOIDCApproval(ctx, rejected.ID); getErr != nil || approval == nil {
 		t.Fatalf("failed audit consumed approval: %v", getErr)
 	}
+}
+
+func TestPrincipalPersistenceGitHubAdmissionPostgres(t *testing.T) {
+	db, ctx := principalTestDB(t)
+	profiles := NewUserRepository(db)
+	const origin = "https://ci.example"
+	const namespace = "urn:coyote:identity:github.com"
+	const projectID = "00000000-0000-0000-0000-000000000001"
+	registrationID := uuid.NewString()
+	registrations, err := auth.ValidateOIDCProviders([]auth.OIDCProviderConfig{{Kind: auth.ProviderKindGitHub, Label: "GitHub", OIDCConfig: auth.OIDCConfig{
+		Registration: auth.OIDCRegistrationConfig{ID: registrationID}, ClientID: "test-client", ClientSecret: "test-secret", RedirectURL: origin + "/auth/callback/" + registrationID,
+	}}}, origin, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration := registrations[0]
+	pin := registration.Pin()
+	if pinErr := profiles.PinOIDCRegistration(ctx, pin); pinErr != nil {
+		t.Fatal(pinErr)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM oidc_registrations WHERE id=$1`, registrationID) })
+	users := service.NewUserService(profiles).WithOIDCAdmission(profiles, registration.ValidateApproval)
+	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	human := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	other := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+	actor := domain.HumanAuditActor(admin.ID, domain.AuditOriginOIDC, uuid.NewString())
+	admission := domain.OIDCAdmission{OIDCAuthority: pin.OIDCAuthority, TenantVerified: true}
+	const subject = "9223372036854775807"
+	deny := func(issuer, candidate, email string) {
+		t.Helper()
+		if _, denyErr := users.ResolveOIDCUser(ctx, issuer, candidate, email, nil, admission); !errors.Is(denyErr, service.ErrUserNotPreauthorized) {
+			t.Fatalf("expected invite-only denial, got %v", denyErr)
+		}
+	}
+	deny(namespace, subject, human.Email)
+	const otherIssuer = "https://github-collision.example"
+	otherAdmission := approveOIDCFixture(t, ctx, profiles, other.ID, otherIssuer)
+	if _, bindErr := users.ResolveOIDCUser(ctx, otherIssuer, subject, other.Email, nil, otherAdmission); bindErr != nil {
+		t.Fatal(bindErr)
+	}
+	approval := domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCExactSubject, Issuer: namespace, Subject: subject}
+	if approveErr := users.SetOIDCApproval(ctx, other.ID, &approval, actor); !errors.Is(approveErr, repository.ErrOIDCAlreadyBound) {
+		t.Fatalf("could not enforce one binding per human: %v", approveErr)
+	}
+	if approveErr := users.SetOIDCApproval(ctx, human.ID, &approval, actor); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	deny(namespace, "123", human.Email)
+	deny("https://accounts.google.com", subject, human.Email)
+	if revokeErr := users.SetOIDCApproval(ctx, human.ID, nil, actor); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	deny(namespace, subject, human.Email)
+	if approveErr := users.SetOIDCApproval(ctx, human.ID, &approval, actor); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			bound, bindErr := users.ResolveOIDCUser(ctx, namespace, subject, "", nil, admission)
+			if bindErr == nil && (bound.ID != human.ID || bound.Email != human.Email || bound.AuthGeneration != human.AuthGeneration) {
+				bindErr = errors.New("GitHub login did not resolve the approved profile")
+			}
+			results <- bindErr
+		}()
+	}
+	for range 2 {
+		if bindErr := <-results; bindErr != nil {
+			t.Error(bindErr)
+		}
+	}
+	var bindCount, approvalCount int
+	if auditErr := db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE operation=$2 AND metadata='{}'),
+		count(*) FILTER (WHERE operation=$3 AND metadata=jsonb_build_object('registration_id',$4::text,'method','exact_subject'))
+		FROM audit_events WHERE target_principal_id=$1`, human.ID, domain.AuditHumanOIDCBind, domain.AuditHumanOIDCApprove, registrationID).
+		Scan(&bindCount, &approvalCount); auditErr != nil || bindCount != 1 || approvalCount != 2 {
+		t.Fatalf("unexpected first-bind or approval audit record: %d %d %v", bindCount, approvalCount, auditErr)
+	}
+	if _, grantErr := db.ExecContext(ctx, `INSERT INTO project_memberships VALUES ($1,$2,'viewer',now(),now())`, projectID, human.ID); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM project_memberships WHERE principal_id=$1`, human.ID) })
+	principal := authorization.NewOIDCSessionPrincipal(human.ID, human.GlobalRole, human.AuthGeneration)
+	memberships := service.NewProjectMembershipService(NewProjectRepository(db), NewProjectMembershipRepository(db))
+	authorizer := authorization.NewAuthorizer(false, memberships)
+	for role, want := range map[domain.ProjectMemberRole]bool{domain.ProjectMemberRoleViewer: true, domain.ProjectMemberRoleMaintainer: false} {
+		if allowed, accessErr := authorizer.CanAccessProject(ctx, principal, projectID, role); accessErr != nil || allowed != want {
+			t.Fatalf("project role %s: got %t, %v", role, allowed, accessErr)
+		}
+	}
+	sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "test-session-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued := httptest.NewRecorder()
+	if sessionErr := sessions.CreateSession(issued, human.ID, human.AuthGeneration); sessionErr != nil {
+		t.Fatal(sessionErr)
+	}
+	if _, disableErr := profiles.SetHumanStatus(ctx, human.ID, domain.PrincipalStatusInactive, actor, time.Now()); disableErr != nil {
+		t.Fatal(disableErr)
+	}
+	if _, resolveErr := users.ResolveOIDCUser(ctx, namespace, subject, "", nil, admission); !service.IsHumanIdentityRejection(resolveErr) {
+		t.Fatalf("disabled GitHub login was not rejected: %v", resolveErr)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	request.AddCookie(issued.Result().Cookies()[0])
+	check := auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeOIDC, Sessions: sessions}, users)(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		if _, principalErr := auth.PrincipalFromContext(request.Context()); principalErr == nil {
+			t.Error("disabled human retained its existing authenticated session")
+		}
+	}))
+	check.ServeHTTP(httptest.NewRecorder(), request)
 }
 
 func TestPrincipalPersistenceConcurrentOIDCBindingPostgres(t *testing.T) {

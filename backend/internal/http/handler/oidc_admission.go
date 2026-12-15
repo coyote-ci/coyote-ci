@@ -32,8 +32,8 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 	})
 }
 
-// @Summary List active OIDC registrations for onboarding
-// @Description Requires an active native OIDC global administrator. Returns authority and first-binding methods, not OAuth credentials.
+// @Summary List active sign-in registrations for onboarding
+// @Description Requires an active native browser-session global administrator. Returns provider kind, authority and first-binding methods, not OAuth credentials.
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.OIDCOnboardingRegistrationsEnvelope
@@ -49,7 +49,7 @@ func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, _ *http.Reque
 			if registration.ValidateApproval(domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCVerifiedEmail}) {
 				methods = append(methods, string(domain.OIDCVerifiedEmail))
 			}
-			registrations = append(registrations, api.OIDCOnboardingRegistration{ID: provider.ID, Label: provider.Label,
+			registrations = append(registrations, api.OIDCOnboardingRegistration{ID: provider.ID, Kind: registration.Kind(), Label: provider.Label,
 				Issuer: pin.Issuer, Tenant: pin.Tenant, ApprovalMethods: methods})
 		}
 	}
@@ -80,6 +80,7 @@ func (h *UserHandler) GetOIDCApproval(w http.ResponseWriter, r *http.Request) {
 
 // @Summary Authorize a human's first OIDC binding
 // @Description Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.
+// @Description GitHub supports exact_subject only, with the fixed urn:coyote:identity:github.com issuer and tenant and a canonical positive decimal int64 subject.
 // @Tags users
 // @Accept json
 // @Produce json

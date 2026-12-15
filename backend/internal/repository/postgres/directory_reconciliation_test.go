@@ -119,11 +119,11 @@ func TestDirectoryReconciliationPostgres(t *testing.T) {
 			t.Fatalf("effective roles = %v, want %q: %v", roles, want, lookupErr)
 		}
 		if want != "" {
-			execSQL(`UPDATE users SET oidc_issuer='https://unrelated.example' WHERE id=$1`, user.ID)
+			execSQL(`UPDATE users SET oidc_issuer='urn:coyote:identity:github.com', oidc_subject='123' WHERE id=$1`, user.ID)
 			unrelated, unrelatedErr := replica.EffectiveDirectoryRoles(ctx, lookupScope, []string{issuer}, user.ID, generation, []string{project})
-			execSQL(`UPDATE users SET oidc_issuer=$2 WHERE id=$1`, user.ID, issuer)
+			execSQL(`UPDATE users SET oidc_issuer=$2, oidc_subject=$3 WHERE id=$1`, user.ID, issuer, subject)
 			if unrelatedErr != nil || len(unrelated) != 0 {
-				t.Fatalf("unrelated issuer received Google directory roles: %v, %v", unrelated, unrelatedErr)
+				t.Fatalf("GitHub identity received Google directory roles: %v, %v", unrelated, unrelatedErr)
 			}
 		}
 	}

@@ -444,56 +444,74 @@ steps:
 }
 
 func TestResolve_ExplicitDependenciesOverrideFrontier(t *testing.T) {
-	resolved, err := LoadAndResolve([]byte(`
-version: 1
-steps:
-  - name: First
-    depends_on: []
-    run: true
-  - group:
-      name: bootstrap
-      steps:
-        - name: Backend Dependencies
-          depends_on: []
-          run: true
-        - name: Frontend Install
-          depends_on: []
-          run: true
-  - group:
-      name: verify
-      steps:
-        - name: Backend Vet
-          depends_on: [backend dependencies]
-          run: true
-        - name: Frontend Test
-          depends_on: [Frontend Install]
-          run: true
-  - name: Downstream
-    run: true
-`))
-	if err != nil {
-		t.Fatalf("load and resolve: %v", err)
+	resolved := resolvePipelineReferenceExample(t, "Dependency example")
+	assertResolvedDependencies(t, resolved, "Check source", nil)
+	assertResolvedDependencies(t, resolved, "Check tools", nil)
+	assertResolvedDependencies(t, resolved, "List files", []string{"node-000"})
+	assertResolvedDependencies(t, resolved, "Report tools", []string{"node-001"})
+	assertResolvedDependencies(t, resolved, "Report inspection", []string{"node-001", "node-002"})
+	assertResolvedDependencies(t, resolved, "Finish", []string{"node-003", "node-004"})
+}
+
+func TestPipelineReferenceCommandExample(t *testing.T) {
+	resolved := resolvePipelineReferenceExample(t, "Command example")
+	if resolved.Name != "proof" || resolved.Image != "alpine:3.20" || len(resolved.Steps) != 2 {
+		t.Fatalf("unexpected pipeline metadata or step count: %#v", resolved)
 	}
-	assertResolvedDependencies(t, resolved, "First", nil)
-	assertResolvedDependencies(t, resolved, "Backend Vet", []string{"node-001"})
-	assertResolvedDependencies(t, resolved, "Frontend Test", []string{"node-002"})
-	assertResolvedDependencies(t, resolved, "Downstream", []string{"node-003", "node-004"})
+	write, show := resolved.Steps[0], resolved.Steps[1]
+	if write.Image != "" || write.Env["GREETING"] != "welcome" || write.WorkingDir != "." || write.TimeoutSeconds != 30 {
+		t.Errorf("unexpected write step: %#v", write)
+	}
+	if show.Image != "alpine:3.21" || show.Env["GREETING"] != "hello" || show.Run != `printf '%s\n' "$GREETING"` {
+		t.Errorf("unexpected show step: %#v", show)
+	}
+}
+
+func TestPipelineReferenceCacheExample(t *testing.T) {
+	resolved := resolvePipelineReferenceExample(t, "Cache example")
+	if len(resolved.Steps) != 2 {
+		t.Fatalf("expected test and vet steps, got %d steps", len(resolved.Steps))
+	}
+	testCache, vetCache := resolved.Steps[0].Cache, resolved.Steps[1].Cache
+	if testCache == nil || testCache.Preset != "go" || testCache.Policy != domain.CachePolicyPullPush ||
+		testCache.ComponentPolicies["go-module"] != domain.CachePolicyPullPush || testCache.ComponentPolicies["go-build"] != domain.CachePolicyOff {
+		t.Errorf("test should inherit the pipeline cache: %#v", testCache)
+	}
+	if vetCache == nil || vetCache.Preset != "go" || vetCache.Policy != domain.CachePolicyPull ||
+		vetCache.ComponentPolicies["go-module"] != domain.CachePolicyPull || vetCache.ComponentPolicies["go-build"] != domain.CachePolicyPull {
+		t.Errorf("vet should replace the pipeline cache: %#v", vetCache)
+	}
+}
+
+func resolvePipelineReferenceExample(t *testing.T, heading string) *ResolvedPipeline {
+	t.Helper()
+	path := filepath.Join("..", "..", "..", "docs", "reference", "pipeline.md")
+	doc, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("read pipeline reference: %v", readErr)
+	}
+	_, section, found := strings.Cut(string(doc), "\n### "+heading+"\n")
+	if !found {
+		t.Fatalf("pipeline reference is missing the %q heading", heading)
+	}
+	section, _, _ = strings.Cut(section, "\n##")
+	_, block, found := strings.Cut(section, "\n```yaml\n")
+	if !found {
+		t.Fatalf("%q is missing a YAML block", heading)
+	}
+	yaml, _, found := strings.Cut(block, "\n```")
+	if !found {
+		t.Fatalf("%q has an unclosed YAML block", heading)
+	}
+	resolved, loadErr := LoadAndResolve([]byte(yaml))
+	if loadErr != nil {
+		t.Fatalf("load pipeline example %q: %v", heading, loadErr)
+	}
+	return resolved
 }
 
 func TestResolve_ExplicitDependenciesAllowForwardReferences(t *testing.T) {
-	resolved, err := LoadAndResolve([]byte(`
-version: 1
-steps:
-  - name: consumer
-    depends_on: [producer]
-    run: true
-  - name: producer
-    depends_on: []
-    run: true
-`))
-	if err != nil {
-		t.Fatalf("load and resolve: %v", err)
-	}
+	resolved := resolvePipelineReferenceExample(t, "Forward reference example")
 	assertResolvedDependencies(t, resolved, "consumer", []string{"node-001"})
 	assertResolvedDependencies(t, resolved, "producer", nil)
 }

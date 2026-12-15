@@ -133,6 +133,19 @@ puts env.fetch("OIDC_PROVIDERS").fetch("value")
 RUBY
 COYOTE_TEST_HELM_OIDC_PROVIDERS="$(<"$temp_dir/providers.json")" go -C "$repo_root/backend" test -count=1 ./internal/platform/config -run '^TestLoadHelmOIDCProviders$'
 
+directory_args=(--set server.directory.enabled=true --set-string server.directory.googleServiceAccount=directory@project.iam.gserviceaccount.com,server.directory.googleDelegatedAdmin=admin@example.invalid)
+if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" "${directory_args[@]}" --set-string server.directory.registrationID=github >"$temp_dir/github-directory-output" 2>&1; then
+  echo "expected GitHub directory registration selection to fail" >&2
+  exit 1
+fi
+grep -q 'server.directory.registrationID must select an OIDC provider' "$temp_dir/github-directory-output"
+if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" --set server.directory.enabled=false --set-string server.directory.registrationID=github >"$temp_dir/github-directory-output" 2>&1; then
+  echo "expected GitHub directory registration selection to fail when directory reconciliation is disabled" >&2
+  exit 1
+fi
+grep -q 'server.directory.registrationID must select an OIDC provider' "$temp_dir/github-directory-output"
+helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" "${directory_args[@]}" --set-string server.directory.registrationID=google >/dev/null
+
 for setting in 'issuer: https://github.com' 'scopes: ""' 'google_hosted_domain: example.invalid' 'directory_tenant_id: C123' 'client_secret_file: /run/secret'; do
   awk -v setting="$setting" '{ print; if ($0 ~ /kind: github/) print "        " setting }' "$temp_dir/oidc-providers.yaml" >"$temp_dir/invalid-github.yaml"
   expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-github.yaml"

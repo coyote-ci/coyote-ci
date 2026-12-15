@@ -18,6 +18,7 @@
 {{- $ids := dict -}}{{- $issuers := dict -}}{{- $callbacks := dict -}}
 {{- range $provider := $providers -}}
 {{- $github := eq (default "oidc" $provider.kind) "github" -}}
+{{- if and $github (eq $.Values.server.directory.registrationID $provider.id) }}{{ fail "server.directory.registrationID must select an OIDC provider" }}{{ end -}}
 {{- $issuer := default "urn:coyote:identity:github.com" $provider.issuer -}}
 {{- if or (hasKey $ids $provider.id) (hasKey $issuers $issuer) (hasKey $callbacks $provider.callback_uri) }}{{ fail "duplicate OIDC registration ID, issuer or callback URI" }}{{ end -}}
 {{- $_ := set $ids $provider.id true -}}{{- $_ := set $issuers $issuer true -}}{{- $_ := set $callbacks $provider.callback_uri true -}}

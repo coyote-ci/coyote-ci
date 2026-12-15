@@ -265,8 +265,8 @@ generic mode. Arbitrary service-account annotations can be configured through
 
 Run `make helm-package-validate` for the consolidated structural checks and
 package-integrity self-tests, including source/package equivalence and rejection
-of secret-like archive paths. Helm and Ruby are required for these local checks;
-Ruby parses rendered YAML only in `scripts/helm-schema-test.sh`. Use
+of secret-like archive paths. Helm, Ruby, and Go are required for these local checks;
+the schema tests parse rendered YAML and validate the provider JSON with the Go configuration loader. Use
 `make helm-schema-test` for a focused structural check.
 
 ### Multiple OIDC Providers

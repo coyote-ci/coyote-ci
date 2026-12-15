@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -47,9 +48,14 @@ func TestOIDCRegistryValidation(t *testing.T) {
 	if err != nil || providers[0].Info.LoginURL != "/auth/login" || providers[0].CallbackURI != first.RedirectURL {
 		t.Fatalf("unexpected legacy Google configuration: %v", err)
 	}
+	legacyRevision := providers[0].Revision
 	providers, err = ValidateOIDCProviders([]OIDCProviderConfig{first, second}, "https://ci.example", false)
 	if err != nil || providers[0].Info.LoginURL != "/auth/login/default" || providers[1].Info.LoginURL != "/auth/login/custom" {
 		t.Fatalf("unexpected multi-provider configuration: %v", err)
+	}
+	if providers[0].Revision != legacyRevision || hex.EncodeToString(legacyRevision[:]) != "609c227e3d076b257ce55c5337743ee41600518789a76368868dcd9d5ba4df48" ||
+		hex.EncodeToString(providers[1].Revision[:]) != "100930ae79791c932c126d46a3b1e9c5f318c05dcd4b2de84c5464aadda7d4c4" {
+		t.Fatal("OIDC attempt revisions changed across the provider extraction or legacy-to-registry transition")
 	}
 	for _, test := range []struct {
 		name   string
@@ -71,6 +77,77 @@ func TestOIDCRegistryValidation(t *testing.T) {
 				t.Fatal("accepted invalid registry")
 			}
 		})
+	}
+}
+
+type testLoginProvider struct {
+	authorize func(state, nonce, verifier string) string
+	validate  func(url.Values) bool
+	exchange  func(context.Context, string, string, string) (ExternalIdentityEvidence, error)
+}
+
+func (provider testLoginProvider) AuthorizationURL(state, nonce, verifier string) string {
+	return provider.authorize(state, nonce, verifier)
+}
+
+func (provider testLoginProvider) ValidateCallbackParameters(response url.Values) bool {
+	return provider.validate(response)
+}
+
+func (provider testLoginProvider) ExchangeAuthorizationCode(ctx context.Context, code, nonce, verifier string) (ExternalIdentityEvidence, error) {
+	return provider.exchange(ctx, code, nonce, verifier)
+}
+
+func TestOIDCLoginFlowDispatchesThroughProvider(t *testing.T) {
+	issuer, stop := newTestOIDCProvider(t, true, nil)
+	t.Cleanup(stop)
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	flow, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{oidcTestConfig("default", issuer, "")}, "", true, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, beginErr := flow.Begin(t.Context(), "/auth/login/default"); !errors.Is(beginErr, ErrOIDCProviderUnavailable) {
+		t.Fatalf("legacy named login returned %v", beginErr)
+	}
+	var state, nonce, verifier string
+	var validations, exchanges int
+	flow.providers[0].authenticator = testLoginProvider{
+		authorize: func(sentState, sentNonce, sentVerifier string) string {
+			state, nonce, verifier = sentState, sentNonce, sentVerifier
+			return "https://id.example/authorize"
+		},
+		validate: func(query url.Values) bool {
+			validations++
+			return query.Get("provider_parameter") == "valid"
+		},
+		exchange: func(_ context.Context, code, storedNonce, storedVerifier string) (ExternalIdentityEvidence, error) {
+			exchanges++
+			if code != "test-code" || storedNonce != nonce || storedVerifier != verifier {
+				t.Fatal("provider did not receive the code and stored attempt secrets")
+			}
+			return ExternalIdentityEvidence{}, errors.New("provider verification failed")
+		},
+	}
+	for _, test := range []struct {
+		parameter string
+		want      error
+		exchanges int
+	}{
+		{"invalid", ErrOIDCInvalidCallback, 0},
+		{"valid", ErrOIDCLoginFailed, 1},
+	} {
+		attempt, beginErr := flow.Begin(t.Context(), "/auth/login")
+		if beginErr != nil || attempt.URL != "https://id.example/authorize" || attempt.State != state || nonce == "" || verifier == "" {
+			t.Fatalf("legacy login did not delegate authorization URL: %v", beginErr)
+		}
+		query := url.Values{"state": {state}, "code": {"test-code"}, "provider_parameter": {test.parameter}}
+		before := validations
+		if _, callbackErr := flow.Complete(t.Context(), "/auth/callback", attempt.BrowserBinding, query); !errors.Is(callbackErr, test.want) || validations != before+1 || exchanges != test.exchanges {
+			t.Fatalf("callback returned %v; wanted %v with %d exchanges, got %d", callbackErr, test.want, test.exchanges, exchanges)
+		}
+		if _, replayErr := flow.Complete(t.Context(), "/auth/callback", attempt.BrowserBinding, query); !errors.Is(replayErr, ErrOIDCInvalidCallback) || validations != before+1 || exchanges != test.exchanges {
+			t.Fatalf("replayed callback reached provider or returned the wrong error: %v", replayErr)
+		}
 	}
 }
 
@@ -157,6 +234,7 @@ func TestOIDCLoginFlowCorrelationAndProtocol(t *testing.T) {
 		{"provider error", func(query url.Values) { query.Set("error", "access_denied"); query.Del("code") }, ErrOIDCLoginFailed},
 		{"missing advertised issuer", func(query url.Values) { query.Del("iss") }, ErrOIDCInvalidCallback},
 		{"wrong response issuer", func(query url.Values) { query.Set("iss", otherIssuer) }, ErrOIDCInvalidCallback},
+		{"repeated response issuer", func(query url.Values) { query.Add("iss", issuer) }, ErrOIDCInvalidCallback},
 		{"repeated code", func(query url.Values) { query.Add("code", "duplicate") }, ErrOIDCInvalidCallback},
 	} {
 		t.Run(test.name, func(t *testing.T) {

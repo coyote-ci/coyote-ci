@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
 )
 
 func TestParse_ValidMinimal(t *testing.T) {
@@ -480,6 +481,79 @@ func TestPipelineReferenceCacheExample(t *testing.T) {
 	if vetCache == nil || vetCache.Preset != "go" || vetCache.Policy != domain.CachePolicyPull ||
 		vetCache.ComponentPolicies["go-module"] != domain.CachePolicyPull || vetCache.ComponentPolicies["go-build"] != domain.CachePolicyPull {
 		t.Errorf("vet should replace the pipeline cache: %#v", vetCache)
+	}
+}
+
+func TestPipelineReferenceOutputExamples(t *testing.T) {
+	for _, example := range []struct {
+		heading, name, path, content, version, releaseImage, image string
+		release                                                    bool
+		platformCount                                              int
+	}{
+		{heading: "Versioned artifact example", name: "proof", path: "proof.txt", content: "artifact ready", version: "1.0.42"},
+		{heading: "Artifact-only release example", name: "api-version", path: "dist/api-version.txt", content: "1.4.42", version: "1.4.42", release: true},
+		{heading: "Image build with an artifact input example", name: "proof", path: "proof.txt", content: "image input ready", version: "1.1.42", image: "docs/proof"},
+		{heading: "Artifact and image release example", name: "release-proof", path: "proof.txt", content: "2.0.42", version: "2.0.42", release: true, releaseImage: "Build release image", image: "docs/release-proof", platformCount: 2},
+	} {
+		t.Run(example.heading, func(t *testing.T) {
+			resolved := resolvePipelineReferenceExample(t, example.heading)
+			if len(resolved.Steps) == 0 || len(resolved.Steps[0].ArtifactDecls) != 1 {
+				t.Fatalf("expected one producer declaration, got %#v", resolved.Steps)
+			}
+			producer := resolved.Steps[0]
+			declaration := producer.ArtifactDecls[0]
+			if declaration.Name != example.name || declaration.Path != example.path {
+				t.Fatalf("unexpected producer declaration: %#v", declaration)
+			}
+			build := domain.Build{BuildNumber: 42}
+			applicationVersion, versionErr := versioning.ResolveApplicationVersion(resolved.ApplicationVersion, build)
+			if versionErr != nil {
+				t.Fatal(versionErr)
+			}
+			outputVersion := applicationVersion
+			if declaration.Version != nil {
+				outputVersion, versionErr = versioning.ResolveArtifactVersionTemplate(declaration.Version.Template, build)
+				if versionErr != nil {
+					t.Fatal(versionErr)
+				}
+			}
+			if outputVersion != example.version {
+				t.Fatalf("resolved version = %q, want %q", outputVersion, example.version)
+			}
+			if example.release {
+				release := resolved.Release
+				if release == nil || strings.Join(release.Artifacts, ",") != example.name || strings.Join(release.Images, ",") != example.releaseImage || release.AutoChannel != "latest" ||
+					len(resolved.Artifacts.Declarations) != 1 || resolved.Artifacts.Declarations[0].Path != declaration.Path || declaration.Version != nil {
+					t.Fatalf("unexpected release or output declarations: %#v, %#v", release, resolved.Artifacts)
+				}
+			} else if resolved.Release != nil {
+				t.Fatalf("unexpected release: %#v", resolved.Release)
+			}
+			if example.image != "" {
+				if len(resolved.Steps) != 2 {
+					t.Fatalf("expected producer and image steps, got %d", len(resolved.Steps))
+				}
+				consumer := resolved.Steps[1]
+				image := consumer.RemoteImageBuild
+				wantInput := domain.ImageBuildArtifactInput{Name: example.name, Destination: "inputs/proof.txt"}
+				if consumer.ExecutionKind != domain.ExecutionKindImageBuild || strings.Join(consumer.DependsOnNodeIDs, ",") != producer.NodeID || image == nil ||
+					image.TargetImageReference != example.image || image.ContextPath != "." || image.DockerfilePath != "Dockerfile" || len(image.Platforms) != example.platformCount ||
+					len(image.ArtifactInputs) != 1 || image.ArtifactInputs[0] != wantInput {
+					t.Fatalf("unexpected image step: %#v, spec: %#v", consumer, image)
+				}
+			}
+			workspace := t.TempDir()
+			command := exec.Command("sh", "-c", producer.Run)
+			command.Dir = workspace
+			command.Env = append(os.Environ(), "COYOTE_APPLICATION_VERSION="+applicationVersion)
+			if output, runErr := command.CombinedOutput(); runErr != nil {
+				t.Fatalf("run documented producer: %v: %s", runErr, output)
+			}
+			content, readErr := os.ReadFile(filepath.Join(workspace, example.path))
+			if readErr != nil || string(content) != example.content+"\n" {
+				t.Fatalf("artifact contents = %q, read error = %v", content, readErr)
+			}
+		})
 	}
 }
 

@@ -87,7 +87,8 @@ The **workspace root** is the root of the build's files, including the repositor
 
 Prefer step-level declarations and exact paths for named outputs. For a portable step in inline YAML or the default repository pipeline, start at the workspace root, use `cd` inside `run` if needed, and write the output at the declared workspace-root path. With a custom nested pipeline file or a non-root `working_dir`, check the path rules for the actual backend. On Kubernetes, the operator must also enable artifact collection.
 
-For `pipeline.application_version`, `pipeline.release`, and the top-level declarations used to identify release outputs, see [application releases](../../backend/docs/application-releases.md).
+For the top-level declarations used to identify release outputs, see
+[coordinated application releases](#coordinated-application-releases).
 
 ## Command resource profiles
 
@@ -234,6 +235,291 @@ steps:
 ```
 
 On Kubernetes, `test` can restore and save modules but does not restore or publish a compiler cache. `vet` uses `pull` for both components because its declaration replaces the default. Docker uses `pull-push` for the entire `test` preset and `pull` for the entire `vet` preset.
+
+## Artifact declarations
+
+`artifacts` accepts a sequence of path strings, a sequence of objects, or a
+`paths` wrapper around those entries. A sequence may mix strings and objects;
+a single string or object is also accepted. A string declares only a path.
+For example, `artifacts: ["dist/*.tgz"]` and
+`artifacts: {paths: ["dist/*.tgz"]}` declare the same pattern.
+
+| Object field | Type | Required / default | Meaning |
+| --- | --- | --- | --- |
+| `path` | String | Required | Relative file path or glob; use `/`, never an absolute path or a `..` segment. Quote patterns such as `"**/*.xml"`. |
+| `name` | String | Optional | Logical output label, separate from the package path. Use a unique, exact name for release and image input references. Named top-level entries must use exact paths. Prefer exact paths for named step outputs too. |
+| `type` | String | Optional; inferred when unset | `generic`, `npm_package`, `docker_image`, or `unknown`. This is classification metadata, not a packaging or image-build instruction. |
+| `platform` | String | Optional; no platform by default | Target platform metadata such as `linux/amd64`. It does not select the command runner, cross-compile a file, or change its package identity. |
+| `version` | Mapping | Optional; eligible outputs inherit the application version by default | See [artifact versioning](#artifact-versioning). |
+
+Globs collect matching files, each at its own logical path. Use exact paths
+when a consumer expects one file. Step declarations capture outputs from the
+producing command; top-level declarations describe build-wide outputs and
+identify named release artifacts. A top-level entry alone is not a substitute
+for a producing step declaration on Kubernetes. Use matching declarations at
+both levels for portable coordinated releases and follow the backend-specific
+[artifact paths](#artifact-paths) above.
+
+Local collection scans the host workspace at build termination, collecting
+step scopes first and then build-wide paths not already collected. Kubernetes
+uses the artifact helper after the command: a successful Pod collects its own
+step scope, and the final eligible command Pod also checks build-wide paths.
+On a command failure the helper can collect eligible scopes from what is
+present in that Pod. It does not scan or merge all Pod workspaces.
+A missing file or a glob with no matches does not itself require the command
+to fail. Validate required files in `run` (for example, `test -s proof.txt`),
+or require the output through an image input or coordinated release. Collection
+errors are distinct from missing files: inspect build logs for local collection
+errors and the Kubernetes artifact-helper diagnostics for helper failures. A
+local post-completion error can leave the build's recorded terminal status
+unchanged; do not use that status alone as proof of publication. A file on disk,
+or bytes uploaded without committed metadata, is not a published artifact.
+
+### Artifact versioning
+
+An artifact **instance** is one concrete output from a producing build. Its
+build and source revision tell you where the bytes came from. A **package**
+groups instances by job and logical path, or by build and logical path for
+jobless builds. An immutable version selects one instance within a package; a
+channel is a moving alias. A new build can produce a new instance at the same
+path, but cannot replace an existing version with that instance. Use a new
+version for each intended publication. If a build reuses a version, the new
+instance can still exist without that version. Check the publication diagnostics
+and the package's version target. Automatic package assignment runs for
+successful saved jobs with version tagging available.
+
+| `version` field | Type | Behavior |
+| --- | --- | --- |
+| `template` | String | Resolves the artifact-local version at publication and takes precedence over the application version. |
+| `channel` | String | Optional moving package channel; requires `template`. Coyote updates it after the generated version is assigned. Inheritance alone does not move a channel. |
+| `inherit_application_version` | Boolean | Omit to inherit when there is a build application version and no local template. The only explicit setting supported is `false`, by itself. |
+
+Artifact version and channel labels do not have to be SemVer. After trimming,
+they must be nonempty, at most 255 bytes, and contain no control characters.
+Both version template kinds use single braces: `{build_number}` needs a build
+number greater than zero, `{git_sha}` and `{git_short_sha}` need a commit SHA
+(shortened to at most eight characters for the latter), and `{git_ref}` needs
+a ref. These values come from build metadata, not command environment variables. Missing metadata,
+unknown tokens, or malformed placeholders fail resolution; do not assume a
+Git ref will be converted into a SemVer-safe string.
+
+### Versioned artifact example
+
+Run this as a saved job with artifact collection enabled, using inline YAML or
+the default `.coyote/pipeline.yml` at the repository root. No repository files
+are needed. Each build publishes `proof.txt` under its own build-number version
+within the job's artifact package.
+
+```yaml
+version: 1
+pipeline:
+  image: alpine:3.20
+steps:
+  - name: Write proof
+    run: printf '%s\n' 'artifact ready' > proof.txt
+    artifacts:
+      - name: proof
+        path: proof.txt
+        version:
+          template: "1.0.{build_number}"
+```
+
+## Application version
+
+`pipeline.application_version` is optional unless `pipeline.release` is set.
+When configuring it, set exactly one non-empty string:
+
+| Field | Meaning |
+| --- | --- |
+| `value` | Literal version, for example `"1.4.0-rc.1"`. |
+| `template` | Version generated from [build metadata](#artifact-versioning), for example `"1.4.{build_number}"`. The result must be a valid application version. |
+| `file` | Path relative to the prepared workspace root, not `working_dir` or a custom pipeline file's directory. Usually this is committed with the selected source; it may also come from an artifact handoff before execution. A step cannot generate it for the same build. No absolute paths, parent traversal, or symlink escapes. The file must be UTF-8, at most 4 KiB, and contain one nonempty version line after trimming. |
+
+The version must be SemVer without `+` build metadata or a `v` prefix.
+Prereleases are supported. Coyote resolves and persists the version after
+source preparation and before executing steps; resolution failure prevents
+execution. Commands receive the build-owned `COYOTE_APPLICATION_VERSION`, and
+external image builds receive it as a build argument as well as using the
+version as their registry tag. Dockerfiles must declare
+`ARG COYOTE_APPLICATION_VERSION` to use it. Artifact declarations inherit the
+version unless they override it or opt out as described above.
+
+## External image builds
+
+`pipeline.image` and `steps[].image` are **execution images** for commands.
+`steps[].image_build` produces and publishes an **output image**. An image
+build step does not set `run`, `command`, or a step execution `image`. Use the
+step's `name`, `depends_on`, and `timeout_seconds` to identify, schedule, and
+bound it. Shell environment and `working_dir` are not image build settings.
+
+| `image_build` property | Type | Required / default | Constraint or behavior |
+| --- | --- | --- | --- |
+| `context` | String | Required | Normalized repository-relative context directory; `.` selects the root. |
+| `dockerfile` | String | Required | Normalized repository-relative file path inside `context`, e.g. `service/Dockerfile` with `context: service`. No absolute paths or parent traversal for either field. |
+| `image` | String | Required | Relative logical image name under the configured Artifact Registry repository. Starts with a lowercase letter or digit; remaining characters can include lowercase letters, digits, `.`, `_`, `/`, and `-`. No tag or digest. |
+| `target` | String | Optional; Dockerfile's final stage | Docker stage name matching `[a-z0-9][a-z0-9_.-]*`. |
+| `platforms` | List of strings | Optional; ordinary Cloud Build Docker build when omitted or empty | Unique `linux/amd64` and/or `linux/arm64`. Any nonempty list selects Buildx and requires versioned publication. |
+| `build_args` | String-to-string map | Optional; no user arguments by default | Environment-style keys and nonblank values. Values are not shell substitutions. The persisted application version overrides the reserved `COYOTE_APPLICATION_VERSION` argument when configured. Do not put secrets here. |
+| `artifacts` | List of mappings | Optional; no inputs by default | Stage published files into the context before submitting the build. See below. |
+
+Each input requires a string `name` and a string `destination`. Use a unique
+input name and a normalized build-context-relative file destination, not `.` or
+a path outside the context. Optional string `platform` uses `os/arch` (for
+example `linux/amd64`). The controller first finds exactly one artifact by
+case-sensitive name among the same build's **direct dependency** steps. A
+transitive dependency, a build-level artifact, or an artifact from another build
+does not qualify. Two eligible instances with the same name are ambiguous even
+if they have different platforms. Once the name is matched, platform metadata
+must match exactly; omitting the input platform requires an unlabelled output.
+
+Coyote checks SHA-256 and size while staging inputs from artifact storage.
+Missing, ambiguous, incompatible, unreadable, or corrupt inputs prevent
+submission. Use a destination that does not collide with a tracked source file
+or another input, and make sure `.dockerignore` does not exclude it. The
+Dockerfile can then `COPY` from that context-relative path.
+
+This needs repository-backed source, trusted source staging, external build
+metadata, and a Kubernetes deployment configured with the Cloud Build
+controller. Operators must provide a source bucket, an Artifact Registry Docker
+repository, and credentials and permissions for staging, running and observing
+builds, and publishing and inspecting images. Neither local backend implements
+`image_build`. With Helm, enable `cloudBuild.enabled` and set `project`,
+`location`, `runtimeServiceAccount`, `artifactRegistryRepository`, and
+`source.bucket` in the `cloudBuild` block. Versioned publication requires immutable registry tags and
+refuses an already-published version tag rather than overwriting it. Use the
+recorded digest reference to consume the exact image. Without an application
+version, the ordinary provider path uses Docker's default tag; it is not an
+immutable version or an application-release channel.
+
+### Image build with an artifact input example
+
+Run this in a saved, repository-backed job with the default pipeline path,
+Kubernetes artifact collection, and the external Cloud Build setup above.
+Commit this `Dockerfile` at the repository root; do not commit `inputs/proof.txt`
+or exclude it with `.dockerignore`.
+
+```dockerfile
+FROM alpine:3.20
+COPY inputs/proof.txt /proof.txt
+CMD ["cat", "/proof.txt"]
+```
+
+```yaml
+version: 1
+pipeline:
+  image: alpine:3.20
+  application_version:
+    template: "1.1.{build_number}"
+steps:
+  - name: Write proof
+    run: printf '%s\n' 'image input ready' > proof.txt
+    artifacts:
+      - name: proof
+        path: proof.txt
+  - name: Build proof image
+    depends_on: [Write proof]
+    image_build:
+      context: .
+      dockerfile: Dockerfile
+      image: docs/proof
+      artifacts:
+        - name: proof
+          destination: inputs/proof.txt
+```
+
+## Coordinated application releases
+
+`pipeline.release` requires `pipeline.application_version` and at least one
+expected output. `artifacts` and `images` are optional lists of strings.
+`artifacts` references case-sensitive `name` values on exact-path top-level
+artifact declarations. Declare each file on its producing step too. Leave
+application version inheritance enabled for these outputs so the expected
+version is published. Each expected artifact must match one instance from the
+release build by name and logical path at the resolved application version.
+`images` references case-sensitive **step names** of
+`image_build` steps, not their logical registry names. Do not repeat output
+references or use image step names that normalize to the same release output
+key. The expected set is snapshotted before execution.
+
+A release starts `pending`. It is `complete` only after the build succeeds and
+every expected artifact version and image digest is durably recorded. A
+successful command alone is not enough. A missing or unmatched output can
+leave the release pending even after build success; a failed or canceled build
+fails its pending release. Already published output versions and digests are
+not rolled back when another output fails. Check for partial publication
+before retrying with the same version.
+
+`auto_channel` is an optional string; `latest` is the only supported value.
+When enabled for a saved job, Coyote advances the application `latest` channel
+on completion without moving it backward to an older build that completes
+late. Omit it for no automatic movement. Promote a verified complete release
+deliberately to `stable` with `coyote release promote RELEASE_ID --channel stable`.
+Jobless builds can coordinate outputs but cannot move
+application channels. These pointers are distinct from package channels and
+from [Coyote software releases](../releases.md).
+
+### Artifact-only release example
+
+Use a saved job and the same collection prerequisites as the versioned artifact
+example. No Dockerfile, registry, or external builder is needed.
+
+```yaml
+version: 1
+pipeline:
+  image: alpine:3.20
+  application_version:
+    template: "1.4.{build_number}"
+  release:
+    artifacts: [api-version]
+    auto_channel: latest
+artifacts:
+  - name: api-version
+    path: dist/api-version.txt
+steps:
+  - name: Write version
+    run: mkdir -p dist && printf '%s\n' "$COYOTE_APPLICATION_VERSION" > dist/api-version.txt
+    artifacts:
+      - name: api-version
+        path: dist/api-version.txt
+```
+
+### Artifact and image release example
+
+Use the `Dockerfile` and Cloud Build prerequisites from the
+[artifact input example](#image-build-with-an-artifact-input-example). This
+publishes both the versioned file and the image that embeds it. Use a separate
+logical image name to avoid collisions with the preceding example.
+
+```yaml
+version: 1
+pipeline:
+  image: alpine:3.20
+  application_version:
+    template: "2.0.{build_number}"
+  release:
+    artifacts: [release-proof]
+    images: [Build release image]
+    auto_channel: latest
+artifacts:
+  - name: release-proof
+    path: proof.txt
+steps:
+  - name: Write release proof
+    run: printf '%s\n' "$COYOTE_APPLICATION_VERSION" > proof.txt
+    artifacts:
+      - name: release-proof
+        path: proof.txt
+  - name: Build release image
+    depends_on: [Write release proof]
+    image_build:
+      context: .
+      dockerfile: Dockerfile
+      image: docs/release-proof
+      platforms: [linux/amd64, linux/arm64]
+      artifacts:
+        - name: release-proof
+          destination: inputs/proof.txt
+```
 
 ## Backend capability matrix
 

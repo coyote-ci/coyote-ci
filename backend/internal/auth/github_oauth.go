@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	githubIdentityNamespace = "urn:coyote:identity:github.com"
-	githubAuthorizationURL  = "https://github.com/login/oauth/authorize"
-	githubTokenURL          = "https://github.com/login/oauth/access_token"
-	githubUserURL           = "https://api.github.com/user"
-	githubResponseLimit     = 64 << 10
+	githubIdentityNamespace   = "urn:coyote:identity:github.com"
+	githubAuthorizationIssuer = "https://github.com/login/oauth"
+	githubAuthorizationURL    = "https://github.com/login/oauth/authorize"
+	githubTokenURL            = "https://github.com/login/oauth/access_token"
+	githubUserURL             = "https://api.github.com/user"
+	githubResponseLimit       = 64 << 10
 )
 
 type githubOAuthProvider struct {
@@ -47,8 +48,9 @@ func (provider *githubOAuthProvider) AuthorizationURL(state, _, verifier string)
 }
 
 func (*githubOAuthProvider) ValidateCallbackParameters(response url.Values) bool {
-	_, hasIssuer := response["iss"]
-	return !hasIssuer && len(response["error"]) <= 1 && (len(response["error"]) == 0 || len(response["code"]) == 0)
+	issuers := response["iss"]
+	return len(issuers) == 1 && issuers[0] == githubAuthorizationIssuer &&
+		len(response["error"]) <= 1 && (len(response["error"]) == 0 || len(response["code"]) == 0)
 }
 
 func (provider *githubOAuthProvider) ExchangeAuthorizationCode(ctx context.Context, code, _, verifier string) (ExternalIdentityEvidence, error) {

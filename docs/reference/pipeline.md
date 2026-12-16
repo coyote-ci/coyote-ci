@@ -555,6 +555,154 @@ owns syntax, duplicate mapping keys, and the single-document requirement; a
 JSON Schema validator sees only the parsed value. For example, JSON Schema
 cannot distinguish the YAML integer `1` from the numerically equal `1.0`.
 
+### Choose the schema for your release
+
+Use `schemas/pipeline.schema.json` from the source commit that built the Coyote
+application you run. Look up the full source commit SHA in the release's source
+or build provenance. The YAML field `version: 1` is the language version; it
+does not identify the application release. Do not use a moving branch such as
+`main` to validate pipelines for a pinned installation.
+
+For offline use, copy that revision's schema to `schemas/pipeline.schema.json`
+in the repository where you write pipelines. Alternatively, use the raw source
+URL from the same commit. The pinned URL below is a working example from the
+commit that introduced the schema, not a per-release download endpoint.
+Replace its SHA with the one for your installed application. If that revision
+predates the schema, use its language reference and Coyote's own validation
+rather than assuming a newer schema describes it.
+
+### VS Code
+
+Install the [Red Hat YAML extension](https://marketplace.visualstudio.com/items?itemName=redhat.vscode-yaml)
+and open the repository root as the workspace folder. Add one of these
+`yaml.schemas` mappings to `.vscode/settings.json`, merging it with any
+existing settings. Include `services/api/ci.yml` only if a Coyote job actually
+uses that custom path; replace it with your own custom path as needed. Keep the
+mapping limited to Coyote files, not generic `pipeline.yml` or `pipeline.yaml`
+files elsewhere.
+
+Repository-local schema:
+
+```json
+{
+  "yaml.schemas": {
+    "./schemas/pipeline.schema.json": [
+      "/.coyote/pipeline.yml",
+      "/.coyote/pipeline.yaml",
+      "/services/api/ci.yml"
+    ]
+  }
+}
+```
+
+Remote schema at an immutable application source revision:
+
+```json
+{
+  "yaml.schemas": {
+    "https://raw.githubusercontent.com/coyote-ci/coyote-ci/a4acc3b02e0fce14ba3cb3cd6f605c891ae62846/schemas/pipeline.schema.json": [
+      "/.coyote/pipeline.yml",
+      "/.coyote/pipeline.yaml",
+      "/services/api/ci.yml"
+    ]
+  }
+}
+```
+
+The leading `/` anchors a file mapping at the workspace root. In a VS Code
+multi-root workspace, follow the extension's
+[workspace-folder mapping syntax](https://github.com/redhat-developer/yaml-language-server#local-schemas)
+or use a per-file modeline. Editor mappings do not change the pipeline path
+configured on a Coyote job.
+
+### JetBrains IDEs
+
+Open the repository as a project. In **Settings > Languages & Frameworks >
+Schemas and DTDs > JSON Schema Mappings**, add the following mapping. Use one
+schema source, not both. For the remote URL, enable **Allow downloading JSON
+schemas from remote sources** under **Remote JSON Schemas**.
+
+| Setting | Value |
+| --- | --- |
+| Name | `Coyote CI pipeline` |
+| Schema version | `JSON Schema Draft 7` |
+| Schema file or URL (local) | `schemas/pipeline.schema.json` (select the file under the project root) |
+| Schema file or URL (remote) | `https://raw.githubusercontent.com/coyote-ci/coyote-ci/a4acc3b02e0fce14ba3cb3cd6f605c891ae62846/schemas/pipeline.schema.json` |
+| File mapping | `.coyote/pipeline.yml` |
+| File mapping | `.coyote/pipeline.yaml` |
+| File mapping (optional custom path) | `services/api/ci.yml` |
+
+Add each file as a separate project-relative **File** entry. Open a mapped file
+and check the active schema in the status bar.
+
+### Neovim and other YAML language server clients
+
+Send the same schema-to-path mappings as the VS Code example using your
+client's `yaml.schemas` setting. Clients that take a nested LSP settings
+object expect a `yaml` object containing a `schemas` map. Set the workspace
+root to the repository root so relative schema paths resolve there.
+
+For Neovim 0.11+ with `nvim-lspconfig` and `yaml-language-server` on `PATH`,
+add this to `init.lua`. To use the remote schema instead, replace the local
+schema key with the full pinned URL from the VS Code example.
+
+```lua
+vim.lsp.config("yamlls", {
+  settings = {
+    yaml = {
+      schemas = {
+        ["./schemas/pipeline.schema.json"] = {
+          "/.coyote/pipeline.yml",
+          "/.coyote/pipeline.yaml",
+          "/services/api/ci.yml",
+        },
+      },
+    },
+  },
+})
+vim.lsp.enable("yamlls")
+```
+
+### Per-file modelines
+
+In editors using the YAML language server, put a schema modeline on the first
+line of the pipeline. Local paths are relative to the YAML file, not to the
+editor workspace. For either `.coyote/pipeline.yml` or `.coyote/pipeline.yaml`:
+
+```yaml coyote-example=editor-schema-local-modeline
+# yaml-language-server: $schema=../schemas/pipeline.schema.json
+version: 1
+steps:
+  - name: Check
+    run: 'true'
+```
+
+For a custom pipeline at `services/api/ci.yml`, the same local schema is two
+directories up:
+
+```yaml coyote-example=editor-schema-custom-modeline
+# yaml-language-server: $schema=../../schemas/pipeline.schema.json
+version: 1
+steps:
+  - name: Check
+    run: 'true'
+```
+
+A remote modeline works at either location:
+
+```yaml coyote-example=editor-schema-remote-modeline
+# yaml-language-server: $schema=https://raw.githubusercontent.com/coyote-ci/coyote-ci/a4acc3b02e0fce14ba3cb3cd6f605c891ae62846/schemas/pipeline.schema.json
+version: 1
+steps:
+  - name: Check
+    run: 'true'
+```
+
+A modeline is a YAML comment and does not change the pipeline. Do not put
+`$schema:` in the YAML as a property: Coyote does not support it. To check the
+association, request completion for a root key, hover over `version` for its
+description, and temporarily add an unknown root key to check for a diagnostic.
+
 ## Backend capability matrix
 
 This matrix describes command execution unless it explicitly mentions `image_build`. Operator configuration is separate from pipeline validation. The Kubernetes gates apply even when the YAML parses successfully.

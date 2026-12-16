@@ -42,15 +42,22 @@ jobs:
               - '.github/workflows/ci.yml'
             docs:
               - 'README.md'
+              - 'AGENTS.md'
+              - 'CONTRIBUTING.md'
               - 'docs/**/*.md'
               - 'backend/**/*.md'
               - 'deploy/docs/**/*.md'
               - 'deploy/helm/**/*.md'
+              - 'schemas/**'
+              - 'backend/internal/pipeline/**'
+              - 'backend/internal/testutil/docexamples/**'
+              - '.coyote/pipeline.yml'
+              - '.coyote/pipeline.yaml'
               - 'Makefile'
               - '.github/workflows/ci.yml'
 
   docs:
-    name: Pipeline Documentation
+    name: Pipeline Schema and Documentation
     needs: changes
     if: needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
@@ -205,7 +212,7 @@ jobs:
           fi
 
           echo "backend changed: ${{ needs.changes.outputs.backend }}"
-          echo "docs changed: ${{ needs.changes.outputs.docs }}"
+          echo "pipeline schema and documentation validation needed: ${{ needs.changes.outputs.docs }}"
 
           if [ "${{ needs.changes.outputs.backend }}" = "true" ] && [ "${{ needs.backend.result }}" != "success" ]; then
             echo "Backend CI failed"
@@ -213,7 +220,7 @@ jobs:
           fi
 
           if [ "${{ needs.changes.outputs.docs }}" = "true" ] && [ "${{ needs.docs.result }}" != "success" ]; then
-            echo "Pipeline documentation validation failed"
+            echo "Pipeline schema and documentation validation failed"
             exit 1
           fi
 

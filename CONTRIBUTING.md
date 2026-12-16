@@ -10,6 +10,12 @@
 
 ### Pipeline YAML examples
 
+When changing the pipeline authoring contract, update the [canonical JSON
+Schema](schemas/pipeline.schema.json), the [pipeline language
+reference](docs/reference/pipeline.md), the relevant parser and schema parity
+tests in [the pipeline package](backend/internal/pipeline/), and any affected
+executable documentation examples in the same PR.
+
 Use top-level `yaml` fences in `README.md`, `docs/`, `backend/docs/`, `deploy/docs/`, and `deploy/helm/`. Discovery includes newly added Markdown files in those locations, excluding smoke reports, internal designs, contributor notes, AI context, and generated website docs. Classify each YAML fence in its opening line with a stable, repository-wide ID; keep metadata out of the copyable YAML body. Example fence info strings:
 
 - `yaml coyote-example=forward-reference` for a complete pipeline.
@@ -17,7 +23,7 @@ Use top-level `yaml` fences in `README.md`, `docs/`, `backend/docs/`, `deploy/do
 - `yaml coyote-example=bad-version coyote-kind=invalid coyote-expect="unsupported version"` for an intentionally invalid pipeline. Use a diagnostic substring, not the whole error.
 - `yaml coyote-example=helm-values coyote-kind=non-pipeline` for YAML that is not a pipeline.
 
-Run `make backend-docs-test`. It uses the real pipeline parser and resolver without running any example commands. For file-backed application versions, add a test-owned workspace fixture keyed by example ID. Command execution belongs in separately written regression tests with test-owned expected commands. Parsing and resolution are not evidence of live backend behavior, such as collecting an artifact, building an image, or publishing a release.
+Run `make backend-docs-test`. It checks the schema against the offline [Draft-07 meta-schema](https://json-schema.org/draft-07/schema), runs the schema parity suite, and validates documentation examples with the real pipeline parser and resolver. It runs without PostgreSQL and does not execute example commands. For file-backed application versions, add a test-owned workspace fixture keyed by example ID. Command execution belongs in separately written regression tests with test-owned expected commands. Parsing and resolution are not evidence of live backend behavior, such as collecting an artifact, building an image, or publishing a release.
 
 ## Development workflow
 
@@ -25,4 +31,4 @@ Clone your fork or the upstream repository, then create a focused `feature/<topi
 
 Run `make install-hooks` once per clone. Before requesting review, run the focused tests for your change and `make pre-push-check`. Cover at least 80% of new or materially changed executable application code (patch coverage, not whole-project coverage). Include the commands and results in the PR and identify anything not tested.
 
-Update affected documentation and examples in the same PR when changing user-facing behavior, CLI commands, API contracts, pipeline syntax, configuration, or deployment workflows. For database changes add a new numbered migration; never rewrite applied migrations. See the [migration guide](deploy/docs/database-migrations.md).
+Update affected documentation and examples in the same PR when changing user-facing behavior, CLI commands, API contracts, configuration, or deployment workflows. For database changes add a new numbered migration; never rewrite applied migrations. See the [migration guide](deploy/docs/database-migrations.md).

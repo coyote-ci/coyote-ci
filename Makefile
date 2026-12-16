@@ -51,7 +51,7 @@ backend-unit-test:
 
 backend-docs-test:
 	cd backend && go test ./internal/pipeline ./internal/service -count=1 \
-		-run '^Test(DocumentationExamples|Resolve_ExplicitDependencies(OverrideFrontier|AllowForwardReferences)|PipelineReference(CommandExample|CacheExample|OutputExamples)|GitHubActionsMigrationGuideArtifactCollection)$$'
+		-run '^Test(DocumentationExamples|PipelineJSONSchema.*|Resolve_ExplicitDependencies(OverrideFrontier|AllowForwardReferences)|PipelineReference(CommandExample|CacheExample|OutputExamples)|GitHubActionsMigrationGuideArtifactCollection)$$'
 
 backend-test: backend-architecture backend-unit-test backend-docs-test
 

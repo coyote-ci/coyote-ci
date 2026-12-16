@@ -3,6 +3,7 @@ import { deleteNoContent, fetchJSON, requestNoContent } from "./request";
 export type ApprovalMethod = "verified_email" | "exact_subject";
 
 export interface OIDCRegistration {
+  kind?: "oidc" | "github";
   id: string;
   label: string;
   tenant: string;

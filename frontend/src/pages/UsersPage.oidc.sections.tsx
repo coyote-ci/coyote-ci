@@ -16,6 +16,16 @@ const methods = {
   verified_email: "Verified email",
 } as const;
 
+const maxGitHubUserID = "9223372036854775807";
+
+function validGitHubUserID(subject: string) {
+  return (
+    /^[1-9][0-9]*$/.test(subject) &&
+    (subject.length < maxGitHubUserID.length ||
+      (subject.length === maxGitHubUserID.length && subject <= maxGitHubUserID))
+  );
+}
+
 function authorizationError(error: unknown) {
   return (
     error instanceof APIError && (error.status === 401 || error.status === 403)
@@ -86,18 +96,30 @@ export function UserOIDCApproval({
   const pending = approval.data;
   const available = registrations.isSuccess ? registrations.data : [];
   const registration = available.find(({ id }) => id === registrationID);
+  const isGitHub = registration?.kind === "github";
+  const pendingGitHub = available.some(
+    ({ id, kind }) => id === pending?.registration_id && kind === "github",
+  );
   const enabledMethods = (Object.keys(methods) as ApprovalMethod[]).filter(
-    (method) => registration?.approval_methods.includes(method),
+    (method) =>
+      (!isGitHub || method === "exact_subject") &&
+      registration?.approval_methods.includes(method),
   );
   const method = enabledMethods.includes(selectedMethod)
     ? selectedMethod
     : enabledMethods[0];
   const exactSubjectRequired = method === "exact_subject";
-  const issuer = issuerOverride ?? registration?.issuer ?? "";
+  const issuer =
+    (isGitHub
+      ? registration.issuer
+      : (issuerOverride ?? registration?.issuer)) ?? "";
+  const invalidGitHubID = isGitHub && !validGitHubUserID(subject);
+  const showGitHubIDError = subject !== "" && invalidGitHubID;
   const incomplete =
     !registration ||
     !method ||
-    (exactSubjectRequired && (!issuer.trim() || !subject.trim() || !verified));
+    (exactSubjectRequired &&
+      (!issuer.trim() || !subject.trim() || invalidGitHubID || !verified));
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -123,13 +145,13 @@ export function UserOIDCApproval({
   return (
     <section className="settings-panel" aria-labelledby="oidc-approval-heading">
       <div className="page-header-row">
-        <h3 id="oidc-approval-heading">OIDC approval for {user.email}</h3>
+        <h3 id="oidc-approval-heading">Sign-in approval for {user.email}</h3>
         <button type="button" onClick={onClose}>
           Close approval
         </button>
       </div>
       {accessDenied ? (
-        <p role="alert">An active OIDC administrator session is required.</p>
+        <p role="alert">An active native administrator session is required.</p>
       ) : (
         <>
           <p>
@@ -138,7 +160,7 @@ export function UserOIDCApproval({
             approval does not remove an established binding.
           </p>
           {(approval.isPending || registrations.isPending) && (
-            <p>Loading OIDC approval information…</p>
+            <p>Loading sign-in approval information…</p>
           )}
           {approval.isError && (
             <p role="alert">
@@ -150,7 +172,7 @@ export function UserOIDCApproval({
           )}
           {registrations.isError && (
             <p role="alert">
-              Could not load available OIDC registrations.{" "}
+              Could not load available sign-in registrations.{" "}
               <button
                 type="button"
                 onClick={() => void registrations.refetch()}
@@ -165,7 +187,7 @@ export function UserOIDCApproval({
               mutation.error.code &&
               mutation.error.status < 500
                 ? mutation.error.message
-                : "Could not update the OIDC approval. Try again."}
+                : "Could not update the sign-in approval. Try again."}
             </p>
           )}
           {approval.isSuccess && pending && (
@@ -182,7 +204,9 @@ export function UserOIDCApproval({
                   <>
                     <dt>Approved issuer</dt>
                     <dd>{pending.issuer}</dd>
-                    <dt>Approved subject</dt>
+                    <dt>
+                      {pendingGitHub ? "GitHub user ID" : "Approved subject"}
+                    </dt>
                     <dd>{pending.subject}</dd>
                   </>
                 )}
@@ -240,7 +264,7 @@ export function UserOIDCApproval({
               ) : (
                 registrations.isSuccess &&
                 (available.length === 0 ? (
-                  <p>No OIDC registrations are available for onboarding.</p>
+                  <p>No sign-in registrations are available for onboarding.</p>
                 ) : (
                   <form className="job-form" onSubmit={submit}>
                     <fieldset disabled={mutation.isPending}>
@@ -269,50 +293,87 @@ export function UserOIDCApproval({
                       {registration &&
                         (method ? (
                           <>
-                            <label htmlFor="oidc-approval-method">
-                              Approval method
-                            </label>
-                            <select
-                              id="oidc-approval-method"
-                              value={method}
-                              onChange={(event) =>
-                                setSelectedMethod(
-                                  event.target.value as ApprovalMethod,
-                                )
-                              }
-                            >
-                              {enabledMethods.map((value) => (
-                                <option key={value} value={value}>
-                                  {methods[value]}
-                                </option>
-                              ))}
-                            </select>
+                            {isGitHub ? (
+                              <p>Approval method: Exact subject</p>
+                            ) : (
+                              <>
+                                <label htmlFor="oidc-approval-method">
+                                  Approval method
+                                </label>
+                                <select
+                                  id="oidc-approval-method"
+                                  value={method}
+                                  onChange={(event) =>
+                                    setSelectedMethod(
+                                      event.target.value as ApprovalMethod,
+                                    )
+                                  }
+                                >
+                                  {enabledMethods.map((value) => (
+                                    <option key={value} value={value}>
+                                      {methods[value]}
+                                    </option>
+                                  ))}
+                                </select>
+                              </>
+                            )}
                             {exactSubjectRequired ? (
                               <>
-                                <label htmlFor="oidc-issuer">
-                                  Exact issuer
-                                </label>
-                                <input
-                                  id="oidc-issuer"
-                                  required
-                                  value={issuer}
-                                  onChange={(event) => {
-                                    setIssuerOverride(event.target.value);
-                                    setVerified(false);
-                                  }}
-                                />
+                                {!isGitHub && (
+                                  <>
+                                    <label htmlFor="oidc-issuer">
+                                      Exact issuer
+                                    </label>
+                                    <input
+                                      id="oidc-issuer"
+                                      required
+                                      value={issuer}
+                                      onChange={(event) => {
+                                        setIssuerOverride(event.target.value);
+                                        setVerified(false);
+                                      }}
+                                    />
+                                  </>
+                                )}
                                 <label htmlFor="oidc-subject">
-                                  Exact subject
+                                  {isGitHub
+                                    ? "GitHub user ID"
+                                    : "Exact subject"}
                                 </label>
+                                {isGitHub && (
+                                  <p id="github-user-id-help">
+                                    Enter the immutable numeric GitHub account
+                                    ID, not the username. Read the{" "}
+                                    <code>id</code> from{" "}
+                                    <code>api.github.com/users/USERNAME</code>,
+                                    then confirm it independently with the
+                                    intended contributor.
+                                  </p>
+                                )}
                                 <input
                                   id="oidc-subject"
                                   required
+                                  inputMode={isGitHub ? "numeric" : undefined}
+                                  aria-describedby={
+                                    showGitHubIDError
+                                      ? "github-user-id-help github-user-id-error"
+                                      : isGitHub
+                                        ? "github-user-id-help"
+                                        : undefined
+                                  }
+                                  aria-invalid={showGitHubIDError || undefined}
                                   value={subject}
                                   onChange={(event) => {
                                     setSubject(event.target.value);
                                     setVerified(false);
                                   }}
                                 />
+                                {showGitHubIDError && (
+                                  <p id="github-user-id-error">
+                                    Use digits without leading zeros, from 1 to{" "}
+                                    {maxGitHubUserID}.
+                                  </p>
+                                )}
                                 <label>
                                   <input
                                     type="checkbox"
@@ -321,8 +382,9 @@ export function UserOIDCApproval({
                                       setVerified(event.target.checked)
                                     }
                                   />{" "}
-                                  I independently verified the issuer and exact
-                                  subject for this user.
+                                  {isGitHub
+                                    ? "I independently verified this GitHub user ID with the intended contributor."
+                                    : "I independently verified the issuer and exact subject for this user."}
                                 </label>
                               </>
                             ) : (

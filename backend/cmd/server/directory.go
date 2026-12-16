@@ -38,7 +38,7 @@ func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.
 		registration, found = login.LegacyRegistration()
 	}
 	_, tenant := registration.DirectoryRegistration()
-	if !found || tenant == "" {
+	if !found || registration.Kind() != auth.ProviderKindOIDC || tenant == "" {
 		return nil, nil, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
 	}
 	client, clientErr := googledirectory.DelegatedHTTPClient(ctx, settings.ServiceAccount, settings.DelegatedAdmin)

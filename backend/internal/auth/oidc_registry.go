@@ -14,8 +14,14 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
+const (
+	ProviderKindOIDC   = "oidc"
+	ProviderKindGitHub = "github"
+)
+
 type OIDCProviderConfig struct {
 	OIDCConfig
+	Kind     string
 	Label    string
 	Revision string
 }
@@ -51,7 +57,7 @@ func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legac
 	ids, issuers, callbacks := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	providers := make([]OIDCProviderRegistration, 0, len(configs))
 	for index, cfg := range configs {
-		registration, registrationErr := NewOIDCRegistration(cfg.Registration)
+		registration, registrationErr := providerRegistration(cfg, legacy)
 		if registrationErr != nil {
 			return nil, fmt.Errorf("OIDC provider %d: %w", index+1, registrationErr)
 		}
@@ -68,7 +74,7 @@ func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legac
 			path, login = "/auth/callback", "/auth/login"
 		}
 		// Keep the original callback for an existing PR 8A registration when adding providers.
-		if !legacy && cfg.RedirectURL == origin.Scheme+"://"+origin.Host+"/auth/callback" {
+		if !legacy && registration.Kind() == ProviderKindOIDC && cfg.RedirectURL == origin.Scheme+"://"+origin.Host+"/auth/callback" {
 			path = "/auth/callback"
 		}
 		if cfg.RedirectURL != origin.Scheme+"://"+origin.Host+path {
@@ -79,14 +85,18 @@ func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legac
 		}
 		ids[registration.id], issuers[registration.issuer], callbacks[cfg.RedirectURL] = true, true, true
 		scopes := cfg.Scopes
-		if len(scopes) == 0 {
+		var revisionKind string
+		if registration.Kind() == ProviderKindGitHub {
+			revisionKind = ProviderKindGitHub
+		} else if len(scopes) == 0 {
 			scopes = DefaultOIDCScopes()
 		}
 		revisionInput, marshalErr := json.Marshal(struct {
 			Pin                          domain.OIDCRegistrationPin
 			ClientID, CallbackURI, Epoch string
 			Scopes                       []string
-		}{registration.Pin(), strings.TrimSpace(cfg.ClientID), cfg.RedirectURL, cfg.Revision, scopes})
+			Kind                         string `json:",omitempty"`
+		}{registration.Pin(), strings.TrimSpace(cfg.ClientID), cfg.RedirectURL, cfg.Revision, scopes, revisionKind})
 		if marshalErr != nil {
 			return nil, marshalErr
 		}
@@ -94,6 +104,23 @@ func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legac
 			Info: OIDCProviderInfo{ID: registration.id, Label: label, LoginURL: login}, CallbackURI: cfg.RedirectURL, Revision: sha256.Sum256(revisionInput)})
 	}
 	return providers, nil
+}
+
+func providerRegistration(cfg OIDCProviderConfig, legacy bool) (OIDCRegistration, error) {
+	switch cfg.Kind {
+	case "", ProviderKindOIDC:
+		return NewOIDCRegistration(cfg.Registration)
+	case ProviderKindGitHub:
+		if legacy || !domain.ValidOIDCRegistrationID(cfg.Registration.ID) || strings.TrimSpace(cfg.ClientSecret) == "" {
+			return OIDCRegistration{}, errors.New("GitHub requires a named registration and client secret")
+		}
+		if cfg.Registration.IssuerURL != "" || cfg.Scopes != nil || cfg.Registration.GoogleHostedDomain != "" || cfg.Registration.DirectoryTenantID != "" {
+			return OIDCRegistration{}, errors.New("GitHub does not accept an issuer, scopes, or Google directory settings")
+		}
+		return OIDCRegistration{id: cfg.Registration.ID, issuer: githubIdentityNamespace}, nil
+	default:
+		return OIDCRegistration{}, errors.New("unsupported provider kind")
+	}
 }
 
 func oidcHTTPURL(raw string) (*url.URL, error) {

@@ -265,13 +265,15 @@ generic mode. Arbitrary service-account annotations can be configured through
 
 Run `make helm-package-validate` for the consolidated structural checks and
 package-integrity self-tests, including source/package equivalence and rejection
-of secret-like archive paths. Helm and Ruby are required for these local checks;
-Ruby parses rendered YAML only in `scripts/helm-schema-test.sh`. Use
+of secret-like archive paths. Helm, Ruby, and Go are required for these local checks;
+the schema tests parse rendered YAML and validate the provider JSON with the Go configuration loader. Use
 `make helm-schema-test` for a focused structural check.
 
 ### Multiple OIDC Providers
 
 Use `auth.oidc.providers` for a deployment-managed registry. It accepts the [registry entry fields](../../backend/docs/oidc-provider-registration.md#provider-registry) except that each entry supplies `clientSecret: {name: oidc-secrets, key: provider-client-secret}` instead of an env or file reference. The chart injects each referenced key into the server only. Supply these Kubernetes Secrets in the release namespace, including on GKE when other control-plane secrets use CSI. Set `auth.publicURL` to the canonical browser origin, and `server.directory.registrationID` to the pinned Google Workspace registration when reconciliation is enabled. The `/auth` prefix includes every provider callback; configure external ingress or load balancer logging to omit query strings or exclude `/auth/callback` and `/auth/callback/*` entirely. Follow the [schema 72 upgrade and coordinated rollout procedure](../../backend/docs/oidc-provider-registration.md#login-requests-and-rollouts).
+
+For opt-in [GitHub.com human sign-in](../../backend/docs/oidc-provider-registration.md#githubcom-and-google-together), add a `kind: github` entry with `id`, `label`, `client_id`, `callback_uri: https://ci.example.org/auth/callback/github` (for ID `github`), and the same `clientSecret` reference shape. Omit issuer, scopes, and Google directory fields. Omitted `kind` still means `oidc`. Keep Google as the first entry when migrating it from legacy settings.
 `bash scripts/kind-helm-smoke.sh` creates a
 disposable Kind cluster, builds local OCI test images without pushing them,
 installs PostgreSQL/native Secrets and an HTTPS OIDC discovery fixture, and checks

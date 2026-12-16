@@ -17,9 +17,12 @@
 {{- if $providers -}}
 {{- $ids := dict -}}{{- $issuers := dict -}}{{- $callbacks := dict -}}
 {{- range $provider := $providers -}}
-{{- if or (hasKey $ids $provider.id) (hasKey $issuers $provider.issuer) (hasKey $callbacks $provider.callback_uri) }}{{ fail "duplicate OIDC registration ID, issuer or callback URI" }}{{ end -}}
-{{- $_ := set $ids $provider.id true -}}{{- $_ := set $issuers $provider.issuer true -}}{{- $_ := set $callbacks $provider.callback_uri true -}}
-{{- if and (ne $provider.callback_uri (printf "%s/auth/callback/%s" $origin $provider.id)) (ne $provider.callback_uri (printf "%s/auth/callback" $origin)) }}{{ fail "OIDC provider callback must match auth.publicURL and its registration route" }}{{ end -}}
+{{- $github := eq (default "oidc" $provider.kind) "github" -}}
+{{- if and $github (eq $.Values.server.directory.registrationID $provider.id) }}{{ fail "server.directory.registrationID must select an OIDC provider" }}{{ end -}}
+{{- $issuer := default "urn:coyote:identity:github.com" $provider.issuer -}}
+{{- if or (hasKey $ids $provider.id) (hasKey $issuers $issuer) (hasKey $callbacks $provider.callback_uri) }}{{ fail "duplicate OIDC registration ID, issuer or callback URI" }}{{ end -}}
+{{- $_ := set $ids $provider.id true -}}{{- $_ := set $issuers $issuer true -}}{{- $_ := set $callbacks $provider.callback_uri true -}}
+{{- if and (ne $provider.callback_uri (printf "%s/auth/callback/%s" $origin $provider.id)) (or $github (ne $provider.callback_uri (printf "%s/auth/callback" $origin))) }}{{ fail "OIDC provider callback must match auth.publicURL and its registration route" }}{{ end -}}
 {{- include "coyote-ci.requireSecret" (dict "name" $provider.id "reference" $provider.clientSecret) -}}
 {{- end -}}
 {{- if and .Values.server.directory.enabled (not (hasKey $ids .Values.server.directory.registrationID)) }}{{ fail "server.directory.registrationID must select an OIDC provider" }}{{ end -}}

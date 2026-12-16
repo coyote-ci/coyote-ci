@@ -23,13 +23,7 @@ type OIDCConfig struct {
 	Scopes       []string
 }
 
-type OIDCIdentity struct {
-	Issuer      string
-	Subject     string
-	Email       string
-	DisplayName *string
-	Admission   domain.OIDCAdmission
-}
+type OIDCIdentity = ExternalIdentityEvidence
 
 type OIDCAuthenticator interface {
 	AuthCodeURL(state string, nonce string) string
@@ -138,6 +132,11 @@ func (a *CoreOSOIDCAuthenticator) AuthCodeURL(state string, nonce string) string
 
 func (a *CoreOSOIDCAuthenticator) AuthorizationURL(state, nonce, verifier string) string {
 	return a.oauthConfig.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier))
+}
+
+func (a *CoreOSOIDCAuthenticator) ValidateCallbackParameters(response url.Values) bool {
+	issuers, present := response["iss"]
+	return len(issuers) <= 1 && a.AcceptsResponseIssuer(response.Get("iss"), present)
 }
 
 func (a *CoreOSOIDCAuthenticator) AcceptsResponseIssuer(issuer string, present bool) bool {

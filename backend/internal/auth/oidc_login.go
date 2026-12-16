@@ -25,9 +25,23 @@ var (
 	ErrOIDCLoginFailed         = errors.New("OIDC login failed")
 )
 
+type loginProvider interface {
+	AuthorizationURL(state, nonce, verifier string) string
+	ValidateCallbackParameters(response url.Values) bool
+	ExchangeAuthorizationCode(ctx context.Context, code, nonce, verifier string) (ExternalIdentityEvidence, error)
+}
+
+type ExternalIdentityEvidence struct {
+	Issuer      string
+	Subject     string
+	Email       string
+	DisplayName *string
+	Admission   domain.OIDCAdmission
+}
+
 type oidcLoginProvider struct {
 	OIDCProviderRegistration
-	authenticator *CoreOSOIDCAuthenticator
+	authenticator loginProvider
 }
 
 type OIDCLoginFlow struct {
@@ -56,11 +70,18 @@ func NewOIDCLoginFlow(ctx context.Context, configs []OIDCProviderConfig, publicU
 	flow := &OIDCLoginFlow{store: store, loginPaths: map[string]int{"/auth/login": 0}, callbackPaths: make(map[string]int),
 		secureCookies: strings.HasPrefix(registrations[0].CallbackURI, "https://"), legacy: legacy}
 	for index, registration := range registrations {
-		discoveryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		provider, providerErr := NewOIDCAuthenticator(discoveryCtx, configs[index].OIDCConfig)
-		cancel()
-		if providerErr != nil {
-			return nil, fmt.Errorf("OIDC provider %s: %w", registration.Info.ID, providerErr)
+		cfg := configs[index].OIDCConfig
+		var provider loginProvider
+		if registration.Kind() == ProviderKindGitHub {
+			provider = newGitHubOAuthProvider(cfg.ClientID, cfg.ClientSecret, registration.CallbackURI, registration.Pin().OIDCAuthority)
+		} else {
+			discoveryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			var providerErr error
+			provider, providerErr = NewOIDCAuthenticator(discoveryCtx, cfg)
+			cancel()
+			if providerErr != nil {
+				return nil, fmt.Errorf("OIDC provider %s: %w", registration.Info.ID, providerErr)
+			}
 		}
 		callback, _ := url.Parse(registration.CallbackURI)
 		flow.loginPaths[registration.Info.LoginURL] = index
@@ -109,7 +130,7 @@ func (f *OIDCLoginFlow) Begin(ctx context.Context, loginPath string) (OIDCLoginS
 	return OIDCLoginStart{URL: provider.authenticator.AuthorizationURL(state, nonce, verifier), State: state, BrowserBinding: browser}, nil
 }
 
-func (f *OIDCLoginFlow) Complete(ctx context.Context, callbackPath, browser string, response url.Values) (OIDCIdentity, error) {
+func (f *OIDCLoginFlow) Complete(ctx context.Context, callbackPath, browser string, response url.Values) (ExternalIdentityEvidence, error) {
 	index, configured := f.callbackPaths[callbackPath]
 	if !configured {
 		return OIDCIdentity{}, ErrOIDCProviderUnavailable
@@ -126,8 +147,7 @@ func (f *OIDCLoginFlow) Complete(ctx context.Context, callbackPath, browser stri
 	if !consumed {
 		return OIDCIdentity{}, ErrOIDCInvalidCallback
 	}
-	issuers, present := response["iss"]
-	if len(issuers) > 1 || !provider.authenticator.AcceptsResponseIssuer(response.Get("iss"), present) {
+	if !provider.authenticator.ValidateCallbackParameters(response) {
 		return OIDCIdentity{}, ErrOIDCInvalidCallback
 	}
 	if _, hasError := response["error"]; hasError {

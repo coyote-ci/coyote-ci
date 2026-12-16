@@ -88,6 +88,7 @@ type AuthProvider struct {
 
 type OIDCOnboardingRegistration struct {
 	ID              string   `json:"id"`
+	Kind            string   `json:"kind" enums:"oidc,github"`
 	Label           string   `json:"label"`
 	Issuer          string   `json:"issuer"`
 	Tenant          string   `json:"tenant"`

@@ -54,7 +54,7 @@ For inline YAML and `.coyote/pipeline.yml`, the command base is the workspace ro
 
 Complete pipeline. No repository files are needed. The timed step requires the timeout helper on Kubernetes, and its optional artifact requires the separate artifact helper there.
 
-```yaml
+```yaml coyote-example=command
 version: 1
 pipeline:
   name: proof
@@ -94,7 +94,7 @@ For the top-level declarations used to identify release outputs, see
 
 Put `resource_profile` next to `run` on a command step, including a command inside a group. This fragment belongs in a `version: 1` pipeline. To run it, use a Kubernetes worker, a project granted `compute-large`, an image with `make`, and a workspace with a `Makefile` in the command directory:
 
-```yaml
+```yaml coyote-example=resource-profile-step coyote-kind=fragment coyote-reason="Shows step settings without a pipeline version"
 steps:
   - name: compile
     resource_profile: compute-large
@@ -129,7 +129,7 @@ Names match after trimming surrounding whitespace and ignoring case. Dependency 
 
 Complete pipeline. It uses Alpine and does not require repository files:
 
-```yaml
+```yaml coyote-example=dependencies
 version: 1
 pipeline: {image: alpine:3.20}
 steps:
@@ -161,7 +161,7 @@ steps:
 
 Complete pipeline. No repository files are needed. On Kubernetes this uses trusted workspace helpers; on a local backend the two steps can use the same build workspace.
 
-```yaml
+```yaml coyote-example=forward-reference
 version: 1
 pipeline: {image: alpine:3.20}
 steps:
@@ -219,7 +219,7 @@ Check step logs for hits, misses, and skipped operations. A storage or helper fa
 
 Complete pipeline for a repository with a Go module and packages to test and vet at the command base. Commit `go.sum` to enable reuse, and use a worker with the [cache prerequisites](#backend-capability-matrix) configured to observe a hit.
 
-```yaml
+```yaml coyote-example=cache
 version: 1
 pipeline:
   image: golang:1.27.5
@@ -310,7 +310,7 @@ the default `.coyote/pipeline.yml` at the repository root. No repository files
 are needed. Each build publishes `proof.txt` under its own build-number version
 within the job's artifact package.
 
-```yaml
+```yaml coyote-example=versioned-artifact
 version: 1
 pipeline:
   image: alpine:3.20
@@ -404,7 +404,7 @@ COPY inputs/proof.txt /proof.txt
 CMD ["cat", "/proof.txt"]
 ```
 
-```yaml
+```yaml coyote-example=image-build-artifact-input
 version: 1
 pipeline:
   image: alpine:3.20
@@ -463,7 +463,7 @@ from [Coyote software releases](../releases.md).
 Use a saved job and the same collection prerequisites as the versioned artifact
 example. No Dockerfile, registry, or external builder is needed.
 
-```yaml
+```yaml coyote-example=artifact-only-release
 version: 1
 pipeline:
   image: alpine:3.20
@@ -490,7 +490,7 @@ Use the `Dockerfile` and Cloud Build prerequisites from the
 publishes both the versioned file and the image that embeds it. Use a separate
 logical image name to avoid collisions with the preceding example.
 
-```yaml
+```yaml coyote-example=artifact-and-image-release
 version: 1
 pipeline:
   image: alpine:3.20

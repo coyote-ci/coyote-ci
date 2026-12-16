@@ -4,7 +4,7 @@
 
 The catalog defaults to `{}`. Set `COYOTE_EXECUTION_PROFILES_JSON` on every server and worker, or use these Helm values (example only):
 
-```yaml
+```yaml coyote-example=execution-profile-values coyote-kind=non-pipeline
 execution:
 	profiles:
 		compute-large:

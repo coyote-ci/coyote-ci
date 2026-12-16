@@ -78,7 +78,7 @@ test('turns a title into a route slug', () => {
 
 ### `.github/workflows/ci.yml`
 
-```yaml
+```yaml coyote-example=github-actions-workflow coyote-kind=non-pipeline
 name: Route slug CI
 on: [push, pull_request]
 permissions:
@@ -111,7 +111,7 @@ jobs:
 
 ### `.coyote/pipeline.yml`
 
-```yaml
+```yaml coyote-example=github-actions-migration
 version: 1
 pipeline:
   name: route-slug

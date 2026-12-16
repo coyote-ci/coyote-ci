@@ -8,7 +8,7 @@ Use inline YAML or the default `.coyote/pipeline.yml` so the step starts at the
 workspace root. On Kubernetes, enable the artifact helper. This example does not
 require an external image builder.
 
-```yaml
+```yaml coyote-example=application-release-guide
 version: 1
 pipeline:
   image: alpine:3.20

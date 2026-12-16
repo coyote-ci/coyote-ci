@@ -1,0 +1,490 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Coyote CI pipeline",
+  "description": "A version 1 pipeline for Coyote CI. Coyote remains authoritative for dependency and output references, resolved versions, workspace containment and backend admission.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "steps"],
+  "properties": {
+    "version": {
+      "description": "Pipeline language version, not the application version.",
+      "type": "integer",
+      "const": 1,
+      "default": 1
+    },
+    "pipeline": { "$ref": "#/definitions/pipelineMetadata" },
+    "env": {
+      "description": "Environment variables inherited by command steps.",
+      "allOf": [{ "$ref": "#/definitions/environment" }]
+    },
+    "steps": {
+      "description": "Ordered steps and parallel groups. Entries establish implicit dependency frontiers.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          { "$ref": "#/definitions/commandStep" },
+          { "$ref": "#/definitions/imageBuildStep" },
+          { "$ref": "#/definitions/groupWrapper" }
+        ]
+      }
+    },
+    "artifacts": {
+      "description": "Build-wide outputs. Named entries must use exact file paths; releases refer to these names.",
+      "oneOf": [
+        { "$ref": "#/definitions/topLevelArtifactEntries" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["paths"],
+          "properties": { "paths": { "$ref": "#/definitions/topLevelArtifactEntries" } }
+        }
+      ]
+    }
+  },
+  "if": {
+    "required": ["steps"],
+    "properties": {
+      "steps": {
+        "contains": {
+          "anyOf": [
+            { "$ref": "#/definitions/platformImageBuildStep" },
+            {
+              "required": ["group"],
+              "properties": {
+                "group": {
+                  "required": ["steps"],
+                  "properties": { "steps": { "contains": { "$ref": "#/definitions/platformImageBuildStep" } } }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "then": {
+    "description": "A nonempty image_build.platforms list requires an application version for Buildx publication.",
+    "required": ["pipeline"],
+    "properties": { "pipeline": { "required": ["application_version"] } }
+  },
+  "definitions": {
+    "nonblankString": { "type": "string", "pattern": "\\S" },
+    "pipelineMetadata": {
+      "description": "Optional display metadata and pipeline-wide defaults.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Display name for this pipeline.",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+        },
+        "image": {
+          "description": "Default command container image. If omitted, container backends use WORKER_EXECUTION_DEFAULT_IMAGE (ships with alpine:3.20).",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+        },
+        "cache": {
+          "description": "Default cache declaration for command steps. No cache is configured if both levels omit it.",
+          "allOf": [{ "$ref": "#/definitions/cache" }]
+        },
+        "application_version": { "$ref": "#/definitions/applicationVersion" },
+        "release": { "$ref": "#/definitions/release" }
+      },
+      "dependencies": { "release": ["application_version"] }
+    },
+    "environment": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+      "additionalProperties": { "type": "string" }
+    },
+    "stepName": {
+      "description": "Step name used by dependency and release references. Coyote checks uniqueness after trimming and case normalization.",
+      "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+    },
+    "dependsOn": {
+      "description": "Replace the implicit predecessor list with these step names. Omit to keep the implicit predecessors; use [] to run independently.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/definitions/nonblankString" }
+    },
+    "timeout": {
+      "description": "Positive step execution timeout in seconds. Omit for backend defaults; this is not a build or queue timeout.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "commandStep": {
+      "title": "Command step",
+      "description": "Run a shell script. Use exactly one of run and command.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "oneOf": [{ "required": ["run"] }, { "required": ["command"] }],
+      "properties": {
+        "name": { "$ref": "#/definitions/stepName" },
+        "run": {
+          "description": "Shell script to execute; use a YAML block scalar for multiple lines.",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+        },
+        "command": {
+          "description": "Alias for run. Prefer run and do not set both.",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+        },
+        "image": {
+          "description": "Container image for this command only; overrides pipeline.image on container backends.",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+        },
+        "env": {
+          "description": "Overrides or adds environment variables by exact key. An empty map does not clear inherited values.",
+          "allOf": [{ "$ref": "#/definitions/environment" }]
+        },
+        "working_dir": {
+          "description": "Relative command directory. Defaults to the workspace root, or the containing directory of a custom repository pipeline.",
+          "allOf": [{ "$ref": "#/definitions/relativePath" }],
+          "default": "."
+        },
+        "timeout_seconds": { "$ref": "#/definitions/timeout" },
+        "resource_profile": {
+          "description": "Named Kubernetes command resource profile. It must exist and be granted to the project; omit for backend defaults.",
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+        },
+        "depends_on": { "$ref": "#/definitions/dependsOn" },
+        "cache": {
+          "description": "Replaces the entire pipeline cache declaration. Omit to inherit it.",
+          "allOf": [{ "$ref": "#/definitions/cache" }]
+        },
+        "artifacts": { "$ref": "#/definitions/stepArtifacts" }
+      }
+    },
+    "groupWrapper": {
+      "title": "Parallel group",
+      "description": "Children inherit the same incoming frontier unless overridden individually. The next entry implicitly waits for all group children.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["group"],
+      "properties": {
+        "group": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "steps"],
+          "properties": {
+            "name": {
+              "description": "Display name for this group, not a dependency target.",
+              "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+            },
+            "steps": {
+              "description": "Executable children. Groups cannot be nested.",
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  { "$ref": "#/definitions/commandStep" },
+                  { "$ref": "#/definitions/imageBuildStep" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "cache": {
+      "description": "Lockfile-keyed dependency cache. A missing lockfile skips caching; storage and backend support must be configured.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset"],
+      "properties": {
+        "preset": {
+          "description": "go uses go.sum, node uses package-lock.json, and python-uv uses uv.lock in the effective command directory.",
+          "enum": ["go", "node", "python-uv"]
+        },
+        "policy": {
+          "description": "Restore (pull), save after success (push), do both (pull-push), or do neither (off).",
+          "allOf": [{ "$ref": "#/definitions/cachePolicy" }],
+          "default": "pull-push"
+        },
+        "components": {
+          "description": "Per-component overrides for Kubernetes cache helpers. Unlisted components inherit the declaration policy; Docker ignores these overrides.",
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "preset": { "const": "go" } }, "required": ["preset"] },
+          "then": {
+            "properties": {
+              "components": {
+                "additionalProperties": false,
+                "properties": {
+                  "go-module": { "$ref": "#/definitions/cachePolicy" },
+                  "go-build": { "$ref": "#/definitions/cachePolicy" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "preset": { "const": "node" } }, "required": ["preset"] },
+          "then": {
+            "properties": {
+              "components": {
+                "additionalProperties": false,
+                "properties": { "node": { "$ref": "#/definitions/cachePolicy" } }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "preset": { "const": "python-uv" } }, "required": ["preset"] },
+          "then": {
+            "properties": {
+              "components": {
+                "additionalProperties": false,
+                "properties": { "python-uv": { "$ref": "#/definitions/cachePolicy" } }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "cachePolicy": { "enum": ["pull-push", "pull", "push", "off"] },
+    "stepArtifacts": {
+      "description": "Outputs collected after a successful command. Use a path, a path object, a list of either, or one paths wrapper with no siblings.",
+      "oneOf": [
+        { "$ref": "#/definitions/artifactEntries" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["paths"],
+          "properties": { "paths": { "$ref": "#/definitions/artifactEntries" } }
+        }
+      ]
+    },
+    "artifactEntries": {
+      "anyOf": [
+        { "$ref": "#/definitions/artifactItem" },
+        { "type": "array", "items": { "$ref": "#/definitions/artifactItem" } }
+      ]
+    },
+    "topLevelArtifactEntries": {
+      "anyOf": [
+        { "$ref": "#/definitions/topLevelArtifactItem" },
+        { "type": "array", "items": { "$ref": "#/definitions/topLevelArtifactItem" } }
+      ]
+    },
+    "topLevelArtifactItem": {
+      "allOf": [
+        { "$ref": "#/definitions/artifactItem" },
+        {
+          "if": { "type": "object", "required": ["name"] },
+          "then": { "properties": { "path": { "not": { "pattern": "[*?\\[]" } } } }
+        }
+      ]
+    },
+    "artifactItem": {
+      "oneOf": [
+        { "$ref": "#/definitions/artifactPath" },
+        { "$ref": "#/definitions/artifactObject" }
+      ]
+    },
+    "artifactPath": {
+      "description": "Relative file path or glob using forward slashes, with no parent segments. Path bases and glob support depend on the execution backend.",
+      "allOf": [{ "$ref": "#/definitions/nonblankString" }],
+      "not": { "pattern": "^\\s*/|\\\\|(^|/)\\.\\.(/|\\s*$)" }
+    },
+    "artifactObject": {
+      "title": "Artifact path with metadata",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "$ref": "#/definitions/artifactPath" },
+        "name": {
+          "description": "Case-sensitive logical output name, separate from the package path. Prefer exact paths for named step outputs.",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+        },
+        "type": {
+          "description": "Artifact classification. Omit to infer it; unknown is an explicit classification.",
+          "enum": ["generic", "npm_package", "docker_image", "unknown"]
+        },
+        "platform": { "$ref": "#/definitions/artifactPlatform" },
+        "version": { "$ref": "#/definitions/artifactVersion" }
+      }
+    },
+    "artifactPlatform": {
+      "description": "Artifact target metadata, such as linux/amd64. It does not select a runner or change package identity.",
+      "type": "string",
+      "pattern": "^[^/\\\\\\s]+/[^/\\\\\\s]+$"
+    },
+    "artifactVersion": {
+      "description": "An artifact-local template overrides the build's application version. Omit version to inherit the application version for eligible outputs.",
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [{ "required": ["template"] }, { "required": ["inherit_application_version"] }],
+      "dependencies": { "channel": ["template"] },
+      "properties": {
+        "template": { "$ref": "#/definitions/versionTemplate" },
+        "channel": {
+          "description": "Moving package alias updated after assigning the generated immutable version. Requires a local template and is limited to 255 bytes by Coyote.",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }],
+          "maxLength": 255,
+          "not": { "pattern": "[\\x00-\\x1f\\x7f-\\x9f]" }
+        },
+        "inherit_application_version": {
+          "description": "Set false by itself to opt out. Omit this field for implicit inheritance when there is no local template.",
+          "const": false
+        }
+      }
+    },
+    "versionTemplate": {
+      "description": "Literal text and single-brace build metadata tokens: {build_number}, {git_sha}, {git_short_sha} (up to 8 characters), and {git_ref}. Values are resolved by Coyote, not the shell.",
+      "allOf": [{ "$ref": "#/definitions/nonblankString" }],
+      "pattern": "^([^{}]|\\{(build_number|git_sha|git_short_sha|git_ref)\\})+$"
+    },
+    "relativePath": {
+      "description": "Workspace-relative path with forward slashes. Coyote checks the resolved location.",
+      "allOf": [{ "$ref": "#/definitions/nonblankString" }],
+      "not": { "pattern": "^\\s*(/|[A-Za-z]:/|\\.\\.(/|\\s*$))|\\\\" }
+    },
+    "normalizedFilePath": {
+      "description": "Normalized relative file path with forward slashes, no dot or parent segments, and no leading or trailing whitespace.",
+      "type": "string",
+      "pattern": "^[^/\\\\]+(/[^/\\\\]+)*$",
+      "not": { "pattern": "(^|/)[.]{1,2}(/|$)|^\\s|\\s$|^[A-Za-z]:/" }
+    },
+    "applicationVersion": {
+      "description": "Exactly one source for the version Coyote resolves and persists before execution.",
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [{ "required": ["value"] }, { "required": ["template"] }, { "required": ["file"] }],
+      "properties": {
+        "value": {
+          "description": "Literal SemVer without +build metadata, for example 1.4.0-rc.1.",
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+        },
+        "template": {
+          "description": "Build-metadata template whose resolved result must be SemVer without +build metadata.",
+          "allOf": [{ "$ref": "#/definitions/versionTemplate" }]
+        },
+        "file": {
+          "description": "Version file in the prepared workspace, not relative to working_dir or a custom pipeline path. It must be readable before execution and contain SemVer without +build metadata.",
+          "allOf": [{ "$ref": "#/definitions/relativePath" }],
+          "not": { "pattern": "^\\s*\\.\\s*$" }
+        }
+      }
+    },
+    "imageBuildStep": {
+      "title": "External image build step",
+      "description": "Build and publish a container image using the Cloud Build controller on Kubernetes. Requires repository source and configured staging, registry and credentials.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "image_build"],
+      "properties": {
+        "name": { "$ref": "#/definitions/stepName" },
+        "depends_on": { "$ref": "#/definitions/dependsOn" },
+        "timeout_seconds": { "$ref": "#/definitions/timeout" },
+        "image_build": { "$ref": "#/definitions/imageBuild" }
+      }
+    },
+    "imageBuild": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "dockerfile", "image"],
+      "properties": {
+        "context": {
+          "description": "Normalized repository-relative build context. Use . for the repository root.",
+          "anyOf": [{ "const": "." }, { "$ref": "#/definitions/normalizedFilePath" }]
+        },
+        "dockerfile": {
+          "description": "Normalized repository-relative Dockerfile path. It must resolve strictly inside the build context.",
+          "allOf": [{ "$ref": "#/definitions/normalizedFilePath" }]
+        },
+        "image": {
+          "description": "Relative logical name under the configured registry repository, without a tag or digest.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]*(/[a-z0-9._-]+)*$",
+          "not": { "pattern": "(^|/)[.]{1,2}(/|$)" }
+        },
+        "target": {
+          "description": "Docker stage to build. Omit to use the Dockerfile's final stage.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]*$"
+        },
+        "platforms": {
+          "description": "Omit or use [] for a standard Cloud Build Docker build. A nonempty list selects Buildx and requires a resolved application version and immutable registry tags.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["linux/amd64", "linux/arm64"] },
+          "default": []
+        },
+        "build_args": {
+          "description": "Docker build arguments, not shell substitutions or secrets. Coyote overrides COYOTE_APPLICATION_VERSION with the persisted version when configured.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "additionalProperties": { "$ref": "#/definitions/nonblankString" }
+        },
+        "artifacts": {
+          "description": "Stage published files from direct dependency steps into the build context before submission.",
+          "type": "array",
+          "items": { "$ref": "#/definitions/imageBuildArtifactInput" }
+        }
+      }
+    },
+    "platformImageBuildStep": {
+      "required": ["image_build"],
+      "properties": {
+        "image_build": {
+          "required": ["platforms"],
+          "properties": { "platforms": { "minItems": 1 } }
+        }
+      }
+    },
+    "imageBuildArtifactInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "destination"],
+      "properties": {
+        "name": {
+          "description": "Case-sensitive name of exactly one published artifact among direct dependencies in this build.",
+          "allOf": [{ "$ref": "#/definitions/nonblankString" }]
+        },
+        "destination": {
+          "description": "File path relative to the build context. Must not collide with source or another input, or be excluded by .dockerignore.",
+          "allOf": [{ "$ref": "#/definitions/normalizedFilePath" }]
+        },
+        "platform": {
+          "description": "Must match the artifact's os/arch metadata exactly. Omit to require an unlabelled artifact.",
+          "allOf": [{ "$ref": "#/definitions/artifactPlatform" }]
+        }
+      }
+    },
+    "release": {
+      "description": "Coordinate immutable outputs at the application version. Completion requires build success and publication of every expected artifact version and image digest.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "artifacts": {
+          "description": "Case-sensitive names of exact-path top-level artifacts. Declare them on the producing steps as well and let them inherit the application version.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/definitions/nonblankString" }
+        },
+        "images": {
+          "description": "Case-sensitive names of image_build steps, not logical registry names.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/definitions/nonblankString" }
+        },
+        "auto_channel": {
+          "description": "Advance the application latest channel after release completion. Omit to disable automatic channel advancement.",
+          "const": "latest"
+        }
+      },
+      "anyOf": [
+        { "required": ["artifacts"], "properties": { "artifacts": { "minItems": 1 } } },
+        { "required": ["images"], "properties": { "images": { "minItems": 1 } } }
+      ]
+    }
+  }
+}

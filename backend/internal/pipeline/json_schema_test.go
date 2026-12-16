@@ -13,9 +13,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const pipelineJSONSchemaPath = "../../../schemas/pipeline.schema.json"
+
 func loadPipelineJSONSchema(t *testing.T) *jsonschema.Resolved {
 	t.Helper()
-	data, err := os.ReadFile("../../../schemas/pipeline.schema.json")
+	data, err := os.ReadFile(pipelineJSONSchemaPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,6 +33,32 @@ func loadPipelineJSONSchema(t *testing.T) *jsonschema.Resolved {
 		t.Fatalf("resolve pipeline JSON Schema: %v", resolveErr)
 	}
 	return resolved
+}
+
+func TestPipelineJSONSchemaDraft07Structure(t *testing.T) {
+	metaData, err := os.ReadFile("testdata/draft-07-meta-schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaSchema jsonschema.Schema
+	if decodeErr := json.Unmarshal(metaData, &metaSchema); decodeErr != nil {
+		t.Fatalf("decode Draft-07 meta-schema: %v", decodeErr)
+	}
+	meta, resolveErr := metaSchema.Resolve(nil)
+	if resolveErr != nil {
+		t.Fatalf("resolve Draft-07 meta-schema: %v", resolveErr)
+	}
+	data, readErr := os.ReadFile(pipelineJSONSchemaPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	var document any
+	if decodeErr := json.Unmarshal(data, &document); decodeErr != nil {
+		t.Fatalf("decode pipeline schema document: %v", decodeErr)
+	}
+	if validationErr := meta.Validate(document); validationErr != nil {
+		t.Fatalf("pipeline schema does not conform to Draft-07: %v", validationErr)
+	}
 }
 
 func validatePipelineSchemaYAML(schema *jsonschema.Resolved, data []byte) error {

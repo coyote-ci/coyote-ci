@@ -527,15 +527,33 @@ steps:
 
 ## Authoring compatibility
 
+The [canonical pipeline JSON Schema](../../schemas/pipeline.schema.json) is a
+self-contained JSON Schema Draft-07 authoring contract. It checks the shape of
+one parsed document, including allowed fields, types, and local combinations.
+Coyote's YAML parser, validator, and resolver remain authoritative.
+
 Use the documented types and omit optional values instead of setting them to
-`null`. The runtime still coerces some YAML scalars, treats some nulls as
-omitted, trims some strings, and accepts mappings assembled with YAML merges.
-It also checks some command-only and group-wrapper properties by their decoded
-value rather than their presence. For example, a group wrapper may tolerate an
-empty `env` mapping, and an image-build step may tolerate a blank `run` value.
-These are not supported authoring forms. Dependency and output references,
-resolved version values, and actual file containment are checked separately
-from the shape of the YAML.
+`null`. The schema requires canonical types and enum spellings, and exactly
+one of `run` and `command` on a command step. The parser can coerce scalars,
+treat some nulls or blanks as omitted, and accept both command spellings. It
+can also accept ineffective properties, such as an empty `env` on a group
+wrapper or a `working_dir` on an image build. These are not supported authoring
+forms. YAML aliases and merges are evaluated by the YAML reader, not the schema.
+
+The schema requires `os/arch` when artifact platform metadata is supplied,
+rejects control characters in artifact channels, and requires an application
+version configuration when any image build selects platforms, including within
+a group. Parse and resolution alone can accept inputs that fail these authoring
+checks: input platform matching and artifact labels are checked during staging
+or publication, and Buildx publication requires a resolved immutable tag.
+
+Coyote validates dependency edges and cycles, normalized names, output
+references, actual path containment, version template results, and resource
+authorization. A schema-valid pipeline does not establish that its files,
+images, credentials, or execution backend are available. The YAML reader also
+owns syntax, duplicate mapping keys, and the single-document requirement; a
+JSON Schema validator sees only the parsed value. For example, JSON Schema
+cannot distinguish the YAML integer `1` from the numerically equal `1.0`.
 
 ## Backend capability matrix
 

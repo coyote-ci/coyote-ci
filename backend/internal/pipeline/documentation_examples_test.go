@@ -17,6 +17,7 @@ func TestDocumentationExamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	schema := loadPipelineJSONSchema(t)
 	sha, ref := "0123456789abcdef0123456789abcdef01234567", "main"
 	build := domain.Build{BuildNumber: 42, SourceSHA: &sha, SourceRef: &ref}
 	workspaces := map[string]fstest.MapFS{}
@@ -25,6 +26,11 @@ func TestDocumentationExamples(t *testing.T) {
 			continue
 		}
 		t.Run(example.ID, func(t *testing.T) {
+			if example.Kind == docexamples.Complete {
+				if schemaErr := validatePipelineSchemaYAML(schema, []byte(example.YAML)); schemaErr != nil {
+					t.Errorf("%s: %v", example, schemaErr)
+				}
+			}
 			if validationErr := validateDocumentationExample(t, example, build, workspaces[example.ID]); validationErr != nil {
 				t.Fatal(validationErr)
 			}

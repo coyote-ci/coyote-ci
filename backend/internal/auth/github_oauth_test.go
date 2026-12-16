@@ -182,38 +182,59 @@ func TestGitHubOAuthDurableDispatch(t *testing.T) {
 		t.Fatalf("named login no longer selects generic OIDC: %v", err)
 	}
 	const path = "/auth/callback/github"
+	const githubIssuer = "https://github.com/login/oauth"
 	for _, test := range []struct {
+		name  string
 		query url.Values
 		want  error
 	}{
-		{url.Values{"error": {"access_denied"}}, ErrOIDCLoginFailed},
-		{url.Values{"error": {"access_denied", "duplicate"}}, ErrOIDCInvalidCallback},
-		{url.Values{"error": {"access_denied"}, "code": {"code"}}, ErrOIDCInvalidCallback},
-		{url.Values{"iss": {googleOIDCIssuer}, "code": {"code"}}, ErrOIDCInvalidCallback},
-		{url.Values{"code": {"code", "duplicate"}}, ErrOIDCInvalidCallback},
+		{"provider denial", url.Values{"iss": {githubIssuer}, "error": {"access_denied"}}, ErrOIDCLoginFailed},
+		{"denial without issuer", url.Values{"error": {"access_denied"}}, ErrOIDCInvalidCallback},
+		{"duplicate error", url.Values{"iss": {githubIssuer}, "error": {"access_denied", "duplicate"}}, ErrOIDCInvalidCallback},
+		{"error and code", url.Values{"iss": {githubIssuer}, "error": {"access_denied"}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"missing issuer", url.Values{"code": {"code"}}, ErrOIDCInvalidCallback},
+		{"empty issuer", url.Values{"iss": {""}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"incorrect issuer", url.Values{"iss": {googleOIDCIssuer}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"identity namespace", url.Values{"iss": {githubIdentityNamespace}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"duplicate issuer", url.Values{"iss": {githubIssuer, githubIssuer}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"trailing slash", url.Values{"iss": {githubIssuer + "/"}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"different host", url.Values{"iss": {"https://github.example/login/oauth"}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"malformed issuer", url.Values{"iss": {"https://[github.com/login/oauth"}, "code": {"code"}}, ErrOIDCInvalidCallback},
+		{"duplicate code", url.Values{"iss": {githubIssuer}, "code": {"code", "duplicate"}}, ErrOIDCInvalidCallback},
+		{"missing code", url.Values{"iss": {githubIssuer}}, ErrOIDCInvalidCallback},
+		{"blank code", url.Values{"iss": {githubIssuer}, "code": {" "}}, ErrOIDCInvalidCallback},
 	} {
-		attempt, startErr := flow.Begin(t.Context(), "/auth/login/github")
-		if startErr != nil || !strings.HasPrefix(attempt.URL, githubAuthorizationURL+"?") {
-			t.Fatalf("GitHub provider did not start: %v", startErr)
-		}
-		test.query.Set("state", attempt.State)
-		for _, wrong := range []struct{ path, binding string }{{path, oauth2.GenerateVerifier()}, {"/auth/callback/custom", attempt.BrowserBinding}} {
-			if _, callbackErr := flow.Complete(t.Context(), wrong.path, wrong.binding, test.query); !errors.Is(callbackErr, ErrOIDCInvalidCallback) {
-				t.Fatalf("uncorrelated callback returned %v", callbackErr)
+		t.Run(test.name, func(t *testing.T) {
+			attempt, startErr := flow.Begin(t.Context(), "/auth/login/github")
+			if startErr != nil || !strings.HasPrefix(attempt.URL, githubAuthorizationURL+"?") {
+				t.Fatalf("GitHub provider did not start: %v", startErr)
 			}
-		}
-		if _, callbackErr := flow.Complete(t.Context(), path, attempt.BrowserBinding, test.query); !errors.Is(callbackErr, test.want) {
-			t.Fatalf("callback returned %v, want %v", callbackErr, test.want)
-		}
-		if _, replayErr := flow.Complete(t.Context(), path, attempt.BrowserBinding, test.query); !errors.Is(replayErr, ErrOIDCInvalidCallback) {
-			t.Fatalf("replay returned %v", replayErr)
-		}
+			test.query.Set("state", attempt.State)
+			for _, wrong := range []struct{ path, binding string }{{path, oauth2.GenerateVerifier()}, {"/auth/callback/custom", attempt.BrowserBinding}} {
+				if _, callbackErr := flow.Complete(t.Context(), wrong.path, wrong.binding, test.query); !errors.Is(callbackErr, ErrOIDCInvalidCallback) {
+					t.Fatalf("uncorrelated callback returned %v", callbackErr)
+				}
+			}
+			if _, callbackErr := flow.Complete(t.Context(), path, attempt.BrowserBinding, test.query); !errors.Is(callbackErr, test.want) {
+				t.Fatalf("callback returned %v, want %v", callbackErr, test.want)
+			}
+			if _, replayErr := flow.Complete(t.Context(), path, attempt.BrowserBinding, test.query); !errors.Is(replayErr, ErrOIDCInvalidCallback) {
+				t.Fatalf("replay returned %v", replayErr)
+			}
+			corrected := url.Values{"state": {attempt.State}, "code": {"code"}, "iss": {githubIssuer}}
+			if _, replayErr := flow.Complete(t.Context(), path, attempt.BrowserBinding, corrected); !errors.Is(replayErr, ErrOIDCInvalidCallback) {
+				t.Fatalf("corrected callback reused a consumed attempt: %v", replayErr)
+			}
+		})
 	}
 	attempt, err := flow.Begin(t.Context(), "/auth/login/github")
 	if err != nil {
 		t.Fatal(err)
 	}
-	callback := url.Values{"state": {attempt.State}, "code": {"example-code"}}
+	callback, err := url.ParseQuery("code=example-code&state=" + url.QueryEscape(attempt.State) + "&iss=https%3A%2F%2Fgithub.com%2Flogin%2Foauth")
+	if err != nil {
+		t.Fatal(err)
+	}
 	github.Revision = "new epoch"
 	updated, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{google, generic, github}, "https://ci.example", false, store)
 	if err != nil {
@@ -233,7 +254,7 @@ func TestGitHubOAuthDurableDispatch(t *testing.T) {
 		return githubTestResponse(http.StatusOK, `{"id":123,"type":"User"}`), nil
 	})
 	proof, err := flow.Complete(t.Context(), path, attempt.BrowserBinding, callback)
-	if err != nil || proof.Subject != "123" || proof.Admission.RegistrationID != "github" {
+	if err != nil || proof.Issuer != githubIdentityNamespace || proof.Subject != "123" || proof.Admission.RegistrationID != "github" {
 		t.Fatalf("GitHub callback did not return verified proof: %+v, %v", proof, err)
 	}
 	if _, replayErr := flow.Complete(t.Context(), path, attempt.BrowserBinding, callback); !errors.Is(replayErr, ErrOIDCInvalidCallback) {

@@ -43,6 +43,13 @@ func Parse(data []byte) (*PipelineFile, error) {
 	if err := decoder.Decode(&pf); err != nil {
 		return nil, &ParseError{Err: err}
 	}
+	var trailing yaml.Node
+	if trailingErr := decoder.Decode(&trailing); trailingErr != io.EOF {
+		if trailingErr != nil {
+			return nil, &ParseError{Err: fmt.Errorf("invalid trailing YAML after pipeline document: %w", trailingErr)}
+		}
+		return nil, &ParseError{Err: fmt.Errorf("pipeline must contain exactly one YAML document")}
+	}
 
 	for i := range pf.Steps {
 		hydrateStepRunAlias(&pf.Steps[i])

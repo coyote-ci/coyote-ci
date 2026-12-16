@@ -1,9 +1,7 @@
 package pipeline
 
 import (
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"testing"
@@ -12,7 +10,6 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/testutil/docexamples"
 	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
-	"gopkg.in/yaml.v3"
 )
 
 func TestDocumentationExamples(t *testing.T) {
@@ -57,17 +54,6 @@ func checkDocumentationExample(t *testing.T, example docexamples.Example, build 
 	}
 	if loadErr != nil {
 		return loadErr
-	}
-	decoder := yaml.NewDecoder(strings.NewReader(example.YAML))
-	var document yaml.Node
-	if decodeErr := decoder.Decode(&document); decodeErr != nil {
-		return decodeErr
-	}
-	if extraErr := decoder.Decode(&document); !errors.Is(extraErr, io.EOF) {
-		if extraErr != nil {
-			return fmt.Errorf("expected a single YAML document: %w", extraErr)
-		}
-		return fmt.Errorf("expected a single YAML document, found another document")
 	}
 	return checkDocumentationVersions(t, resolved, build, files)
 }
@@ -128,8 +114,8 @@ func TestDocumentationExampleValidation(t *testing.T) {
 		{name: "expected invalid", body: "version: 2", expect: "unsupported version 2"},
 		{name: "different validation failure", body: "version: 2", expect: "unknown dependency", want: "unsupported version 2"},
 		{name: "invalid now passes", body: valid, expect: "unsupported version", want: "example passed"},
-		{name: "second document", body: valid + "---\n" + valid, want: "found another document"},
-		{name: "malformed second document", body: valid + "---\nsteps: [", want: "expected a single YAML document: yaml:"},
+		{name: "second document", body: valid + "---\n" + valid, want: "exactly one YAML document"},
+		{name: "malformed second document", body: valid + "---\nsteps: [", want: "invalid trailing YAML after pipeline document: yaml:"},
 		{name: "file version fixture", body: fileVersion, files: fstest.MapFS{"version/VERSION": {Data: []byte("1.2.3\n")}}},
 		{name: "no workspace fixture", body: fileVersion, want: "version/VERSION\" needs a test-owned workspace fixture"},
 		{name: "missing fixture file", body: fileVersion, files: fstest.MapFS{"OTHER": {Data: []byte("1.2.3\n")}}, want: "in workspace fixture: read application version file"},

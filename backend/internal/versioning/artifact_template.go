@@ -29,9 +29,6 @@ func ValidateArtifactVersionTemplate(template string) error {
 		return fmt.Errorf("artifact version template is required")
 	}
 	matches := artifactTemplatePattern.FindAllStringSubmatchIndex(trimmed, -1)
-	if len(matches) == 0 {
-		return nil
-	}
 	lastIndex := 0
 	for _, match := range matches {
 		if strings.ContainsAny(trimmed[lastIndex:match[0]], "{}") {

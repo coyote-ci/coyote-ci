@@ -197,11 +197,15 @@ func TestValidate_ImageBuildPathsMustStayWithinRepositoryContext(t *testing.T) {
 		want       string
 	}{
 		{name: "absolute context", context: "/", dockerfile: "Dockerfile", want: "context"},
-		{name: "traversal context", context: "../../..", dockerfile: "Dockerfile", want: "context"},
+		{name: "parent context", context: "..", dockerfile: "../Dockerfile", want: "image_build.context: must be a normalized repository-relative path"},
+		{name: "matching paths outside repository", context: "../service", dockerfile: "../service/Dockerfile", want: "image_build.context: must be a normalized repository-relative path"},
 		{name: "absolute dockerfile", context: "backend", dockerfile: "/Dockerfile", want: "dockerfile"},
-		{name: "traversal dockerfile", context: "backend", dockerfile: "../Dockerfile", want: "dockerfile"},
+		{name: "traversal dockerfile", context: ".", dockerfile: "../Dockerfile", want: "image_build.dockerfile: must be a normalized repository-relative path"},
 		{name: "dockerfile outside context", context: "backend", dockerfile: "frontend/Dockerfile", want: "within image_build.context"},
-		{name: "valid nested dockerfile", context: "backend", dockerfile: "backend/docker/Dockerfile"},
+		{name: "sibling context with same prefix", context: "backend", dockerfile: "backend-old/Dockerfile", want: "within image_build.context"},
+		{name: "dockerfile is the context", context: "backend", dockerfile: "backend", want: "within image_build.context"},
+		{name: "valid repository root", context: ".", dockerfile: "Dockerfile"},
+		{name: "valid nested dockerfile", context: "services/backend", dockerfile: "services/backend/docker/Dockerfile"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			err := Validate(&PipelineFile{Version: 1, Steps: []StepDef{{Name: "Image", ImageBuild: validImageBuild(testCase.context, testCase.dockerfile)}}})
@@ -489,6 +493,51 @@ func TestValidate_Artifacts_GeneratedVersionConfig(t *testing.T) {
 
 	if err := Validate(pf); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidate_Artifacts_VersionTemplateSyntax(t *testing.T) {
+	for _, test := range []struct{ template, want string }{
+		{template: "1.2.3-rc.1+meta"},
+		{template: "{build_number}-{git_sha}-{git_short_sha}-{git_ref}"},
+		{template: "1.2.{", want: "malformed placeholders"},
+		{template: "1.2.}", want: "malformed placeholders"},
+		{template: "1.2.{}", want: "malformed placeholders"},
+		{template: "{Build_Number}", want: "malformed placeholders"},
+		{template: "{{build_number}}", want: "malformed placeholders"},
+		{template: "{build_number}}", want: "malformed placeholders"},
+		{template: "{unknown}", want: `placeholder "unknown" is not supported`},
+	} {
+		t.Run(test.template, func(t *testing.T) {
+			artifacts := ArtifactDef{Declarations: []domain.ArtifactDeclaration{{
+				Path:    "dist/app.tgz",
+				Version: &domain.ArtifactVersionDeclaration{Template: test.template},
+			}}}
+			for _, scope := range []struct {
+				field string
+				apply func(*PipelineFile)
+			}{
+				{field: "artifacts.paths[0].version", apply: func(pf *PipelineFile) { pf.Artifacts = artifacts }},
+				{field: "steps[0].artifacts.paths[0].version", apply: func(pf *PipelineFile) { pf.Steps[0].Artifacts = artifacts }},
+			} {
+				t.Run(scope.field, func(t *testing.T) {
+					pf := &PipelineFile{Version: 1, Steps: []StepDef{{Name: "Build", Run: "make"}}}
+					scope.apply(pf)
+					err := Validate(pf)
+					if test.want == "" {
+						if err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					if err == nil {
+						t.Fatalf("expected validation error containing %q", test.want)
+					}
+					assertContains(t, err.Error(), scope.field)
+					assertContains(t, err.Error(), test.want)
+				})
+			}
+		})
 	}
 }
 

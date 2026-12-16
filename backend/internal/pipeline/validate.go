@@ -377,13 +377,17 @@ func validateStepDef(step StepDef, prefix string, seen map[string]bool) Validati
 		if strings.TrimSpace(step.Image) != "" {
 			errs = append(errs, ValidationError{Field: prefix + ".image", Message: "image_build step must not set container image"})
 		}
-		if !validImageBuildRepositoryPath(step.ImageBuild.Context, true) {
+		validContext := validImageBuildRepositoryPath(step.ImageBuild.Context, true)
+		if !validContext {
 			errs = append(errs, ValidationError{Field: prefix + ".image_build.context", Message: "must be a normalized repository-relative path"})
 		}
 		if !validImageBuildRepositoryPath(step.ImageBuild.Dockerfile, false) {
 			errs = append(errs, ValidationError{Field: prefix + ".image_build.dockerfile", Message: "must be a normalized repository-relative path"})
-		} else if dockerfileRelativePath, relativeErr := filepath.Rel(step.ImageBuild.Context, step.ImageBuild.Dockerfile); relativeErr != nil || dockerfileRelativePath == ".." || strings.HasPrefix(dockerfileRelativePath, ".."+string(filepath.Separator)) {
-			errs = append(errs, ValidationError{Field: prefix + ".image_build.dockerfile", Message: "must resolve within image_build.context"})
+		} else if validContext {
+			dockerfileRelativePath, relativeErr := filepath.Rel(step.ImageBuild.Context, step.ImageBuild.Dockerfile)
+			if relativeErr != nil || dockerfileRelativePath == "." || dockerfileRelativePath == ".." || strings.HasPrefix(dockerfileRelativePath, ".."+string(filepath.Separator)) {
+				errs = append(errs, ValidationError{Field: prefix + ".image_build.dockerfile", Message: "must resolve within image_build.context"})
+			}
 		}
 		if strings.TrimSpace(step.ImageBuild.Image) == "" {
 			errs = append(errs, ValidationError{Field: prefix + ".image_build.image", Message: "is required"})
@@ -482,15 +486,14 @@ func validateArtifactVersionDeclaration(declaration *domain.ArtifactVersionDecla
 
 func validImageBuildRepositoryPath(value string, allowCurrentDirectory bool) bool {
 	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || value != trimmed || strings.Contains(trimmed, "\\") || path.IsAbs(trimmed) || path.Clean(trimmed) != trimmed {
+	if trimmed == "" || value != trimmed || strings.Contains(trimmed, "\\") || path.IsAbs(trimmed) || path.Clean(trimmed) != trimmed || trimmed == ".." || strings.HasPrefix(trimmed, "../") {
 		return false
 	}
 	return allowCurrentDirectory || trimmed != "."
 }
 
 func validImageBuildContextPath(value string) bool {
-	trimmed := strings.TrimSpace(value)
-	return validImageBuildRepositoryPath(trimmed, false) && trimmed != ".." && !strings.HasPrefix(trimmed, "../")
+	return validImageBuildRepositoryPath(strings.TrimSpace(value), false)
 }
 
 func declarationsForValidation(def ArtifactDef) []domain.ArtifactDeclaration {

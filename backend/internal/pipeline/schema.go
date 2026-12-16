@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"gopkg.in/yaml.v3"
@@ -93,15 +95,17 @@ type ArtifactDef struct {
 type artifactPathObject struct {
 	Name     string               `yaml:"name,omitempty"`
 	Path     string               `yaml:"path"`
-	Type     string               `yaml:"type,omitempty"`
+	Type     *string              `yaml:"type,omitempty"`
 	Platform string               `yaml:"platform,omitempty"`
 	Version  *artifactVersionSpec `yaml:"version,omitempty"`
+	Extra    map[string]yaml.Node `yaml:",inline"`
 }
 
 type artifactVersionSpec struct {
-	Template                  string `yaml:"template,omitempty"`
-	Channel                   string `yaml:"channel,omitempty"`
-	InheritApplicationVersion *bool  `yaml:"inherit_application_version,omitempty"`
+	Template                  string               `yaml:"template,omitempty"`
+	Channel                   string               `yaml:"channel,omitempty"`
+	InheritApplicationVersion *bool                `yaml:"inherit_application_version,omitempty"`
+	Extra                     map[string]yaml.Node `yaml:",inline"`
 }
 
 // UnmarshalYAML supports ergonomic artifact declarations while normalizing
@@ -130,7 +134,7 @@ func (d *ArtifactDef) UnmarshalYAML(node *yaml.Node) error {
 
 	declarations, err := parseArtifactDeclarationsNode(node)
 	if err != nil {
-		return err
+		return fmt.Errorf("line %d: artifacts: %w", node.Line, err)
 	}
 	d.Declarations = declarations
 	d.Paths = make([]string, 0, len(declarations))
@@ -141,34 +145,34 @@ func (d *ArtifactDef) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func parseArtifactDeclarationsNode(node *yaml.Node) ([]domain.ArtifactDeclaration, error) {
-	switch node.Kind {
-	case yaml.SequenceNode:
-		declarations := make([]domain.ArtifactDeclaration, 0, len(node.Content))
-		for idx, item := range node.Content {
-			declaration, err := parseArtifactDeclaration(item)
-			if err != nil {
-				return nil, fmt.Errorf("invalid artifacts[%d]: %w", idx, err)
-			}
-			declarations = append(declarations, declaration)
-		}
-		return declarations, nil
-	case yaml.MappingNode:
+	if node.Kind == yaml.MappingNode {
 		for idx := 0; idx+1 < len(node.Content); idx += 2 {
 			if node.Content[idx].Value != "paths" {
 				continue
 			}
-			return parseArtifactDeclarationsNode(node.Content[idx+1])
+			if len(node.Content) != 2 {
+				return nil, fmt.Errorf("paths must be the only property in an artifacts wrapper")
+			}
+			node = node.Content[idx+1]
+			break
 		}
+	}
+	if node.Kind != yaml.SequenceNode {
 		declaration, err := parseArtifactDeclaration(node)
 		if err != nil {
 			return nil, err
 		}
 		return []domain.ArtifactDeclaration{declaration}, nil
-	case yaml.ScalarNode:
-		return []domain.ArtifactDeclaration{{Path: node.Value}}, nil
-	default:
-		return nil, fmt.Errorf("artifacts must be a sequence or mapping")
 	}
+	declarations := make([]domain.ArtifactDeclaration, 0, len(node.Content))
+	for idx, item := range node.Content {
+		declaration, err := parseArtifactDeclaration(item)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: %w", idx, err)
+		}
+		declarations = append(declarations, declaration)
+	}
+	return declarations, nil
 }
 
 func parseArtifactDeclaration(node *yaml.Node) (domain.ArtifactDeclaration, error) {
@@ -180,11 +184,24 @@ func parseArtifactDeclaration(node *yaml.Node) (domain.ArtifactDeclaration, erro
 		if err := node.Decode(&obj); err != nil {
 			return domain.ArtifactDeclaration{}, err
 		}
+		if _, nested := obj.Extra["paths"]; nested {
+			return domain.ArtifactDeclaration{}, fmt.Errorf("paths wrapper is only allowed directly under artifacts and cannot be nested")
+		}
+		if len(obj.Extra) != 0 {
+			return domain.ArtifactDeclaration{}, fmt.Errorf("unknown artifact fields: %q", slices.Sorted(maps.Keys(obj.Extra)))
+		}
 		declaration := domain.ArtifactDeclaration{Name: obj.Name, Path: obj.Path, Platform: obj.Platform}
-		if artifactType, ok := domain.ParseArtifactType(obj.Type); ok {
+		if obj.Type != nil {
+			artifactType, ok := domain.ParseArtifactType(*obj.Type)
+			if !ok {
+				return domain.ArtifactDeclaration{}, fmt.Errorf("unsupported artifact type %q: use generic, npm_package, docker_image, or unknown, or omit type for inference", *obj.Type)
+			}
 			declaration.Type = artifactType
 		}
 		if obj.Version != nil {
+			if len(obj.Version.Extra) != 0 {
+				return domain.ArtifactDeclaration{}, fmt.Errorf("unknown artifact version fields: %q", slices.Sorted(maps.Keys(obj.Version.Extra)))
+			}
 			declaration.Version = &domain.ArtifactVersionDeclaration{
 				Template:                  obj.Version.Template,
 				Channel:                   obj.Version.Channel,

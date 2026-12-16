@@ -16,7 +16,7 @@ For a complete repository-backed example, see [Migrate a GitHub Actions workflow
 
 ## Core fields
 
-Write one YAML document. Use the types below, omit optional fields you do not need, and use `[]` only where an empty list is intended. Do not depend on YAML scalar coercion, nulls in place of typed values, or extra YAML documents being processed. Unknown core fields and structures that cannot be decoded are parse errors. Validation rejects invalid declarations and dependency graphs before execution. A valid document does not prove that images, tools, directories, source credentials, or backend capabilities are available.
+Write exactly one YAML document. A start marker (`---`), an end marker (`...`), comments, and trailing whitespace are allowed. A second document is a parse error, even if it is empty; remove it rather than relying on Coyote to ignore it. Use the types below, omit optional fields you do not need, and use `[]` only where an empty list is intended. Unknown core fields and structures that cannot be decoded are parse errors. Validation rejects invalid declarations and dependency graphs before execution. A valid document does not prove that images, tools, directories, source credentials, or backend capabilities are available.
 
 ### Document and pipeline settings
 
@@ -238,17 +238,19 @@ On Kubernetes, `test` can restore and save modules but does not restore or publi
 
 ## Artifact declarations
 
-`artifacts` accepts a sequence of path strings, a sequence of objects, or a
-`paths` wrapper around those entries. A sequence may mix strings and objects;
-a single string or object is also accepted. A string declares only a path.
-For example, `artifacts: ["dist/*.tgz"]` and
-`artifacts: {paths: ["dist/*.tgz"]}` declare the same pattern.
+At the pipeline root and on command steps, `artifacts` accepts a path string,
+an object, or a sequence that may mix strings and objects. A string declares
+only a path. You can wrap any of those forms once in `paths`, which must be the
+only key in the wrapper. For example, `artifacts: ["dist/*.tgz"]` and
+`artifacts: {paths: ["dist/*.tgz"]}` declare the same pattern. Put metadata on
+the artifact object, not beside `paths`. Unknown artifact object fields are
+rejected.
 
 | Object field | Type | Required / default | Meaning |
 | --- | --- | --- | --- |
 | `path` | String | Required | Relative file path or glob; use `/`, never an absolute path or a `..` segment. Quote patterns such as `"**/*.xml"`. |
 | `name` | String | Optional | Logical output label, separate from the package path. Use a unique, exact name for release and image input references. Named top-level entries must use exact paths. Prefer exact paths for named step outputs too. |
-| `type` | String | Optional; inferred when unset | `generic`, `npm_package`, `docker_image`, or `unknown`. This is classification metadata, not a packaging or image-build instruction. |
+| `type` | String | Optional; inferred when omitted | `generic`, `npm_package`, `docker_image`, or `unknown`. Other values, including blank strings, are rejected. Use `unknown` to classify the artifact explicitly or omit `type` to let Coyote infer it. |
 | `platform` | String | Optional; no platform by default | Target platform metadata such as `linux/amd64`. It does not select the command runner, cross-compile a file, or change its package identity. |
 | `version` | Mapping | Optional; eligible outputs inherit the application version by default | See [artifact versioning](#artifact-versioning). |
 
@@ -294,14 +296,16 @@ successful saved jobs with version tagging available.
 | `channel` | String | Optional moving package channel; requires `template`. Coyote updates it after the generated version is assigned. Inheritance alone does not move a channel. |
 | `inherit_application_version` | Boolean | Omit to inherit when there is a build application version and no local template. The only explicit setting supported is `false`, by itself. |
 
-Artifact version and channel labels do not have to be SemVer. After trimming,
+Unknown keys in `version` are rejected. Artifact version and channel labels do not have to be SemVer. After trimming,
 they must be nonempty, at most 255 bytes, and contain no control characters.
 Both version template kinds use single braces: `{build_number}` needs a build
 number greater than zero, `{git_sha}` and `{git_short_sha}` need a commit SHA
 (shortened to at most eight characters for the latter), and `{git_ref}` needs
-a ref. These values come from build metadata, not command environment variables. Missing metadata,
-unknown tokens, or malformed placeholders fail resolution; do not assume a
-Git ref will be converted into a SemVer-safe string.
+a ref. These values come from build metadata, not command environment variables.
+Unknown tokens, unmatched or doubled braces, and empty placeholders are
+validation errors. A literal version can be written without braces. Missing
+metadata fails resolution; do not assume a Git ref will be converted into a
+SemVer-safe string.
 
 ### Versioned artifact example
 
@@ -355,7 +359,7 @@ bound it. Shell environment and `working_dir` are not image build settings.
 | `image_build` property | Type | Required / default | Constraint or behavior |
 | --- | --- | --- | --- |
 | `context` | String | Required | Normalized repository-relative context directory; `.` selects the root. |
-| `dockerfile` | String | Required | Normalized repository-relative file path inside `context`, e.g. `service/Dockerfile` with `context: service`. No absolute paths or parent traversal for either field. |
+| `dockerfile` | String | Required | Normalized repository-relative file path strictly inside `context`, e.g. `service/Dockerfile` with `context: service`. Use `/` separators. Absolute paths and parent traversal are rejected for both fields, even if the two paths otherwise match. |
 | `image` | String | Required | Relative logical image name under the configured Artifact Registry repository. Starts with a lowercase letter or digit; remaining characters can include lowercase letters, digits, `.`, `_`, `/`, and `-`. No tag or digest. |
 | `target` | String | Optional; Dockerfile's final stage | Docker stage name matching `[a-z0-9][a-z0-9_.-]*`. |
 | `platforms` | List of strings | Optional; ordinary Cloud Build Docker build when omitted or empty | Unique `linux/amd64` and/or `linux/arm64`. Any nonempty list selects Buildx and requires versioned publication. |
@@ -520,6 +524,18 @@ steps:
         - name: release-proof
           destination: inputs/proof.txt
 ```
+
+## Authoring compatibility
+
+Use the documented types and omit optional values instead of setting them to
+`null`. The runtime still coerces some YAML scalars, treats some nulls as
+omitted, trims some strings, and accepts mappings assembled with YAML merges.
+It also checks some command-only and group-wrapper properties by their decoded
+value rather than their presence. For example, a group wrapper may tolerate an
+empty `env` mapping, and an image-build step may tolerate a blank `run` value.
+These are not supported authoring forms. Dependency and output references,
+resolved version values, and actual file containment are checked separately
+from the shape of the YAML.
 
 ## Backend capability matrix
 

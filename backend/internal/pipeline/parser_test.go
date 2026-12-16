@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -640,6 +641,35 @@ func TestParse_InvalidYAML(t *testing.T) {
 	}
 }
 
+func TestParse_SingleYAMLDocument(t *testing.T) {
+	const pipelineYAML = "version: 1\nsteps: [{name: Build, run: make build}]\n"
+	for _, test := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "markers and comments", input: "# pipeline\n---\n" + pipelineYAML + "...\n# end\n  \n"},
+		{name: "trailing comment", input: pipelineYAML + "\n# end\n"},
+		{name: "second pipeline", input: pipelineYAML + "---\n" + pipelineYAML, want: "exactly one YAML document"},
+		{name: "empty second document", input: pipelineYAML + "...\n---\n# empty\n", want: "exactly one YAML document"},
+		{name: "malformed second document", input: pipelineYAML + "---\nsteps: [\n", want: "invalid trailing YAML after pipeline document"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := ParseAndValidate([]byte(test.input))
+			if test.want == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if _, ok := err.(*ParseError); !ok {
+				t.Fatalf("expected *ParseError, got %T: %v", err, err)
+			}
+			assertContains(t, err.Error(), test.want)
+		})
+	}
+}
+
 func TestParseAndValidate_Valid(t *testing.T) {
 	yaml := `
 version: 1
@@ -865,6 +895,97 @@ artifacts:
 	}
 	if pf.Artifacts.Paths[0] != "pipeline.txt" || pf.Artifacts.Paths[1] != "success.doc" {
 		t.Fatalf("unexpected artifact paths: %#v", pf.Artifacts.Paths)
+	}
+}
+
+func TestParse_ArtifactDeclarationContract(t *testing.T) {
+	for _, scope := range []struct {
+		name   string
+		indent string
+	}{
+		{name: "root"},
+		{name: "step", indent: "    "},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			parse := func(value string) (*PipelineFile, error) {
+				return ParseAndValidate([]byte("version: 1\nsteps:\n  - name: Build\n    run: make build\n" + scope.indent + "artifacts: " + value + "\n"))
+			}
+			assertRejected := func(t *testing.T, value, want string) {
+				t.Helper()
+				_, err := parse(value)
+				if _, ok := err.(*ParseError); !ok {
+					t.Fatalf("expected *ParseError, got %T: %v", err, err)
+				}
+				assertContains(t, err.Error(), "artifacts:")
+				assertContains(t, err.Error(), want)
+			}
+			for _, form := range []struct {
+				name   string
+				prefix string
+				suffix string
+			}{
+				{name: "object"},
+				{name: "mixed list", prefix: "[out.log, ", suffix: "]"},
+				{name: "wrapped object", prefix: "{paths: ", suffix: "}"},
+				{name: "wrapped mixed list", prefix: "{paths: [out.log, ", suffix: "]}"},
+			} {
+				t.Run(form.name, func(t *testing.T) {
+					for _, test := range []struct{ name, object, want string }{
+						{"unknown field", `{path: out.tgz, lable: release}`, `unknown artifact fields: ["lable"]`},
+						{"unknown version field", `{path: out.tgz, version: {templat: "1.2.3"}}`, `unknown artifact version fields: ["templat"]`},
+						{"unsupported type", `{path: out.tgz, type: npm}`, `unsupported artifact type "npm"`},
+						{"blank type", `{path: out.tgz, type: " "}`, `unsupported artifact type " "`},
+					} {
+						t.Run(test.name, func(t *testing.T) {
+							assertRejected(t, form.prefix+test.object+form.suffix, test.want)
+						})
+					}
+				})
+			}
+			for _, test := range []struct{ value, want string }{
+				{`{paths: out.tgz, type: generic}`, "paths must be the only property"},
+				{`{path: ignored.tgz, paths: out.tgz}`, "paths must be the only property"},
+				{`{paths: out.tgz, paths: another.tgz}`, "paths must be the only property"},
+				{`{paths: {paths: out.tgz}}`, "cannot be nested"},
+				{`{paths: [{path: out.tgz, paths: ignored.tgz}]}`, "cannot be nested"},
+				{`[{paths: out.tgz}]`, "only allowed directly under artifacts"},
+				{`{<<: {path: out.log, lable: release}}`, `unknown artifact fields: ["lable"]`},
+				{`[&output {path: out.log}, {<<: *output, version: {templat: "1.2.3"}}]`, `unknown artifact version fields: ["templat"]`},
+			} {
+				t.Run(test.value, func(t *testing.T) { assertRejected(t, test.value, test.want) })
+			}
+			for _, test := range []struct {
+				value string
+				paths []string
+				types []domain.ArtifactType
+			}{
+				{`out.log`, []string{"out.log"}, []domain.ArtifactType{""}},
+				{`{path: out.tgz, type: unknown}`, []string{"out.tgz"}, []domain.ArtifactType{domain.ArtifactTypeUnknown}},
+				{`{paths: out.log}`, []string{"out.log"}, []domain.ArtifactType{""}},
+				{`{paths: {path: out.tgz, type: " npm_package "}}`, []string{"out.tgz"}, []domain.ArtifactType{domain.ArtifactTypeNPMPackage}},
+				{`{paths: [out.log, {path: out.tgz, type: docker_image, version: {template: "1.2.3", channel: stable}}]}`, []string{"out.log", "out.tgz"}, []domain.ArtifactType{"", domain.ArtifactTypeDockerImage}},
+				{`[&output {path: out.log, type: generic}, {<<: *output, path: next.log}, {path: raw.log, type: null, version: null}]`, []string{"out.log", "next.log", "raw.log"}, []domain.ArtifactType{domain.ArtifactTypeGeneric, domain.ArtifactTypeGeneric, ""}},
+			} {
+				t.Run(test.value, func(t *testing.T) {
+					pf, err := parse(test.value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					artifacts := pf.Artifacts
+					if scope.indent != "" {
+						artifacts = pf.Steps[0].Artifacts
+					}
+					if !slices.Equal(artifacts.Paths, test.paths) || len(artifacts.Declarations) != len(test.types) {
+						t.Fatalf("unexpected artifact declarations: %#v", artifacts)
+					}
+					for idx, declaration := range artifacts.Declarations {
+						if declaration.Path != test.paths[idx] || declaration.Type != test.types[idx] {
+							t.Errorf("unexpected artifact declaration: %#v", declaration)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

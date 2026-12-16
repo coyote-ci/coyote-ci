@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
+      docs: ${{ steps.filter.outputs.docs }}
     steps:
       - uses: actions/checkout@v7
 
@@ -29,7 +30,7 @@ jobs:
         with:
           filters: |
             backend:
-              - 'backend/**'
+              - 'backend/**/!(*.md)'
               - '.coyote/pipeline.yml'
               - 'docker-compose.yml'
               - 'Makefile'
@@ -39,6 +40,28 @@ jobs:
             mcp:
               - 'mcp/**'
               - '.github/workflows/ci.yml'
+            docs:
+              - 'README.md'
+              - 'docs/**/*.md'
+              - 'backend/**/*.md'
+              - 'deploy/docs/**/*.md'
+              - 'deploy/helm/**/*.md'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
+
+  docs:
+    name: Pipeline Documentation
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - run: make backend-docs-test
 
   backend:
     name: Backend CI
@@ -170,15 +193,27 @@ jobs:
     needs:
       - changes
       - backend
+      - docs
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Ensure required module jobs passed or were not needed
         run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "Change detection failed"
+            exit 1
+          fi
+
           echo "backend changed: ${{ needs.changes.outputs.backend }}"
+          echo "docs changed: ${{ needs.changes.outputs.docs }}"
 
           if [ "${{ needs.changes.outputs.backend }}" = "true" ] && [ "${{ needs.backend.result }}" != "success" ]; then
             echo "Backend CI failed"
+            exit 1
+          fi
+
+          if [ "${{ needs.changes.outputs.docs }}" = "true" ] && [ "${{ needs.docs.result }}" != "success" ]; then
+            echo "Pipeline documentation validation failed"
             exit 1
           fi
 

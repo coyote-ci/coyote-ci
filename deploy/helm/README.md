@@ -336,7 +336,7 @@ digest-pinned server, frontend, worker, migration, and MCP images for V3 release
 Use Helm-managed replicas for a fresh installation. For example,
 `customer-values.yaml` can contain (filesystem storage requires server replicas 1):
 
-```yaml
+```yaml coyote-example=helm-replica-values coyote-kind=non-pipeline
 server:
   replicasManagedExternally: false
   replicas: 1
@@ -354,7 +354,7 @@ worker:
 For an optional MCP installation, configure its desired replica count the same
 way:
 
-```yaml
+```yaml coyote-example=helm-mcp-values coyote-kind=non-pipeline
 mcp:
   enabled: true
   replicasManagedExternally: false

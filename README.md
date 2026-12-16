@@ -71,7 +71,7 @@ Open `http://127.0.0.1:3000`. For authenticated deployments, external PostgreSQL
 
 In **Projects > Project directory**, create `Demo` with slug `demo`. Under **Projects > All jobs**, create an enabled job named `Proof` in Demo. Set its repository to `https://github.com/coyote-ci/coyote-ci-fixtures.git` and default ref to `main`. Choose **Inline YAML**:
 
-```yaml
+```yaml coyote-example=readme-first-pipeline
 version: 1
 pipeline: {name: proof, image: "alpine:3.20"}
 steps:

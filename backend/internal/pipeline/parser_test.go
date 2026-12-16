@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/testutil/docexamples"
 	"github.com/coyote-ci/coyote-ci/backend/internal/versioning"
 )
 
@@ -445,7 +446,7 @@ steps:
 }
 
 func TestResolve_ExplicitDependenciesOverrideFrontier(t *testing.T) {
-	resolved := resolvePipelineReferenceExample(t, "Dependency example")
+	resolved := resolvePipelineReferenceExample(t, "dependencies")
 	assertResolvedDependencies(t, resolved, "Check source", nil)
 	assertResolvedDependencies(t, resolved, "Check tools", nil)
 	assertResolvedDependencies(t, resolved, "List files", []string{"node-000"})
@@ -455,7 +456,7 @@ func TestResolve_ExplicitDependenciesOverrideFrontier(t *testing.T) {
 }
 
 func TestPipelineReferenceCommandExample(t *testing.T) {
-	resolved := resolvePipelineReferenceExample(t, "Command example")
+	resolved := resolvePipelineReferenceExample(t, "command")
 	if resolved.Name != "proof" || resolved.Image != "alpine:3.20" || len(resolved.Steps) != 2 {
 		t.Fatalf("unexpected pipeline metadata or step count: %#v", resolved)
 	}
@@ -469,7 +470,7 @@ func TestPipelineReferenceCommandExample(t *testing.T) {
 }
 
 func TestPipelineReferenceCacheExample(t *testing.T) {
-	resolved := resolvePipelineReferenceExample(t, "Cache example")
+	resolved := resolvePipelineReferenceExample(t, "cache")
 	if len(resolved.Steps) != 2 {
 		t.Fatalf("expected test and vet steps, got %d steps", len(resolved.Steps))
 	}
@@ -486,17 +487,21 @@ func TestPipelineReferenceCacheExample(t *testing.T) {
 
 func TestPipelineReferenceOutputExamples(t *testing.T) {
 	for _, example := range []struct {
-		heading, name, path, content, version, releaseImage, image string
-		release                                                    bool
-		platformCount                                              int
+		id, name, path, content, version, releaseImage, image, command string
+		release                                                        bool
+		platformCount                                                  int
 	}{
-		{heading: "Versioned artifact example", name: "proof", path: "proof.txt", content: "artifact ready", version: "1.0.42"},
-		{heading: "Artifact-only release example", name: "api-version", path: "dist/api-version.txt", content: "1.4.42", version: "1.4.42", release: true},
-		{heading: "Image build with an artifact input example", name: "proof", path: "proof.txt", content: "image input ready", version: "1.1.42", image: "docs/proof"},
-		{heading: "Artifact and image release example", name: "release-proof", path: "proof.txt", content: "2.0.42", version: "2.0.42", release: true, releaseImage: "Build release image", image: "docs/release-proof", platformCount: 2},
+		{id: "versioned-artifact", name: "proof", path: "proof.txt", content: "artifact ready", version: "1.0.42",
+			command: `printf '%s\n' 'artifact ready' > proof.txt`},
+		{id: "artifact-only-release", name: "api-version", path: "dist/api-version.txt", content: "1.4.42", version: "1.4.42", release: true,
+			command: `mkdir -p dist && printf '%s\n' "$COYOTE_APPLICATION_VERSION" > dist/api-version.txt`},
+		{id: "image-build-artifact-input", name: "proof", path: "proof.txt", content: "image input ready", version: "1.1.42", image: "docs/proof",
+			command: `printf '%s\n' 'image input ready' > proof.txt`},
+		{id: "artifact-and-image-release", name: "release-proof", path: "proof.txt", content: "2.0.42", version: "2.0.42", release: true, releaseImage: "Build release image", image: "docs/release-proof", platformCount: 2,
+			command: `printf '%s\n' "$COYOTE_APPLICATION_VERSION" > proof.txt`},
 	} {
-		t.Run(example.heading, func(t *testing.T) {
-			resolved := resolvePipelineReferenceExample(t, example.heading)
+		t.Run(example.id, func(t *testing.T) {
+			resolved := resolvePipelineReferenceExample(t, example.id)
 			if len(resolved.Steps) == 0 || len(resolved.Steps[0].ArtifactDecls) != 1 {
 				t.Fatalf("expected one producer declaration, got %#v", resolved.Steps)
 			}
@@ -542,8 +547,11 @@ func TestPipelineReferenceOutputExamples(t *testing.T) {
 					t.Fatalf("unexpected image step: %#v, spec: %#v", consumer, image)
 				}
 			}
+			if producer.Run != example.command {
+				t.Fatalf("documented command differs from test-owned command; refusing to run %q, want %q", producer.Run, example.command)
+			}
 			workspace := t.TempDir()
-			command := exec.Command("sh", "-c", producer.Run)
+			command := exec.Command("sh", "-c", example.command)
 			command.Dir = workspace
 			command.Env = append(os.Environ(), "COYOTE_APPLICATION_VERSION="+applicationVersion)
 			if output, runErr := command.CombinedOutput(); runErr != nil {
@@ -557,35 +565,21 @@ func TestPipelineReferenceOutputExamples(t *testing.T) {
 	}
 }
 
-func resolvePipelineReferenceExample(t *testing.T, heading string) *ResolvedPipeline {
+func resolvePipelineReferenceExample(t *testing.T, id string) *ResolvedPipeline {
 	t.Helper()
-	path := filepath.Join("..", "..", "..", "docs", "reference", "pipeline.md")
-	doc, readErr := os.ReadFile(path)
+	example, readErr := docexamples.Find(os.DirFS("../../.."), "docs/reference/pipeline.md", id)
 	if readErr != nil {
-		t.Fatalf("read pipeline reference: %v", readErr)
+		t.Fatal(readErr)
 	}
-	_, section, found := strings.Cut(string(doc), "\n### "+heading+"\n")
-	if !found {
-		t.Fatalf("pipeline reference is missing the %q heading", heading)
-	}
-	section, _, _ = strings.Cut(section, "\n##")
-	_, block, found := strings.Cut(section, "\n```yaml\n")
-	if !found {
-		t.Fatalf("%q is missing a YAML block", heading)
-	}
-	yaml, _, found := strings.Cut(block, "\n```")
-	if !found {
-		t.Fatalf("%q has an unclosed YAML block", heading)
-	}
-	resolved, loadErr := LoadAndResolve([]byte(yaml))
+	resolved, loadErr := LoadAndResolve([]byte(example.YAML))
 	if loadErr != nil {
-		t.Fatalf("load pipeline example %q: %v", heading, loadErr)
+		t.Fatalf("%s: %v", example, loadErr)
 	}
 	return resolved
 }
 
 func TestResolve_ExplicitDependenciesAllowForwardReferences(t *testing.T) {
-	resolved := resolvePipelineReferenceExample(t, "Forward reference example")
+	resolved := resolvePipelineReferenceExample(t, "forward-reference")
 	assertResolvedDependencies(t, resolved, "consumer", []string{"node-001"})
 	assertResolvedDependencies(t, resolved, "producer", nil)
 }

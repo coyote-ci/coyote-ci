@@ -8,6 +8,17 @@
 - Check local links and GitHub fragments, packaged guide links, Markdown tables, fences and images. Render changed diagrams in light and dark themes. Preserve stable anchors when extracting sections.
 - Change an installation pin only with clean, checkout-free evidence **for that topology**. Record version, source, manifest and chart digests, platform, schema, readiness and a real build/log/artifact check. State what was not exercised; a render is not an install, and a controller replacement is not a disaster restore.
 
+### Pipeline YAML examples
+
+Use top-level `yaml` fences in `README.md`, `docs/`, `backend/docs/`, `deploy/docs/`, and `deploy/helm/`. Discovery includes newly added Markdown files in those locations, excluding smoke reports, internal designs, contributor notes, AI context, and generated website docs. Classify each YAML fence in its opening line with a stable, repository-wide ID; keep metadata out of the copyable YAML body. Example fence info strings:
+
+- `yaml coyote-example=forward-reference` for a complete pipeline.
+- `yaml coyote-example=resource-profile-step coyote-kind=fragment coyote-reason="Shows step settings without a pipeline version"` for a fragment.
+- `yaml coyote-example=bad-version coyote-kind=invalid coyote-expect="unsupported version"` for an intentionally invalid pipeline. Use a diagnostic substring, not the whole error.
+- `yaml coyote-example=helm-values coyote-kind=non-pipeline` for YAML that is not a pipeline.
+
+Run `make backend-docs-test`. It uses the real pipeline parser and resolver without running any example commands. For file-backed application versions, add a test-owned workspace fixture keyed by example ID. Command execution belongs in separately written regression tests with test-owned expected commands. Parsing and resolution are not evidence of live backend behavior, such as collecting an artifact, building an image, or publishing a release.
+
 ## Development workflow
 
 Clone your fork or the upstream repository, then create a focused `feature/<topic>` branch. Start with the [local development guide](docs/contributing/local-development.md) to run the application, verify a build, or troubleshoot your environment. The [architecture guardrails](docs/architecture-guardrails.md) describe the package boundaries.

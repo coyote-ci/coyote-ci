@@ -17,6 +17,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
+	"github.com/coyote-ci/coyote-ci/backend/internal/testutil/docexamples"
 )
 
 type stalledArtifactFetcher struct{ t *testing.T }
@@ -328,21 +329,14 @@ func TestWorkspaceHelperArtifactServiceCollectsNonRootProducerArtifact(t *testin
 }
 
 func TestGitHubActionsMigrationGuideArtifactCollection(t *testing.T) {
-	guide, readErr := os.ReadFile(filepath.Join("..", "..", "..", "docs", "guides", "migrate-from-github-actions.md"))
+	example, readErr := docexamples.Find(os.DirFS("../../.."), "docs/guides/migrate-from-github-actions.md", "github-actions-migration")
 	if readErr != nil {
-		t.Fatalf("read migration guide: %v", readErr)
+		t.Fatal(readErr)
 	}
-	_, block, found := strings.Cut(string(guide), "### `.coyote/pipeline.yml`\n\n```yaml\n")
-	if !found {
-		t.Fatal("migration guide is missing its pipeline example")
-	}
-	pipelineYAML, _, found := strings.Cut(block, "\n```")
-	if !found {
-		t.Fatal("migration guide pipeline example has no closing fence")
-	}
+	pipelineYAML := example.YAML
 	resolved, loadErr := pipeline.LoadAndResolve([]byte(pipelineYAML))
 	if loadErr != nil {
-		t.Fatalf("load migration guide pipeline: %v", loadErr)
+		t.Fatalf("%s: %v", example, loadErr)
 	}
 	if resolved.Image != "node:24-bookworm-slim" || resolved.Cache != nil || len(resolved.Steps) != 2 {
 		t.Fatalf("unexpected migration pipeline: %+v", resolved)

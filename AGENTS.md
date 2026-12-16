@@ -35,6 +35,8 @@ Before making changes:
 10. Update or add tests for changed behavior.
 11. Avoid widening scope without calling it out.
 
+Classify new public pipeline YAML examples with stable fence IDs so discovery picks them up automatically. Follow [the example convention](CONTRIBUTING.md#pipeline-yaml-examples) and run `make backend-docs-test`; do not execute commands from discovered examples.
+
 ## Current development posture
 
 Prioritize:

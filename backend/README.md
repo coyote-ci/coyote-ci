@@ -75,6 +75,8 @@ The server reconciles GitHub commit statuses from registered-repository builds a
 ## API documentation
 
 With the server running, visit http://localhost:8080/swagger/ for the Swagger UI.
+See the [REST API integration guide](../docs/guides/rest-api.md) for instance and
+contract discovery, identity selection, and scoped HTTP workflows.
 
 For programmatic access, use user-owned API tokens with `Authorization: Bearer <token>`.
 Personal tokens must satisfy both explicitly selected operation scopes and the owner's

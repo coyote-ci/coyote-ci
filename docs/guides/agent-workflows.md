@@ -6,6 +6,7 @@ For the commit-and-push steps, use your own repository or a writable fork and
 configure the saved job to point to it; the public Proof fixture is not a
 repository agents should push to.
 See the [CLI reference](../reference/cli.md) for command contracts.
+Use the [REST API guide](rest-api.md) for direct HTTP integrations or when the CLI is unavailable.
 
 ## Human setup handoff
 
@@ -56,10 +57,11 @@ job_json=$(coyote job show "$job_name" --project "$project" --json) || exit 1
 job_id=$(printf '%s\n' "$job_json" | jq -er '.job.id | strings | select(length > 0)') || exit 1
 ```
 
-Check instance capability metadata and try the permitted reads above; a
-missing capability, scope, or project grant is not interchangeable. Confirm
-the selected job's `enabled`, `repository_url`, `pipeline_source`, and
-`pipeline_path` before submitting. Job IDs avoid ambiguity on subsequent runs.
+Check server and API versions, then try the permitted reads above. A missing
+capability, scope, or project grant is not interchangeable. Check that the job
+is enabled; confirm the repository and pipeline configuration with the job owner
+or in the UI when the PAT response omits those fields. Job IDs avoid ambiguity on
+subsequent runs.
 
 ## Commit, push, and submit
 

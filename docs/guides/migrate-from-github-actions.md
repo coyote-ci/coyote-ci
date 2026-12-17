@@ -196,7 +196,8 @@ fi
 
 Use a repository-backed job when the pipeline definition must also come from
 that exact commit. For unattended process deadlines and submission recovery,
-follow the [agent workflow guide](agent-workflows.md).
+follow the [agent workflow guide](agent-workflows.md). For HTTP clients, see the
+[REST API guide](rest-api.md#run-and-inspect-an-exact-revision).
 
 ## Verify the downloaded package
 

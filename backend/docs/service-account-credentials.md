@@ -2,6 +2,8 @@
 
 Service account credentials are expiring `coyote_sa_` bearer secrets for a small set of project reads. They are not human personal access tokens (PATs) and cannot be used for management, even by an account with a project grant.
 
+See the [REST API integration guide](../../docs/guides/rest-api.md#choose-an-identity) to compare machine reads with human and interactive access.
+
 ## Manage credentials
 
 Use an active human OIDC global-administrator session. Mutations require same-origin browser evidence. These endpoints are not available to PATs, service account credentials, or trusted-header identities.

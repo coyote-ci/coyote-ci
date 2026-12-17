@@ -163,7 +163,7 @@ See [artifact paths in the pipeline reference](../reference/pipeline.md#artifact
 
 ## Run and inspect with the scoped CLI
 
-Use the browser to create the project and job first. Follow the [Coyote release manifest and CLI archive guidance](../releases.md#one-build-one-publication) for your OS and architecture. For a public V3 manifest, look up your platform in `cli_artifacts` and use the recorded URL and SHA-256. Verify the archive before extraction, put `coyote` on your `PATH`, and run `coyote version`. If you do not have a verified CLI archive, use the browser procedure.
+Use the browser to create the project and job first. Follow the [CLI installation guide](cli-installation.md) to verify and install the archive for your OS and architecture, or build from a trusted source revision. If neither CLI installation path is available, use the browser procedure.
 
 Set `COYOTE_SERVER` to your Coyote instance's base URL, without `/api`. On an authenticated instance, open **My API Tokens** and create a personal token with `project:read` for the job lookup, `build:run` for submission, `build:read` for status, `build:logs` for logs, and `artifact:read` for artifact listing and download. The token owner must also have access to the project and permission to run the job. Supply `COYOTE_TOKEN` through your environment or secret manager; do not put it in Git, a pipeline, a prompt, or shell history. A local evaluation instance with identity disabled does not need a token; never expose it to other users. See [API tokens](../../backend/docs/api-tokens.md) for scope details.
 

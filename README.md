@@ -84,7 +84,7 @@ Save the job and choose **Run Now**. In **Activity > Builds**, open the build an
 
 ## Run it from an agent
 
-An agent can run that same check at a Git ref and use the build ID to follow it without scraping the UI. With the [CLI configured](docs/guides/agent-workflows.md) and jq installed:
+An agent can run that same check at a Git ref and use the build ID to follow it without scraping the UI. With the [CLI installed and configured](docs/guides/cli-installation.md) and jq installed:
 
 ```sh
 build=$(coyote job run Proof --project demo --ref main --yes --json | jq -er '.run.build_id') &&

@@ -356,7 +356,7 @@ func TestJobRunCommand(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatalf("decode run request: %v", err)
 			}
-			if req["ref"] != "release/2026.07" && req["ref"] != "main" {
+			if req["ref"] != "release/2026.07" && req["ref"] != "main" && req["ref"] != agentWorkflowSHA {
 				t.Fatalf("unexpected run ref payload: %+v", req)
 			}
 			_, _ = w.Write([]byte(`{"data":{"id":"build-2","build_number":15,"project_id":"project-1","project_name":"Coyote CI","job_id":"` + directJobID + `","status":"queued","created_at":"2026-07-06T00:01:00Z","queued_at":"2026-07-06T00:01:00Z","started_at":null,"finished_at":null,"current_step_index":0,"attempt_number":1,"error_message":null,"trigger_type":"manual","trigger_kind":"manual","source":{"repository_url":"https://github.com/example/backend.git","ref":"release/2026.07"},"image":{"source_kind":"external"}}}`))
@@ -384,7 +384,7 @@ func TestJobRunCommand(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	if code := Run(Dependencies{Stdout: stdout, Stderr: stderr, Stdin: strings.NewReader("ignored"), ConfigStore: configStore, Credentials: creds, Args: []string{"job", "run", "backend-ci", "--project", "platform", "--ref", "main", "--yes", "--json"}}); code != 0 {
+	if code := Run(Dependencies{Stdout: stdout, Stderr: stderr, Stdin: strings.NewReader("ignored"), ConfigStore: configStore, Credentials: creds, Args: []string{"job", "run", "backend-ci", "--project", "platform", "--ref", agentWorkflowSHA, "--yes", "--json"}}); code != 0 {
 		t.Fatalf("job run json exit code %d stderr=%s", code, stderr.String())
 	}
 	var payload map[string]any
@@ -395,12 +395,13 @@ func TestJobRunCommand(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected run object, got %+v", payload)
 	}
-	if runPayload["job_id"] != directJobID || runPayload["ref"] != "main" || runPayload["build_id"] != "build-2" || runPayload["status"] != "queued" {
+	if runPayload["job_id"] != directJobID || runPayload["ref"] != agentWorkflowSHA || runPayload["build_id"] != "build-2" || runPayload["status"] != "queued" {
 		t.Fatalf("unexpected run payload: %+v", payload)
 	}
 	if strings.Contains(stdout.String(), "Started job") {
 		t.Fatalf("unexpected human prose in job run JSON: %s", stdout.String())
 	}
+	checkAgentWorkflowJQ(t, stdout.Bytes(), "build-2", "-er", ".run.build_id | strings | select(length > 0)")
 	stdout.Reset()
 	stderr.Reset()
 

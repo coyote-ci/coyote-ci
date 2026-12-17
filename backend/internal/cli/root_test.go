@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -21,6 +22,23 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/cli/credentials"
 	"github.com/coyote-ci/coyote-ci/backend/internal/versioninfo"
 )
+
+const agentWorkflowSHA = "0123456789abcdef0123456789abcdef01234567"
+
+func checkAgentWorkflowJQ(t *testing.T, input []byte, want string, args ...string) {
+	t.Helper()
+	jqPath, lookupErr := exec.LookPath("jq")
+	if lookupErr != nil {
+		t.Log("Skipping agent workflow jq check: jq is not installed")
+		return
+	}
+	command := exec.Command(jqPath, args...)
+	command.Stdin = bytes.NewReader(input)
+	output, runErr := command.CombinedOutput()
+	if runErr != nil || strings.TrimSpace(string(output)) != want {
+		t.Fatalf("agent workflow jq %q: got %q (%v), want %q", args, output, runErr, want)
+	}
+}
 
 func TestMain(tests *testing.M) {
 	for _, name := range []string{config.EnvServer, config.EnvToken, config.EnvContext} {
@@ -132,7 +150,7 @@ func TestBuildStatusAndLogsCommands(t *testing.T) {
 			if got := r.Header.Get("Authorization"); got != "Bearer stored-token" {
 				t.Fatalf("expected bearer token, got %q", got)
 			}
-			_, _ = w.Write([]byte(`{"data":{"id":"build-1","build_number":12,"project_id":"project-1","project_name":"Coyote CI","job_id":"job-1","status":"failed","created_at":"2026-07-04T00:00:00Z","queued_at":"2026-07-04T00:00:01Z","started_at":"2026-07-04T00:00:02Z","finished_at":"2026-07-04T00:00:12Z","current_step_index":1,"attempt_number":1,"error_message":null,"source_ref":"refs/heads/main","source_commit_sha":"abcdef1234567890","source_author_name":"Bryan","trigger_type":"manual","trigger_kind":"manual","image":{"source_kind":"external"}}}`))
+			_, _ = w.Write([]byte(`{"data":{"id":"build-1","build_number":12,"project_id":"project-1","project_name":"Coyote CI","job_id":"job-1","status":"failed","created_at":"2026-07-04T00:00:00Z","queued_at":"2026-07-04T00:00:01Z","started_at":"2026-07-04T00:00:02Z","finished_at":"2026-07-04T00:00:12Z","current_step_index":1,"attempt_number":1,"error_message":null,"source_ref":"refs/heads/main","source_commit_sha":"` + agentWorkflowSHA + `","source_author_name":"Bryan","trigger_type":"manual","trigger_kind":"manual","image":{"source_kind":"external"}}}`))
 		case "/api/builds/build-1/steps":
 			_, _ = w.Write([]byte(`{"data":{"build_id":"build-1","steps":[{"id":"step-1","build_id":"build-1","step_index":1,"name":"test","command":"go test ./...","status":"failed","image":{"source_kind":"external"},"job":{"id":"job-exec-1","build_id":"build-1","step_id":"step-1","name":"test","step_index":1,"attempt_number":1,"status":"failed","image":"golang:1.24","working_dir":"/workspace","command":["go","test","./..."],"command_preview":"go test ./...","environment":{},"spec_version":1,"created_at":"2026-07-04T00:00:00Z","outputs":[]},"worker_id":null,"started_at":"2026-07-04T00:00:02Z","finished_at":"2026-07-04T00:00:12Z","exit_code":1,"stdout":null,"stderr":null,"error_message":null}]}}`))
 		case "/api/builds/build-1/logs?failed=true&tail=1":
@@ -184,6 +202,7 @@ func TestBuildStatusAndLogsCommands(t *testing.T) {
 	if strings.Contains(stdout.String(), "Build:") {
 		t.Fatalf("unexpected human prose in build status JSON: %s", stdout.String())
 	}
+	checkAgentWorkflowJQ(t, stdout.Bytes(), "true", "-e", "--arg", "sha", agentWorkflowSHA, ".build.sha == $sha")
 	stdout.Reset()
 	stderr.Reset()
 
@@ -455,6 +474,8 @@ func TestBuildWatchCommandJSONLogsUnavailable(t *testing.T) {
 	if typeCounts["logs_unavailable"] != 1 {
 		t.Fatalf("expected logs_unavailable once, got counts=%+v", typeCounts)
 	}
+	checkAgentWorkflowJQ(t, stdout.Bytes(), "logs_unavailable\nterminal",
+		"-r", `select(.type == "terminal" or .type == "logs_unavailable") | .type`)
 	terminal := seenTypes["terminal"]
 	if terminal.Status != "failed" || terminal.ExitCode == nil || *terminal.ExitCode != 1 {
 		t.Fatalf("unexpected terminal event: %+v", terminal)
@@ -594,6 +615,8 @@ func TestBuildArtifactsCommands(t *testing.T) {
 	if strings.Contains(stdout.String(), "Artifacts for build") {
 		t.Fatalf("unexpected human prose in build artifacts JSON: %s", stdout.String())
 	}
+	checkAgentWorkflowJQ(t, stdout.Bytes(), "artifact-1", "-er", "--arg", "path", "reports/report.xml",
+		`[.artifacts[] | select(.path == $path)] | select(length == 1) | .[0].id`)
 	stdout.Reset()
 	stderr.Reset()
 

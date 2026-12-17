@@ -84,14 +84,18 @@ Save the job and choose **Run Now**. In **Activity > Builds**, open the build an
 
 ## Run it from an agent
 
-An agent can run that same check at a Git ref and use the build ID to follow it without scraping the UI. With the [CLI installed and configured](docs/guides/cli-installation.md) and jq installed:
+An agent can run that same check at an exact commit and use the build ID to follow it without scraping the UI. From a checkout of the job's source repository at an already-pushed `HEAD`, with the [CLI installed and configured](docs/guides/cli-installation.md) and jq installed:
 
 ```sh
-build=$(coyote job run Proof --project demo --ref main --yes --json | jq -er '.run.build_id') &&
-  coyote build watch "$build"
+sha=$(git rev-parse --verify 'HEAD^{commit}') || exit 1
+run=$(coyote job run Proof --project demo --ref "$sha" --yes --json) || exit 1
+build=$(printf '%s\n' "$run" | jq -er '.run.build_id') || exit 1
+printf 'Build ID: %s\n' "$build"
+status=$(coyote build status "$build" --json) || exit 1
+printf '%s\n' "$status" | jq -e --arg sha "$sha" '.build.sha == $sha'
 ```
 
-The [agent workflow guide](docs/guides/agent-workflows.md) covers failure logs, artifact downloads, REST and read-only MCP access.
+The [agent workflow guide](docs/guides/agent-workflows.md) covers SHA verification, bounded watch, failure logs, and artifact downloads. See the [CLI reference](docs/reference/cli.md) for commands and permissions.
 
 ## Where next?
 

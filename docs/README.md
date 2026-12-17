@@ -7,6 +7,7 @@
 | Choose a topology or scale execution | [Production architecture and recovery](../deploy/docs/production-architecture.md) |
 | Install Coyote | [Kubernetes with Helm](../deploy/helm/README.md) or [single-host Docker Compose](../deploy/docs/single-host-compose.md) |
 | Install and configure the CLI | [CLI installation](guides/cli-installation.md) |
+| Look up CLI commands, outputs and permissions | [CLI command reference](reference/cli.md) |
 | Secure, monitor, upgrade or restore a site | [Production operations](../deploy/docs/operations.md) |
 | Save a job, author a pipeline, reuse dependencies | [Jobs and pipelines](guides/jobs-and-pipelines.md) |
 | Migrate GitHub Actions CI or enable GitHub App triggers | [Manual migration](guides/migrate-from-github-actions.md), [GitHub App integration and cutover](guides/github-app-integration.md) |

@@ -304,4 +304,4 @@ project operator. Product release publication is a separate operator workflow.
 | Release pending or failed | Check `release show` and per-output status. A pending release may be reconciling; bound polling. For failed outputs, ask the operator to check publication configuration and failure evidence omitted from PAT responses. |
 
 For other integrations, see the [OpenAPI contract](../../backend/docs/swagger.yaml)
-and [read-only MCP access](../../deploy/docs/single-host-compose.md#authenticated-deployment).
+and the [MCP diagnostic walkthrough](mcp.md#diagnose-a-build-and-verify-the-correction). Use MCP for read-only inspection of a known build; keep discovery, exact-SHA submission, and live monitoring on the CLI or REST API.

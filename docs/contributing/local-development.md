@@ -65,7 +65,7 @@ For repeatable build/queue examples use the [fixture runner](../../scripts/run-f
 
 ## Optional MCP smoke check
 
-Use the development Compose `mcp` profile with the API and MCP configured for authenticated access. Provision a real user, a project-visible build and a scoped PAT. Check `http://127.0.0.1:8081/readyz`, then connect MCP Inspector to `http://127.0.0.1:8081/mcp` with that bearer token. List tools, call `coyote_get_build` with the build ID, and for a failed build call `coyote_get_build_failures`. `coyote_get_step_logs` also needs `build:logs`; it pages by sequence, with entry and byte limits. Redaction is best effort. Artifact tools return metadata only. Verify missing credentials yield 401 and missing scope or membership does not return build data.
+Use the development Compose `mcp` profile with the API and MCP configured for authenticated access. Provision a real user, a project-visible build and a scoped PAT. Check `http://127.0.0.1:8081/readyz`, then connect a Streamable HTTP client to `http://127.0.0.1:8081/mcp` with that bearer token. Follow the [MCP integration guide](../guides/mcp.md) to discover and call the tools. Use fixture data; MCP returns raw persisted log chunks without tool-side redaction. Verify missing credentials yield HTTP `401` and missing scope or membership does not return build data.
 
 For a private Kubernetes MCP Service, check for a port conflict first and bind a dedicated IPv4 loopback port (for example `kubectl -n coyote-ci port-forward --address 127.0.0.1 svc/coyote-mcp 18081:8081`). Use the address printed by kubectl; don't put credentials in the URL or expose the service publicly.
 

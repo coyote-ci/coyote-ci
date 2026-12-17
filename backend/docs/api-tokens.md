@@ -2,6 +2,8 @@
 
 API tokens provide programmatic access for scripts, automation and the [Coyote CLI](../../docs/guides/agent-workflows.md). Non-browser clients use scoped bearer tokens rather than scraping session cookies.
 
+The standalone [MCP service](../../docs/guides/mcp.md#authenticate-with-a-human-pat) accepts human PATs for read-only tools. MCP does not accept service-account credentials or enroll clients through OAuth.
+
 ## Model
 
 - API tokens belong to a local Coyote user.

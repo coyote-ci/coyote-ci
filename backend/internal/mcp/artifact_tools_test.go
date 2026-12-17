@@ -2,9 +2,13 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -13,7 +17,10 @@ import (
 	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
 )
 
-type mcpArtifactRepo struct{ record domain.ArtifactRecord }
+type mcpArtifactRepo struct {
+	record domain.ArtifactRecord
+	older  *domain.ArtifactRecord
+}
 
 func (r mcpArtifactRepo) Browse(context.Context, repository.BrowseArtifactsParams) ([]domain.ArtifactRecord, error) {
 	return []domain.ArtifactRecord{r.record}, nil
@@ -34,8 +41,92 @@ func TestMapArtifactToolErrorNormalizesUnauthorizedLookup(t *testing.T) {
 		t.Fatalf("expected safe internal error, got %+v", result)
 	}
 }
-func (r mcpArtifactRepo) ListCatalog(context.Context, repository.ArtifactCatalogParams) ([]domain.ArtifactRecord, error) {
-	return []domain.ArtifactRecord{r.record}, nil
+func (r mcpArtifactRepo) ListCatalog(_ context.Context, params repository.ArtifactCatalogParams) ([]domain.ArtifactRecord, error) {
+	records := []domain.ArtifactRecord{r.record}
+	if r.older != nil {
+		records = append(records, *r.older)
+	}
+	start := min(params.Offset, len(records))
+	return records[start:min(start+params.Limit, len(records))], nil
+}
+
+func TestAuthenticatedMCPArtifactPagination(t *testing.T) {
+	fixture := newAuthenticatedMCPFixture(t)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	build := domain.Build{ID: "build-2", BuildNumber: 43, ProjectID: fixture.build.ProjectID, CreatedAt: now, CommitSHA: stringPointer("0123456789abcdef0123456789abcdef01234567")}
+	record := domain.ArtifactRecord{
+		Artifact: domain.BuildArtifact{ID: "artifact-1", BuildID: build.ID, Name: "app", LogicalPath: "dist/app.tgz", SizeBytes: 12, CreatedAt: now},
+		Build:    build,
+		Step:     &domain.BuildStep{StepIndex: 2, Name: "package"},
+	}
+	older := record
+	older.Artifact.ID = "artifact-0"
+	older.Artifact.CreatedAt = now.Add(-time.Hour)
+	artifactID := record.Artifact.ID
+	tags := mcpVersionTagRepo{tags: []domain.VersionTag{
+		{ArtifactID: &artifactID, Kind: domain.VersionTagKindVersion, Version: "1.0.0"},
+		{ArtifactID: &artifactID, Kind: domain.VersionTagKindChannel, Version: "stable"},
+	}}
+	reader := artifactsvc.NewAuthorizedReader(artifactsvc.NewService(mcpArtifactRepo{record: record, older: &older}), versiontagsvc.NewService(tags), fixture.authorizer)
+	handler, handlerErr := NewAuthenticatedHandler(testConfig(), nil, testImplementation(), Dependencies{APITokens: fixture.apiTokens, BuildReader: fixture.reader, ArtifactReader: reader})
+	if handlerErr != nil {
+		t.Fatal(handlerErr)
+	}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	connect := func(token string) *sdkmcp.ClientSession {
+		session := connectMCPClient(t, server.URL+Path, fixture.tokens[token])
+		t.Cleanup(func() { _ = session.Close() })
+		return session
+	}
+	call := func(session *sdkmcp.ClientSession, name string, args map[string]any, output any, errorCode string) {
+		t.Helper()
+		result, callErr := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: name, Arguments: args})
+		if callErr != nil || result.IsError != (errorCode != "") {
+			t.Fatalf("%s: %v (%v)", name, result, callErr)
+		}
+		if errorCode != "" {
+			if toolResultText(result) != errorCode {
+				t.Fatalf("%s: got %q, want %q", name, toolResultText(result), errorCode)
+			}
+			return
+		}
+		payload, marshalErr := json.Marshal(result.StructuredContent)
+		if marshalErr != nil {
+			t.Fatalf("%s: encode structured content: %v", name, marshalErr)
+		}
+		if decodeErr := json.Unmarshal(payload, output); decodeErr != nil {
+			t.Fatalf("%s: decode structured content: %v", name, decodeErr)
+		}
+	}
+	viewer := connect("viewer_artifacts")
+	args := map[string]any{"project_id": build.ProjectID, "limit": 1}
+	var first ListArtifactVersionsOutput
+	call(viewer, ListArtifactVersionsToolName, args, &first, "")
+	if first.NextOffset == nil || *first.NextOffset != 1 || len(first.Artifacts) != 1 || first.Artifacts[0].ArtifactID != artifactID {
+		t.Fatalf("unexpected first page: %v", first)
+	}
+	args["offset"] = *first.NextOffset
+	var last ListArtifactVersionsOutput
+	call(viewer, ListArtifactVersionsToolName, args, &last, "")
+	if last.NextOffset != nil || len(last.Artifacts) != 1 || last.Artifacts[0].ArtifactID != older.Artifact.ID {
+		t.Fatalf("unexpected last page: %v", last)
+	}
+	lookup := map[string]any{"artifact_id": artifactID}
+	var version ArtifactVersionOutput
+	call(viewer, GetArtifactVersionToolName, lookup, &version, "")
+	if version.ProducingBuildID != build.ID || len(version.VersionLabels) != 1 || version.VersionLabels[0] != "1.0.0" ||
+		len(version.CurrentChannels) != 1 || version.CurrentChannels[0] != "stable" {
+		t.Fatalf("unexpected artifact version: %v", version)
+	}
+	var provenance ArtifactProvenanceOutput
+	call(viewer, GetVersionProvenanceToolName, lookup, &provenance, "")
+	if provenance.BuildID != build.ID || provenance.StepIndex == nil || *provenance.StepIndex != 2 ||
+		provenance.CommitSHA == nil || *provenance.CommitSHA != *build.CommitSHA {
+		t.Fatalf("unexpected provenance: %v", provenance)
+	}
+	call(connect("outsider_artifacts"), GetArtifactVersionToolName, lookup, nil, "not_found")
+	call(connect("viewer"), ListArtifactVersionsToolName, args, nil, "missing_token_scope")
 }
 func (r mcpArtifactRepo) GetCatalogByID(_ context.Context, id string) (domain.ArtifactRecord, error) {
 	if id != r.record.Artifact.ID {

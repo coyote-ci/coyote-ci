@@ -9,6 +9,7 @@ Start with this file, `docs/ai-context/current-priorities.md`, `docs/ai-context/
 - `backend/cmd/server/main.go`: composition root for the HTTP API, storage, auth, services, and repositories.
 - `backend/cmd/worker/main.go`: worker process entry point for queue claiming and build execution.
 - `backend/cmd/coyote/main.go`: CLI entry point for remote API access, local context selection, and token-backed auth.
+- `backend/cmd/mcp/main.go` and `backend/internal/mcp`: standalone read-only MCP transport and tools backed by shared authorized readers. See [MCP integration](../guides/mcp.md).
 - `backend/internal/http/router.go`: request routing surface before dropping into handlers.
 
 ## Main package map

@@ -29,4 +29,6 @@ The saved job is reusable: [install and configure the CLI](guides/cli-installati
 
 Writing an integration? Use the [REST API guide](guides/rest-api.md) to discover the instance, select a scoped identity, and run and inspect the saved job over HTTP.
 
+Investigating from a coding agent? On an authenticated instance with MCP enabled, use the [MCP integration guide](guides/mcp.md) for read-only investigation of a known build.
+
 Moving an existing workflow? Follow the [GitHub Actions migration guide](guides/migrate-from-github-actions.md) to run a repository-backed pipeline and verify its package.

@@ -28,59 +28,17 @@ Download the exact file a build produced. Give it an immutable package version, 
 
 ## Deployment options
 
-**[Kubernetes](deploy/helm/README.md)** is recommended for organizations that need independently scalable execution capacity and resilient production infrastructure. **[Docker Compose](deploy/docs/single-host-compose.md)** is the fastest way to get started and a supported production option for smaller installations on a dedicated host. Both share the same build, artifact and programmatic access model; neither is automatically highly available. See [production architecture and recovery](deploy/docs/production-architecture.md) for backend-specific limits.
+Start with [choosing and verifying a deployment](docs/deployment.md). Use packaged Docker Compose to evaluate Coyote locally or run an authenticated installation on a dedicated host. Choose Helm if you operate Kubernetes and want independently scalable execution. Neither topology is automatically highly available, and Kubernetes is not required.
 
 <a id="try-coyote-on-one-host"></a>
 
 ## Quickstart: Docker Compose on one host
 
-Install the published [0.0.35 release](https://storage.googleapis.com/bryanchoate-coyote-ci-releases/releases/0.0.35.json) without cloning Coyote, building images or signing in to a registry. The installer comes from the exact source commit recorded in the release manifest.
-
-Use a dedicated trusted Linux amd64 or arm64 Docker host with Compose 2.24.4+, Buildx, a POSIX shell, curl, jq and OpenSSL. Allow HTTPS to the public release store, GitHub and image registries. Start in a private path without spaces; port 3000 must be free. This evaluation bundles PostgreSQL and disables identity on loopback. Do not share, proxy or tunnel the port.
-
-**Use a fresh host:** the quickstart uses the fixed Compose project name `coyote` and assumes there is no existing Coyote Compose installation on the host.
-
-```sh
-(
-  set -eu
-  VERSION=0.0.35
-  INSTALLER_COMMIT=a188bb5d0896d4771114f3985c330c660f43b8e1
-  umask 077
-  mkdir coyote-install && cd coyote-install
-  curl -fSLo install-assets.sh "https://raw.githubusercontent.com/coyote-ci/coyote-ci/$INSTALLER_COMMIT/deploy/compose/install-assets.sh"
-  sha256() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
-  test "$(sha256 install-assets.sh)" = 2b50ab639da957a177c858853d5f368b5cd836c4d05c0a53b92d5fb58083b52d
-  sh install-assets.sh "$VERSION"
-  R="$PWD/releases/$VERSION"
-  test "$(sha256 "$R/manifest.json")" = 8ff8219974a663679298c380e872a35d5cf313aceb810bfc5803f68dbc3bd590
-  sh "$R/install-assets.sh" init
-  SITE="$PWD/site"
-  unset COYOTE_SERVER_IMAGE COYOTE_WORKER_IMAGE COYOTE_FRONTEND_IMAGE COYOTE_MIGRATE_IMAGE COYOTE_MCP_IMAGE MIGRATION_SCHEMA_TARGET
-  dc() {
-    docker compose -p coyote --env-file "$SITE/site.env" --env-file "$R/release.env" \
-      -f "$R/docker-compose.prod.yml" -f "$R/postgres.yml" -f "$R/evaluation.yml" "$@"
-  }
-  dc config --quiet && dc pull && dc up -d --wait
-  curl -fsS http://127.0.0.1:3000/api/readyz
-)
-```
-
-Open `http://127.0.0.1:3000`. For authenticated deployments, external PostgreSQL, upgrades or backups, use the [single-host installation guide](deploy/docs/single-host-compose.md).
+Follow the [packaged Compose evaluation](deploy/docs/single-host-compose.md#first-installation) to install the pinned **0.0.35** release without a checkout, prove a saved build and check persistence. This evaluation has bundled PostgreSQL and disabled authentication on loopback. Do not share, proxy or tunnel its port. Use the [authenticated Compose instructions](deploy/docs/single-host-compose.md#authenticated-deployment) for a shared site.
 
 ## Run your first pipeline
 
-In **Projects > Project directory**, create `Demo` with slug `demo`. Under **Projects > All jobs**, create an enabled job named `Proof` in Demo. Set its repository to `https://github.com/coyote-ci/coyote-ci-fixtures.git` and default ref to `main`. Choose **Inline YAML**:
-
-```yaml coyote-example=readme-first-pipeline
-version: 1
-pipeline: {name: proof, image: "alpine:3.20"}
-steps:
-  - name: verify
-    run: echo coyote-compose-ok | tee proof.txt
-    artifacts: [{name: proof, path: proof.txt}]
-```
-
-Save the job and choose **Run Now**. In **Activity > Builds**, open the build and read the `verify` log. Download `proof.txt` from its artifacts: the file and the log should both contain `coyote-compose-ok`. The server and worker need access to the public Git repository, even for inline YAML.
+Follow [Your first Coyote build](docs/getting-started.md) to create the `Demo` project and `Proof` job, inspect its step log and download the exact bytes it produced.
 
 ## Run it from an agent
 
@@ -104,7 +62,7 @@ The [agent workflow guide](docs/guides/agent-workflows.md) covers SHA verificati
 For identity, sessions and role-based access, see [the backend identity guide](backend/README.md#identity-sessions-and-access).
 
 - [Getting started](docs/getting-started.md) and [user guides](docs/README.md)
-- [Dedicated-host Compose installation](deploy/docs/single-host-compose.md) or [Kubernetes deployment with Helm](deploy/helm/README.md)
+- [Deployment chooser and installation acceptance](docs/deployment.md)
 - [Contributing](CONTRIBUTING.md) and [local development](docs/contributing/local-development.md)
 
 Coyote CI is licensed under the [Apache License 2.0](LICENSE).

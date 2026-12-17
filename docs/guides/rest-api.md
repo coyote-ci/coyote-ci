@@ -2,6 +2,8 @@
 
 Use the REST API to discover saved jobs, submit a build for committed source, inspect its execution, and retrieve artifacts and application release records. Use the [CLI reference](../reference/cli.md) or [exact-SHA agent workflow](agent-workflows.md) when you do not need to implement an HTTP client.
 
+For an MCP-compatible coding agent investigating a known build or artifact, see the [read-only MCP integration guide](mcp.md). MCP does not replace REST discovery, build submission, live logs, or downloads.
+
 ## Discover an instance and its contract
 
 Use the instance URL supplied by your operator, such as `https://ci.example.com`. It is the same public origin as the UI; omit the trailing slash. The API base path is `/api`, not `/api/v1`. Prefer HTTPS for authenticated requests. `GET /healthz` (also `/api/healthz`) is a liveness probe, not proof that your credential can use the API.

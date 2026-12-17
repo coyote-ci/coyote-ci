@@ -13,7 +13,8 @@
 | Migrate GitHub Actions CI or enable GitHub App triggers | [Manual migration](guides/migrate-from-github-actions.md), [GitHub App integration and cutover](guides/github-app-integration.md) |
 | Investigate a failure or receive notifications | [Builds and notifications](guides/builds-and-notifications.md) |
 | Find, version and release build outputs | [Artifacts and releases](guides/artifacts-and-releases.md) |
-| Automate a run or give an agent diagnostic access | [Agent workflows](guides/agent-workflows.md) |
+| Automate a saved-job run at an exact commit | [Agent workflows](guides/agent-workflows.md) |
+| Connect a coding agent for read-only diagnostics | [MCP integration](guides/mcp.md) |
 | Integrate directly over HTTP | [REST API integration](guides/rest-api.md) |
 
 ## References
@@ -22,7 +23,7 @@
 | --- | --- |
 | Pipeline and execution | [Pipeline language](reference/pipeline.md), [execution states and locking](../backend/docs/state-machine.md), [Kubernetes execution](../backend/docs/kubernetes-execution.md), [server and worker settings](../backend/README.md#configuration) |
 | Execution diagnosis | [Lifecycle logs and correlation](reference/execution-lifecycle.md) |
-| Identity and programmatic access | [Identity and roles](../backend/README.md#identity-sessions-and-access), [API tokens](../backend/docs/api-tokens.md), [Swagger contract](../backend/docs/swagger.yaml), [CLI and read-only MCP](guides/agent-workflows.md), [trusted helper identity](workspace-helper-capabilities.md), [Slack identity and scopes](slack-workspace-integration.md) |
+| Identity and programmatic access | [Identity and roles](../backend/README.md#identity-sessions-and-access), [API tokens](../backend/docs/api-tokens.md), [Swagger contract](../backend/docs/swagger.yaml), [trusted helper identity](workspace-helper-capabilities.md), [Slack identity and scopes](slack-workspace-integration.md) |
 | Artifacts and workspaces | [Artifact model](../backend/docs/artifact-model.md), [workspace revision format and restore](../backend/docs/workspace-revisions.md), [generic application releases](../backend/docs/application-releases.md) |
 | Software distribution | [Coyote product publication and compatibility](releases.md), [Helm OCI packaging](helm-oci-distribution.md), [database migrations and rollout](../deploy/docs/database-migrations.md) |
 

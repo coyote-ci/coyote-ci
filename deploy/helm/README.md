@@ -513,6 +513,7 @@ introduced through a separate MCP database-url secret.
 
 MCP remains ClusterIP-only; add an authenticated TLS gateway integration only
 after selecting a suitable private ingress policy and explicit allowed origins.
+See the [MCP integration guide](../../docs/guides/mcp.md) for endpoint, PAT, and client configuration.
 
 The automatic migration hook is included in ordinary chart renders:
 

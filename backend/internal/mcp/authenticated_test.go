@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -493,13 +494,41 @@ func TestAuthenticatedMCPToolPolicyInventory(t *testing.T) {
 	ctx := context.Background()
 	session := connectMCPClient(t, server.URL+Path, fixture.tokens["missing_scope"])
 	defer func() { _ = session.Close() }()
+	inputs := map[string]struct{ required, optional []string }{
+		"coyote_get_build":              {required: []string{"build_id"}},
+		"coyote_get_build_failures":     {required: []string{"build_id"}},
+		"coyote_get_step_logs":          {required: []string{"build_id", "step_index"}, optional: []string{"after_sequence", "limit", "max_bytes"}},
+		"coyote_list_artifact_versions": {required: []string{"project_id"}, optional: []string{"limit", "offset", "query"}},
+		"coyote_get_artifact_version":   {required: []string{"artifact_id"}},
+		"coyote_get_version_provenance": {required: []string{"artifact_id"}},
+	}
 	tools, listErr := session.ListTools(ctx, nil)
-	if listErr != nil || len(tools.Tools) != len(toolCredentialPolicies) {
+	if listErr != nil || len(tools.Tools) != len(inputs) || len(tools.Tools) != len(toolCredentialPolicies) {
 		t.Fatalf("unexpected tool inventory: %v (%v)", tools, listErr)
 	}
 	for _, tool := range tools.Tools {
 		if len(toolCredentialPolicies[tool.Name]) == 0 {
 			t.Errorf("tool %q has no explicit scope policy", tool.Name)
+		}
+		want, known := inputs[tool.Name]
+		schema, schemaOK := tool.InputSchema.(map[string]any)
+		if !known || !schemaOK || tool.OutputSchema == nil {
+			t.Fatalf("unexpected tool or missing schema: %+v", tool)
+		}
+		properties, propertiesOK := schema["properties"].(map[string]any)
+		required, requiredOK := schema["required"].([]any)
+		if !propertiesOK || !requiredOK || len(properties) != len(want.required)+len(want.optional) || len(required) != len(want.required) {
+			t.Fatalf("%s: unexpected input schema: %v", tool.Name, schema)
+		}
+		for _, key := range want.required {
+			if !slices.Contains(required, any(key)) || properties[key] == nil {
+				t.Errorf("%s: required argument %s is missing from %v", tool.Name, key, schema)
+			}
+		}
+		for _, key := range want.optional {
+			if properties[key] == nil {
+				t.Errorf("%s: optional argument %s is missing from %v", tool.Name, key, schema)
+			}
 		}
 	}
 	result, callErr := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "undeclared"})
@@ -583,6 +612,31 @@ func TestAuthenticatedMCPBuildInvestigationTools(t *testing.T) {
 	}
 	if len(output.Chunks) != 1 || output.Chunks[0].Text != "first log\n" || !output.HasMore || output.NextSequence != output.Chunks[0].Sequence {
 		t.Fatalf("unexpected paginated logs output: %+v", output)
+	}
+	continued, continueErr := logReader.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: GetStepLogsToolName,
+		Arguments: map[string]any{
+			"build_id": fixture.build.ID, "step_index": 0, "limit": 1,
+			"max_bytes": 64, "after_sequence": output.NextSequence,
+		},
+	})
+	if continueErr != nil || continued.IsError {
+		t.Fatalf("continue logs: %v (%v)", continued, continueErr)
+	}
+	continuedJSON, marshalContinuedErr := json.Marshal(continued.StructuredContent)
+	if marshalContinuedErr != nil {
+		t.Fatal(marshalContinuedErr)
+	}
+	var lastPage GetStepLogsOutput
+	if decodeContinuedErr := json.Unmarshal(continuedJSON, &lastPage); decodeContinuedErr != nil {
+		t.Fatal(decodeContinuedErr)
+	}
+	const failureText = "test: expected total 42, got 41\n"
+	if len(lastPage.Chunks) != 1 || lastPage.Chunks[0].Text != failureText ||
+		lastPage.Chunks[0].Stream != logs.StepLogStreamStderr || lastPage.HasMore ||
+		lastPage.NextSequence != lastPage.Chunks[0].Sequence || lastPage.NextSequence <= output.NextSequence ||
+		lastPage.ResponseBytes != len(failureText) {
+		t.Fatalf("unexpected final log page: %+v", lastPage)
 	}
 
 	viewer := connectMCPClient(t, server.URL+Path, fixture.tokens["viewer"])
@@ -765,6 +819,7 @@ type authenticatedMCPFixture struct {
 	apiTokens    *service.APITokenService
 	buildService *buildsvc.BuildService
 	reader       *buildsvc.AuthorizedReader
+	authorizer   authorization.Authorizer
 }
 
 func newAuthenticatedMCPFixture(t *testing.T) authenticatedMCPFixture {
@@ -841,6 +896,15 @@ func newAuthenticatedMCPFixture(t *testing.T) authenticatedMCPFixture {
 		}
 		tokens[name] = created.PlaintextToken
 	}
+	for _, name := range []string{"viewer", "outsider"} {
+		created, tokenErr := apiTokens.CreateAPIToken(ctx, service.CreateAPITokenInput{
+			UserID: users[name].ID, Name: name + " artifacts", Scopes: []string{string(domain.APITokenScopeArtifactRead)},
+		})
+		if tokenErr != nil {
+			t.Fatalf("create %s artifact token: %v", name, tokenErr)
+		}
+		tokens[name+"_artifacts"] = created.PlaintextToken
+	}
 	missingScope, tokenErr := apiTokens.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: users["missing_scope"].ID, Name: "missing scope", Scopes: []string{string(domain.APITokenScopeBuildLogs)}})
 	if tokenErr != nil {
 		t.Fatalf("create missing scope token failed: %v", tokenErr)
@@ -864,14 +928,15 @@ func newAuthenticatedMCPFixture(t *testing.T) authenticatedMCPFixture {
 	logSink := logs.NewMemorySink()
 	for _, chunk := range []logs.StepLogChunk{
 		{BuildID: build.ID, StepID: "step-1", StepIndex: 0, StepName: "test", Stream: logs.StepLogStreamStdout, ChunkText: "first log\n", CreatedAt: now},
-		{BuildID: build.ID, StepID: "step-1", StepIndex: 0, StepName: "test", Stream: logs.StepLogStreamStderr, ChunkText: "second log\n", CreatedAt: now},
+		{BuildID: build.ID, StepID: "step-1", StepIndex: 0, StepName: "test", Stream: logs.StepLogStreamStderr, ChunkText: "test: expected total 42, got 41\n", CreatedAt: now},
 	} {
 		if _, appendErr := logSink.AppendStepLogChunk(ctx, chunk); appendErr != nil {
 			t.Fatalf("append step log: %v", appendErr)
 		}
 	}
 	buildService := buildsvc.NewBuildService(buildRepo, nil, logSink)
-	reader := buildsvc.NewAuthorizedReader(buildService, authorization.NewAuthorizer(false, membershipService))
+	authorizer := authorization.NewAuthorizer(false, membershipService)
+	reader := buildsvc.NewAuthorizedReader(buildService, authorizer)
 	return authenticatedMCPFixture{
 		build:        build,
 		tokens:       tokens,
@@ -880,6 +945,7 @@ func newAuthenticatedMCPFixture(t *testing.T) authenticatedMCPFixture {
 		apiTokens:    apiTokens,
 		buildService: buildService,
 		reader:       reader,
+		authorizer:   authorizer,
 	}
 }
 

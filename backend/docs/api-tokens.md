@@ -99,14 +99,7 @@ Authored pipeline content, commands, environment, and raw log data do not appear
 
 ## Calling the API
 
-Send the raw token in the `Authorization` header:
-
-```bash
-curl -sS "$COYOTE_BASE_URL/api/me" \
-  -H "Authorization: Bearer $COYOTE_API_TOKEN"
-```
-
-The REST example uses `COYOTE_API_TOKEN`; the native CLI reads `COYOTE_TOKEN`. Inject the relevant variable through your secret store. Do not scrape browser cookies for scripts.
+Send the token in the `Authorization` header. The [REST API guide's connection example](../../docs/guides/rest-api.md#connect-and-find-the-saved-job) uses `COYOTE_TOKEN` from a secret store and passes the header to curl on stdin so the token is not in process arguments. Keep tracing off and do not scrape browser cookies for scripts.
 
 Valid tokens, including legacy tokens with no grants, can call `GET /api/me` and `GET /api/info` without a resource scope. Other PAT-eligible operations return `403 Forbidden` with code `missing_token_scope` when the token lacks a required grant. A token cannot be edited to add grants: issue a replacement with the exact required scopes, switch the consumer, then revoke the old token.
 

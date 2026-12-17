@@ -4,6 +4,7 @@ Start with [installation and configuration](../guides/cli-installation.md) or
 the [exact-commit walkthrough](../guides/agent-workflows.md). The reference
 below describes the implemented CLI. `coyote --help` and `coyote help <command>`
 show human help without connecting to an instance.
+For integrations that call Coyote over HTTP directly, see the [REST API guide](../guides/rest-api.md).
 
 ## Connection and output
 

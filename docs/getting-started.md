@@ -27,4 +27,6 @@ Choose **Run Now**. In **Activity > Builds**, open the new Proof build. The `ver
 
 The saved job is reusable: [install and configure the CLI](guides/cli-installation.md) and [run it from the CLI](guides/agent-workflows.md), or [put its pipeline in your repository](guides/jobs-and-pipelines.md) so future changes are reviewed alongside your code.
 
+Writing an integration? Use the [REST API guide](guides/rest-api.md) to discover the instance, select a scoped identity, and run and inspect the saved job over HTTP.
+
 Moving an existing workflow? Follow the [GitHub Actions migration guide](guides/migrate-from-github-actions.md) to run a repository-backed pipeline and verify its package.

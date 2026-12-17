@@ -13,11 +13,15 @@ provision a database, identity provider, cloud infrastructure, or credentials.
 
 ## Install a published release
 
+Use the [deployment chooser](../../docs/deployment.md) if you are deciding between Helm and a single Docker host. Use its [acceptance checklist](../../docs/deployment.md#installation-acceptance) to record results for the release you install.
+
 Use a private working directory and a POSIX-compatible shell on macOS or Linux with `curl`, `jq`, `openssl`, `tar`, Helm with OCI support and `kubectl` pointed at the intended cluster. Confirm `kubectl config current-context` first. The chart does not declare a universal Helm/Kubernetes compatibility range. The optional GKE Cloud SQL native sidecar specifically requires Kubernetes 1.29+ with native sidecars enabled.
 
 ### Get the release without a checkout
 
 Run the blocks in order in the same shell. These pins identify release **0.0.35**, Build `6fcd0019-908b-4471-9b95-de84c9201f24`. Download the native CLI anonymously from the verified manifest. The archive, OCI chart and component images have different digests.
+
+This is the historically accepted **schema 63** recipe. The [current source](../../release/compatibility.json) targets schema 72. Later feature and cutover notes below apply only to releases that ship those changes, not to the pinned example. Do not substitute newer release coordinates without checking the manifest and repeating installation acceptance.
 
 ```sh
 set -eu

@@ -1,11 +1,11 @@
 # Coyote documentation
 
-**New here?** [Run your first build](getting-started.md): create a project, save a job, follow its log and download the file it produced.
+**New here?** [Choose and verify a deployment](deployment.md), then [run your first build](getting-started.md): create a project, save a job, follow its log and download the file it produced.
 
 | To do this | Start here |
 | --- | --- |
-| Choose a topology or scale execution | [Production architecture and recovery](../deploy/docs/production-architecture.md) |
-| Install Coyote | [Kubernetes with Helm](../deploy/helm/README.md) or [single-host Docker Compose](../deploy/docs/single-host-compose.md) |
+| Choose a topology, select a release and verify an installation | [Deployment chooser and acceptance checklist](deployment.md) |
+| Scale execution or understand recovery limits | [Production architecture and recovery](../deploy/docs/production-architecture.md) |
 | Install and configure the CLI | [CLI installation](guides/cli-installation.md) |
 | Look up CLI commands, outputs and permissions | [CLI command reference](reference/cli.md) |
 | Secure, monitor, upgrade or restore a site | [Production operations](../deploy/docs/operations.md) |

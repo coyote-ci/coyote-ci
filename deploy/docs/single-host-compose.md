@@ -4,20 +4,31 @@ Use a dedicated trusted Docker host (Linux amd64 or arm64), Compose 2.24.4+ with
 
 ## First installation
 
-Start in a new private installation directory. Select an exact published [product release](../../docs/releases.md) containing Compose support. Obtain its installer from the release's documented **immutable source commit**; do not download an installer from a branch, guess a Git tag, or pipe it into a shell. The public release notice must supply `VERSION` and `INSTALLER_COMMIT`.
+Choose [local evaluation or an authenticated deployment](../../docs/deployment.md) before installing. The commands below use the historical **0.0.35** release (schema **63**), accepted on a clean Linux ARM64 Docker host. AMD64 images are published, but that acceptance did not run on AMD64. These pins do not describe the current source checkout.
+
+Start in a private path without spaces, with port 3000 free and no existing Compose project named `coyote`. Allow HTTPS to the release store, GitHub and image registries. The proof also needs Bash, Git 2.28+ and `cmp`, and pulls `alpine:3.20`. On Docker Desktop use a file-shared host path. For a different release, use its [published manifest and installer commit](../../docs/deployment.md#select-a-release), not these checksums, a branch, or a guessed tag. Fetch the installer as a file; do not pipe it into a shell.
 
 ```sh
+set -eu
+VERSION=0.0.35
+INSTALLER_COMMIT=a188bb5d0896d4771114f3985c330c660f43b8e1
 umask 077
-mkdir coyote-install && cd coyote-install
+mkdir coyote-install
+cd coyote-install
 curl -fSLo install-assets.sh "https://raw.githubusercontent.com/coyote-ci/coyote-ci/$INSTALLER_COMMIT/deploy/compose/install-assets.sh"
+sha256() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
+test "$(sha256 install-assets.sh)" = 2b50ab639da957a177c858853d5f368b5cd836c4d05c0a53b92d5fb58083b52d
 sh install-assets.sh "$VERSION"
 R="$PWD/releases/$VERSION"
+test "$(sha256 "$R/manifest.json")" = 8ff8219974a663679298c380e872a35d5cf313aceb810bfc5803f68dbc3bd590
 sh "$R/install-assets.sh" init
 ```
 
-This verifies the five registry indexes include both architectures and stores the original manifest, coordinated `release.env`, and commit-matched assets under `releases/VERSION`. `init` creates `site/site.env`, separate random database and session secrets, and a private workspace. Neither operation replaces existing files. Keep paths simple (absolute paths without whitespace or shell metacharacters); on Docker Desktop use a file-shared host path. Keep the site and secrets directories mode 0700. The database URL file must be readable by the non-root MCP container; its parent directory protects it on the host. Do not source env files or export component image overrides.
+Run the install blocks in order in a fresh shell on the Docker host. The installer checks the five registry indexes for both architectures and stores the original manifest, coordinated `release.env`, and commit-matched assets under `releases/VERSION`. `init` creates `site/site.env`, site secrets, and a private workspace. Neither operation replaces existing files. Keep absolute paths free of whitespace and shell metacharacters, and keep the site and secrets directories mode 0700. The database URL file must be readable by the non-root MCP container; its parent directory protects it on the host. Do not source env files or export site or component image overrides.
 
-For **local evaluation only**, use the bundled PostgreSQL 17 overlay and the explicit disabled-identity overlay. Do not proxy or tunnel its loopback port to other users. Use a unique `-p` and port if other Coyote instances exist. Keep that project name across updates.
+### Start local evaluation
+
+Use the bundled PostgreSQL 17 overlay and the explicit disabled-identity overlay **only for isolated local evaluation**. The UI supplies a synthetic administrator without login. Do not expose it through a proxy, tunnel, ingress, or non-loopback bind. Use a unique `-p` and set `WEB_PORT` in `site.env` if other instances exist; keep the project name and port consistent for follow-up commands. For a shared site, follow **Authenticated deployment** below instead.
 
 ```sh
 SITE="$PWD/site"
@@ -25,19 +36,55 @@ dc() (
   unset COYOTE_SERVER_IMAGE COYOTE_WORKER_IMAGE COYOTE_FRONTEND_IMAGE COYOTE_MIGRATE_IMAGE COYOTE_MCP_IMAGE MIGRATION_SCHEMA_TARGET
   docker compose -p coyote --env-file "$SITE/site.env" --env-file "$R/release.env" -f "$R/docker-compose.prod.yml" -f "$R/postgres.yml" -f "$R/evaluation.yml" "$@"
 )
-dc config --quiet && dc pull && dc up -d --wait
+dc config --quiet
+dc pull
+dc up -d --wait
 dc ps -a
 dc logs migrate
+test "$(dc port frontend 3000)" = 127.0.0.1:3000
 curl -fsS http://127.0.0.1:3000/api/readyz
+curl -fsS http://127.0.0.1:3000/api/me | jq -e '.data.auth_mode == "disabled" and .data.user.id == "disabled-mode-user"'
+dc exec -T worker docker version
 ```
 
-Visit `http://127.0.0.1:3000`. To create a unique project, save an inline job, run a real Docker step and compare its log and downloaded `proof.txt`, use a small Git repository reachable by **server and worker** (default ref `main`):
+Expect `migrate` to exit **0**, the API readiness call to succeed, and Docker to report both client and daemon information. In `dc ps -a`, the frontend should be the only published host port, bound to loopback. If you changed `WEB_PORT`, use that port in the checks and URLs below. Visit `http://127.0.0.1:3000` and check **Workers** for a fresh persisted heartbeat. Worker process health and a successful `docker version` are not proof that a job runs.
+
+### Run a proof build
+
+The release's smoke script creates a disposable project and saved job with a fixed inline pipeline. It checks for a real Alpine Docker step without a step-mounted Docker socket, looks for the persisted `coyote-compose-ok` log marker, and compares the downloaded `proof.txt` byte for byte. Even inline jobs need Git source. Use an empty, test-owned repository with one local commit and copy the same bundle into both containers. This needs no remote repository, Git credentials, GitHub App, or other integration.
 
 ```sh
-WEB=http://127.0.0.1:3000 SMOKE_REPOSITORY=https://github.com/YOUR-ORG/YOUR-FIXTURE.git bash "$R/prod-smoke.sh"
+FIXTURE=$(mktemp -d "$PWD/coyote-fixture.XXXXXXXX")
+ORIGIN="/tmp/$(basename "$FIXTURE").git"
+git init -q -b main "$FIXTURE/source"
+git -C "$FIXTURE/source" -c user.name='Coyote proof' -c user.email=proof@localhost \
+  -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m 'Local proof fixture'
+git -C "$FIXTURE/source" bundle create "$FIXTURE/origin.bundle" main
+for service in server worker; do
+  dc cp "$FIXTURE/origin.bundle" "$service:$ORIGIN.bundle"
+  dc exec -T "$service" git clone -q --bare "$ORIGIN.bundle" "$ORIGIN"
+done
 ```
 
-The proof leaves its records for inspection. Use `/api/readyz` for database/schema readiness, `dc exec worker docker version` for daemon connectivity, and the Workers view for a fresh persisted heartbeat. Worker health alone tests only the process.
+```sh
+WEB=http://127.0.0.1:3000 \
+  SMOKE_REPOSITORY="file://$ORIGIN" \
+  SMOKE_REF=main bash "$R/prod-smoke.sh"
+```
+
+Expect `Verified persisted log and exact artifact`. Record the reported build and artifact IDs. In **Activity > Builds**, open that build and inspect the `verify` step log. The script leaves the records in place. For a manual run, use `file://$ORIGIN` (substitute its actual value) in [Your first Coyote build](../../docs/getting-started.md#save-a-job). If a check fails, see [installation acceptance](../../docs/deployment.md#installation-acceptance).
+
+### Check persistence and stop
+
+From the same installation directory, run `dc down` followed by `dc up -d --wait`. This recreates containers while retaining the named volumes. Check `/api/readyz` and the worker heartbeat again. Reopen the **same build**, confirm the step log still contains `coyote-compose-ok`, and set `BUILD_ID` and `ARTIFACT_ID` to the values from the smoke output to verify the **same artifact**:
+
+```sh
+: "${BUILD_ID:?set the recorded build ID}" "${ARTIFACT_ID:?set the recorded artifact ID}"
+curl -fsS "http://127.0.0.1:3000/api/builds/$BUILD_ID/artifacts/$ARTIFACT_ID/download" -o proof-after-restart.txt
+printf 'coyote-compose-ok\n' | cmp - proof-after-restart.txt
+```
+
+`cmp` exits zero with no output when the bytes match. The container-local Git origins do not survive recreation; repeat the bundle copy and clone before rerunning a job that uses them. When done, `dc stop` leaves containers and volumes, and `dc down` removes containers and the project network but preserves named volumes. Only use `dc down -v` to deliberately discard **this evaluation project's** database, artifact, workspace revision and cache volumes. It does not remove host files, site secrets or the downloaded release. Never use `-v` for a restart or upgrade.
 
 ## Authenticated deployment
 

@@ -128,7 +128,7 @@ while IFS= read -r link; do
   path=${target#"$tree/"}
   [[ -f "$repo/${path%%#*}" ]] || exit 1
   if [[ $path == *'#'* ]]; then
-    sed -nE 's/^#+ (.*)$/\1/p' "$repo/${path%%#*}" | tr '[:upper:] ' '[:lower:]-' | tr -d ',' | grep -Fx "${path#*#}" >/dev/null
+    sed -nE 's/^#+ (.*)$/\1/p' "$repo/${path%%#*}" | tr '[:upper:] ' '[:lower:]-' | tr -d '.,' | grep -Fx "${path#*#}" >/dev/null
   fi
 done <<< "$links"
 sed -n '/^dc() (/,/^)/p' "$R/single-host-compose.md" > dc.sh

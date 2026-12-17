@@ -170,13 +170,14 @@ Set `COYOTE_SERVER` to your Coyote instance's base URL, without `/api`. On an au
 From the target repository checkout, with `HEAD` at the commit you already pushed, run the following in a POSIX shell. Use a directory with no existing `route-slug-1.0.0.tgz`; the download does not overwrite by default.
 
 ```sh
-ref=$(git rev-parse HEAD) || exit 1
-build=$(coyote job run 'Route Slug CI' --project migration-demo --ref "$ref" --yes --json |
-  jq -er '.run.build_id') || exit 1
+ref=$(git rev-parse --verify 'HEAD^{commit}') || exit 1
+run=$(coyote job run 'Route Slug CI' --project migration-demo --ref "$ref" --yes --json) || exit 1
+build=$(printf '%s\n' "$run" | jq -er '.run.build_id') || exit 1
 printf 'Build ID: %s\n' "$build"
 coyote build status "$build" || exit 1
 if coyote build watch "$build"; then
-  actual=$(coyote build status "$build" --json | jq -er '.build.sha') || exit 1
+  status=$(coyote build status "$build" --json) || exit 1
+  actual=$(printf '%s\n' "$status" | jq -er '.build.sha') || exit 1
   if [ "$actual" != "$ref" ]; then
     printf 'Expected source %s but build %s reports %s\n' "$ref" "$build" "$actual" >&2
     exit 1
@@ -192,6 +193,10 @@ fi
 ```
 
 `--yes` avoids an interactive confirmation. JSON output provides the build ID and full source SHA without scraping terminal output. Watch exits zero on build success; a nonzero exit can also mean a client or connection problem, so check status before concluding the command failed. For exactly one failed step, use `coyote build logs "$build" --failed`; otherwise use `coyote build logs "$build" --step <index>` with the index shown in status. After fixing source or YAML, commit and push it, then submit the new SHA rather than retrying the old build.
+
+Use a repository-backed job when the pipeline definition must also come from
+that exact commit. For unattended process deadlines and submission recovery,
+follow the [agent workflow guide](agent-workflows.md).
 
 ## Verify the downloaded package
 

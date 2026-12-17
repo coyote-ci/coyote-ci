@@ -4,7 +4,7 @@ Use the [Proof job](../getting-started.md) as the common contract between a deve
 
 ## Connect with scoped access
 
-Use the CLI archive for your OS and architecture from the [product release manifest](../releases.md), verify its published checksum, and put the `coyote` executable on your PATH. Set `COYOTE_SERVER` to the instance's base URL (for local evaluation, `export COYOTE_SERVER=http://127.0.0.1:3000`). On an authenticated instance, inject `COYOTE_TOKEN` from your secret store; never put the raw token in a pipeline, chat transcript or command history.
+[Install and configure the CLI](cli-installation.md) from verified release metadata or a trusted source revision. Set `COYOTE_SERVER` to the instance's base URL (for local evaluation, `export COYOTE_SERVER=http://127.0.0.1:3000`). On an authenticated instance, inject `COYOTE_TOKEN` from your secret store; never put the raw token in a pipeline, chat transcript or command history.
 
 Create a personal token through Settings. The complete CLI example below needs `project:read` for the saved-job lookup, `build:run` to start it, `build:read` for build and step status, `build:logs` for live and persisted logs, and `artifact:read` for listing and downloading output. For inspection only, omit `build:run` and grant `project:read` only if discovery is needed. The owner's current permissions still apply. See [API tokens](../../backend/docs/api-tokens.md).
 

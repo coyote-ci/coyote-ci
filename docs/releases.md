@@ -15,6 +15,9 @@ change classifier, predecessor resolver, assembly document, or `assemble` comman
 `latest` and `stable` are mutable channel pointers; moving one never alters an
 existing manifest. The pipeline and existing Go publisher now produce complete V3 releases.
 
+To install a CLI from a published release without an existing binary, see
+[Install and configure the Coyote CLI](guides/cli-installation.md).
+
 ## One Build, One Publication
 
 After the published release passes a clean quickstart installation, update the [README quickstart](../README.md#try-coyote-on-one-host) in one change: pin the release version, its public manifest link, and the installer commit recorded in that manifest. Until acceptance passes, keep the previous pins.
@@ -150,8 +153,11 @@ descriptor lookup. Chart tag immutability and retention
 are operator-enforced prerequisites, explicitly acknowledged by the flag; the
 generic Helm path does not change or inspect registry policy. Keep artifacts,
 images, chart versions and API download URLs available for the release lifetime.
-CLI URLs currently use authenticated Coyote artifact-download endpoints, not a
-new public download service.
+By default, CLI URLs use the publishing instance's authenticated Coyote
+artifact-download endpoints. Only an explicit public archive publication, with
+public read access configured on the GCS prefix, produces public archive URLs.
+The existing manifest URLs are immutable; see the documented `0.0.34` mirror
+exception above.
 
 `release/compatibility.json` currently declares Goose target 58 and the existing
 0.0.11 maintenance-cutover baseline (`>=0.0.11 <0.0.12`). Review that declaration

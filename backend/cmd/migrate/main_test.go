@@ -660,6 +660,56 @@ func TestPostgresDirectoryReconciliationMigration70(t *testing.T) {
 	execSQL(mappingSQL, "Cexpected", project, "maintainer")
 }
 
+func TestPostgresApplicationConfigurationMigration73(t *testing.T) {
+	for _, variant := range []string{"fresh", "populated_upgrade"} {
+		t.Run(variant, func(t *testing.T) {
+			db := migrationDatabase(t)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const projectID = "00000000-0000-4000-8000-000000000073"
+			const slackID = "00000000-0000-4000-8000-000000000074"
+			if variant == "populated_upgrade" {
+				if _, baselineErr := provider.UpTo(ctx, 72); baselineErr != nil {
+					t.Fatal(baselineErr)
+				}
+				if _, projectErr := db.ExecContext(ctx, `INSERT INTO projects (id, name, slug, created_at, updated_at)
+					VALUES ($1, 'Existing project', 'existing-project', now(), now())`, projectID); projectErr != nil {
+					t.Fatal(projectErr)
+				}
+				if _, slackErr := db.ExecContext(ctx, `INSERT INTO slack_workspace_integrations
+					(id, workspace_id, bot_token_secret, connected_at) VALUES ($1, 'existing-workspace', 'synthetic-legacy-token', now())`, slackID); slackErr != nil {
+					t.Fatal(slackErr)
+				}
+				if _, auditErr := db.ExecContext(ctx, `INSERT INTO audit_events (id, actor_origin, target_kind, target_id, operation, outcome, occurred_at, request_id, audience, metadata)
+					VALUES ($1, 'system', 'slack_workspace_integration', $2, 'slack_workspace_integration.connect', 'success', now(), $3, 'system', '{}')`, projectID, slackID, projectID); auditErr != nil {
+					t.Fatal(auditErr)
+				}
+			}
+			if _, upgradeErr := provider.UpTo(ctx, 73); upgradeErr != nil {
+				t.Fatal(upgradeErr)
+			}
+			var empty bool
+			if checkErr := db.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT FROM application_config_groups)
+				AND NOT EXISTS (SELECT FROM application_config_revisions) AND NOT EXISTS (SELECT FROM application_config_credentials)`).Scan(&empty); checkErr != nil || !empty {
+				t.Fatalf("configuration tables must start empty: %t, %v", empty, checkErr)
+			}
+			if variant == "populated_upgrade" {
+				var preserved bool
+				if checkErr := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM projects WHERE id = $1 AND slug = 'existing-project')
+					AND EXISTS (SELECT FROM slack_workspace_integrations WHERE id = $2 AND bot_token_secret = 'synthetic-legacy-token')
+					AND EXISTS (SELECT FROM audit_events WHERE id = $1 AND target_id = $2 AND operation = 'slack_workspace_integration.connect')`,
+					projectID, slackID).Scan(&preserved); checkErr != nil || !preserved {
+					t.Fatalf("schema 72 records must be preserved: %t, %v", preserved, checkErr)
+				}
+			}
+		})
+	}
+}
+
 func TestPostgresOIDCLoginPreservationMigration72(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

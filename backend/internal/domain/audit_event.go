@@ -110,6 +110,17 @@ func MembershipAuditTarget(principalID string) AuditTarget {
 
 type AuditOperation string
 
+const AuditTargetApplicationConfiguration = "application_configuration"
+
+const (
+	AuditApplicationConfigurationActivate            = "application_configuration.activate"
+	AuditApplicationConfigurationUpdate              = "application_configuration.update"
+	AuditApplicationConfigurationRestore             = "application_configuration.restore"
+	AuditApplicationConfigurationCredentialReplace   = "application_configuration.credential_replace"
+	AuditApplicationConfigurationCredentialClear     = "application_configuration.credential_clear"
+	AuditApplicationConfigurationCredentialReencrypt = "application_configuration.credential_reencrypt"
+)
+
 const (
 	AuditServiceAccountCreate           AuditOperation = "service_account.create"
 	AuditServiceAccountUpdate           AuditOperation = "service_account.update"
@@ -264,6 +275,12 @@ func (event AuditEvent) Validate() error {
 		target, project, projectAudience = AuditTargetManagedImageVersion, true, true
 	case AuditApplicationReleasePromote:
 		target, project, projectAudience = AuditTargetApplicationRelease, true, true
+	case AuditApplicationConfigurationActivate, AuditApplicationConfigurationUpdate, AuditApplicationConfigurationRestore,
+		AuditApplicationConfigurationCredentialReplace, AuditApplicationConfigurationCredentialClear, AuditApplicationConfigurationCredentialReencrypt:
+		target = AuditTargetApplicationConfiguration
+		if event.Outcome != "success" {
+			return ErrInvalidAuditEvent
+		}
 	case AuditJobCreate, AuditJobUpdate, AuditJobDelete:
 		target, project, projectAudience = AuditTargetJob, true, true
 	case AuditDirectoryMappingCreate, AuditDirectoryMappingUpdate, AuditDirectoryMappingDelete:
@@ -304,7 +321,8 @@ func (event AuditEvent) validTarget() bool {
 		return event.Target.PrincipalID == "" && event.Target.ID == event.ProjectID
 	case AuditTargetOIDCRegistration, AuditTargetDirectoryMapping, AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository,
 		AuditTargetNotificationSubscription, AuditTargetNotificationTarget, AuditTargetNotificationDefaults, AuditTargetSlackWorkspace,
-		AuditTargetBuild, AuditTargetExecutionJob, AuditTargetArtifact, AuditTargetManagedImageVersion, AuditTargetApplicationRelease, AuditTargetJob:
+		AuditTargetBuild, AuditTargetExecutionJob, AuditTargetArtifact, AuditTargetManagedImageVersion, AuditTargetApplicationRelease, AuditTargetJob,
+		AuditTargetApplicationConfiguration:
 		return event.Target.PrincipalID == ""
 	}
 	return false
@@ -313,6 +331,12 @@ func (event AuditEvent) validTarget() bool {
 type AuditMetadata interface {
 	isAuditMetadata()
 }
+
+type ApplicationConfigurationAuditMetadata struct {
+	Revision int64 `json:"revision"`
+}
+
+func (ApplicationConfigurationAuditMetadata) isAuditMetadata() {}
 
 type OIDCAdmissionAuditMetadata struct {
 	RegistrationID string             `json:"registration_id"`
@@ -397,6 +421,13 @@ func (ServiceAccountCredentialRevokeAuditMetadata) isAuditMetadata() {}
 func (ServiceAccountDisableAuditMetadata) isAuditMetadata()          {}
 
 func (event AuditEvent) ValidateMetadata() error {
+	if event.Target.Kind == AuditTargetApplicationConfiguration {
+		metadata, ok := event.Metadata.(ApplicationConfigurationAuditMetadata)
+		if !ok || metadata.Revision <= 0 {
+			return ErrInvalidAuditEvent
+		}
+		return nil
+	}
 	switch metadata := event.Metadata.(type) {
 	case OIDCAdmissionAuditMetadata:
 		if ValidOIDCRegistrationID(metadata.RegistrationID) &&

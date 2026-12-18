@@ -21,11 +21,21 @@ const applicationRotationAttempts = 4
 const applicationRotationTimeout = 30 * time.Minute
 
 var (
-	errApplicationRotationUsage      = errors.New("usage: server application-config rotate [--verify-only]")
-	errApplicationRotationDatabase   = errors.New("application configuration rotation database unavailable")
-	errApplicationRotationIncomplete = errors.New("application configuration rotation incomplete")
-	errApplicationRotationRemaining  = errors.New("application configuration rotation incomplete: live envelopes still use a non-write key")
-	errApplicationRotationOutput     = errors.New("application configuration rotation status output unavailable")
+	errApplicationRotationUsage     = errors.New("usage: server application-config rotate [--verify-only]")
+	errApplicationRotationDatabase  = errors.New("application configuration rotation database unavailable")
+	errApplicationRotationRequestID = errors.New("application configuration rotation incomplete: could not generate an audit request ID")
+	errApplicationRotationList      = errors.New("application configuration rotation incomplete: could not list stored credentials")
+	errApplicationRotationRead      = errors.New("application configuration rotation incomplete: could not read a stored credential")
+	errApplicationRotationReadKey   = errors.New("application configuration rotation incomplete: a required read key is missing from the keyring")
+	errApplicationRotationDecrypt   = errors.New("application configuration rotation incomplete: a stored credential envelope is malformed or failed authentication")
+	errApplicationRotationEncrypt   = errors.New("application configuration rotation incomplete: could not encrypt a credential with the write key")
+	errApplicationRotationWrite     = errors.New("application configuration rotation incomplete: could not commit a credential rewrite and its audit event")
+	errApplicationRotationConflicts = errors.New("application configuration rotation incomplete: concurrent credential changes exhausted the retry limit")
+	errApplicationRotationVerify    = errors.New("application configuration rotation incomplete: could not verify stored key IDs")
+	errApplicationRotationCanceled  = errors.New("application configuration rotation incomplete: canceled")
+	errApplicationRotationDeadline  = errors.New("application configuration rotation incomplete: deadline exceeded")
+	errApplicationRotationRemaining = errors.New("application configuration rotation incomplete: live envelopes still use a non-write key")
+	errApplicationRotationOutput    = errors.New("application configuration rotation status output unavailable")
 )
 
 type applicationRotationStore interface {
@@ -68,7 +78,7 @@ func runApplicationCredentialRotation(ctx context.Context, store applicationRota
 	if !verifyOnly {
 		requestID, err := uuid.NewRandom()
 		if err != nil {
-			return errApplicationRotationIncomplete
+			return errApplicationRotationRequestID
 		}
 		if _, printErr := fmt.Fprintf(output, "application configuration rotation request_id=%s\n", requestID); printErr != nil {
 			return errApplicationRotationOutput
@@ -80,7 +90,7 @@ func runApplicationCredentialRotation(ctx context.Context, store applicationRota
 	}
 	remaining, err := store.HasNonWriteKey(ctx, ring.WriteKeyID())
 	if err != nil || ctx.Err() != nil {
-		return errApplicationRotationIncomplete
+		return applicationRotationFailure(ctx, errApplicationRotationVerify)
 	}
 	if remaining {
 		return errApplicationRotationRemaining
@@ -96,49 +106,63 @@ func rotateApplicationCredentials(ctx context.Context, store applicationRotation
 	for ctx.Err() == nil {
 		locations, err := store.ListNonWriteKey(ctx, ring.WriteKeyID(), after, applicationRotationPageSize)
 		if err != nil {
-			return errApplicationRotationIncomplete
+			return applicationRotationFailure(ctx, errApplicationRotationList)
 		}
 		if len(locations) == 0 {
 			return nil
 		}
 		for _, location := range locations {
-			if !rotateApplicationCredential(ctx, store, ring, location) {
-				return errApplicationRotationIncomplete
+			if rotateErr := rotateApplicationCredential(ctx, store, ring, location); rotateErr != nil {
+				return rotateErr
 			}
 		}
 		after = &locations[len(locations)-1]
 	}
-	return errApplicationRotationIncomplete
+	return applicationRotationFailure(ctx, errApplicationRotationList)
 }
 
-func rotateApplicationCredential(ctx context.Context, store applicationRotationStore, ring *secret.CredentialCipher, location postgres.ApplicationCredentialLocation) bool {
+func rotateApplicationCredential(ctx context.Context, store applicationRotationStore, ring *secret.CredentialCipher, location postgres.ApplicationCredentialLocation) error {
 	for attempt := 0; attempt < applicationRotationAttempts && ctx.Err() == nil; attempt++ {
 		stored, err := store.Get(ctx, location)
 		if errors.Is(err, domain.ErrApplicationConfigurationNotFound) {
-			return true
+			return nil
 		}
 		if err != nil {
-			return false
+			return applicationRotationFailure(ctx, errApplicationRotationRead)
 		}
 		if stored.Envelope.KeyID == ring.WriteKeyID() {
-			return true
+			return nil
 		}
 		plaintext, err := ring.Decrypt(location.GroupID, location.Slot, stored.Envelope)
+		if errors.Is(err, secret.ErrCredentialReadKeyUnavailable) {
+			return errApplicationRotationReadKey
+		}
 		if err != nil {
-			return false
+			return errApplicationRotationDecrypt
 		}
 		envelope, err := ring.Encrypt(location.GroupID, location.Slot, plaintext)
 		clear(plaintext)
 		if err != nil {
-			return false
+			return errApplicationRotationEncrypt
 		}
 		writeErr := store.Reencrypt(ctx, location, stored.StorageGeneration, envelope, time.Now())
 		if writeErr == nil {
-			return true
+			return nil
 		}
 		if !errors.Is(writeErr, domain.ErrApplicationConfigurationConflict) {
-			return false
+			return applicationRotationFailure(ctx, errApplicationRotationWrite)
 		}
 	}
-	return false
+	return applicationRotationFailure(ctx, errApplicationRotationConflicts)
+}
+
+func applicationRotationFailure(ctx context.Context, failure error) error {
+	switch ctx.Err() {
+	case context.Canceled:
+		return errApplicationRotationCanceled
+	case context.DeadlineExceeded:
+		return errApplicationRotationDeadline
+	default:
+		return failure
+	}
 }

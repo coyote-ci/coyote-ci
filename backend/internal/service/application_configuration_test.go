@@ -37,6 +37,12 @@ func (store *testConfigurationStore) Get(context.Context) (testConfigurationSnap
 	return store.snapshot, store.err
 }
 
+func (store *testConfigurationStore) GetMutationSnapshot(ctx context.Context) (testConfigurationSnapshot, error) {
+	snapshot, err := store.Get(ctx)
+	snapshot.Settings = testConfigurationSettings{}
+	return snapshot, err
+}
+
 func (store *testConfigurationStore) GetEffective(ctx context.Context, _ int64) (testConfigurationSnapshot, error) {
 	return store.Get(ctx)
 }
@@ -54,6 +60,10 @@ func (store *testConfigurationStore) Update(_ context.Context, expected int64, i
 	}
 	store.err = nil
 	return expected + 1, nil
+}
+
+func (store *testConfigurationStore) UseDeployment(ctx context.Context, expected int64, now time.Time) (int64, error) {
+	return store.Update(ctx, expected, uuid.Nil, domain.ApplicationConfigurationOwnership{Owner: domain.ApplicationConfigurationDeployment}, store.snapshot.Settings, nil, now)
 }
 
 func testConfigOwnership(epoch int64) domain.ApplicationConfigurationOwnership {
@@ -217,6 +227,47 @@ func TestApplicationConfigurationMutationGuards(t *testing.T) {
 				return testConfigurationValues{Settings: candidate.Settings}, nil
 			}); deployErr != nil || revision != 4 || store.snapshot.Ownership.Owner != domain.ApplicationConfigurationDeployment {
 				t.Fatal("explicit deployment ownership failed")
+			}
+		})
+	}
+}
+
+func TestApplicationConfigurationRetiredCredentialSlot(t *testing.T) {
+	configService, err := NewApplicationConfiguration[testConfigurationSettings](nil, config.ApplicationConfigurationPolicy{}, nil, []string{"client"},
+		func(values testConfigurationValues) error {
+			if len(values.Credentials) != 0 {
+				return domain.ErrApplicationConfigurationInvalid
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name      string
+		stored    bool
+		changes   ApplicationCredentialChanges
+		wantClear bool
+	}{
+		{name: "clear existing", stored: true, changes: ApplicationCredentialChanges{"retired": nil}, wantClear: true},
+		{name: "leave untouched", stored: true},
+		{name: "replace existing", stored: true, changes: ApplicationCredentialChanges{"retired": []byte("replacement")}},
+		{name: "clear absent", changes: ApplicationCredentialChanges{"retired": nil}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := testConfigurationSnapshot{GroupID: uuid.New()}
+			if test.stored {
+				snapshot.Credentials = map[string]domain.StoredApplicationCredential{"retired": {}}
+			}
+			envelopes, stageErr := configService.stageMutation(snapshot, test.changes)
+			if !test.wantClear {
+				if !errors.Is(stageErr, domain.ErrApplicationConfigurationInvalid) || envelopes != nil {
+					t.Fatalf("expected an invalid configuration with no staged change, got %v", stageErr)
+				}
+				return
+			}
+			if envelope, found := envelopes["retired"]; stageErr != nil || len(envelopes) != 1 || !found || envelope != nil {
+				t.Fatalf("expected a staged clear without a keyring, got %v", stageErr)
 			}
 		})
 	}

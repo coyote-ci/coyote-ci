@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"unicode/utf8"
@@ -21,9 +22,10 @@ const maxKeyringBytes = 64 * 1024
 const MaxCredentialBytes = 65536
 
 var (
-	ErrInvalidKeyring   = errors.New("invalid application configuration keyring")
-	ErrCredentialCipher = errors.New("application configuration credential cannot be encrypted or decrypted")
-	credentialKeyID     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	ErrInvalidKeyring               = errors.New("invalid application configuration keyring")
+	ErrCredentialCipher             = errors.New("application configuration credential cannot be encrypted or decrypted")
+	ErrCredentialReadKeyUnavailable = fmt.Errorf("%w: read key unavailable", ErrCredentialCipher)
+	credentialKeyID                 = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 )
 
 type CredentialCipher struct {
@@ -139,7 +141,7 @@ func (ring *CredentialCipher) Decrypt(groupID uuid.UUID, slot string, envelope d
 	}
 	aead := ring.keys[envelope.KeyID]
 	if aead == nil {
-		return nil, ErrCredentialCipher
+		return nil, ErrCredentialReadKeyUnavailable
 	}
 	plaintext, err := aead.Open(nil, envelope.Nonce, envelope.Ciphertext, credentialAAD(groupID, slot, envelope.KeyID))
 	if err != nil {

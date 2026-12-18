@@ -26,7 +26,11 @@ func NewApplicationConfigurationRepository[Settings domain.NonsecretApplicationS
 }
 
 func (repo *ApplicationConfigurationRepository[Settings]) Get(ctx context.Context) (domain.ApplicationConfigurationSnapshot[Settings], error) {
-	return repo.get(ctx, repo.db)
+	return repo.get(ctx, repo.db, true)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) GetMutationSnapshot(ctx context.Context) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+	return repo.get(ctx, repo.db, false)
 }
 
 func (repo *ApplicationConfigurationRepository[Settings]) GetEffective(ctx context.Context, epoch int64) (domain.ApplicationConfigurationSnapshot[Settings], error) {
@@ -42,7 +46,7 @@ func (repo *ApplicationConfigurationRepository[Settings]) GetEffective(ctx conte
 		if err != nil || result.Ownership.Owner != domain.ApplicationConfigurationApplication || result.Ownership.ActivationEpoch != epoch {
 			return result, err
 		}
-		return repo.get(ctx, tx)
+		return repo.get(ctx, tx, true)
 	})
 }
 
@@ -51,7 +55,7 @@ func (repo *ApplicationConfigurationRepository[Settings]) GetRestoreSnapshot(ctx
 		return domain.ApplicationConfigurationSnapshot[Settings]{}, domain.ErrApplicationConfigurationInvalid
 	}
 	return applicationConfigurationRead(ctx, repo.db, func(tx *sql.Tx) (domain.ApplicationConfigurationSnapshot[Settings], error) {
-		current, err := repo.get(ctx, tx)
+		current, err := repo.get(ctx, tx, false)
 		if err != nil {
 			return current, err
 		}
@@ -97,15 +101,15 @@ type applicationConfigurationQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func (repo *ApplicationConfigurationRepository[Settings]) get(ctx context.Context, db applicationConfigurationQueryer) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+func (repo *ApplicationConfigurationRepository[Settings]) get(ctx context.Context, db applicationConfigurationQueryer, includeSettings bool) (domain.ApplicationConfigurationSnapshot[Settings], error) {
 	var result domain.ApplicationConfigurationSnapshot[Settings]
 	rows, err := db.QueryContext(ctx, `SELECT config.id, revision.revision, revision.owner,
-		COALESCE(revision.activation_epoch, 0), revision.settings, credential.slot, credential.logical_version,
+		COALESCE(revision.activation_epoch, 0), CASE WHEN $2 THEN revision.settings END, credential.slot, credential.logical_version,
 		credential.storage_generation, credential.format_version, credential.key_id, credential.nonce, credential.ciphertext
 		FROM application_config_groups config
 		JOIN application_config_revisions revision ON (revision.group_id, revision.revision) = (config.id, config.active_revision)
 		LEFT JOIN application_config_credentials credential ON credential.group_id = config.id
-		WHERE config.group_key = $1`, repo.groupKey)
+		WHERE config.group_key = $1`, repo.groupKey, includeSettings)
 	if err != nil {
 		return result, safeApplicationConfigurationError(err)
 	}
@@ -126,8 +130,10 @@ func (repo *ApplicationConfigurationRepository[Settings]) get(ctx context.Contex
 		}
 		if result.Revision == 0 {
 			result.GroupID, result.Revision, result.Ownership = groupID, revision, ownership
-			if decodeErr := json.Unmarshal(settings, &result.Settings); decodeErr != nil {
-				return domain.ApplicationConfigurationSnapshot[Settings]{}, domain.ErrApplicationConfigurationInvalid
+			if includeSettings {
+				if decodeErr := json.Unmarshal(settings, &result.Settings); decodeErr != nil {
+					return domain.ApplicationConfigurationSnapshot[Settings]{}, domain.ErrApplicationConfigurationInvalid
+				}
 			}
 		}
 		if slot.Valid {
@@ -158,6 +164,13 @@ func (repo *ApplicationConfigurationRepository[Settings]) Update(ctx context.Con
 		return 0, domain.ErrApplicationConfigurationInvalid
 	}
 	return repo.mutate(ctx, expected, initialGroupID, ownership, string(encoded), 0, credentials, now)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) UseDeployment(ctx context.Context, expected int64, now time.Time) (int64, error) {
+	if expected <= 0 {
+		return 0, domain.ErrApplicationConfigurationInvalid
+	}
+	return repo.mutate(ctx, expected, uuid.Nil, domain.ApplicationConfigurationOwnership{Owner: domain.ApplicationConfigurationDeployment}, "", 0, nil, now)
 }
 
 // Restore copies historical settings into a new revision and applies the same
@@ -221,7 +234,9 @@ func (repo *ApplicationConfigurationRepository[Settings]) mutate(ctx context.Con
 		}
 		next := current + 1
 		if _, writeErr := tx.ExecContext(ctx, `INSERT INTO application_config_revisions (group_id, revision, owner, activation_epoch, settings, created_at)
-			VALUES ($1, $2, $3, NULLIF($4::bigint, 0), $5, $6)`, groupID, next, ownership.Owner, ownership.ActivationEpoch, settings, now); writeErr != nil {
+			VALUES ($1, $2, $3, NULLIF($4::bigint, 0), COALESCE(NULLIF($5, '')::jsonb,
+				(SELECT settings FROM application_config_revisions WHERE group_id = $1 AND revision = $7)), $6)`,
+			groupID, next, ownership.Owner, ownership.ActivationEpoch, settings, now, current); writeErr != nil {
 			return 0, writeErr
 		}
 		replaced, cleared, credentialErr := writeApplicationCredentials(ctx, tx, groupID, next, credentials)

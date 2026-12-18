@@ -177,6 +177,72 @@ func applicationTestDeployment(context.Context) (applicationTestValues, error) {
 	return applicationTestValues{Settings: applicationTestSettings{Label: "deployment"}, Credentials: map[string][]byte{"client": []byte("deployment-token")}}, nil
 }
 
+type incompatibleApplicationTestSettings struct {
+	Label int    `json:"label"`
+	Extra string `json:"extra"`
+}
+
+func (incompatibleApplicationTestSettings) NonsecretApplicationSettings() {}
+
+func TestApplicationConfigurationIncompatibleSettingsPostgres(t *testing.T) {
+	db, _, _ := applicationTestDatabases(t)
+	ring := applicationTestCipher(t, "old", true)
+	for _, operation := range []string{"update", "activate", "restore", "deployment"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx, _ := applicationTestContext(t)
+			configService, repo := applicationTestNewService(t, db, operation, "application", "1", ring, nil)
+			initial, err := configService.Activate(ctx, 0, applicationTestCandidateFor("original", "stored-token"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := testApplicationSnapshot(t, ctx, repo)
+			legacy, err := postgres.NewApplicationConfigurationRepository[incompatibleApplicationTestSettings](db, operation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			incompatible := incompatibleApplicationTestSettings{Label: 42, Extra: "preserve me"}
+			active, err := legacy.Update(ctx, initial, uuid.Nil, before.Ownership, incompatible, nil, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, resolveErr := configService.Resolve(ctx, applicationTestDeployment); !errors.Is(resolveErr, domain.ErrApplicationConfigurationInvalid) {
+				t.Fatalf("resolving incompatible settings: got %v, want invalid configuration", resolveErr)
+			}
+			label := "replacement"
+			var next int64
+			switch operation {
+			case "update":
+				next, err = configService.Update(ctx, active, applicationTestCandidateFor(label, ""))
+			case "activate":
+				recovery, _ := applicationTestNewService(t, db, operation, "recovery", "1", nil, nil)
+				testApplicationResolved(t, ctx, recovery, "deployment", "deployment-token")
+				next, err = configService.Activate(ctx, active, applicationTestCandidateFor(label, ""))
+			case "restore":
+				label = "original"
+				next, err = configService.Restore(ctx, active, initial, nil)
+			case "deployment":
+				next, err = configService.UseDeployment(ctx, active, applicationTestDeployment)
+			}
+			if err != nil || next != active+1 {
+				t.Fatalf("%s: revision %d, error %v; want revision %d", operation, next, err, active+1)
+			}
+			if operation == "deployment" {
+				preserved, getErr := legacy.Get(ctx)
+				if getErr != nil || preserved.Settings != incompatible || preserved.Ownership.Owner != domain.ApplicationConfigurationDeployment ||
+					preserved.Credentials["client"].StorageGeneration != before.Credentials["client"].StorageGeneration {
+					t.Fatalf("deployment handoff did not preserve settings and credentials (error %v)", getErr)
+				}
+				testApplicationResolved(t, ctx, configService, "deployment", "deployment-token")
+				return
+			}
+			testApplicationResolved(t, ctx, configService, label, "stored-token")
+			if _, restoreErr := configService.Restore(ctx, next, active, nil); !errors.Is(restoreErr, domain.ErrApplicationConfigurationInvalid) {
+				t.Fatalf("restoring incompatible historical settings: got %v, want invalid configuration", restoreErr)
+			}
+		})
+	}
+}
+
 func testApplicationPublicationRace(t *testing.T, ctx context.Context, first, second *sql.DB, ring *secret.CredentialCipher, expected int64, candidate applicationTestCandidate) {
 	t.Helper()
 	staged, release := make(chan struct{}, 2), make(chan struct{})
@@ -484,7 +550,7 @@ func TestApplicationConfigurationRotationCommandPostgres(t *testing.T) {
 	interrupt, cancel := context.WithCancel(ctx)
 	defer cancel()
 	interrupted := &testApplicationRotationStore{applicationRotationStore: store, afterWrite: cancel}
-	if rotateErr := runApplicationCredentialRotation(interrupt, interrupted, newRing, false, &output); rotateErr != errApplicationRotationIncomplete || interrupted.writes != 1 {
+	if rotateErr := runApplicationCredentialRotation(interrupt, interrupted, newRing, false, &output); rotateErr != errApplicationRotationCanceled || interrupted.writes != 1 {
 		t.Fatal("interrupted rotation did not retain exactly one committed rewrite")
 	}
 	applicationTestRotationRaces(t, ctx, second, oldRing, newRing, store, &output)
@@ -503,7 +569,7 @@ func applicationTestRotationAuditRollback(t *testing.T, ctx context.Context, db 
 	if _, err := db.ExecContext(ctx, `ALTER TABLE audit_events ADD CONSTRAINT test_no_reencrypt CHECK (operation <> 'application_configuration.credential_reencrypt') NOT VALID`); err != nil {
 		t.Fatal(err)
 	}
-	if rotateErr := runApplicationCredentialRotation(ctx, store, ring, false, io.Discard); rotateErr != errApplicationRotationIncomplete {
+	if rotateErr := runApplicationCredentialRotation(ctx, store, ring, false, io.Discard); rotateErr != errApplicationRotationWrite {
 		t.Fatal("rotation with failed audit did not return a safe error")
 	}
 	if stored, readErr := store.Get(ctx, location); readErr != nil || stored.StorageGeneration != before.StorageGeneration || stored.Envelope.KeyID != before.Envelope.KeyID {
@@ -619,24 +685,32 @@ func TestApplicationConfigurationRotationArguments(t *testing.T) {
 	}
 }
 
-type conflictingApplicationRotationStore struct {
-	applicationRotationStore
-	stored        domain.StoredApplicationCredential
-	reads, writes int
+type applicationRotationFailureStore struct {
+	location                              postgres.ApplicationCredentialLocation
+	stored                                domain.StoredApplicationCredential
+	listErr, readErr, writeErr, verifyErr error
+	reads, writes                         int
 }
 
-func (store *conflictingApplicationRotationStore) Get(context.Context, postgres.ApplicationCredentialLocation) (domain.StoredApplicationCredential, error) {
+func (store *applicationRotationFailureStore) ListNonWriteKey(_ context.Context, _ string, after *postgres.ApplicationCredentialLocation, _ int) ([]postgres.ApplicationCredentialLocation, error) {
+	if store.listErr != nil || after != nil {
+		return nil, store.listErr
+	}
+	return []postgres.ApplicationCredentialLocation{store.location}, nil
+}
+
+func (store *applicationRotationFailureStore) Get(context.Context, postgres.ApplicationCredentialLocation) (domain.StoredApplicationCredential, error) {
 	store.reads++
-	return store.stored, nil
+	return store.stored, store.readErr
 }
 
-func (store *conflictingApplicationRotationStore) Reencrypt(context.Context, postgres.ApplicationCredentialLocation, uuid.UUID, domain.EncryptedApplicationCredential, time.Time) error {
+func (store *applicationRotationFailureStore) Reencrypt(context.Context, postgres.ApplicationCredentialLocation, uuid.UUID, domain.EncryptedApplicationCredential, time.Time) error {
 	store.writes++
-	return domain.ErrApplicationConfigurationConflict
+	return store.writeErr
 }
 
-func (*conflictingApplicationRotationStore) HasNonWriteKey(context.Context, string) (bool, error) {
-	return true, nil
+func (store *applicationRotationFailureStore) HasNonWriteKey(context.Context, string) (bool, error) {
+	return true, store.verifyErr
 }
 
 func TestApplicationConfigurationRotationRetryAndVerify(t *testing.T) {
@@ -646,12 +720,68 @@ func TestApplicationConfigurationRotationRetryAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &conflictingApplicationRotationStore{stored: domain.StoredApplicationCredential{Envelope: envelope, StorageGeneration: uuid.New()}}
-	if rotateApplicationCredential(t.Context(), store, newRing, location) || store.reads != applicationRotationAttempts || store.writes != applicationRotationAttempts {
+	store := &applicationRotationFailureStore{
+		stored: domain.StoredApplicationCredential{Envelope: envelope, StorageGeneration: uuid.New()}, writeErr: domain.ErrApplicationConfigurationConflict,
+	}
+	if rotateErr := rotateApplicationCredential(t.Context(), store, newRing, location); rotateErr != errApplicationRotationConflicts || store.reads != applicationRotationAttempts || store.writes != applicationRotationAttempts {
 		t.Fatal("rotation retries were not bounded or did not re-read")
 	}
 	store.reads, store.writes = 0, 0
 	if verifyErr := runApplicationCredentialRotation(t.Context(), store, applicationTestCipher(t, "new", false), true, io.Discard); verifyErr != errApplicationRotationRemaining || store.reads != 0 || store.writes != 0 {
 		t.Fatal("verification was not a key-ID-only check")
+	}
+}
+
+func TestApplicationConfigurationRotationFailureMessages(t *testing.T) {
+	oldRing := applicationTestCipher(t, "old", true)
+	newRing := applicationTestCipher(t, "new", true)
+	newOnly := applicationTestCipher(t, "new", false)
+	location := postgres.ApplicationCredentialLocation{GroupID: uuid.New(), Slot: "client"}
+	const credential = "synthetic private credential"
+	envelope, err := oldRing.Encrypt(location.GroupID, location.Slot, []byte(credential))
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := envelope
+	damaged.Ciphertext = bytes.Clone(envelope.Ciphertext)
+	damaged.Ciphertext[0] ^= 1
+	rawErr := errors.New("synthetic private driver detail")
+	for _, test := range []struct {
+		name                string
+		store               applicationRotationFailureStore
+		ring                *secret.CredentialCipher
+		envelope            domain.EncryptedApplicationCredential
+		verifyOnly, expired bool
+		want                error
+	}{
+		{name: "missing read key", ring: newOnly, envelope: envelope, want: errApplicationRotationReadKey},
+		{name: "damaged ciphertext", ring: newRing, envelope: damaged, want: errApplicationRotationDecrypt},
+		{name: "list failure", store: applicationRotationFailureStore{listErr: rawErr}, ring: newRing, want: errApplicationRotationList},
+		{name: "read failure", store: applicationRotationFailureStore{readErr: rawErr}, ring: newRing, want: errApplicationRotationRead},
+		{name: "write failure", store: applicationRotationFailureStore{writeErr: rawErr}, ring: newRing, envelope: envelope, want: errApplicationRotationWrite},
+		{name: "verify failure", store: applicationRotationFailureStore{verifyErr: rawErr}, ring: newRing, verifyOnly: true, want: errApplicationRotationVerify},
+		{name: "deadline", ring: newRing, expired: true, want: errApplicationRotationDeadline},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			if test.expired {
+				deadlineCtx, cancel := context.WithDeadline(ctx, time.Time{})
+				defer cancel()
+				ctx = deadlineCtx
+			}
+			store := test.store
+			store.location = location
+			store.stored = domain.StoredApplicationCredential{Envelope: test.envelope, StorageGeneration: uuid.New()}
+			var output bytes.Buffer
+			rotateErr := runApplicationCredentialRotation(ctx, &store, test.ring, test.verifyOnly, &output)
+			if rotateErr != test.want {
+				t.Fatalf("expected %q, got %v", test.want, rotateErr)
+			}
+			for _, value := range []string{credential, rawErr.Error(), base64.StdEncoding.EncodeToString(envelope.Ciphertext)} {
+				if strings.Contains(rotateErr.Error(), value) || strings.Contains(output.String(), value) {
+					t.Fatal("rotation exposed protected data")
+				}
+			}
+		})
 	}
 }

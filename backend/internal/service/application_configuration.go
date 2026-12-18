@@ -31,11 +31,12 @@ type ApplicationConfigurationValues[Settings domain.NonsecretApplicationSettings
 }
 
 type applicationConfigurationStore[Settings domain.NonsecretApplicationSettings] interface {
-	Get(context.Context) (domain.ApplicationConfigurationSnapshot[Settings], error)
+	GetMutationSnapshot(context.Context) (domain.ApplicationConfigurationSnapshot[Settings], error)
 	GetEffective(context.Context, int64) (domain.ApplicationConfigurationSnapshot[Settings], error)
 	GetRestoreSnapshot(context.Context, int64, int64) (domain.ApplicationConfigurationSnapshot[Settings], error)
 	Update(context.Context, int64, uuid.UUID, domain.ApplicationConfigurationOwnership, Settings, map[string]*domain.EncryptedApplicationCredential, time.Time) (int64, error)
 	Restore(context.Context, int64, int64, map[string]*domain.EncryptedApplicationCredential, time.Time) (int64, error)
+	UseDeployment(context.Context, int64, time.Time) (int64, error)
 }
 
 type ApplicationConfiguration[Settings domain.NonsecretApplicationSettings] struct {
@@ -122,7 +123,7 @@ func (service *ApplicationConfiguration[Settings]) publish(ctx context.Context, 
 	if expected < 0 {
 		return 0, domain.ErrApplicationConfigurationInvalid
 	}
-	current, err := service.store.Get(ctx)
+	current, err := service.store.GetMutationSnapshot(ctx)
 	var initialID uuid.UUID
 	if errors.Is(err, domain.ErrApplicationConfigurationNotFound) {
 		if expected != 0 {
@@ -187,7 +188,7 @@ func (service *ApplicationConfiguration[Settings]) UseDeployment(ctx context.Con
 	if !service.policy.AllowsApplication() {
 		return 0, ErrApplicationConfigurationIneligible
 	}
-	current, err := service.store.Get(ctx)
+	current, err := service.store.GetMutationSnapshot(ctx)
 	if errors.Is(err, domain.ErrApplicationConfigurationNotFound) {
 		if expected == 0 {
 			return 0, nil
@@ -206,8 +207,7 @@ func (service *ApplicationConfiguration[Settings]) UseDeployment(ctx context.Con
 	if _, baselineErr := service.resolveDeployment(ctx, deployment); baselineErr != nil {
 		return 0, baselineErr
 	}
-	return service.store.Update(ctx, expected, uuid.Nil, domain.ApplicationConfigurationOwnership{Owner: domain.ApplicationConfigurationDeployment},
-		current.Settings, nil, time.Now())
+	return service.store.UseDeployment(ctx, expected, time.Now())
 }
 
 func (service *ApplicationConfiguration[Settings]) eligible(ownership domain.ApplicationConfigurationOwnership) (bool, error) {
@@ -251,7 +251,9 @@ func (service *ApplicationConfiguration[Settings]) stage(groupID uuid.UUID, sett
 	}
 	for slot, replacement := range changes {
 		if !service.slots[slot] {
-			return values, nil, domain.ErrApplicationConfigurationInvalid
+			if _, exists := stored[slot]; replacement != nil || !exists {
+				return values, nil, domain.ErrApplicationConfigurationInvalid
+			}
 		}
 		if replacement != nil {
 			if len(replacement) == 0 || len(replacement) > secret.MaxCredentialBytes {
@@ -261,11 +263,11 @@ func (service *ApplicationConfiguration[Settings]) stage(groupID uuid.UUID, sett
 		}
 	}
 	for slot, credential := range stored {
-		if !service.slots[slot] {
-			return values, nil, domain.ErrApplicationConfigurationInvalid
-		}
 		if _, touched := changes[slot]; touched {
 			continue
+		}
+		if !service.slots[slot] {
+			return values, nil, domain.ErrApplicationConfigurationInvalid
 		}
 		if loadErr := load(); loadErr != nil {
 			return values, nil, loadErr

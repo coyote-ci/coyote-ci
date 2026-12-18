@@ -7,6 +7,7 @@ Start with this file, `docs/ai-context/current-priorities.md`, `docs/ai-context/
 ## Entry points
 
 - `backend/cmd/server/main.go`: composition root for the HTTP API, storage, auth, services, and repositories.
+- `backend/cmd/server/application_configuration.go`: operator-only application credential rotation and key-ID verification; see [the operator runbook](../../deploy/docs/application-configuration.md).
 - `backend/cmd/worker/main.go`: worker process entry point for queue claiming and build execution.
 - `backend/cmd/coyote/main.go`: CLI entry point for remote API access, local context selection, and token-backed auth.
 - `backend/cmd/mcp/main.go` and `backend/internal/mcp`: standalone read-only MCP transport and tools backed by shared authorized readers. See [MCP integration](../guides/mcp.md).
@@ -52,6 +53,8 @@ Start with this file, `docs/ai-context/current-priorities.md`, `docs/ai-context/
 - `backend/internal/runner`, `backend/internal/workspace`, `backend/internal/pipeline`: execution support code used by build and worker flows.
 
 ## Common change areas
+
+- Application configuration: `backend/internal/service/application_configuration.go` owns typed validation and activation; `backend/internal/repository/postgres/application_configuration_repository.go` owns snapshots, revision and storage-generation comparisons, and transactional auditing. Policy and keyring file loading are in `backend/internal/platform/config/application_configuration.go`; format-1 authenticated encryption is in `backend/internal/platform/secret/credential_cipher.go`. There is no production consumer or administrative API in this slice.
 
 - Directory reconciliation: `backend/internal/platform/googledirectory`, `backend/internal/service/directory_reconciliation.go`, `backend/internal/repository/postgres/directory_mapping_repository.go`, `backend/internal/repository/postgres/directory_reconciliation.go`, `backend/db/migrations/00070_directory_reconciliation.sql`, and `backend/cmd/server/directory.go`. Effective project roles for native OIDC sessions use `backend/internal/authorization/authorizer.go` and `backend/internal/repository/postgres/directory_access.go`. Admin operations are in `backend/internal/http/handler/directory_handler.go`. See `deploy/docs/google-workspace-directory.md` for credential boundaries, settings, and audit semantics.
 - API/handlers: start in `backend/internal/http/handler`, then follow the handler into the owning service.

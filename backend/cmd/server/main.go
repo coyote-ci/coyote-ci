@@ -93,6 +93,15 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 // @schemes http
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "application-config" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		commandErr := runApplicationConfigurationCommand(ctx, os.Args[2:], os.Stdout)
+		stop()
+		if commandErr != nil {
+			log.Fatal(commandErr)
+		}
+		return
+	}
 	cfg := config.Load()
 	machineCredentials, credentialConfigErr := config.LoadServiceAccountCredentials(cfg.AuthMode)
 	if credentialConfigErr != nil {

@@ -26,14 +26,90 @@ func NewApplicationConfigurationRepository[Settings domain.NonsecretApplicationS
 }
 
 func (repo *ApplicationConfigurationRepository[Settings]) Get(ctx context.Context) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+	return repo.get(ctx, repo.db, true)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) GetMutationSnapshot(ctx context.Context) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+	return repo.get(ctx, repo.db, false)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) GetEffective(ctx context.Context, epoch int64) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+	return applicationConfigurationRead(ctx, repo.db, func(tx *sql.Tx) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+		var result domain.ApplicationConfigurationSnapshot[Settings]
+		err := tx.QueryRowContext(ctx, `SELECT config.id, revision.revision, revision.owner, COALESCE(revision.activation_epoch, 0)
+			FROM application_config_groups config JOIN application_config_revisions revision
+			ON (revision.group_id, revision.revision) = (config.id, config.active_revision) WHERE config.group_key = $1`, repo.groupKey).
+			Scan(&result.GroupID, &result.Revision, &result.Ownership.Owner, &result.Ownership.ActivationEpoch)
+		if errors.Is(err, sql.ErrNoRows) {
+			return result, domain.ErrApplicationConfigurationNotFound
+		}
+		if err != nil || result.Ownership.Owner != domain.ApplicationConfigurationApplication || result.Ownership.ActivationEpoch != epoch {
+			return result, err
+		}
+		return repo.get(ctx, tx, true)
+	})
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) GetRestoreSnapshot(ctx context.Context, expected, historicalRevision int64) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+	if historicalRevision <= 0 || historicalRevision >= expected {
+		return domain.ApplicationConfigurationSnapshot[Settings]{}, domain.ErrApplicationConfigurationInvalid
+	}
+	return applicationConfigurationRead(ctx, repo.db, func(tx *sql.Tx) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+		current, err := repo.get(ctx, tx, false)
+		if err != nil {
+			return current, err
+		}
+		if current.Revision != expected {
+			return current, domain.ErrApplicationConfigurationConflict
+		}
+		var encoded []byte
+		err = tx.QueryRowContext(ctx, `SELECT settings FROM application_config_revisions WHERE group_id = $1 AND revision = $2`,
+			current.GroupID, historicalRevision).Scan(&encoded)
+		if errors.Is(err, sql.ErrNoRows) {
+			return current, domain.ErrApplicationConfigurationNotFound
+		}
+		if err != nil {
+			return current, err
+		}
+		var historical Settings
+		if decodeErr := json.Unmarshal(encoded, &historical); decodeErr != nil {
+			return current, domain.ErrApplicationConfigurationInvalid
+		}
+		current.Settings = historical
+		return current, nil
+	})
+}
+
+func applicationConfigurationRead[Result any](ctx context.Context, db *sql.DB, read func(*sql.Tx) (Result, error)) (Result, error) {
+	var zero Result
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return zero, safeApplicationConfigurationError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := read(tx)
+	if err != nil {
+		return zero, safeApplicationConfigurationError(err)
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return zero, safeApplicationConfigurationError(commitErr)
+	}
+	return result, nil
+}
+
+type applicationConfigurationQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) get(ctx context.Context, db applicationConfigurationQueryer, includeSettings bool) (domain.ApplicationConfigurationSnapshot[Settings], error) {
 	var result domain.ApplicationConfigurationSnapshot[Settings]
-	rows, err := repo.db.QueryContext(ctx, `SELECT config.id, revision.revision, revision.owner,
-		COALESCE(revision.activation_epoch, 0), revision.settings, credential.slot, credential.logical_version,
+	rows, err := db.QueryContext(ctx, `SELECT config.id, revision.revision, revision.owner,
+		COALESCE(revision.activation_epoch, 0), CASE WHEN $2 THEN revision.settings END, credential.slot, credential.logical_version,
 		credential.storage_generation, credential.format_version, credential.key_id, credential.nonce, credential.ciphertext
 		FROM application_config_groups config
 		JOIN application_config_revisions revision ON (revision.group_id, revision.revision) = (config.id, config.active_revision)
 		LEFT JOIN application_config_credentials credential ON credential.group_id = config.id
-		WHERE config.group_key = $1`, repo.groupKey)
+		WHERE config.group_key = $1`, repo.groupKey, includeSettings)
 	if err != nil {
 		return result, safeApplicationConfigurationError(err)
 	}
@@ -54,8 +130,10 @@ func (repo *ApplicationConfigurationRepository[Settings]) Get(ctx context.Contex
 		}
 		if result.Revision == 0 {
 			result.GroupID, result.Revision, result.Ownership = groupID, revision, ownership
-			if decodeErr := json.Unmarshal(settings, &result.Settings); decodeErr != nil {
-				return domain.ApplicationConfigurationSnapshot[Settings]{}, domain.ErrApplicationConfigurationInvalid
+			if includeSettings {
+				if decodeErr := json.Unmarshal(settings, &result.Settings); decodeErr != nil {
+					return domain.ApplicationConfigurationSnapshot[Settings]{}, domain.ErrApplicationConfigurationInvalid
+				}
 			}
 		}
 		if slot.Valid {
@@ -86,6 +164,13 @@ func (repo *ApplicationConfigurationRepository[Settings]) Update(ctx context.Con
 		return 0, domain.ErrApplicationConfigurationInvalid
 	}
 	return repo.mutate(ctx, expected, initialGroupID, ownership, string(encoded), 0, credentials, now)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) UseDeployment(ctx context.Context, expected int64, now time.Time) (int64, error) {
+	if expected <= 0 {
+		return 0, domain.ErrApplicationConfigurationInvalid
+	}
+	return repo.mutate(ctx, expected, uuid.Nil, domain.ApplicationConfigurationOwnership{Owner: domain.ApplicationConfigurationDeployment}, "", 0, nil, now)
 }
 
 // Restore copies historical settings into a new revision and applies the same
@@ -149,7 +234,9 @@ func (repo *ApplicationConfigurationRepository[Settings]) mutate(ctx context.Con
 		}
 		next := current + 1
 		if _, writeErr := tx.ExecContext(ctx, `INSERT INTO application_config_revisions (group_id, revision, owner, activation_epoch, settings, created_at)
-			VALUES ($1, $2, $3, NULLIF($4::bigint, 0), $5, $6)`, groupID, next, ownership.Owner, ownership.ActivationEpoch, settings, now); writeErr != nil {
+			VALUES ($1, $2, $3, NULLIF($4::bigint, 0), COALESCE(NULLIF($5, '')::jsonb,
+				(SELECT settings FROM application_config_revisions WHERE group_id = $1 AND revision = $7)), $6)`,
+			groupID, next, ownership.Owner, ownership.ActivationEpoch, settings, now, current); writeErr != nil {
 			return 0, writeErr
 		}
 		replaced, cleared, credentialErr := writeApplicationCredentials(ctx, tx, groupID, next, credentials)
@@ -181,11 +268,87 @@ func (repo *ApplicationConfigurationRepository[Settings]) mutate(ctx context.Con
 
 func (repo *ApplicationConfigurationRepository[Settings]) Reencrypt(ctx context.Context, slot string, expected uuid.UUID,
 	envelope domain.EncryptedApplicationCredential, now time.Time) error {
+	return reencryptApplicationCredential(ctx, repo.db, slot, expected, envelope, now, func(tx *sql.Tx) (uuid.UUID, int64, error) {
+		return repo.lockGroup(ctx, tx, uuid.Nil)
+	})
+}
+
+type ApplicationCredentialLocation struct {
+	GroupID uuid.UUID
+	Slot    string
+}
+
+type ApplicationCredentialRotationRepository struct {
+	db *sql.DB
+}
+
+func NewApplicationCredentialRotationRepository(db *sql.DB) *ApplicationCredentialRotationRepository {
+	return &ApplicationCredentialRotationRepository{db: db}
+}
+
+func (repo *ApplicationCredentialRotationRepository) ListNonWriteKey(ctx context.Context, writeKey string, after *ApplicationCredentialLocation, limit int) ([]ApplicationCredentialLocation, error) {
+	if limit <= 0 || limit > 128 {
+		return nil, domain.ErrApplicationConfigurationInvalid
+	}
+	var cursorID any
+	var cursorSlot string
+	if after != nil {
+		cursorID, cursorSlot = after.GroupID, after.Slot
+	}
+	rows, err := repo.db.QueryContext(ctx, `SELECT group_id, slot FROM application_config_credentials
+		WHERE key_id <> $1 AND ($2::uuid IS NULL OR (group_id, slot) > ($2::uuid, $3::text))
+		ORDER BY group_id, slot LIMIT $4`, writeKey, cursorID, cursorSlot, limit)
+	if err != nil {
+		return nil, safeApplicationConfigurationError(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var locations []ApplicationCredentialLocation
+	for rows.Next() {
+		var location ApplicationCredentialLocation
+		if scanErr := rows.Scan(&location.GroupID, &location.Slot); scanErr != nil {
+			return nil, safeApplicationConfigurationError(scanErr)
+		}
+		locations = append(locations, location)
+	}
+	return locations, safeApplicationConfigurationError(rows.Err())
+}
+
+func (repo *ApplicationCredentialRotationRepository) Get(ctx context.Context, location ApplicationCredentialLocation) (domain.StoredApplicationCredential, error) {
+	var stored domain.StoredApplicationCredential
+	err := repo.db.QueryRowContext(ctx, `SELECT logical_version, storage_generation, format_version, key_id, nonce, ciphertext
+		FROM application_config_credentials WHERE group_id = $1 AND slot = $2`, location.GroupID, location.Slot).
+		Scan(&stored.LogicalVersion, &stored.StorageGeneration, &stored.Envelope.FormatVersion, &stored.Envelope.KeyID, &stored.Envelope.Nonce, &stored.Envelope.Ciphertext)
+	if errors.Is(err, sql.ErrNoRows) {
+		return stored, domain.ErrApplicationConfigurationNotFound
+	}
+	return stored, safeApplicationConfigurationError(err)
+}
+
+func (repo *ApplicationCredentialRotationRepository) HasNonWriteKey(ctx context.Context, writeKey string) (bool, error) {
+	var remaining bool
+	err := repo.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM application_config_credentials WHERE key_id <> $1)`, writeKey).Scan(&remaining)
+	return remaining, safeApplicationConfigurationError(err)
+}
+
+func (repo *ApplicationCredentialRotationRepository) Reencrypt(ctx context.Context, location ApplicationCredentialLocation, expected uuid.UUID,
+	envelope domain.EncryptedApplicationCredential, now time.Time) error {
+	return reencryptApplicationCredential(ctx, repo.db, location.Slot, expected, envelope, now, func(tx *sql.Tx) (uuid.UUID, int64, error) {
+		var revision int64
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(active_revision, 0) FROM application_config_groups WHERE id = $1 FOR UPDATE`, location.GroupID).Scan(&revision)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = domain.ErrApplicationConfigurationConflict
+		}
+		return location.GroupID, revision, err
+	})
+}
+
+func reencryptApplicationCredential(ctx context.Context, db *sql.DB, slot string, expected uuid.UUID,
+	envelope domain.EncryptedApplicationCredential, now time.Time, lockGroup func(*sql.Tx) (uuid.UUID, int64, error)) error {
 	if !domain.ValidApplicationConfigurationName(slot) || expected == uuid.Nil || !envelope.Valid() || now.IsZero() {
 		return domain.ErrApplicationConfigurationInvalid
 	}
-	_, err := auditTransaction(ctx, repo.db, func(tx *sql.Tx) (struct{}, error) {
-		groupID, revision, lockErr := repo.lockGroup(ctx, tx, uuid.Nil)
+	_, err := auditTransaction(ctx, db, func(tx *sql.Tx) (struct{}, error) {
+		groupID, revision, lockErr := lockGroup(tx)
 		if lockErr != nil {
 			return struct{}{}, lockErr
 		}

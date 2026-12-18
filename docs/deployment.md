@@ -2,6 +2,8 @@
 
 Start with [packaged Docker Compose evaluation](../deploy/docs/single-host-compose.md#first-installation) to try a saved build without compiling Coyote. Use [authenticated Compose](../deploy/docs/single-host-compose.md#authenticated-deployment) for a shared site on one dedicated Docker host. Kubernetes is optional; choose it if you already operate a cluster or need execution capacity to scale independently.
 
+For shared sites, choose an [authentication mode and provider](guides/authentication.md) and arrange [administrator recovery and identity ownership](guides/identity-administration.md) before publishing ingress.
+
 ## Choose a topology
 
 | Path | Who it is for and what you provide | Authentication, execution and state | Operator responsibility and limits |
@@ -25,6 +27,13 @@ The retained [Compose](../deploy/docs/single-host-compose.md#first-installation)
 
 ## Installation acceptance
 
+**Authenticated release gate:** Confirm the effective server `AUTH_MODE` is
+exactly `oidc` or `header` before exposing the service. An unrecognized value
+falls back to `disabled` in the current implementation. In a clean client with
+no session or token, require denial on the protected `/api/me` route through
+the intended ingress. A healthy public probe or a successful login is not
+evidence that anonymous application access is denied.
+
 Record the exact version, manifest or image digests, schema target, host architecture or cluster, selected auth/storage modes, and enabled integrations. Record the result of each applicable check; mark skipped checks as not verified. Do not record tokens, secrets, callback queries or sensitive logs.
 
 | Check | Expected result | Where to investigate |
@@ -32,7 +41,7 @@ Record the exact version, manifest or image digests, schema target, host archite
 | Process liveness | Services start and respond to their liveness probes. A successful one-shot migrator exits, rather than staying up. | Service or Pod status and logs; [installation diagnostics](../deploy/docs/operations.md#diagnose-the-installation). |
 | DB and schema readiness | Migration container exits zero or Helm hook succeeds; `/api/readyz` succeeds and the migrator used the selected manifest target. | [Migration failures and retry](../deploy/docs/database-migrations.md#failure-and-retry), DB reachability, TLS and credentials. |
 | Worker heartbeat | For an execution-enabled site, the intended worker appears in **Workers** with a fresh persisted heartbeat. For Docker, `docker version` inside the worker shows a daemon connection. | [Worker status](../backend/README.md#worker-status), then [queue and worker diagnostics](../deploy/docs/operations.md#diagnose-the-installation). |
-| Exposure and authorization | Evaluation: only the loopback frontend is published and the synthetic user is expected. Authenticated site: anonymous `/api/me` is denied; the intended identity can sign in; a limited user cannot access an ungranted private project. In header mode, supplied identity headers cannot bypass or change the proxy's verified identity. | [Compose auth modes](../deploy/docs/single-host-compose.md#authenticated-deployment), [Helm ingress verification](../deploy/helm/README.md#install-privately-first) and [protect access](../deploy/docs/operations.md#protect-access). |
+| Exposure and authorization | Evaluation: only the loopback frontend is published and the synthetic user is expected. Shared site: pass the authenticated checks below before broadening ingress access. | [Protect access](../deploy/docs/operations.md#protect-access). |
 | Saved build | A disposable saved job completes as `success` on the intended backend. | [First build](getting-started.md) and [execution lifecycle logs](reference/execution-lifecycle.md). |
 | Persisted logs | Reopen the completed build and see the expected step marker in its recorded logs. | [Build investigation](guides/builds-and-notifications.md) and [execution lifecycle logs](reference/execution-lifecycle.md). |
 | Artifact integrity | Download by build and artifact ID or from the build UI; compare exact expected bytes or a recorded checksum. | [Artifacts and releases](guides/artifacts-and-releases.md) and the configured [storage guide](../deploy/docs/gcp-gcs-artifacts.md). |
@@ -40,6 +49,25 @@ Record the exact version, manifest or image digests, schema target, host archite
 | Optional integrations | Verify only those enabled: MCP denies missing/invalid tokens and permits a scoped read; a configured webhook rejects an unauthorized delivery and a valid fixture reaches the intended job; a configured notification reaches its test recipient. | [MCP troubleshooting](guides/mcp.md#troubleshoot-by-error-layer), [webhook diagnostics](../deploy/docs/operations.md#github-app-webhook-troubleshooting), and [notifications](guides/builds-and-notifications.md). |
 
 Readiness alone does not test authentication, registry access, execution, or blob storage. A saved-build proof is not a test of every integration or a security audit.
+
+### Authenticated checks
+
+Run these in addition to the general checks, using a restricted ingress, disposable private projects and identities, and the exact installed release. Record a check as unsupported or unverified when appropriate; do not silently substitute current source behavior for an older binary. Use independent clients for anonymous, browser, and bearer tests. Do not retain response cookies, raw credentials, sensitive bodies or callback queries in evidence.
+
+| Check | Expected result | Where to investigate |
+| --- | --- | --- |
+| Release and schema | Running images and migrator match the manifest; the migration target was reached before runtime startup. HTTPS succeeds with a valid certificate; browser redirects and callbacks stay on the configured public origin with their registered paths. | [Release selection](#select-a-release), [migration runbook](../deploy/docs/database-migrations.md), [native provider configuration](guides/authentication.md#register-a-native-provider). |
+| Anonymous application access | `/api/me` returns `401` when the request reaches Coyote without credentials. A trusted authenticating edge may instead deny or redirect to login; it must not return an authenticated payload. Public health/readiness endpoints such as `/api/readyz` can return `200` and are not an auth test. No public backend bypass. | [Authentication modes](guides/authentication.md), [installation diagnostics](../deploy/docs/operations.md#diagnose-the-installation). |
+| Trusted headers, if enabled | An anonymous client sending identity headers still cannot access the app. A signed-in low-privilege user cannot change the identity returned by `/api/me` by supplying those headers. Confirm no alternate client route to the backend. | [Trusted proxy requirements](guides/authentication.md#trust-an-authenticating-proxy). |
+| Initial and recovery administrators | The provisioned administrator reaches admin settings. A separate recovery administrator signs in and reaches those settings with an independent browser profile, before and after removing applicable bootstrap settings. | [Administrator setup and recovery](guides/identity-administration.md#establish-and-verify-administrators). |
+| Ordinary human access | An approved, active user signs in as the expected profile. The user can read a granted project but cannot read an ungranted private project or use global administration. An unprovisioned identity, or an unapproved first-binding identity where approvals apply, cannot sign in. | [Provision and grant access](guides/identity-administration.md#provision-and-grant-access-to-humans), [REST authorization](guides/rest-api.md#choose-an-identity). |
+| PAT scope and revocation | On a known resource the owner can access, a PAT with the release's required read scope succeeds; a valid PAT without that scope is denied even though it can identify its owner on `/api/me`. Revoke the allowed PAT and verify it no longer authenticates on the same route; check expiry similarly with a disposable token. Test without a browser session or other credentials. | [API token scope grants](../backend/docs/api-tokens.md#scope-grants), [credential lifecycle](guides/identity-administration.md#issue-rotate-and-revoke-credentials). |
+| Account and machine lifecycle, if supported and enabled | Disabling a disposable human denies its old Coyote session and PAT; reactivation requires a fresh login and new PAT. For machine access, check an allowed known-ID read, denial outside the exact grant and denial after revocation or expiry. | [Human lifecycle](guides/identity-administration.md#disable-or-reactivate-a-human), [machine policy](../backend/docs/service-account-credentials.md#instance-policy). |
+| Authenticated execution and stored bytes | The intended worker reports a fresh heartbeat. A user with permission runs a disposable saved job on that backend; its terminal result, reopened step log and downloaded artifact bytes agree with the proof. Repeat the persistence check where applicable. | [First build](getting-started.md), [worker diagnostics](../deploy/docs/operations.md#diagnose-the-installation). |
+| SCM webhook, if enabled | Missing or invalid webhook credentials are rejected. A valid test delivery reaches the intended repository/job. Browser sign-in is not webhook authentication. | [GitHub App webhook troubleshooting](../deploy/docs/operations.md#github-app-webhook-troubleshooting). |
+| MCP, if enabled | On `/mcp`, missing and invalid bearer credentials fail; a suitably scoped human PAT can perform an allowed read, and a valid but underscoped PAT cannot. Private readiness alone proves none of this. | [MCP troubleshooting](guides/mcp.md#troubleshoot-by-error-layer). |
+
+Successful login proves neither correct authorization nor a secure deployment. Do not open ingress until the applicable access checks pass.
 
 ## What has been verified
 

@@ -30,6 +30,8 @@ Use [the application database settings](../../backend/README.md) (for example `D
 
 ## Authenticate with a human PAT
 
+Start with an [authenticated installation](authentication.md). Use [identity administration](identity-administration.md) to provision the human, grant the project role and manage the PAT lifecycle. Apply the MCP checks in [installation acceptance](../deployment.md#authenticated-checks) before allowing agents to connect.
+
 An operator enables MCP, grants the human user read access to the project (project Viewer is sufficient), and supplies the endpoint and a known build or project ID. The human signs into the application and creates a short-lived [personal access token (PAT)](../../backend/docs/api-tokens.md), then injects it into the agent process through a trusted secret store or private environment. Send `Authorization: Bearer <PAT>` on every MCP request. Do not send the PAT through chat, commit it, embed it in a URL, or scrape a browser session.
 
 - Build metadata and failed-step investigation: `build:read`.

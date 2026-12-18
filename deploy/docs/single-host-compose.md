@@ -6,15 +6,16 @@ Use a dedicated trusted Docker host (Linux amd64 or arm64), Compose 2.24.4+ with
 
 Choose [local evaluation or an authenticated deployment](../../docs/deployment.md) before installing. The commands below use the historical **0.0.35** release (schema **63**), accepted on a clean Linux ARM64 Docker host. AMD64 images are published, but that acceptance did not run on AMD64. These pins do not describe the current source checkout.
 
-Start in a private path without spaces, with port 3000 free and no existing Compose project named `coyote`. Allow HTTPS to the release store, GitHub and image registries. The proof also needs Bash, Git 2.28+ and `cmp`, and pulls `alpine:3.20`. On Docker Desktop use a file-shared host path. For a different release, use its [published manifest and installer commit](../../docs/deployment.md#select-a-release), not these checksums, a branch, or a guessed tag. Fetch the installer as a file; do not pipe it into a shell.
+Start in a private parent path without spaces. The evaluation example uses the `coyote-install` directory, Compose project `coyote` and loopback port 3000; choose unused values if any are already in use. For an authenticated install, follow the directory and project selection under **Authenticated deployment** before running this block. Allow HTTPS to the release store, GitHub and image registries. The proof also needs Bash, Git 2.28+ and `cmp`, and pulls `alpine:3.20`. On Docker Desktop use a file-shared host path. For a different release, use its [published manifest and installer commit](../../docs/deployment.md#select-a-release), not these checksums, a branch, or a guessed tag. Fetch the installer as a file; do not pipe it into a shell.
 
 ```sh
 set -eu
 VERSION=0.0.35
 INSTALLER_COMMIT=a188bb5d0896d4771114f3985c330c660f43b8e1
 umask 077
-mkdir coyote-install
-cd coyote-install
+INSTALL_DIR=${INSTALL_DIR:-coyote-install}
+mkdir "$INSTALL_DIR"
+cd "$INSTALL_DIR"
 curl -fSLo install-assets.sh "https://raw.githubusercontent.com/coyote-ci/coyote-ci/$INSTALLER_COMMIT/deploy/compose/install-assets.sh"
 sha256() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
 test "$(sha256 install-assets.sh)" = 2b50ab639da957a177c858853d5f368b5cd836c4d05c0a53b92d5fb58083b52d
@@ -28,13 +29,14 @@ Run the install blocks in order in a fresh shell on the Docker host. The install
 
 ### Start local evaluation
 
-Use the bundled PostgreSQL 17 overlay and the explicit disabled-identity overlay **only for isolated local evaluation**. The UI supplies a synthetic administrator without login. Do not expose it through a proxy, tunnel, ingress, or non-loopback bind. Use a unique `-p` and set `WEB_PORT` in `site.env` if other instances exist; keep the project name and port consistent for follow-up commands. For a shared site, follow **Authenticated deployment** below instead.
+Use the bundled PostgreSQL 17 overlay and the explicit disabled-identity overlay **only for isolated local evaluation**. The UI supplies a synthetic administrator without login. Do not expose it through a proxy, tunnel, ingress, or non-loopback bind. Set `COYOTE_COMPOSE_PROJECT` to a unique name and `WEB_PORT` in `site/site.env` to a free port if other instances exist; keep the project name and port consistent for follow-up commands. For a shared site, follow **Authenticated deployment** below instead.
 
 ```sh
-SITE="$PWD/site"
+COYOTE_COMPOSE_PROJECT=${COYOTE_COMPOSE_PROJECT:-coyote}
+SITE="$(pwd -P)/site"
 dc() (
-  unset COYOTE_SERVER_IMAGE COYOTE_WORKER_IMAGE COYOTE_FRONTEND_IMAGE COYOTE_MIGRATE_IMAGE COYOTE_MCP_IMAGE MIGRATION_SCHEMA_TARGET
-  docker compose -p coyote --env-file "$SITE/site.env" --env-file "$R/release.env" -f "$R/docker-compose.prod.yml" -f "$R/postgres.yml" -f "$R/evaluation.yml" "$@"
+  unset SITE_DIR WORKSPACE_ROOT WEB_PORT COYOTE_SERVER_IMAGE COYOTE_WORKER_IMAGE COYOTE_FRONTEND_IMAGE COYOTE_MIGRATE_IMAGE COYOTE_MCP_IMAGE MIGRATION_SCHEMA_TARGET
+  docker compose -p "$COYOTE_COMPOSE_PROJECT" --env-file "$SITE/site.env" --env-file "$R/release.env" -f "$R/docker-compose.prod.yml" -f "$R/postgres.yml" -f "$R/evaluation.yml" "$@"
 )
 dc config --quiet
 dc pull
@@ -88,15 +90,58 @@ printf 'coyote-compose-ok\n' | cmp - proof-after-restart.txt
 
 ## Authenticated deployment
 
-- **OIDC:** omit `-f "$R/evaluation.yml"` from `dc`. Set `COYOTE_PUBLIC_URL` to the public HTTPS URL (no trailing slash), and set the issuer and client ID in `site/site.env` using `site.env.example`. For a new install or recovery, configure the bootstrap email, registration ID, tenant and, when required, independently verified subject using the [OIDC cutover and recovery guide](../../backend/docs/oidc-provider-registration.md#schema-71-cutover). Existing installations with a bound recovery admin can omit bootstrap settings. Store the provider secret in `site/secrets/oidc_client`; preserve `site/secrets/session`. Terminate TLS at a trusted host proxy to the loopback frontend; replace incoming forwarded headers with the real Host and HTTPS scheme. Register `/auth/callback` at the public URL. Verify unauthenticated `/api/me` is denied, use `/auth/login`, verify the administrator, then log out (POST `/auth/logout` clears the local cookie, not the IdP session). For interactive acceptance the smoke script accepts a protected test cookie jar (`SMOKE_COOKIE_JAR`) for the authenticated ingress.
-- **Push events:** In every Compose mode, send the site-owned `site/secrets/push_event` value in `X-Coyote-Secret` over a trusted connection. `init` generates this credential independently of the session secret. For an existing site, create the missing file before upgrading with `(umask 077; set -C; openssl rand -hex 32 > site/secrets/push_event)`. To rotate, replace the secret, recreate the server, and update trusted senders. Do not put the value in `site.env`.
-- **External PostgreSQL:** omit `-f "$R/postgres.yml"`. Supply a complete `postgres://...` URL in `site/secrets/database_url` instead. Use a reachable hostname, URL-escaped credentials, `sslmode=verify-full` and a trusted CA. For a private CA mount its PEM read-only at the same `sslrootcert` path in migrate/server/worker/MCP via a site overlay. Use an owned application database/schema and sufficient DDL rights for Goose and DML/sequence rights for runtime; cluster superuser is not required. Never point a candidate install at production. See [database configuration](gcp-cloud-sql-postgres.md).
-- **Trusted header:** replace evaluation overlay with `header.yml`. Set `BOOTSTRAP_ADMIN_EMAILS` and `TRUSTED_PROXY_NETWORK` to a dedicated external Docker network. Attach only the authenticating proxy and frontend there; do not attach users/workloads to either service network. No frontend or API host ports are published. Proxy to `frontend:3000`, deny anonymous access on all routes, **discard** incoming `X-Coyote-User-Email` and `X-Coyote-User-Name`, set them exclusively from verified identity, overwrite forwarded scheme/host, and implement login/logout at the proxy. This overlay does not authenticate a user by itself. Verify anonymous denial even when identity headers are supplied and verify the actual authenticated identity is unchanged by those headers. Host/network administrators are trusted.
-- **MCP:** use `dc --profile mcp up -d --wait`. No host port; never route it through a generic unauthenticated gateway. Follow the [MCP integration guide](../../docs/guides/mcp.md) for trusted origins, scoped bearer tokens, and client configuration. `/readyz` is not an auth test. Test the MCP endpoint with missing, invalid and valid tokens.
+### Preflight
+
+- Use a dedicated Linux Docker host and the prerequisites above. Keep the Docker daemon private. Allocate persistent disk for the database (if bundled), artifacts, workspace revisions and the worker workspace. Keep the worker's absolute `WORKSPACE_ROOT` identical on the host and in the container; leave step Docker-socket mounting off.
+- Select an [exact release](../../docs/deployment.md#select-a-release). From the private **parent** directory in a fresh shell, set `INSTALL_DIR=coyote-auth-install` and `COYOTE_COMPOSE_PROJECT=coyote-auth` before running the asset download and `init` block under **First installation**. Use other unused names if needed. Do not run that block inside the evaluation directory, copy its `site/`, or point the authenticated project at evaluation data. The new directory gives `init` a fresh `site/site.env`, secrets and workspace; the distinct project name gives Compose separate database (when bundled), artifact, workspace revision and cache volumes. For external PostgreSQL or GCS, explicitly use a separate database or bucket/prefix, respectively; changing the project name does not isolate external state. If OIDC and evaluation run on the same host, set `WEB_PORT` in the new `site/site.env` to an unused loopback port (for example `3001`) and point the HTTPS proxy to it, never to the evaluation port.
+- Use the selected release's installer, Compose files, `release.env`, image digests and schema target together. The pinned **0.0.35 / schema 63** Compose runtime evidence is for evaluation, not acceptance of this authenticated installation. For another release, verify its own assets; do not copy the historical checksums.
+- Choose bundled PostgreSQL 17 (`postgres.yml`) or a dedicated external database. For external PostgreSQL omit that overlay and replace the initialized `site/secrets/database_url` with the full URL. Use a reachable hostname, URL-escaped credentials, `sslmode=verify-full` and a trusted CA. Mount a private CA read-only at the same `sslrootcert` path for migrator, server, worker and optional MCP. Give Goose DDL rights and runtime consumers the required data/sequence access, not cluster superuser. See [database configuration](gcp-cloud-sql-postgres.md).
+- Choose a canonical public HTTPS origin, DNS, a certificate and a trusted reverse proxy. Arrange access to a bootstrap identity and a separate recovery identity before exposing the service. Keep the private site config and secrets out of Git and backups of secrets access-controlled. Do not print the resolved Compose config or enable shell tracing.
+
+### Configure identity and ingress
+
+Set `COYOTE_PUBLIC_URL` to the exact browser origin, without a path or trailing slash, in `site/site.env`. Use the selected release's `site.env.example` and the [authentication guide](../../docs/guides/authentication.md) for callback, cookie and forwarded-header requirements.
+
+- **Native OIDC:** Use the base Compose file with no auth overlay for the legacy single-provider configuration. Register exactly `https://<your-host>/auth/callback` with the provider. Set `OIDC_ISSUER_URL` and `OIDC_CLIENT_ID`, put the client secret into `site/secrets/oidc_client`, and preserve the generated `site/secrets/session`. Have the HTTPS proxy route to the loopback frontend, preserving paths and replacing forwarded headers. For a supported newer release using a registry, add `oidc-registry.yml` as described below.
+- **Trusted authenticating proxy:** Add `header.yml`. Set `TRUSTED_PROXY_NETWORK` to the name of a dedicated, precreated external Docker network. Attach only the authenticating proxy and frontend to it; this overlay removes frontend host ports. Route to `frontend:3000`. Protect browser and application routes at the proxy, replace both Coyote identity headers from the authenticated identity, and exclude all direct backend routes from client access. Configure proxy login/logout and an explicit policy for any machine or webhook routes you permit. Do not synthesize human identity for unauthenticated requests.
+
+For schema 63, use `BOOTSTRAP_ADMIN_EMAILS` and that release's single-provider or trusted-header instructions. Do not use the newer registration-scoped bootstrap settings on that release. For schema 71+ native login, follow [scoped bootstrap](../../backend/docs/oidc-provider-registration.md#schema-71-cutover); for current trusted-header login, use the exact email asserted by the proxy. Follow [administrator setup and recovery](../../docs/guides/identity-administration.md#establish-and-verify-administrators) before removing bootstrap settings. Recreate the server after changing startup settings or its secrets; retain the session key unless intentionally replacing it.
+
+### Start privately and verify
+
+From the new authenticated install directory, use the variables below before running `dc`. Keep `DB_OVERLAY` empty for external PostgreSQL. Set `AUTH_OVERLAY` to `$R/header.yml` for trusted-header mode or `$R/oidc-registry.yml` for a supported registry deployment. Do not include `evaluation.yml` in any authenticated project. Add any reviewed local CA or storage overlay after the release files. Keep the same project name, site directory and overlay set for later operations; changing the project name can select a different set of volumes.
+
+```sh
+COYOTE_COMPOSE_PROJECT=${COYOTE_COMPOSE_PROJECT:-coyote-auth}
+SITE="$(pwd -P)/site"
+DB_OVERLAY="$R/postgres.yml"
+AUTH_OVERLAY=
+dc() (
+  unset SITE_DIR WORKSPACE_ROOT WEB_PORT COYOTE_SERVER_IMAGE COYOTE_WORKER_IMAGE COYOTE_FRONTEND_IMAGE COYOTE_MIGRATE_IMAGE COYOTE_MCP_IMAGE MIGRATION_SCHEMA_TARGET
+  if [ -n "$AUTH_OVERLAY" ]; then set -- -f "$AUTH_OVERLAY" "$@"; fi
+  if [ -n "$DB_OVERLAY" ]; then set -- -f "$DB_OVERLAY" "$@"; fi
+  docker compose -p "$COYOTE_COMPOSE_PROJECT" --env-file "$SITE/site.env" --env-file "$R/release.env" \
+    -f "$R/docker-compose.prod.yml" "$@"
+)
+dc config --quiet
+dc pull
+dc up -d --wait
+dc ps -a
+dc logs migrate
+dc exec -T server printenv AUTH_MODE
+dc exec -T worker docker version
+```
+
+Require migration exit zero at the manifest target and only the intended frontend exposure. `printenv AUTH_MODE` checks the **configured container value** (exactly `oidc` or `header`); it does not prove that the running service enforces authentication or that the proxy routes to the right stack. Before opening the site, use a clean client without cookies or a bearer token to verify denial on `/api/me` through the intended HTTPS ingress. Coyote returns `401` on an unauthenticated request that reaches it; a trusted authenticating proxy may deny or redirect before forwarding. Then verify `/api/me` reports the intended signed-in identity, test independent recovery access, and complete [authenticated installation acceptance](../../docs/deployment.md#authenticated-checks). A successful `/api/readyz` is not an authentication check.
+
+The packaged Docker worker uses the same database and registers itself; there is no separate enrollment token. Check **Workers** for a fresh persisted heartbeat, then run a disposable saved job as an authorized user and verify persisted logs and exact artifact bytes.
+
+- **MCP (optional):** Use `dc --profile mcp up -d --wait`. It has no host port. Use controlled private routing and [scoped human PAT authentication](../../docs/guides/mcp.md#deploy-and-connect); verify absent/invalid bearer denial and an allowed read, not just readiness.
+- **Push events (optional):** Use the site-owned `site/secrets/push_event` value in `X-Coyote-Secret` over HTTPS. Store it separately from the session key. Rotate by replacing the file, recreating the server and updating trusted senders; do not put it in `site.env`. [GitHub App webhooks](../../docs/guides/github-app-integration.md) use a separate signing secret.
 
 ### Multiple OIDC Providers
 
-Replace `-f "$R/evaluation.yml"` in `dc` with `-f "$R/oidc-registry.yml"`, after the base Compose file. Keep this overlay for all operations on the registry deployment, including upgrades. It removes the legacy `oidc_client` mount; no placeholder file is needed. Leave the overlay out for a legacy single-provider deployment, which continues to read `site/secrets/oidc_client`.
+For a release that ships the provider registry and schema 72, set `AUTH_OVERLAY="$R/oidc-registry.yml"`. Keep this overlay for all operations on the registry deployment, including upgrades. It removes the legacy `oidc_client` mount; no placeholder file is needed. Leave the overlay out for a legacy single-provider deployment, which continues to read `site/secrets/oidc_client`.
 
 Set `OIDC_PROVIDERS` as a single JSON value in `site.env` using the [provider registry examples](../../backend/docs/oidc-provider-registration.md#provider-registry). For `client_secret_env` entries, put the named variables in the server-only `${SITE_DIR}/secrets/oidc-providers.env` file (or set `OIDC_PROVIDER_ENV_FILE` to an absolute path). For `client_secret_file` entries, use a site overlay to mount each real secret read-only on the server at the path specified in the registry. Restrict the secret files and avoid printing fully resolved `docker compose config` output with real credentials.
 
@@ -116,7 +161,7 @@ Only the worker gets the host Docker socket. This gives it root-equivalent host 
 
 ## Maintenance and recovery
 
-For authenticated smoke validation, `SMOKE_NETRC` may name a mode-0600 netrc for a test proxy. Never use a caller-supplied identity header as proof of authentication. Track registry-native managed-image tag resolution and fail-closed handling for unknown global auth modes separately; the supplied overlays use literal supported modes only.
+Where supported by the selected release, the smoke script can use a protected `SMOKE_COOKIE_JAR` for an OIDC test session or a mode-0600 `SMOKE_NETRC` for an authenticating test proxy. Treat those files as credentials, do not log their contents, and retire them after the test. Never use a caller-supplied identity header as proof of authentication. See [installation diagnostics](../../deploy/docs/operations.md#diagnose-the-installation) if a check fails; do not disable auth or mount the daemon socket on the server to resolve a failure.
 
 `dc logs -f server worker frontend` inspects services. `dc --profile mcp down` stops the project without deleting data. Restart using the same project, site, workspace and volumes. **`down -v` deletes named volumes**, not external DBs, GCS objects or host binds; never use it for an upgrade.
 

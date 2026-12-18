@@ -30,6 +30,8 @@ Swagger describes generated request and response shapes, not the complete regist
 
 ## Choose an identity
 
+For deployment and credential setup, see [authentication configuration](authentication.md) and [identity administration](identity-administration.md#issue-rotate-and-revoke-credentials). Use the route and scope requirements below to choose the smallest grant that works.
+
 - **Human OIDC session:** The browser follows `/auth/login` and the provider callback and then uses Coyote's signed, HTTP-only session cookie. This is not a password grant or support for sending an IdP access token to the API. The human must be provisioned, approved for first binding where required, and active. Use the UI for administrative workflows; protected browser mutations can require same-origin evidence.
 - **Trusted authenticating proxy (`AUTH_MODE=header`):** The proxy authenticates a human, strips inbound identity headers, and sets `X-Coyote-User-Email` and `X-Coyote-User-Name` itself. The backend must not be directly reachable by untrusted clients. The mapped human must already be active. A client must not set these headers to impersonate a user. This is an interactive identity for supported workflows, but is not a substitute for OIDC-only service-account administration.
 - **Human personal access token (PAT):** Send `Authorization: Bearer <token>` over HTTPS. Every request is limited by the operation's identity allowlist, the selected scopes, and the active owner's current global and project roles. Disabling the owner or revoking the token blocks access; an expired token is not valid. Even an administrator's PAT cannot use interactive-only routes. The raw token is only shown at creation. See [API tokens and scope grants](../../backend/docs/api-tokens.md).

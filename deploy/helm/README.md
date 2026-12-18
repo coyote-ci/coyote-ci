@@ -17,6 +17,8 @@ Use the [deployment chooser](../../docs/deployment.md) if you are deciding betwe
 
 Use a private working directory and a POSIX-compatible shell on macOS or Linux with `curl`, `jq`, `openssl`, `tar`, Helm with OCI support and `kubectl` pointed at the intended cluster. Confirm `kubectl config current-context` first. The chart does not declare a universal Helm/Kubernetes compatibility range. The optional GKE Cloud SQL native sidecar specifically requires Kubernetes 1.29+ with native sidecars enabled.
 
+**Preflight:** Reserve separate control-plane and execution namespaces and confirm installer RBAC in both, plus permission to install the chart's narrow TokenReview binding. Confirm registry access, a dedicated external PostgreSQL database, Secret provisioning, writable persistent storage, HTTPS ingress with DNS/TLS, a registered OIDC client, and two usable administrator identities. Start with the portable recipe below. GKE Gateway, Cloud SQL, Workload Identity Federation, Secret Manager CSI and Cloud Build are not portable prerequisites; configure them only for the [GKE topology](#gke-first-installation).
+
 ### Get the release without a checkout
 
 Run the blocks in order in the same shell. These pins identify release **0.0.35**, Build `6fcd0019-908b-4471-9b95-de84c9201f24`. Download the native CLI anonymously from the verified manifest. The archive, OCI chart and component images have different digests.
@@ -60,11 +62,11 @@ test -s "$PACKAGE"
 
 ### Prepare the site
 
-Supply external PostgreSQL, a StorageClass or existing writable claim, registry access, a publicly trusted HTTPS OIDC issuer, the registered client, DNS, a TLS certificate and an ingress controller. The example uses the default StorageClass and one filesystem server. Set `storage.filesystem.existingClaim` for an operator-owned PVC instead. For other storage and identity choices see [filesystem persistence](#filesystem-persistence) and [PostgreSQL and Secrets](#postgresql-and-secrets).
+The recipe uses the default StorageClass and one filesystem server. Confirm capacity and writable ownership before installing; set `storage.filesystem.existingClaim` for an operator-owned PVC. The server persists artifacts and workspace revisions; execution Pods do not mount its PVC. For optional [GCS storage](../docs/gcp-gcs-artifacts.md), give only the consuming workload identities the required bucket/prefix access and retain access to old bytes until migrated. See [filesystem persistence](#filesystem-persistence) and [PostgreSQL and Secrets](#postgresql-and-secrets).
 
-Set `CI_HOST`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `ADMIN_EMAIL` and `INGRESS_CLASS` to site values. Register `https://$CI_HOST/auth/callback`. Prepare protected files `database-url` (full DB URL with DB TLS policy) and `oidc-client-secret` with exact values, no trailing newline. Keep and back up the generated keys; **do not regenerate on upgrade**. Use fresh namespaces or confirm ownership before using existing ones.
+Set `CI_HOST`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `ADMIN_EMAIL` and `INGRESS_CLASS` to site values. Register `https://$CI_HOST/auth/callback` exactly against the [provider and public-origin requirements](../../docs/guides/authentication.md#register-a-native-provider). Prepare protected files `database-url` (full DB URL with `sslmode=verify-full` and a trusted CA) and `oidc-client-secret` with exact values, no trailing newline. Use a private CA mount where required. Keep and back up the generated keys; **do not regenerate on upgrade**. Use fresh namespaces or confirm ownership before using existing ones. Do not source secret files, put values on the command line, or enable shell tracing. Keep these files outside Git.
 
-For schema 71 and later, the recipe scopes bootstrap to the `default` registration and the exact issuer URL because it configures no hosted domain or directory customer. For Google with a verified Gmail address, leave `OIDC_BOOTSTRAP_SUBJECT` unset. For other identities in this recipe, set it to the independently verified subject for this issuer and client, and supply exactly one `ADMIN_EMAIL`. For an existing or tenant-scoped registration, use its actual ID and [admission tenant](../../backend/docs/oidc-provider-registration.md#schema-71-cutover) instead of the recipe defaults.
+This command block uses the pinned schema-63 chart's legacy bootstrap email. Use the correct provider account and keep ingress private during onboarding. Do not attempt to apply newer identity administration procedures to it. When adapting to a release with schema 71 or later, set the chart's `auth.oidc.bootstrapRegistrationID`, `bootstrapTenant` and, when needed, `bootstrapSubject`, using the actual [registration and admission tenant](../../backend/docs/oidc-provider-registration.md#schema-71-cutover). Set `auth.bootstrapAdminEmails` as well. If that chart ships the registry and schema 72, [multiple providers](#multiple-oidc-providers) are optional.
 
 ```sh
 : "${CI_HOST:?}" "${OIDC_ISSUER:?}" "${OIDC_CLIENT_ID:?}" "${ADMIN_EMAIL:?}" "${INGRESS_CLASS:?}"
@@ -80,17 +82,16 @@ kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-runtime --from-file=
 kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-oidc --from-file=client-secret=oidc-client-secret
 jq -n --arg ns "$EXECUTION_NAMESPACE" --arg host "$CI_HOST" --arg issuer "$OIDC_ISSUER" \
   --arg client "$OIDC_CLIENT_ID" --arg admin "$ADMIN_EMAIL" \
-  --arg subject "${OIDC_BOOTSTRAP_SUBJECT:-}" '{executionNamespace:$ns,
+  '{executionNamespace:$ns,
   auth:{publicURL:("https://"+$host), bootstrapAdminEmails:$admin, oidc:{issuerURL:$issuer,
-  clientID:$client,redirectURL:("https://"+$host+"/auth/callback"),
-  bootstrapRegistrationID:"default",bootstrapTenant:$issuer,bootstrapSubject:$subject}},
+  clientID:$client,redirectURL:("https://"+$host+"/auth/callback")}},
   server:{extraEnvSecrets:{PUSH_EVENT_SECRET:{name:"coyote-runtime",key:"push"}}},
   worker:{enabled:true,replicas:1,maxInFlightJobs:1}}' > site.json
 ```
 
 ### Install privately first
 
-The chart requires installer permissions in both namespaces and narrow cluster RBAC for TokenReview. Workers use a separate controller account, not the execution Pod's helper account. Keep the resolved release overlay **last**: it overrides example digests and the example schema target with the matching images and target `63`.
+Workers use a separate controller service account, not the execution Pod's helper account. Neither requires a cloud identity for generic Kubernetes execution. Keep the resolved release overlay **last**: it overrides example digests and the example schema target with the matching images and target `63`.
 
 ```sh
 helm template coyote-ci "$PACKAGE" -n "$COYOTE_NAMESPACE" \
@@ -103,7 +104,7 @@ kubectl -n "$EXECUTION_NAMESPACE" rollout status deployment/coyote-kubernetes-wo
 
 The blocking migration hook validates the target and Goose history before application rollout. Do not disable hooks or assume rollback reverses a migration. Check the [migration runbook](../docs/database-migrations.md) before upgrading an existing database.
 
-For releases targeting schema 67, leave `auth.serviceAccountCredentials.enabled: false` until the [activation prerequisites](../../backend/docs/service-account-credentials.md#instance-policy) are met. Set `auth.serviceAccountCredentials.defaultLifetime` and `auth.serviceAccountCredentials.maxLifetime` independently in site values (both default to `2160h`). A settings change rolls the API pods; the settings are not passed to workers or MCP. Verify the same settings across all API replicas before permitting machine traffic.
+For releases that ship service-account credentials (schema 67 or later), leave `auth.serviceAccountCredentials.enabled: false` until the [activation prerequisites](../../backend/docs/service-account-credentials.md#instance-policy) are met. A settings change rolls the API pods; the settings are not passed to workers or MCP. Verify the same settings across all API replicas before permitting machine traffic.
 
 In a second terminal run `kubectl -n coyote-control port-forward svc/coyote-frontend 13000:3000`. Test the private service **before** creating ingress. Verify both OIDC and [push-event authentication](../docs/operations.md#protect-access): the anonymous generic push below must return 401 whether or not generic ingress is enabled. A parsing error is not proof of authentication.
 
@@ -114,7 +115,7 @@ test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/js
   --data '{}' http://127.0.0.1:13000/api/events/push)" = 401
 ```
 
-Install the certificate/key for `CI_HOST` as a TLS Secret named `coyote-tls` in the control namespace using your certificate manager. Point DNS at the controller, require HTTPS and have it replace forwarded headers. The frontend proxies `/api/` and `/auth/`; do not expose the private worker, MCP or database services. For a standard Kubernetes Ingress:
+Install the certificate/key for `CI_HOST` as a TLS Secret named `coyote-tls` in the control namespace using your certificate manager. Point DNS at the controller, require HTTPS and have it [replace forwarded headers](../../docs/guides/authentication.md#register-a-native-provider) and omit callback queries from logs. The frontend proxies `/api/` and `/auth/`; do not expose the API backend, worker diagnostics, MCP or database services through this Ingress. For a standard Kubernetes Ingress:
 
 ```sh
 kubectl -n "$COYOTE_NAMESPACE" create ingress coyote-web --class="$INGRESS_CLASS" \
@@ -122,9 +123,9 @@ kubectl -n "$COYOTE_NAMESPACE" create ingress coyote-web --class="$INGRESS_CLASS
 curl -fsS "https://$CI_HOST/api/readyz"
 ```
 
-Verify anonymous API and push denial again through HTTPS. Visit `/auth/login`, verify the bootstrap administrator in the UI and check **Workers** for a fresh heartbeat. [Run your first build](../../docs/getting-started.md), inspect step logs and compare the downloaded artifact to the expected bytes. A ready Pod alone does not prove execution or recovery. See [production architecture](../docs/production-architecture.md) to add worker slots and [operations](../docs/operations.md) for retention, restore and troubleshooting.
+Verify anonymous API and push denial again through HTTPS. Confirm the effective API auth mode is `oidc` on each replica. Visit `/auth/login`, verify the bootstrap administrator in the UI and check **Workers** for a fresh persisted heartbeat. The enabled Kubernetes worker registers through the shared database; the controller rollout alone is not proof of registration or execution. [Run your first build](../../docs/getting-started.md) as an authorized user, inspect step logs, and compare the downloaded artifact to the expected bytes. Complete the [authenticated acceptance checks](../../docs/deployment.md#authenticated-checks) before broadening ingress access. Use [installation diagnostics](../docs/operations.md#diagnose-the-installation) if a check fails.
 
-After verifying that an active, bound manual administrator can sign in again in a fresh browser session, clear `auth.bootstrapAdminEmails` and the three OIDC bootstrap fields in the desired values for the next upgrade. Keep the provider registration, callback URL and session secret unchanged.
+Verify a separate bound manual administrator in a fresh browser profile before clearing `auth.bootstrapAdminEmails` (and, on supporting releases, the three OIDC bootstrap fields). Apply the update and recheck both sign-ins. Keep the provider, callback URL and session secret unchanged. Use the matching release's procedure; see [administrator setup and recovery](../../docs/guides/identity-administration.md#establish-and-verify-administrators) for current releases. Keep [optional MCP](#optional-mcp-deployment) on private routing and verify its bearer authentication separately.
 
 ## Portable configuration reference
 
@@ -179,9 +180,12 @@ kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-database \
 ```
 
 The file contains a full PostgreSQL URL, including host, port, database, user,
-password and TLS parameters. Use TLS according to the database's trust policy;
-the chart does not disable database TLS or provision certificates. The server,
-worker, MCP and migration image all support `DATABASE_URL_FILE`.
+password and TLS parameters. Prefer `sslmode=verify-full` with a trusted CA and
+the certificate's DNS name for external PostgreSQL. Mount any private CA in
+each consumer, including the migration hook. Use a dedicated database with
+Goose DDL and runtime data access rather than a cluster superuser. The server,
+worker, MCP and migration image all support `DATABASE_URL_FILE`. The optional
+GKE Cloud SQL proxy has a separate [transport and identity configuration](#gke-first-installation).
 
 Set `secrets.existingSecrets.<credential>.name` and `.key` for `databaseUrl`,
 `workspaceHelperCapability`, `oidcClient` (the client secret), and `session` in
@@ -497,16 +501,23 @@ namespace, are current identities and must not be casually renamed.
 ## Optional MCP deployment
 
 The MCP Deployment is disabled by default and has no Gateway or public ingress
-route. Enable it only after publishing the dedicated MCP image:
+route. For a published release, set `mcp.enabled: true` and use `images.mcp`
+from the final release overlay. On portable Kubernetes it uses the control-plane
+database Secret and needs no workload cloud identity. Use a private route and
+the [MCP deployment and bearer checks](../../docs/guides/mcp.md#deploy-and-connect).
+
+For maintainers building a GKE candidate rather than installing a published
+release, build the dedicated image first:
 
 ```sh
 make gke-control-plane-image-build
 # Export the emitted digest-pinned COYOTE_MCP_IMAGE value.
 ```
 
-Set `mcp.enabled: true`, `images.mcp: <COYOTE_MCP_IMAGE>`, and a dedicated
-`serviceAccounts.mcp.gsaEmail` in the environment-specific control-plane
-values. Keep replicas Helm-managed. The MCP GSA needs Cloud SQL Client and read access only to the
+For GKE with Cloud SQL and Workload Identity Federation, set a dedicated
+`serviceAccounts.mcp.gsaEmail` in the environment-specific values. Use the
+digest-pinned `images.mcp` from the release (or candidate output) and keep replicas
+Helm-managed. The MCP GSA needs Cloud SQL Client and read access only to the
 database-url secret. It does not need worker, artifact-storage, or Kubernetes
 API permissions. Its service-account token is mounted only because the Cloud
 SQL Auth Proxy requires it for GKE Workload Identity; the MCP KSA receives no

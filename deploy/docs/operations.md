@@ -4,6 +4,8 @@ Start with the [architecture and failure matrix](production-architecture.md), th
 
 ## Protect access
 
+For first installation, follow [authentication configuration](../../docs/guides/authentication.md) and [authenticated acceptance](../../docs/deployment.md#authenticated-checks). Use [identity administration](../../docs/guides/identity-administration.md) for administrator recovery, offboarding and credential rotation.
+
 See [Google Workspace directory reconciliation](google-workspace-directory.md)
 for the optional, evidence-only Workspace integration.
 

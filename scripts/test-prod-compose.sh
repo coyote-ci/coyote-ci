@@ -131,13 +131,60 @@ while IFS= read -r link; do
     sed -nE 's/^#+ (.*)$/\1/p' "$repo/${path%%#*}" | tr '[:upper:] ' '[:lower:]-' | tr -d '.,' | grep -Fx "${path#*#}" >/dev/null
   fi
 done <<< "$links"
-sed -n '/^dc() (/,/^)/p' "$R/single-host-compose.md" > dc.sh
-source ./dc.sh
+walkthrough_wrapper() {
+  awk -v heading="$1" '$0 == heading {section=1; next} section && /^### / {exit}
+    section && /^COYOTE_COMPOSE_PROJECT=/ {body=1} body {print} body && /^\)$/ {exit}' \
+    "$R/single-host-compose.md"
+}
+walkthrough_wrapper '### Start local evaluation' > dc.sh
+test -s dc.sh
 docker() { "$real_docker" "$@"; }
+unset COYOTE_COMPOSE_PROJECT
+source ./dc.sh
 export MIGRATION_SCHEMA_TARGET=999
-dc --profile mcp config --format json | jq -e --slurpfile manifest good.json '
-  .services as $services | all($manifest[0].components|to_entries[]; $services[.key].image==.value.image) and
-  $services.migrate.environment.MIGRATION_SCHEMA_TARGET==$manifest[0].compatibility.schema_target' >/dev/null
+evaluation_site=$SITE
+dc --profile mcp config --format json > evaluation.json
+jq -e --slurpfile manifest good.json --arg site "$SITE" '
+  .name=="coyote" and .services.server.environment.AUTH_MODE=="disabled" and
+  (.services.frontend.ports[0].published|tostring)=="3000" and
+  .services.worker.environment.WORKER_EXECUTION_WORKSPACE_ROOT==($site+"/workspaces") and
+  all(.secrets[]; .file|startswith($site+"/secrets/")) and
+  (.services as $services | all($manifest[0].components|to_entries[]; $services[.key].image==.value.image)) and
+  .services.migrate.environment.MIGRATION_SCHEMA_TARGET==$manifest[0].compatibility.schema_target' evaluation.json >/dev/null
+walkthrough_wrapper '### Start privately and verify' > dc-auth.sh
+test -s dc-auth.sh
+(
+  mkdir coyote-auth-install
+  cd coyote-auth-install
+  sh "$R/install-assets.sh" init
+  sed 's/^WEB_PORT=3000$/WEB_PORT=3001/' site/site.env > site/site.env.port
+  mv site/site.env.port site/site.env
+  unset COYOTE_COMPOSE_PROJECT
+  source ../dc-auth.sh
+  for secret in database_url postgres_password session push_event; do
+    test -s "$SITE/secrets/$secret"
+    if cmp -s "$evaluation_site/secrets/$secret" "$SITE/secrets/$secret"; then exit 1; fi
+  done
+  export SITE_DIR="$evaluation_site" WORKSPACE_ROOT="$evaluation_site/workspaces" WEB_PORT=3000
+  dc config --format json | jq -e --slurpfile evaluation ../evaluation.json --arg site "$SITE" '
+      .name=="coyote-auth" and .services.server.environment.AUTH_MODE=="oidc" and
+      .services.frontend.ports[0].host_ip=="127.0.0.1" and
+      (.services.frontend.ports[0].published|tostring)=="3001" and
+      (.services|has("db")) and
+      .services.worker.environment.WORKER_EXECUTION_WORKSPACE_ROOT==($site+"/workspaces") and
+      any(.services.worker.volumes[]; .source==($site+"/workspaces") and .source==.target) and
+      all(.secrets[]; .file|startswith($site+"/secrets/")) and
+      ([$evaluation[0].volumes[].name] as $used | all(.volumes[]; .name as $name | ($used|index($name))==null)) and
+      (.volumes|keys)==($evaluation[0].volumes|keys)' >/dev/null
+  COYOTE_COMPOSE_PROJECT=coyote-proxy DB_OVERLAY= AUTH_OVERLAY="$R/header.yml" \
+    dc --profile mcp config --format json | jq -e --slurpfile manifest ../good.json '
+      .services as $services | .name=="coyote-proxy" and ($services|has("db")|not) and ($services|has("mcp")) and
+      $services.server.environment.AUTH_MODE=="header" and
+      ($services.frontend.ports//[]|length)==0 and
+      all($manifest[0].components|to_entries[]; $services[.key].image==.value.image) and
+      $services.migrate.environment.MIGRATION_SCHEMA_TARGET==$manifest[0].compatibility.schema_target' >/dev/null
+)
+printf 'Passed packaged evaluation and authenticated walkthrough isolation checks.\n'
 [[ $(wc -l < releases/1.2.3/release.env) -eq 6 ]]
 if install_release 2>/dev/null; then exit 1; fi
 printf 'Passed release lock, exact commit, negative input, partial download and overwrite checks.\n'

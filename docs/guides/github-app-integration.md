@@ -4,6 +4,8 @@ Continue after the [manual GitHub Actions migration](migrate-from-github-actions
 
 ## Before you start
 
+On a shared site, finish [authenticated installation](authentication.md) and [grant the operator's project access](identity-administration.md#provision-and-grant-access-to-humans) before adding SCM credentials. A GitHub App authenticates SCM and webhook integrations; it does not sign human users into Coyote. [GitHub.com sign-in](authentication.md#multiple-providers-and-github-sign-in) uses a separate OAuth App where supported.
+
 - Arrange access to manage a GitHub App, install it on the target account and repository, and later edit the repository's rules or branch protection. These permissions may belong to different people.
 - In Coyote, a **global administrator** manages Source Control. A **project owner or maintainer** can link the existing job using an interactive session. A deployment operator must configure the server-side secrets. Do not share session cookies, tokens, private keys, or webhook secrets with an agent. Have the authorized operator execute changes requiring their session.
 - GitHub must be able to reach the Coyote HTTPS webhook endpoint. Coyote must reach the GitHub API and the execution environment must be able to fetch source and run the existing pipeline. For Kubernetes, verify [source workspace preparation and artifact collection](../../backend/docs/kubernetes-execution.md) on your installation. Use a disposable pilot branch and workers without production credentials or privileged deployment access.

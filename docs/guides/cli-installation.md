@@ -135,6 +135,8 @@ Expect `.cli.version` to be `source` and `.cli.commit` to be the requested full 
 
 ## Configure the instance and credentials
 
+Connect to an [authenticated installation](authentication.md). Have an operator [provision your human identity and project access](identity-administration.md#provision-and-grant-access-to-humans), then create a scoped personal token. Use the [credential lifecycle guide](identity-administration.md#issue-rotate-and-revoke-credentials) when rotating or revoking it.
+
 Use the instance base URL, without a trailing `/api`. Use HTTPS for authenticated deployments. Plain HTTP is appropriate only for the loopback evaluation instance with identity disabled; do not send a token there. Replace the example hostname with your trusted instance.
 
 ```sh

@@ -85,6 +85,8 @@ creation. See the [authorization matrix and cutover guide](docs/api-tokens.md).
 
 ## Identity, sessions and access
 
+For operator procedures, start with [authentication configuration](../docs/guides/authentication.md) and [identity administration](../docs/guides/identity-administration.md). The sections below describe the current backend contract.
+
 `AUTH_MODE=disabled` provides a synthetic admin for local evaluation only. `header` accepts identity from a trusted authenticating proxy; it must strip incoming identity headers and set `X-Coyote-User-Email` and `X-Coyote-User-Name` itself. `oidc` uses `/auth/login`, `/auth/callback` and a signed HTTP-only session; logout clears the local session. Coyote does not provide password login. Use HTTPS for authenticated deployments. See the [installation guide](../deploy/docs/single-host-compose.md#authenticated-deployment) for proxy boundaries, secrets and callbacks.
 
 Configure native login with `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL`, `OIDC_SCOPES` (default `openid email profile`) and a private random `SESSION_SECRET`. Cookie options are `SESSION_COOKIE_NAME`, `SESSION_COOKIE_SECURE` and `SESSION_COOKIE_SAME_SITE` (`none` requires Secure). Push and GitHub webhook ingress use their own secret/signature checks, not a browser session.

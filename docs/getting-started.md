@@ -4,7 +4,7 @@ Run one saved job, then check its output two ways: read a line in the step log a
 
 ## Open Coyote
 
-[Choose a deployment](deployment.md) if you do not have an instance yet. For [packaged Compose evaluation](../deploy/docs/single-host-compose.md#start-local-evaluation), open `http://127.0.0.1:3000` on the Docker host. Never expose its disabled-auth port to others. On a shared instance, sign in first and use a project where you can create and run a job.
+[Choose a deployment](deployment.md) if you do not have an instance yet. For [packaged Compose evaluation](../deploy/docs/single-host-compose.md#start-local-evaluation), open `http://127.0.0.1:3000` on the Docker host. Never expose its disabled-auth port to others. For a shared site, use [authenticated installation](guides/authentication.md) and [provision a human and grant project access](guides/identity-administration.md#provision-and-grant-access-to-humans). Sign in and use a project where you can create and run a job.
 
 ## Save a job
 

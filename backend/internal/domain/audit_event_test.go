@@ -8,6 +8,34 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestApplicationConfigurationAuditEvent(t *testing.T) {
+	target := AuditTarget{Kind: AuditTargetApplicationConfiguration, ID: uuid.NewString()}
+	actor := AuditActor{Origin: AuditOriginSystem, RequestID: uuid.NewString()}
+	for _, operation := range []AuditOperation{AuditApplicationConfigurationActivate, AuditApplicationConfigurationUpdate,
+		AuditApplicationConfigurationRestore, AuditApplicationConfigurationCredentialReplace, AuditApplicationConfigurationCredentialClear,
+		AuditApplicationConfigurationCredentialReencrypt} {
+		event := NewAuditEvent(actor, target, operation, time.Now())
+		event.Metadata = ApplicationConfigurationAuditMetadata{Revision: 1}
+		if err := event.Validate(); err != nil {
+			t.Fatalf("%s: %v", operation, err)
+		}
+		for _, invalidate := range []func(*AuditEvent){
+			func(candidate *AuditEvent) { candidate.Metadata = nil },
+			func(candidate *AuditEvent) { candidate.Metadata = ApplicationConfigurationAuditMetadata{} },
+			func(candidate *AuditEvent) { candidate.Metadata = ProjectUpdateAuditMetadata{NameChanged: true} },
+			func(candidate *AuditEvent) { candidate.Audience = AuditAudienceProject },
+			func(candidate *AuditEvent) { candidate.Outcome = "denied" },
+			func(candidate *AuditEvent) { candidate.Target.PrincipalID = uuid.NewString() },
+		} {
+			candidate := event
+			invalidate(&candidate)
+			if err := candidate.Validate(); !errors.Is(err, ErrInvalidAuditEvent) {
+				t.Fatalf("%s accepted an invalid event", operation)
+			}
+		}
+	}
+}
+
 func TestAuditEventAttributionAndMetadata(t *testing.T) {
 	principal, target, credential, project, requestID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	now := time.Now().UTC()

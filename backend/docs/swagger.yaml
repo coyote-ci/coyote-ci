@@ -370,6 +370,107 @@ definitions:
       login_url:
         type: string
     type: object
+  api.AuthProviderAuthorization:
+    properties:
+      authorization_url:
+        type: string
+    type: object
+  api.AuthProviderAuthorizationEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.AuthProviderAuthorization'
+    type: object
+  api.AuthProviderCommand:
+    properties:
+      expected_revision:
+        type: integer
+      kind:
+        enum:
+        - publish_verified
+        - reorder
+        - retire
+        type: string
+      provider_id:
+        type: string
+      provider_ids:
+        items:
+          type: string
+        type: array
+      verification_id:
+        type: string
+    type: object
+  api.AuthProviderCredentialInput:
+    properties:
+      action:
+        enum:
+        - keep
+        - replace
+        type: string
+      client_secret:
+        type: string
+    type: object
+  api.AuthProviderRecoveryStatus:
+    properties:
+      configured:
+        type: boolean
+      provider_id:
+        type: string
+    type: object
+  api.AuthProviderVerificationEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.AuthProviderVerificationView'
+    type: object
+  api.AuthProviderVerificationInput:
+    properties:
+      credentials:
+        additionalProperties:
+          $ref: '#/definitions/api.AuthProviderCredentialInput'
+        type: object
+      expected_revision:
+        type: integer
+      historical_revision:
+        type: integer
+      kind:
+        enum:
+        - activate_catalog
+        - upsert_provider
+        - restore_revision
+        type: string
+      provider:
+        $ref: '#/definitions/domain.AuthProviderSettings'
+      providers:
+        items:
+          $ref: '#/definitions/domain.AuthProviderSettings'
+        type: array
+    type: object
+  api.AuthProviderVerificationView:
+    properties:
+      admin_match_required:
+        type: boolean
+      admin_match_satisfied:
+        type: boolean
+      expected_revision:
+        type: integer
+      expires_at:
+        type: string
+      id:
+        type: string
+      providers:
+        additionalProperties:
+          type: string
+        type: object
+      publication_eligible:
+        type: boolean
+      state:
+        enum:
+        - pending
+        - failed
+        - verified
+        - expired
+        - stale
+        type: string
+    type: object
   api.BuildArtifactResponse:
     properties:
       artifact_type:
@@ -1516,6 +1617,73 @@ definitions:
         type: string
       updated_at:
         type: string
+    type: object
+  api.ManagedAuthProvider:
+    properties:
+      callback_url:
+        type: string
+      client_id:
+        type: string
+      directory_tenant_id:
+        type: string
+      google_hosted_domain:
+        type: string
+      id:
+        type: string
+      issuer:
+        type: string
+      kind:
+        type: string
+      label:
+        type: string
+      scopes:
+        items:
+          type: string
+        type: array
+    type: object
+  api.ManagedAuthProviderCatalog:
+    properties:
+      activation_only:
+        type: boolean
+      can_write:
+        type: boolean
+      default_provider_id:
+        type: string
+      mode:
+        type: string
+      owner:
+        type: string
+      providers:
+        items:
+          $ref: '#/definitions/api.ManagedAuthProvider'
+        type: array
+      recovery:
+        $ref: '#/definitions/api.AuthProviderRecoveryStatus'
+      revision:
+        type: integer
+    type: object
+  api.ManagedAuthProviderCatalogEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.ManagedAuthProviderCatalog'
+    type: object
+  api.ManagedAuthProviderHistoryEnvelope:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/api.ManagedAuthProviderRevision'
+        type: array
+    type: object
+  api.ManagedAuthProviderRevision:
+    properties:
+      created_at:
+        type: string
+      providers:
+        items:
+          $ref: '#/definitions/api.ManagedAuthProvider'
+        type: array
+      revision:
+        type: integer
     type: object
   api.MeEnvelope:
     properties:
@@ -2815,6 +2983,27 @@ definitions:
     - AuditTargetJob
     - AuditTargetDirectoryMapping
     - AuditTargetDirectoryEvidence
+  domain.AuthProviderSettings:
+    properties:
+      client_id:
+        type: string
+      directory_tenant_id:
+        type: string
+      google_hosted_domain:
+        type: string
+      id:
+        type: string
+      issuer:
+        type: string
+      kind:
+        type: string
+      label:
+        type: string
+      scopes:
+        items:
+          type: string
+        type: array
+    type: object
   domain.MembershipAuditMetadata:
     properties:
       after_role:
@@ -3000,6 +3189,250 @@ paths:
       summary: List system audit events
       tags:
       - audit
+  /admin/auth/providers:
+    get:
+      description: Requires an active native browser-session global administrator.
+        Returns nonsecret settings and ownership and recovery status.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ManagedAuthProviderCatalogEnvelope'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Read effective authentication provider configuration
+      tags:
+      - auth
+    patch:
+      consumes:
+      - application/json
+      description: Requires a native global administrator session, a same-origin request,
+        and the expected catalog revision. The first provider is the default.
+      parameters:
+      - description: Revision-checked catalog command
+        in: body
+        name: command
+        required: true
+        schema:
+          $ref: '#/definitions/api.AuthProviderCommand'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ManagedAuthProviderCatalogEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Publish a verified candidate, reorder, or retire an authentication
+        provider
+      tags:
+      - auth
+  /admin/auth/providers/revisions:
+    get:
+      description: Requires an active native browser-session global administrator.
+        Returns at most 20 historical application revisions, newest first.
+      parameters:
+      - description: Exclusive revision cursor
+        in: query
+        name: before
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ManagedAuthProviderHistoryEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Read recent nonsecret authentication catalog history
+      tags:
+      - auth
+  /admin/auth/providers/verifications:
+    post:
+      consumes:
+      - application/json
+      description: Requires a native global administrator session and a same-origin
+        request. Credentials are write-only. Does not publish the catalog.
+      parameters:
+      - description: Immutable candidate operation
+        in: body
+        name: candidate
+        required: true
+        schema:
+          $ref: '#/definitions/api.AuthProviderVerificationInput'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/api.AuthProviderVerificationEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Prepare an authentication provider verification
+      tags:
+      - auth
+  /admin/auth/providers/verifications/{id}:
+    get:
+      description: Only the initiating active native administrator can read this temporary
+        operation. No tested identity or credentials are returned.
+      parameters:
+      - description: Verification ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.AuthProviderVerificationEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Read authentication provider verification status
+      tags:
+      - auth
+  /admin/auth/providers/verifications/{id}/providers/{provider_id}/authorize:
+    post:
+      description: Requires the initiating native administrator session and same-origin
+        evidence. Sets a temporary browser binding, not a Coyote session.
+      parameters:
+      - description: Verification ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Provider registration ID
+        in: path
+        name: provider_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.AuthProviderAuthorizationEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Start OAuth verification for a candidate provider
+      tags:
+      - auth
   /admin/directory/mappings:
     get:
       parameters:

@@ -18,6 +18,7 @@ type AuthProviderCatalog struct {
 	configuration *ApplicationConfiguration[domain.AuthProviderCatalog]
 	policy        domain.AuthProviderRevisionPolicy
 	baseline      ApplicationConfigurationValues[domain.AuthProviderCatalog]
+	pinsFor       func(domain.AuthProviderCatalog) ([]domain.OIDCRegistrationPin, error)
 }
 
 func NewAuthProviderCatalog(store authCatalogStore, policy config.ApplicationConfigurationPolicy, loadCipher func() (*secret.CredentialCipher, error),
@@ -32,7 +33,7 @@ func NewAuthProviderCatalog(store authCatalogStore, policy config.ApplicationCon
 	if err != nil {
 		return nil, err
 	}
-	catalog := &AuthProviderCatalog{policy: domain.AuthProviderRevisionPolicy{Application: policy.AllowsApplication(), Epoch: policy.Epoch(), Generation: recovery.Generation},
+	catalog := &AuthProviderCatalog{policy: domain.AuthProviderRevisionPolicy{Application: policy.AllowsApplication(), Epoch: policy.Epoch(), Generation: recovery.Generation}, pinsFor: pinsFor,
 		baseline: ApplicationConfigurationValues[domain.AuthProviderCatalog]{Settings: domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{recovery.Provider}},
 			Credentials: map[string][]byte{domain.AuthProviderCredentialSlot(recovery.Provider.ID): secretBytes}}}
 	if err := validate(catalog.baseline); err != nil {

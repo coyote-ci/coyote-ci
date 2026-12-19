@@ -43,6 +43,16 @@ func lockAuthProviderCatalog(ctx context.Context, tx *sql.Tx, shared bool) error
 // Publish commits inputs prepared by the auth provider catalog service. Callers must
 // use that service for structural validation, discovery, and credential preparation.
 func (repo *AuthProviderCatalogRepository) Publish(ctx context.Context, prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog], pins []domain.OIDCRegistrationPin) (int64, error) {
+	return repo.publish(ctx, prepared, pins, nil)
+}
+
+func (repo *AuthProviderCatalogRepository) PublishAsAdministrator(ctx context.Context, prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog],
+	pins []domain.OIDCRegistrationPin, guard domain.AuthProviderPublicationGuard) (int64, error) {
+	return repo.publish(ctx, prepared, pins, &guard)
+}
+
+func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog],
+	pins []domain.OIDCRegistrationPin, guard *domain.AuthProviderPublicationGuard) (int64, error) {
 	if !prepared.Ownership.Valid() || (prepared.Snapshot.Revision == 0) != (prepared.InitialGroupID != uuid.Nil) ||
 		prepared.HistoricalRevision < 0 || (prepared.HistoricalRevision > 0 && (prepared.HistoricalRevision >= prepared.Snapshot.Revision || prepared.Ownership != prepared.Snapshot.Ownership)) {
 		return 0, domain.ErrApplicationConfigurationInvalid
@@ -64,8 +74,9 @@ func (repo *AuthProviderCatalogRepository) Publish(ctx context.Context, prepared
 		settings, prepared.HistoricalRevision, prepared.Credentials, prepared.PreparedAt,
 		func(tx *sql.Tx) error { return lockAuthProviderCatalog(ctx, tx, false) },
 		func(tx *sql.Tx, groupID uuid.UUID, current int64) error {
+			var previous domain.AuthProviderCatalog
 			if current != 0 {
-				snapshot, err := repo.get(ctx, tx, false)
+				snapshot, err := repo.get(ctx, tx, guard != nil && guard.Verification == nil)
 				if err != nil {
 					return err
 				}
@@ -77,6 +88,7 @@ func (repo *AuthProviderCatalogRepository) Publish(ctx context.Context, prepared
 						return domain.ErrApplicationConfigurationConflict
 					}
 				}
+				previous = snapshot.Settings
 			} else if groupID != prepared.Snapshot.GroupID {
 				return domain.ErrApplicationConfigurationConflict
 			}
@@ -94,8 +106,16 @@ func (repo *AuthProviderCatalogRepository) Publish(ctx context.Context, prepared
 			if err := tx.QueryRowContext(ctx, `SELECT user_id FROM auth_provider_recovery WHERE singleton`).Scan(&id); err != nil {
 				return domain.ErrApplicationConfigurationInvalid
 			}
+			if guard != nil {
+				if guardErr := checkAuthProviderPublicationGuard(ctx, tx, previous, prepared, *guard); guardErr != nil {
+					return guardErr
+				}
+			}
 			for _, pin := range pins {
 				if err := pinOIDCRegistration(ctx, tx, pin); err != nil {
+					if guard != nil && errors.Is(err, repository.ErrOIDCRegistrationConflict) {
+						return domain.ErrApplicationConfigurationConflict
+					}
 					return err
 				}
 			}

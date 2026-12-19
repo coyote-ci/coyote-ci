@@ -36,6 +36,7 @@ type CoreOSOIDCAuthenticator struct {
 	registration          OIDCRegistration
 	requireResponseIssuer bool
 	httpClient            *http.Client
+	jwksURI               string
 }
 
 type oidcClaims struct {
@@ -122,6 +123,7 @@ func newOIDCAuthenticator(ctx context.Context, cfg OIDCConfig, outbound *OIDCOut
 		registration:          registration,
 		requireResponseIssuer: metadata.ResponseIssuerSupported,
 		httpClient:            client,
+		jwksURI:               metadata.JWKSURI,
 	}, nil
 }
 

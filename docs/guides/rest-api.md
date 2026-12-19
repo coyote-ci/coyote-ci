@@ -64,6 +64,25 @@ PAT job responses omit repository and pipeline configuration, even when the owne
 
 Machine responses are narrower still: they omit pipeline contents, execution internals and unrelated provenance. Job and build repository URLs are stripped of user info, query strings and fragments. Obtain allowed IDs from a trusted upstream workflow; a known ID never substitutes for the project grant. A download must name the artifact and the build that owns it. Do not enumerate IDs or assume `404` is the only response to inaccessible resources: collection results can be filtered, direct human reads can return `403`, and narrower projections can omit related data.
 
+## Manage authentication providers
+
+These operations require an active native OIDC browser session for a global administrator. Trusted headers, PATs, and service-account credentials are not accepted. Mutations also require same-origin evidence. All responses are `no-store`. There is no provider management UI in this slice.
+
+| Method and path (relative to `/api`) | Result |
+| --- | --- |
+| `GET /admin/auth/providers` | Effective ordered catalog, first/default provider, owner, mode, revision, safe provider settings and callback URLs where available, and recovery and write status. Deployment-only reads omit details unavailable in the legacy login projection. |
+| `GET /admin/auth/providers/revisions` | Up to 20 historical application revisions with nonsecret settings. Optional `before` is an exclusive revision cursor. |
+| `POST /admin/auth/providers/verifications` | Stage `activate_catalog` with `providers`, `upsert_provider` with `provider`, or `restore_revision` with `historical_revision`. Returns the operation ID, expiry, and per-provider verification status. |
+| `POST /admin/auth/providers/verifications/{id}/providers/{provider_id}/authorize` | Set a temporary browser-binding cookie and return `authorization_url`. Navigate to it in the initiating browser; it is not an API bearer credential. |
+| `GET /admin/auth/providers/verifications/{id}` | Read the initiating administrator's operation and proof status. No OAuth tokens or tested identity details are returned. |
+| `PATCH /admin/auth/providers` | Submit `publish_verified` with `verification_id`, `reorder` with the exact `provider_ids` permutation, or `retire` with `provider_id`. The final provider cannot be retired. |
+
+Stage and publish commands require `expected_revision`; use `0` for an application catalog that has never been published. To supply a secret, use the write-only `credentials` map, keyed by provider ID, with `{"action":"replace","client_secret":"..."}`. `keep` takes no secret. Deployment secrets are not imported, and activation requires explicitly supplied credentials. Restoration does not resurrect cleared credentials: provide a replacement wherever a required credential is no longer available. A stale revision or unusable proof yields `409`; reload the catalog and start another operation if needed. The callback can redirect to a settings path with the operation ID in a fragment; use the status API until the UI is available.
+
+Each entry in `providers` reports credential verification independently: `pending`, `verified`, `failed`, or `expired`. Activation and reactivation require at least one successful test matching the initiating administrator's existing external identity. `admin_match_required` indicates when this applies; `admin_match_satisfied` is true if no match is required or a fresh successful test matched. A successful test with any other identity is still `verified`. If all providers verified but none matched when required, the operation stays `pending`, not `failed`.
+
+`publication_eligible` reflects the current proof and catalog revision. It is false for stale and expired operations. Even when it is true, publish rechecks authorization, expiry, revision, and the tested provider endpoints, and rejects changes with `409` without consuming proof.
+
 ## HTTP conventions
 
 Send `Content-Type: application/json` for JSON request bodies and `Accept: application/json` for JSON responses. Some operations accept no body, including cancel and replay. Successful JSON resource responses generally wrap the resource in `{"data": ...}`; collections can be nested, such as `.data.projects`, `.data.jobs`, and `.data.builds`. Check the status as well as the body: a saved-job run returns `201 Created`, reads and build replay/cancel return `200 OK`, and some administration operations return `204 No Content`. Health responses are not resource envelopes. Artifact downloads are bytes, not JSON, and live logs are `text/event-stream`.

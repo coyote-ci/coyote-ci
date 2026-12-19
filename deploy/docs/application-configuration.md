@@ -1,6 +1,6 @@
 # Application configuration operations
 
-Existing installations remain deployment-managed and do not need a keyring unless they opt in. Schema 73 introduces the internal typed lifecycle. Schema 74 adds an opt-in authentication consumer; it does not migrate existing Slack, SCM, OIDC, or notification configuration. There is no administrative endpoint or operator command for authentication catalog activation in this slice.
+Existing installations remain deployment-managed and do not need a keyring unless they opt in. Schema 73 introduces the internal typed lifecycle, schema 74 adds an opt-in authentication consumer, and schema 75 adds the administrative API and candidate proof storage. Existing Slack, SCM, OIDC and notification configuration is not migrated.
 
 ## Policy and recovery
 
@@ -24,7 +24,7 @@ Epoch advancement and coordinated rollout are deployment responsibilities. Postg
 
 ## Authentication catalog and recovery
 
-Apply migration 74 before opting in. Use `AUTH_MODE=oidc`, a canonical HTTPS `COYOTE_PUBLIC_URL`, a positive `COYOTE_APPLICATION_CONFIG_EPOCH`, and a read-only JSON file mounted at the path in `COYOTE_AUTH_PROVIDER_RECOVERY_FILE`. Set this path consistently on every replica. The file selects a single recovery registration and an existing, bound, active direct global administrator. Keep the provider client secret in its own mounted file, not in this JSON or in the application configuration keyring.
+Apply migration 75 before rolling out the updated server. Upgrade all replicas before using candidate verification so callbacks on any replica are routed to the verification flow. Use `AUTH_MODE=oidc`, a canonical HTTPS `COYOTE_PUBLIC_URL`, a positive `COYOTE_APPLICATION_CONFIG_EPOCH`, and a read-only JSON file mounted at the path in `COYOTE_AUTH_PROVIDER_RECOVERY_FILE`. Set this path consistently on every replica. The file selects a single recovery registration and an existing, bound, active direct global administrator. Keep the provider client secret in its own mounted file, not in this JSON or in the application configuration keyring. In `application` mode, use the [administrative API](../../docs/guides/rest-api.md#manage-authentication-providers) to verify and activate the catalog. In forced `recovery` mode the catalog is read-only.
 
 ```json
 {
@@ -74,6 +74,6 @@ Use a trusted operator environment with access to the database and mounted keyri
 2. Drain old-key writers and their in-flight work. Deploy the changed `write_key_id` while retaining the old read keys. Use the same write key in the maintenance process.
 3. Run `server application-config rotate`. It scans every stored credential, including those belonging to deployment-owned or inactive configurations, and changes only the envelope and storage generation. Concurrent replacement or clearing wins over stale rotation work. On interruption, conflicts that exceed the retry limit, or incomplete verification, the command exits nonzero. After fixing the cause, rerun with the same write key; previous commits are kept and current-key rows are skipped.
 4. Run `server application-config rotate --verify-only` immediately before removing any retired key from runtime keyrings. It checks stored key IDs in a fresh query. It does not decrypt, validate ciphertext integrity, rewrite envelopes, or append audit events. The result is point-in-time: it cannot prove that a stale writer will not insert another old-key envelope later.
-5. Remove the old runtime read keys only after verification and after confirming no old-key writers can resume. Retain the old keys separately under restricted backup procedures for as long as any retained backup can contain those envelopes. A restored database may need the matching historical keyring, followed by a new rotation and verification before retirement.
+5. Candidate verification credentials are temporary and are not rewritten or checked by `rotate --verify-only`. After draining old-key writers, retain the old read keys for at least 15 minutes so any pending operation can complete or expire. Remove the old runtime read keys only after this window, verification, and confirmation that no old-key writer can resume. Retain the old keys separately under restricted backup procedures for as long as any retained backup can contain those envelopes. A restored database may need the matching historical keyring, followed by a new rotation and verification before retirement.
 
 A rotation invocation prints a request UUID. Successful rewrites audit that UUID with system attribution and the group ID and active revision, not the operator's personal identity or any secret. Correlate the UUID with deployment or access logs for accountable operator attribution. Associated data prevents authenticated ciphertext substitution between groups or credential slots. It does not protect against privileged replay of an older envelope into the same slot or against database rollback.

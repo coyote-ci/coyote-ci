@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 )
 
@@ -199,12 +202,24 @@ func (f *OIDCLoginFlow) Snapshot(ctx context.Context) (*OIDCLoginFlow, error) {
 }
 
 func (f *OIDCLoginFlow) ValidateDiscovery(ctx context.Context) error {
+	_, err := f.DiscoverVerificationEndpoints(ctx)
+	return err
+}
+
+func (f *OIDCLoginFlow) DiscoverVerificationEndpoints(ctx context.Context) (map[string][32]byte, error) {
+	endpoints := make(map[string][32]byte, len(f.providers))
 	for _, provider := range f.providers {
-		if _, err := provider.adapter(ctx, nil); err != nil {
-			return domain.ErrApplicationConfigurationInvalid
+		adapter, err := provider.adapter(ctx, nil)
+		if err != nil {
+			return nil, domain.ErrApplicationConfigurationInvalid
 		}
+		digest, ok := verificationEndpoints(adapter)
+		if !ok {
+			return nil, domain.ErrApplicationConfigurationInvalid
+		}
+		endpoints[provider.Info.ID] = digest
 	}
-	return nil
+	return endpoints, nil
 }
 
 func (p oidcLoginProvider) adapter(ctx context.Context, cache *oidcAdapterCache) (loginProvider, error) {
@@ -306,6 +321,87 @@ func (f *OIDCLoginFlow) complete(ctx context.Context, callbackPath, browser stri
 	if adapterErr != nil {
 		return OIDCIdentity{}, ErrOIDCLoginFailed
 	}
+	return exchangeOAuthCallback(ctx, adapter, secrets, response)
+}
+
+const candidateStatePrefix = "coyote-verify."
+
+func IsAuthProviderVerificationCallback(response url.Values) bool {
+	for _, state := range response["state"] {
+		if strings.HasPrefix(state, candidateStatePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func ParseAuthProviderVerificationState(state string) (uuid.UUID, bool) {
+	value, candidate := strings.CutPrefix(state, candidateStatePrefix)
+	idText, random, found := strings.Cut(value, ".")
+	id, err := uuid.Parse(idText)
+	return id, candidate && found && err == nil && id != uuid.Nil && id.String() == idText && ValidOIDCLoginToken(random)
+}
+
+func (f *OIDCLoginFlow) BeginVerification(ctx context.Context, id uuid.UUID, providerID string) (domain.AuthProviderVerificationStart, error) {
+	index := slices.IndexFunc(f.providers, func(provider oidcLoginProvider) bool { return provider.Info.ID == providerID })
+	if index < 0 || id == uuid.Nil {
+		return domain.AuthProviderVerificationStart{}, ErrOIDCProviderUnavailable
+	}
+	provider := f.providers[index]
+	adapter, err := provider.adapter(ctx, nil)
+	if err != nil {
+		return domain.AuthProviderVerificationStart{}, ErrOIDCLoginFailed
+	}
+	endpoints, ok := verificationEndpoints(adapter)
+	if !ok {
+		return domain.AuthProviderVerificationStart{}, ErrOIDCLoginFailed
+	}
+	state := candidateStatePrefix + id.String() + "." + oauth2.GenerateVerifier()
+	browser := oauth2.GenerateVerifier()
+	secrets := domain.OIDCLoginSecrets{Nonce: oauth2.GenerateVerifier(), Verifier: oauth2.GenerateVerifier()}
+	return domain.AuthProviderVerificationStart{URL: adapter.AuthorizationURL(state, secrets.Nonce, secrets.Verifier), State: state,
+		BrowserBinding: browser, Attempt: domain.AuthProviderVerificationAttempt{Correlation: provider.correlation(state, browser), Secrets: secrets, Endpoints: endpoints}}, nil
+}
+
+func (f *OIDCLoginFlow) CompleteVerification(ctx context.Context, attempt domain.AuthProviderVerificationAttempt, response url.Values) (ExternalIdentityEvidence, error) {
+	callback, err := url.Parse(attempt.Correlation.CallbackURI)
+	if err != nil {
+		return OIDCIdentity{}, ErrOIDCInvalidCallback
+	}
+	index, exists := f.callbackPaths[callback.EscapedPath()]
+	if !exists {
+		return OIDCIdentity{}, ErrOIDCInvalidCallback
+	}
+	provider := f.providers[index]
+	if provider.Info.ID != attempt.Correlation.RegistrationID || provider.CallbackURI != attempt.Correlation.CallbackURI || provider.Revision != attempt.Correlation.Revision {
+		return OIDCIdentity{}, ErrOIDCInvalidCallback
+	}
+	adapter, err := provider.adapter(ctx, nil)
+	if err != nil {
+		return OIDCIdentity{}, ErrOIDCLoginFailed
+	}
+	endpoints, ok := verificationEndpoints(adapter)
+	if !ok || endpoints != attempt.Endpoints {
+		return OIDCIdentity{}, ErrOIDCLoginFailed
+	}
+	return exchangeOAuthCallback(ctx, adapter, attempt.Secrets, response)
+}
+
+func verificationEndpoints(adapter loginProvider) ([32]byte, bool) {
+	var endpoints []string
+	switch provider := adapter.(type) {
+	case *CoreOSOIDCAuthenticator:
+		endpoints = []string{provider.oauthConfig.Endpoint.AuthURL, provider.oauthConfig.Endpoint.TokenURL, provider.jwksURI}
+	case *githubOAuthProvider:
+		endpoints = []string{githubAuthorizationURL, githubTokenURL, githubUserURL}
+	default:
+		return [32]byte{}, false
+	}
+	encoded, _ := json.Marshal(endpoints)
+	return sha256.Sum256(encoded), true
+}
+
+func exchangeOAuthCallback(ctx context.Context, adapter loginProvider, secrets domain.OIDCLoginSecrets, response url.Values) (ExternalIdentityEvidence, error) {
 	if !adapter.ValidateCallbackParameters(response) {
 		return OIDCIdentity{}, ErrOIDCInvalidCallback
 	}

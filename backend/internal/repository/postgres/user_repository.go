@@ -235,6 +235,11 @@ func (r *UserRepository) Update(ctx context.Context, id string, patch repository
 			return domain.User{}, populationErr
 		}
 	}
+	if principal.role == domain.GlobalRoleAdmin && updated.GlobalRole != principal.role {
+		if _, discardErr := tx.ExecContext(ctx, `DELETE FROM auth_provider_verifications WHERE administrator_id=$1`, id); discardErr != nil {
+			return domain.User{}, discardErr
+		}
+	}
 	if patch.AuditActor != nil && updated.GlobalRole != principal.role {
 		operation := domain.AuditHumanUserPromote
 		if principal.role == domain.GlobalRoleAdmin {

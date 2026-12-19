@@ -146,6 +146,11 @@ func (service *ApplicationConfiguration[Settings]) Update(ctx context.Context, e
 }
 
 func (service *ApplicationConfiguration[Settings]) publish(ctx context.Context, expected int64, candidate ApplicationConfigurationCandidate[Settings], activate bool) (int64, error) {
+	return service.publishWith(ctx, expected, candidate, activate, service.commit)
+}
+
+func (service *ApplicationConfiguration[Settings]) publishWith(ctx context.Context, expected int64, candidate ApplicationConfigurationCandidate[Settings], activate bool,
+	commit func(context.Context, domain.PreparedApplicationConfiguration[Settings]) (int64, error)) (int64, error) {
 	if !service.policy.AllowsApplication() {
 		return 0, ErrApplicationConfigurationIneligible
 	}
@@ -186,14 +191,19 @@ func (service *ApplicationConfiguration[Settings]) publish(ctx context.Context, 
 		return 0, err
 	}
 	ownership := domain.ApplicationConfigurationOwnership{Owner: domain.ApplicationConfigurationApplication, ActivationEpoch: service.policy.Epoch()}
-	if service.commit != nil {
-		return service.commit(ctx, domain.PreparedApplicationConfiguration[Settings]{Snapshot: current, InitialGroupID: initialID,
+	if commit != nil {
+		return commit(ctx, domain.PreparedApplicationConfiguration[Settings]{Snapshot: current, InitialGroupID: initialID,
 			Ownership: ownership, Credentials: changes, PreparedAt: time.Now()})
 	}
 	return service.store.Update(ctx, expected, initialID, ownership, candidate.Settings, changes, time.Now())
 }
 
 func (service *ApplicationConfiguration[Settings]) Restore(ctx context.Context, expected, historicalRevision int64, changes ApplicationCredentialChanges) (int64, error) {
+	return service.restoreWith(ctx, expected, historicalRevision, changes, service.commit)
+}
+
+func (service *ApplicationConfiguration[Settings]) restoreWith(ctx context.Context, expected, historicalRevision int64, changes ApplicationCredentialChanges,
+	commit func(context.Context, domain.PreparedApplicationConfiguration[Settings]) (int64, error)) (int64, error) {
 	if !service.policy.AllowsApplication() {
 		return 0, ErrApplicationConfigurationIneligible
 	}
@@ -212,8 +222,8 @@ func (service *ApplicationConfiguration[Settings]) Restore(ctx context.Context, 
 	if err != nil {
 		return 0, err
 	}
-	if service.commit != nil {
-		return service.commit(ctx, domain.PreparedApplicationConfiguration[Settings]{Snapshot: snapshot, Ownership: snapshot.Ownership,
+	if commit != nil {
+		return commit(ctx, domain.PreparedApplicationConfiguration[Settings]{Snapshot: snapshot, Ownership: snapshot.Ownership,
 			HistoricalRevision: historicalRevision, Credentials: envelopes, PreparedAt: time.Now()})
 	}
 	return service.store.Restore(ctx, expected, historicalRevision, envelopes, time.Now())

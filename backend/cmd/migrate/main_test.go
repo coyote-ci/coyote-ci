@@ -768,6 +768,53 @@ func TestPostgresAuthProviderRecoveryMigration74(t *testing.T) {
 	}
 }
 
+func TestPostgresAuthProviderVerificationMigration75(t *testing.T) {
+	for _, name := range []string{"fresh", "populated_upgrade"} {
+		t.Run(name, func(t *testing.T) {
+			db := migrationDatabase(t)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const issuer = "https://accounts.google.com"
+			var state [32]byte
+			state[0] = 75
+			if name == "populated_upgrade" {
+				if _, upErr := provider.UpTo(ctx, 74); upErr != nil {
+					t.Fatal(upErr)
+				}
+				if pinErr := postgres.NewUserRepository(db).PinOIDCRegistration(ctx, domain.OIDCRegistrationPin{
+					OIDCAuthority: domain.OIDCAuthority{RegistrationID: "google", Tenant: issuer}, Issuer: issuer,
+				}); pinErr != nil {
+					t.Fatal(pinErr)
+				}
+				if createErr := postgres.NewOIDCLoginRepository(db).Create(ctx, domain.OIDCLoginCorrelation{
+					StateDigest: state, RegistrationID: "google", CallbackURI: "https://coyote.example/auth/callback/google",
+				}, domain.OIDCLoginSecrets{Nonce: "nonce", Verifier: "verifier"}); createErr != nil {
+					t.Fatal(createErr)
+				}
+			}
+			if _, upErr := provider.UpTo(ctx, 75); upErr != nil {
+				t.Fatal(upErr)
+			}
+			var count int
+			if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM auth_provider_verifications`).Scan(&count); readErr != nil || count != 0 {
+				t.Fatalf("expected empty verification storage: count=%d err=%v", count, readErr)
+			}
+			if name == "populated_upgrade" {
+				secrets, consumed, consumeErr := postgres.NewOIDCLoginRepository(db).Consume(ctx, domain.OIDCLoginCorrelation{
+					StateDigest: state, RegistrationID: "google", CallbackURI: "https://coyote.example/auth/callback/google",
+				})
+				if consumeErr != nil || !consumed || secrets.Verifier != "verifier" {
+					t.Fatalf("ordinary attempt did not survive upgrade: consumed=%v err=%v", consumed, consumeErr)
+				}
+			}
+		})
+	}
+}
+
 func TestPostgresOIDCLoginPreservationMigration72(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

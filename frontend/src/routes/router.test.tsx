@@ -7,6 +7,9 @@ import { AuthProvider } from "../auth";
 import { appRoutes } from "./router";
 import {
   APIError,
+  getAuthProviderCatalog,
+  getAuthProviderHistory,
+  getAuthProviderVerification,
   getCommitAuthorFailureNotificationPreference,
   getCommitAuthorSuccessNotificationPreference,
   getAuthConfig,
@@ -30,6 +33,9 @@ vi.mock("../api", async () => {
   const actual = await vi.importActual<typeof import("../api")>("../api");
   return {
     ...actual,
+    getAuthProviderCatalog: vi.fn(),
+    getAuthProviderHistory: vi.fn(),
+    getAuthProviderVerification: vi.fn(),
     getCommitAuthorFailureNotificationPreference: vi.fn(),
     getCommitAuthorSuccessNotificationPreference: vi.fn(),
     getAuthConfig: vi.fn(),
@@ -420,5 +426,91 @@ describe("directory group settings route", () => {
     await screen.findByRole("heading", { name: "Public Projects" });
     expect(router.state.location.pathname).toBe("/projects");
     expect(listDirectoryMappings).not.toHaveBeenCalled();
+  });
+});
+
+describe("authentication provider settings route", () => {
+  const path = "/settings/authentication-providers";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    installMockLocalStorage();
+    installMatchMedia(false);
+    vi.mocked(getAuthConfig).mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/login",
+    });
+    vi.mocked(listPublicProjects).mockResolvedValue([]);
+    vi.mocked(getAuthProviderCatalog).mockResolvedValue({
+      providers: [],
+      owner: "deployment",
+      mode: "deployment",
+      revision: null,
+      can_write: false,
+      activation_only: false,
+      recovery: { configured: false },
+    });
+    vi.mocked(getAuthProviderHistory).mockResolvedValue([]);
+  });
+
+  it.each([
+    ["oidc", "oidc", "admin", "active", true],
+    ["oidc", "oidc", "admin", "inactive", false],
+    ["oidc", "oidc", "user", "active", false],
+    ["oidc", "api_token", "admin", "active", false],
+    ["header", "header", "admin", "active", false],
+    ["disabled", undefined, "admin", "active", false],
+  ] as const)(
+    "guards Settings and direct entry (%s, %s, %s, %s)",
+    async (mode, method, role, status, allowed) => {
+      vi.mocked(getMe).mockResolvedValue({
+        auth_mode: mode,
+        auth_method: method,
+        email_verified: null,
+        user: {
+          id: "admin",
+          email: "admin@example.test",
+          global_role: role,
+          status,
+        },
+      });
+      renderRouter([path]);
+      await screen.findByRole("heading", { name: "Authentication Providers" });
+      if (allowed) {
+        expect(
+          await screen.findByText("No historical revisions on this page."),
+        ).toBeVisible();
+        expect(
+          screen.getByRole("link", {
+            name: "Authentication Providers",
+            current: "page",
+          }),
+        ).toHaveAttribute("href", path);
+      } else {
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "active native OIDC global administrator",
+        );
+        expect(
+          screen.queryByRole("link", { name: "Authentication Providers" }),
+        ).not.toBeInTheDocument();
+        expect(getAuthProviderCatalog).not.toHaveBeenCalled();
+        expect(getAuthProviderHistory).not.toHaveBeenCalled();
+        expect(getAuthProviderVerification).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("does not load private data for anonymous callback entry", async () => {
+    vi.mocked(getMe).mockRejectedValue(
+      new APIError(401, "authentication required"),
+    );
+    const router = renderRouter([
+      `${path}#verification=43cc7570-f4fe-4ba1-a04a-bf9560288481`,
+    ]);
+    await screen.findByRole("heading", { name: "Public Projects" });
+    expect(router.state.location.pathname).toBe("/projects");
+    expect(getAuthProviderCatalog).not.toHaveBeenCalled();
+    expect(getAuthProviderHistory).not.toHaveBeenCalled();
+    expect(getAuthProviderVerification).not.toHaveBeenCalled();
   });
 });

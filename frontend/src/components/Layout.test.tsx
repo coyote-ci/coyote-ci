@@ -158,6 +158,36 @@ describe("Layout", () => {
   });
 
   it.each([
+    ["active", true],
+    ["inactive", false],
+    [undefined, false],
+  ] as const)(
+    "only shows Authentication Providers for active native administrators (%s)",
+    async (status, visible) => {
+      mockedGetMe.mockResolvedValue({
+        auth_mode: "oidc",
+        auth_method: "oidc",
+        email_verified: null,
+        user: {
+          id: "admin",
+          email: "admin@example.test",
+          global_role: "admin",
+          status,
+        },
+      });
+      renderLayout("/settings/authentication-providers");
+      const settings = within(
+        await screen.findByRole("navigation", { name: "Settings views" }),
+      );
+      const link = settings.queryByRole("link", {
+        name: "Authentication Providers",
+      });
+      if (visible) expect(link).toHaveAttribute("aria-current", "page");
+      else expect(link).toBeNull();
+    },
+  );
+
+  it.each([
     ["oidc", "oidc", "admin", true],
     ["oidc", "oidc", "user", false],
     ["oidc", "api_token", "admin", false],

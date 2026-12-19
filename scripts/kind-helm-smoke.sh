@@ -85,7 +85,6 @@ openssl rand -hex 32 >"$work_dir/password"
 printf 'postgres://coyote:%s@postgres.portable-control.svc.cluster.local:5432/coyote?sslmode=disable' "$(cat "$work_dir/password")" >"$work_dir/url"
 openssl rand -hex 32 >"$work_dir/helper"
 openssl rand -hex 32 >"$work_dir/session"
-openssl rand -hex 32 >"$work_dir/client-secret"
 printf 'coyote_pat_%s' "$(openssl rand -hex 32)" >"$work_dir/token"
 printf 'Authorization: Bearer %s' "$(cat "$work_dir/token")" >"$work_dir/header"
 kubectl -n "$namespace" create secret generic postgres --from-file=password="$work_dir/password"
@@ -95,38 +94,23 @@ done
 control_secret_uid="$(kubectl -n "$namespace" get secret coyote-database -o jsonpath='{.metadata.uid}')"
 worker_secret_uid="$(kubectl -n portable-execution get secret coyote-database -o jsonpath='{.metadata.uid}')"
 kubectl -n "$namespace" create secret generic coyote-runtime --from-file=helper="$work_dir/helper" --from-file=session="$work_dir/session" --from-file=header="$work_dir/header"
-kubectl -n "$namespace" create secret generic coyote-oidc --from-file=client-secret="$work_dir/client-secret"
-
-issuer="https://oidc.$namespace.svc.cluster.local"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=oidc \
-  -addext "subjectAltName=DNS:oidc.$namespace.svc.cluster.local" \
-  -keyout "$work_dir/tls.key" -out "$work_dir/tls.crt" >"$work_dir/openssl.log" 2>&1
+write_recovery_descriptor() {
+  local generation="$1" salt digest
+  salt="$(openssl rand -base64 16 | tr -d '=\n')"
+  digest="$(openssl rand -base64 32 | tr -d '=\n')"
+  printf "administrator_id: '00000000-0000-4000-8000-000000000076'\nusername: 'recovery'\npassword_hash: '\$argon2id\$v=19\$m=65536,t=3,p=4\$%s\$%s'\ngeneration: %s\n" \
+    "$salt" "$digest" "$generation" >"$work_dir/recovery.yaml"
+  kubectl -n "$namespace" create secret generic coyote-local-recovery --from-file=recovery.yaml="$work_dir/recovery.yaml" \
+    --dry-run=client -o yaml | kubectl -n "$namespace" apply --server-side -f -
+}
+write_recovery_descriptor 1
 cat "$repo_root/backend/Dockerfile" >"$work_dir/Dockerfile.smoke"
 cat >>"$work_dir/Dockerfile.smoke" <<'EOF'
 
-FROM certificates AS smoke-certificates
-COPY --from=fixture tls.crt /usr/local/share/ca-certificates/test-oidc.crt
-RUN update-ca-certificates
-FROM source-runtime AS smoke-runtime
-COPY --from=smoke-certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 FROM migrate-runtime AS smoke-migrate
 COPY --from=fixture pending.sql /migrations/
 EOF
-server_image="$(load_image server "$repo_root/backend" smoke-runtime --file "$work_dir/Dockerfile.smoke" --build-context "fixture=$work_dir")"
-kubectl -n "$namespace" create secret tls test-oidc-tls --cert="$work_dir/tls.crt" --key="$work_dir/tls.key"
-jq -n --arg issuer "$issuer" '{issuer: $issuer, authorization_endpoint: ($issuer + "/auth"), token_endpoint: ($issuer + "/token"), jwks_uri: ($issuer + "/keys"), id_token_signing_alg_values_supported: ["RS256"]}' >"$work_dir/discovery.json"
-cat >"$work_dir/default.conf" <<'EOF'
-server {
-  listen 443 ssl;
-  ssl_certificate /tls/tls.crt;
-  ssl_certificate_key /tls/tls.key;
-  location = /.well-known/openid-configuration {
-    default_type application/json;
-    alias /fixture/discovery.json;
-  }
-}
-EOF
-kubectl -n "$namespace" create configmap test-oidc --from-file="$work_dir/default.conf" --from-file="$work_dir/discovery.json"
+server_image="$(load_image server "$repo_root/backend" source-runtime)"
 kubectl -n "$namespace" apply -f - <<'EOF'
 apiVersion: v1
 kind: Pod
@@ -146,34 +130,39 @@ apiVersion: v1
 kind: Service
 metadata: {name: postgres}
 spec: {selector: {app: postgres}, ports: [{port: 5432}]}
----
+EOF
+kubectl -n "$namespace" wait --for=condition=Ready pod/postgres --timeout=180s
+jq -n --arg server "$server_image" --arg frontend "$frontend_image" --arg migrate "$migrate_image" --arg target "$schema_target" \
+  '{images: {server: $server, worker: $server, frontend: $frontend, migrate: $migrate}, release: {version: "1.0.0"}, compatibility: {schema_target: $target, upgrade_from: ">=1.0.0 <2.0.0"}}' >"$work_dir/images.json"
+control_args=(portable "$repo_root/deploy/helm/coyote-ci" --namespace "$namespace" --values "$repo_root/deploy/helm/examples/generic-values.yaml" --values "$work_dir/images.json")
+
+run_recovery_operator() {
+  local operation="$1"
+  kubectl -n "$namespace" apply -f - <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: oidc, labels: {app: oidc}}
+metadata: {name: recovery-$operation}
 spec:
   automountServiceAccountToken: false
+  restartPolicy: Never
   containers:
-    - name: oidc
-      image: nginx:alpine
-      volumeMounts:
-        - {name: config, mountPath: /etc/nginx/conf.d, readOnly: true}
-        - {name: fixture, mountPath: /fixture, readOnly: true}
-        - {name: tls, mountPath: /tls, readOnly: true}
-      readinessProbe: {tcpSocket: {port: 443}, periodSeconds: 2}
+    - name: operator
+      image: $server_image
+      imagePullPolicy: IfNotPresent
+      command: ["/app/server", "auth-recovery", "$operation"]
+      env:
+        - {name: DATABASE_URL_FILE, value: /operator/database-url}
+        - {name: COYOTE_LOCAL_AUTH_RECOVERY_FILE, value: /operator/recovery.yaml}
+      volumeMounts: [{name: files, mountPath: /operator, readOnly: true}]
   volumes:
-    - {name: config, configMap: {name: test-oidc, items: [{key: default.conf, path: default.conf}]}}
-    - {name: fixture, configMap: {name: test-oidc, items: [{key: discovery.json, path: discovery.json}]}}
-    - {name: tls, secret: {secretName: test-oidc-tls}}
----
-apiVersion: v1
-kind: Service
-metadata: {name: oidc}
-spec: {selector: {app: oidc}, ports: [{port: 443}]}
+    - name: files
+      projected:
+        sources:
+          - secret: {name: coyote-database, items: [{key: url, path: database-url}]}
+          - secret: {name: coyote-local-recovery, items: [{key: recovery.yaml, path: recovery.yaml}]}
 EOF
-kubectl -n "$namespace" wait --for=condition=Ready pod/postgres pod/oidc --timeout=180s
-jq -n --arg server "$server_image" --arg frontend "$frontend_image" --arg migrate "$migrate_image" --arg issuer "$issuer" --arg target "$schema_target" \
-  '{images: {server: $server, worker: $server, frontend: $frontend, migrate: $migrate}, auth: {oidc: {issuerURL: $issuer}}, release: {version: "1.0.0"}, compatibility: {schema_target: $target, upgrade_from: ">=1.0.0 <2.0.0"}}' >"$work_dir/images.json"
-control_args=(portable "$repo_root/deploy/helm/coyote-ci" --namespace "$namespace" --values "$repo_root/deploy/helm/examples/generic-values.yaml" --values "$work_dir/images.json")
+  wait_for_fixture "recovery-$operation" 120s
+}
 
 printf 'portable Helm artifact persistence\n' >"$work_dir/expected"
 checksum="$(shasum -a 256 "$work_dir/expected" | cut -d ' ' -f 1)"
@@ -271,6 +260,9 @@ kubectl -n "$namespace" get deployments -o json | jq -e '.items | length == 2 an
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker -o jsonpath='{.spec.replicas}')" == 0 ]]
 kubectl -n "$namespace" get configmap coyote-control-plane -o json | jq -e '(.metadata.annotations["coyote-ci/release-version"] // "") == ""' >/dev/null
 [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == "$schema_target" ]]
+run_recovery_operator initialize
+write_recovery_descriptor 2
+run_recovery_operator apply-generation
 if [[ "$schema_target" == 67 || "$schema_target" == 68 ]]; then
   jq -e 'any(.status.conditions[]; .type == "Complete" and .status == "True") and
     any(.spec.template.spec.containers[].env[]; .name == "MIGRATION_MAINTENANCE_ACKNOWLEDGED" and .value == "true")' \
@@ -429,7 +421,7 @@ helm uninstall portable --namespace "$namespace"
 [[ "$(kubectl get namespace portable-execution -o jsonpath='{.metadata.uid}')" == "$execution_namespace_uid" ]]
 [[ "$(kubectl -n "$namespace" get secret coyote-database -o jsonpath='{.metadata.uid}')" == "$control_secret_uid" ]]
 [[ "$(kubectl -n portable-execution get secret coyote-database -o jsonpath='{.metadata.uid}')" == "$worker_secret_uid" ]]
-kubectl -n "$namespace" get secret coyote-runtime coyote-oidc >/dev/null
+kubectl -n "$namespace" get secret coyote-runtime coyote-local-recovery >/dev/null
 [[ "$(kubectl -n portable-execution get deployments,roles,rolebindings -o json | jq '.items | length')" == 0 ]]
 [[ "$(kubectl -n portable-execution get serviceaccount coyote-kubernetes-worker coyote-workspace-helper --ignore-not-found -o name)" == "" ]]
 [[ "$(helm list --all-namespaces --output json | jq length)" == 0 ]]

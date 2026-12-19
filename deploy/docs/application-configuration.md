@@ -1,6 +1,6 @@
 # Application configuration operations
 
-Existing installations remain deployment-managed and do not need a keyring unless they opt in. Schema 73 introduces the internal typed lifecycle, schema 74 adds an opt-in authentication consumer, and schema 75 adds the administrative API and candidate proof storage. Existing Slack, SCM, OIDC and notification configuration is not migrated.
+Schema 76 makes the application-owned OAuth catalog the only ordinary native login source. The policy below describes generic application configuration consumers; native authentication has the stricter rules in [Authentication catalog and recovery](#authentication-catalog-and-recovery). Slack, SCM and notification configuration is not migrated.
 
 ## Policy and recovery
 
@@ -24,30 +24,9 @@ Epoch advancement and coordinated rollout are deployment responsibilities. Postg
 
 ## Authentication catalog and recovery
 
-Apply migration 75 before rolling out the updated server. Upgrade all replicas before using candidate verification so callbacks on any replica are routed to the verification flow. Use `AUTH_MODE=oidc`, a canonical HTTPS `COYOTE_PUBLIC_URL`, a positive `COYOTE_APPLICATION_CONFIG_EPOCH`, and a read-only JSON file mounted at the path in `COYOTE_AUTH_PROVIDER_RECOVERY_FILE`. Set this path consistently on every replica. The file selects a single recovery registration and an existing, bound, active direct global administrator. Keep the provider client secret in its own mounted file, not in this JSON or in the application configuration keyring. In `application` mode, use the [administrative API](../../docs/guides/rest-api.md#manage-authentication-providers) to verify and activate the catalog. In forced `recovery` mode the catalog is read-only.
+Follow the [native authentication runbook](native-authentication.md) for first installation, upgrade and recovery. Native startup at schema 76 requires a mounted local recovery descriptor in every mode, plus PostgreSQL, a canonical HTTPS origin and shared browser signing material. Deployment and recovery accept only restricted local sign-in. Application mode accepts only the eligible catalog, with no fallback and no local sign-in. Publishing a verified catalog does not switch the deployment mode.
 
-```json
-{
-  "provider": {
-    "id": "google",
-    "label": "Recovery",
-    "kind": "oidc",
-    "issuer": "https://accounts.google.com",
-    "client_id": "recovery-oauth-client"
-  },
-  "administrator_id": "00000000-0000-4000-8000-000000000074",
-  "generation": "recovery-1",
-  "client_secret_file": "/run/secrets/auth-recovery-client-secret"
-}
-```
-
-Use the existing pinned registration ID, issuer, and tenant attributes. For a tenant-pinned Google registration, include its `google_hosted_domain` and `directory_tenant_id`. For GitHub.com use `kind: github` and omit `issuer`, `scopes`, and the Google fields. Register `https://<public-origin>/auth/callback/<id>` with the provider. OIDC `scopes`, if set, is an array and must include `openid`. Optional `allowed_origins` lists exact HTTPS origins for additional OIDC endpoints. The Google discovery endpoints have built-in exceptions. DNS must resolve to public addresses; this mode is not suitable for a private-network issuer.
-
-If Google Workspace directory integration is enabled, carry forward `COYOTE_DIRECTORY_REGISTRATION_ID`. When it was unset in legacy mode, catalog startup reuses the stored Google Workspace directory scope only if there is exactly one and its ID and tenant match the OIDC pin. Otherwise, set `COYOTE_DIRECTORY_REGISTRATION_ID` to the intended pinned Google registration before cutover. This preserves the directory scope; grants still require the matching Google registration to be effective in the catalog.
-
-Before switching production traffic, verify a fresh browser sign-in in `COYOTE_APPLICATION_CONFIG_MODE=recovery` using the recovery client and callback. Drain replicas still using the legacy runtime before serving traffic with the catalog enabled; they do not participate in catalog callback fencing. The database protects the exact issuer and subject binding and direct admin state against deletion, disabling, demotion, and rebinding. It cannot guarantee upstream account availability, valid credentials, or continued tenant eligibility. Recovery sign-in must match the pinned authority and pass its provider identity checks. For Google this includes the signed hosted-domain claim when configured; a Workspace customer ID is an immutable directory scope, not a claim in the OIDC token. A replacement OIDC client must return the same subject; verify this with a fresh sign-in because some providers issue client-specific subjects.
-
-To recover from an unusable application catalog, move all replicas to `recovery` at a strictly higher epoch and drain old replicas and in-flight callbacks before serving with the new policy. Use only the designated account. Recovery bypasses application catalog reads and decryption but still requires the database and upstream provider. When changing the mounted OAuth client, secret, or endpoint policy, advance `generation` and restart or replace all replicas; do not reuse an old generation. Keep the same protected authority and identity. If the administrator loses access, use the external provider's account recovery process and verify the same issuer, subject, and tenant eligibility again. If that is impossible, stop the cutover or escalate the outage: there is no supported way in this release to sign in through recovery as another user, transfer designation, or bootstrap a replacement administrator. To resume application mode, reuse the advanced epoch and explicitly reactivate the application catalog through its typed lifecycle. Without an eligible revision, only the recovery registration is effective. See [OIDC provider registration](../../backend/docs/oidc-provider-registration.md#opt-in-authentication-catalog) for callback and session behavior.
+The local password does not depend on an IdP or the application configuration keyring. Catalog verification, publication and ordinary OAuth do require a usable keyring. Keep descriptor, signing and keyring Secrets separate. During an outage, drain stale replicas, advance the policy epoch and use restricted recovery to prove and publish a complete replacement. Then explicitly switch to application mode at the same new epoch. The [provider reference](../../backend/docs/oidc-provider-registration.md) describes candidate proof and binding, and the [REST guide](../../docs/guides/rest-api.md#manage-authentication-providers) describes the typed API.
 
 ## Mounted keyring
 

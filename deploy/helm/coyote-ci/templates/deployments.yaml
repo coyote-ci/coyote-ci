@@ -1,3 +1,6 @@
+{{- $recovery := .Values.auth.localRecoverySecret -}}
+{{- $keyring := .Values.applicationConfiguration.keyringSecret -}}
+{{- $session := or .Values.secrets.session .Values.secrets.existingSecrets.session.name -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,7 +25,7 @@ spec:
       annotations:
         coyote-ci/profiles-digest: {{ .Values.execution.profiles | toJson | sha256sum | quote }}
         coyote-ci/service-account-credentials-digest: {{ .Values.auth.serviceAccountCredentials | toJson | sha256sum | quote }}
-        coyote-ci/oidc-config-digest: {{ list .Values.auth .Values.server.directory | toJson | sha256sum | quote }}
+        coyote-ci/auth-config-digest: {{ list .Values.auth .Values.applicationConfiguration .Values.server.directory | toJson | sha256sum | quote }}
     spec:
       serviceAccountName: {{ .Values.serviceAccounts.server.name }}
       {{- if eq .Values.storage.provider "filesystem" }}
@@ -36,17 +39,15 @@ spec:
           env:
             - {name: DATABASE_URL_FILE, value: /var/run/secrets/coyote/database-url}
             - {name: COYOTE_WORKSPACE_HELPER_CAPABILITY_SECRET_FILE, value: /var/run/secrets/coyote/workspace-helper-capability-secret}
-            {{- if .Values.auth.oidc.providers }}
-            - {name: OIDC_PROVIDERS, value: {{ include "coyote-ci.oidcProviders" . | quote }}}
-            {{- range $index, $provider := .Values.auth.oidc.providers }}
-            - name: {{ printf "OIDC_PROVIDER_%d_SECRET" $index }}
-              valueFrom:
-                secretKeyRef: {{- toYaml $provider.clientSecret | nindent 18 }}
+            {{- if $recovery.name }}
+            - {name: COYOTE_LOCAL_AUTH_RECOVERY_FILE, value: /var/run/secrets/coyote-auth/recovery.yaml}
             {{- end }}
-            {{- else }}
-            - {name: OIDC_CLIENT_SECRET_FILE, value: /var/run/secrets/coyote/oidc-client-secret}
+            {{- if $keyring.name }}
+            - {name: COYOTE_APPLICATION_CONFIG_KEYRING_FILE, value: /var/run/secrets/coyote-auth/keyring.yaml}
             {{- end }}
+            {{- if $session }}
             - {name: SESSION_SECRET_FILE, value: /var/run/secrets/coyote/session-secret}
+            {{- end }}
             - {name: COYOTE_DIRECTORY_ENABLED, value: {{ .Values.server.directory.enabled | quote }}}
             {{- if .Values.server.directory.enabled }}
             - {name: COYOTE_DIRECTORY_REGISTRATION_ID, value: {{ .Values.server.directory.registrationID | quote }}}
@@ -68,6 +69,9 @@ spec:
           resources: {{- toYaml .Values.server.resources | nindent 12 }}
           volumeMounts:
             - {name: control-plane-secrets, mountPath: /var/run/secrets/coyote, readOnly: true}
+            {{- if or $recovery.name $keyring.name }}
+            - {name: application-auth-files, mountPath: /var/run/secrets/coyote-auth, readOnly: true}
+            {{- end }}
             {{- if eq .Values.storage.provider "filesystem" }}
             - {name: data, mountPath: {{ .Values.storage.filesystem.mountPath | quote }}}
             {{- end }}
@@ -86,6 +90,22 @@ spec:
         {{- end }}
       volumes:
         {{- include "coyote-ci.secretVolume" (dict "root" . "name" "control-plane-secrets" "providerClass" "coyote-server-secrets" "databaseOnly" false) | nindent 8 }}
+        {{- if or $recovery.name $keyring.name }}
+        - name: application-auth-files
+          projected:
+            defaultMode: 0444
+            sources:
+              {{- if $recovery.name }}
+              - secret:
+                  name: {{ $recovery.name | quote }}
+                  items: [{key: {{ $recovery.key | quote }}, path: recovery.yaml}]
+              {{- end }}
+              {{- if $keyring.name }}
+              - secret:
+                  name: {{ $keyring.name | quote }}
+                  items: [{key: {{ $keyring.key | quote }}, path: keyring.yaml}]
+              {{- end }}
+        {{- end }}
         {{- if eq .Values.storage.provider "filesystem" }}
         - name: data
           persistentVolumeClaim:

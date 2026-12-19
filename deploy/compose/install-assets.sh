@@ -50,12 +50,12 @@ done
 rm "$dest/index.json"
 commit=$(jq -r '.assembly.source.commit' "$dest/manifest.json")
 base=https://raw.githubusercontent.com/coyote-ci/coyote-ci/$commit
-for asset in docker-compose.prod.yml deploy/compose/postgres.yml deploy/compose/evaluation.yml deploy/compose/header.yml deploy/compose/oidc-registry.yml deploy/compose/install-assets.sh deploy/compose/site.env.example scripts/prod-smoke.sh deploy/docs/single-host-compose.md; do
+for asset in docker-compose.prod.yml deploy/compose/postgres.yml deploy/compose/evaluation.yml deploy/compose/header.yml deploy/compose/keyring.yml deploy/compose/install-assets.sh deploy/compose/site.env.example scripts/prod-smoke.sh deploy/docs/single-host-compose.md; do
   get "$base/$asset" "$dest/${asset##*/}"
 done
 guide=$dest/single-host-compose.md
 tree=https://github.com/coyote-ci/coyote-ci/blob/$commit
-sed -E -e "s|\]\(\.\./\.\./|]($tree/|g" -e "s|\]\(([a-z][a-z-]+\.md)\)|]($tree/deploy/docs/\1)|g" "$guide" > "$guide.tmp"
+sed -E -e "s|\]\(\.\./\.\./|]($tree/|g" -e "s|\]\(([a-z][a-z-]+\.md)(#[a-z0-9-]+)?\)|]($tree/deploy/docs/\1\2)|g" "$guide" > "$guide.tmp"
 mv "$guide.tmp" "$guide"
 jq -r '.components|to_entries[]|"COYOTE_\(.key|ascii_upcase)_IMAGE=\(.value.image)"' "$dest/manifest.json" > "$dest/release.env"
 jq -r '"MIGRATION_SCHEMA_TARGET=\(.compatibility.schema_target)"' "$dest/manifest.json" >> "$dest/release.env"

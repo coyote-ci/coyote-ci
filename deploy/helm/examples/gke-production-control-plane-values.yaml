@@ -1,6 +1,6 @@
 namespace: coyote-ci
 compatibility:
-  schema_target: "57"
+  schema_target: "76"
 gke:
   enabled: true
   secretManagerCSI: {enabled: true}
@@ -26,7 +26,6 @@ secrets:
   project: bryanchoate
   databaseUrl: coyote-staging-database-url
   workspaceHelperCapability: coyote-workspace-helper-capability-secret
-  oidcClient: coyote-staging-oidc-client-secret
   session: coyote-staging-session-secret
 storage:
   provider: gcs
@@ -35,12 +34,11 @@ storage:
   cache: {bucket: example-production-cache, prefix: coyote-ci/cache}
   workspaceRevisions: {bucket: example-production-workspace-revisions, prefix: workspace-revisions}
 auth:
-  bootstrapAdminEmails: admin@example.invalid
-  oidc:
-    issuerURL: https://issuer.example.invalid
-    clientID: coyote-ci-production
-    redirectURL: https://coyote-ci.bryanchoate.com/auth/callback
   publicURL: https://coyote-ci.bryanchoate.com
+  localRecoverySecret: {name: coyote-local-recovery, key: recovery.yaml}
+applicationConfiguration:
+  mode: deployment
+  epoch: "1"
 server: {replicas: 1, replicasManagedExternally: true}
 frontend: {replicas: 1, replicasManagedExternally: true}
 mcp:

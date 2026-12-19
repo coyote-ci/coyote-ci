@@ -2,4 +2,9 @@ services:
   server:
     environment:
       AUTH_MODE: disabled
+      COYOTE_LOCAL_AUTH_RECOVERY_FILE: !reset null
+      SESSION_SECRET_FILE: !reset null
     secrets: !override [database_url, push_event]
+secrets:
+  local_auth_recovery: !reset null
+  session: !reset null

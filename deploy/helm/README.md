@@ -17,25 +17,23 @@ Use the [deployment chooser](../../docs/deployment.md) if you are deciding betwe
 
 Use a private working directory and a POSIX-compatible shell on macOS or Linux with `curl`, `jq`, `openssl`, `tar`, Helm with OCI support and `kubectl` pointed at the intended cluster. Confirm `kubectl config current-context` first. The chart does not declare a universal Helm/Kubernetes compatibility range. The optional GKE Cloud SQL native sidecar specifically requires Kubernetes 1.29+ with native sidecars enabled.
 
-**Preflight:** Reserve separate control-plane and execution namespaces and confirm installer RBAC in both, plus permission to install the chart's narrow TokenReview binding. Confirm registry access, a dedicated external PostgreSQL database, Secret provisioning, writable persistent storage, HTTPS ingress with DNS/TLS, a registered OIDC client, and two usable administrator identities. Start with the portable recipe below. GKE Gateway, Cloud SQL, Workload Identity Federation, Secret Manager CSI and Cloud Build are not portable prerequisites; configure them only for the [GKE topology](#gke-first-installation).
+**Preflight:** Reserve separate control-plane and execution namespaces and confirm installer RBAC in both, plus permission to install the chart's narrow TokenReview binding. Confirm registry access, a dedicated external PostgreSQL database, Secret provisioning, writable persistent storage, HTTPS ingress with DNS/TLS, a dedicated local recovery credential and a separate intended external administrator. GKE Gateway, Cloud SQL, Workload Identity Federation, Secret Manager CSI and Cloud Build are not portable prerequisites; configure them only for the [GKE topology](#gke-first-installation).
 
 ### Get the release without a checkout
 
-Run the blocks in order in the same shell. These pins identify release **0.0.35**, Build `6fcd0019-908b-4471-9b95-de84c9201f24`. Download the native CLI anonymously from the verified manifest. The archive, OCI chart and component images have different digests.
-
-This is the historically accepted **schema 63** recipe. The [current source](../../release/compatibility.json) targets schema 72. Later feature and cutover notes below apply only to releases that ship those changes, not to the pinned example. Do not substitute newer release coordinates without checking the manifest and repeating installation acceptance.
+Run the blocks in order in the same shell. Set `VERSION` from the selected [schema-76 release manifest](../../docs/deployment.md#select-a-release). Download and verify the native CLI and pull the chart by its manifest digest. Use the released guide for older versions; historical acceptance is not acceptance of schema 76. The archive, OCI chart and component images have different digests.
 
 ```sh
 set -eu
 umask 077
-VERSION=0.0.35
+: "${VERSION:?set the selected release version}"
 mkdir "coyote-k8s-$VERSION" && cd "coyote-k8s-$VERSION"
 BASE=https://storage.googleapis.com/bryanchoate-coyote-ci-releases/releases
 mkdir -p store/releases bin
 M=store/releases/$VERSION.json
 curl -fsS "$BASE/$VERSION.json" -o "$M"
 sha256() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
-test "$(sha256 "$M")" = 8ff8219974a663679298c380e872a35d5cf313aceb810bfc5803f68dbc3bd590
+jq -e --arg version "$VERSION" '.release == $version and .compatibility.schema_target == "76"' "$M"
 case "$(uname -s)" in Darwin) os=darwin;; Linux) os=linux;; *) exit 1;; esac
 case "$(uname -m)" in arm64|aarch64) arch=arm64;; x86_64) arch=amd64;; *) exit 1;; esac
 entry() { jq -er --arg p "$os-$arch" --arg k "$1" '.cli_artifacts[$p][$k]' "$M"; }
@@ -51,7 +49,6 @@ curl -fsSL "https://raw.githubusercontent.com/coyote-ci/coyote-ci/$commit/deploy
 CHART=$(jq -er '.helm.repository' "$M")
 test "$(jq -er '.helm.version' "$M")" = "$VERSION"
 digest=$(jq -er '.helm.digest' "$M")
-test "$digest" = sha256:3ec918fa40a89badd2a0bb229bf49a57f2f5cfa40d73936070560601138799d8
 mkdir chart
 helm pull "$CHART@$digest" --destination chart
 set -- ./chart/*.tgz
@@ -64,12 +61,10 @@ test -s "$PACKAGE"
 
 The recipe uses the default StorageClass and one filesystem server. Confirm capacity and writable ownership before installing; set `storage.filesystem.existingClaim` for an operator-owned PVC. The server persists artifacts and workspace revisions; execution Pods do not mount its PVC. For optional [GCS storage](../docs/gcp-gcs-artifacts.md), give only the consuming workload identities the required bucket/prefix access and retain access to old bytes until migrated. See [filesystem persistence](#filesystem-persistence) and [PostgreSQL and Secrets](#postgresql-and-secrets).
 
-Set `CI_HOST`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `ADMIN_EMAIL` and `INGRESS_CLASS` to site values. Register `https://$CI_HOST/auth/callback` exactly against the [provider and public-origin requirements](../../docs/guides/authentication.md#register-a-native-provider). Prepare protected files `database-url` (full DB URL with `sslmode=verify-full` and a trusted CA) and `oidc-client-secret` with exact values, no trailing newline. Use a private CA mount where required. Keep and back up the generated keys; **do not regenerate on upgrade**. Use fresh namespaces or confirm ownership before using existing ones. Do not source secret files, put values on the command line, or enable shell tracing. Keep these files outside Git.
-
-This command block uses the pinned schema-63 chart's legacy bootstrap email. Use the correct provider account and keep ingress private during onboarding. Do not attempt to apply newer identity administration procedures to it. When adapting to a release with schema 71 or later, set the chart's `auth.oidc.bootstrapRegistrationID`, `bootstrapTenant` and, when needed, `bootstrapSubject`, using the actual [registration and admission tenant](../../backend/docs/oidc-provider-registration.md#schema-71-cutover). Set `auth.bootstrapAdminEmails` as well. If that chart ships the registry and schema 72, [multiple providers](#multiple-oidc-providers) are optional.
+Set `CI_HOST` and `INGRESS_CLASS` to site values. Prepare a protected `database-url` file (full URL with `sslmode=verify-full` and a trusted CA) and follow the [offline descriptor procedure](../docs/native-authentication.md#prepare-the-descriptor-offline) using the resolved server digest. Use a private CA mount where required. Keep generated keys outside Git and backed up; **do not regenerate on upgrade**. Use fresh namespaces or confirm ownership before using existing ones. Do not source secret files, put values on the command line, or enable shell tracing.
 
 ```sh
-: "${CI_HOST:?}" "${OIDC_ISSUER:?}" "${OIDC_CLIENT_ID:?}" "${ADMIN_EMAIL:?}" "${INGRESS_CLASS:?}"
+: "${CI_HOST:?}" "${INGRESS_CLASS:?}" "${RECOVERY_DIR:?}"
 COYOTE_NAMESPACE=coyote-control
 EXECUTION_NAMESPACE=coyote-execution
 kubectl create namespace "$COYOTE_NAMESPACE"
@@ -79,24 +74,31 @@ for ns in "$COYOTE_NAMESPACE" "$EXECUTION_NAMESPACE"; do
 done
 for key in session helper push; do openssl rand -hex 32 | tr -d '\n' > "$key"; done
 kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-runtime --from-file=session --from-file=helper --from-file=push
-kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-oidc --from-file=client-secret=oidc-client-secret
-jq -n --arg ns "$EXECUTION_NAMESPACE" --arg host "$CI_HOST" --arg issuer "$OIDC_ISSUER" \
-  --arg client "$OIDC_CLIENT_ID" --arg admin "$ADMIN_EMAIL" \
+kubectl -n "$COYOTE_NAMESPACE" create secret generic coyote-local-recovery --from-file=recovery.yaml="$RECOVERY_DIR/recovery.yaml"
+jq -n --arg ns "$EXECUTION_NAMESPACE" --arg host "$CI_HOST" \
   '{executionNamespace:$ns,
-  auth:{publicURL:("https://"+$host), bootstrapAdminEmails:$admin, oidc:{issuerURL:$issuer,
-  clientID:$client,redirectURL:("https://"+$host+"/auth/callback")}},
+  auth:{mode:"oidc",publicURL:("https://"+$host),localRecoverySecret:{name:"coyote-local-recovery",key:"recovery.yaml"}},
+  applicationConfiguration:{mode:"deployment",epoch:"1"},
   server:{extraEnvSecrets:{PUSH_EVENT_SECRET:{name:"coyote-runtime",key:"push"}}},
   worker:{enabled:true,replicas:1,maxInFlightJobs:1}}' > site.json
 ```
 
 ### Install privately first
 
-Workers use a separate controller service account, not the execution Pod's helper account. Neither requires a cloud identity for generic Kubernetes execution. Keep the resolved release overlay **last**: it overrides example digests and the example schema target with the matching images and target `63`.
+Workers use a separate controller service account, not the execution Pod's helper account. Neither requires a cloud identity for generic Kubernetes execution. Keep the resolved release overlay last among the values files so it supplies the matching images and target `76`. First migrate with all workloads stopped; disable external scaling for this operation.
 
 ```sh
 helm template coyote-ci "$PACKAGE" -n "$COYOTE_NAMESPACE" \
   -f generic-values.yaml -f site.json -f release-overlay.yaml > rendered.yaml
 helm upgrade --install coyote-ci "$PACKAGE" -n "$COYOTE_NAMESPACE" \
+  -f generic-values.yaml -f site.json -f release-overlay.yaml \
+  --set server.replicas=0,frontend.replicas=0,worker.replicas=0 --wait --timeout 15m
+```
+
+After checking the migration Job, run the [one-off operator Pod](../docs/native-authentication.md#kubernetes-and-helm), setting `NS=$COYOTE_NAMESPACE`, `SERVER_IMAGE` to the resolved server digest and `RECOVERY_OPERATION=initialize` (`RECOVERY_FLAG=--upgrade` only on cutover). Check Pod success before applying the intended replicas:
+
+```sh
+helm upgrade coyote-ci "$PACKAGE" -n "$COYOTE_NAMESPACE" \
   -f generic-values.yaml -f site.json -f release-overlay.yaml --wait --timeout 15m
 kubectl -n "$COYOTE_NAMESPACE" get jobs,pods,pvc
 kubectl -n "$EXECUTION_NAMESPACE" rollout status deployment/coyote-kubernetes-worker
@@ -123,17 +125,18 @@ kubectl -n "$COYOTE_NAMESPACE" create ingress coyote-web --class="$INGRESS_CLASS
 curl -fsS "https://$CI_HOST/api/readyz"
 ```
 
-Verify anonymous API and push denial again through HTTPS. Confirm the effective API auth mode is `oidc` on each replica. Visit `/auth/login`, verify the bootstrap administrator in the UI and check **Workers** for a fresh persisted heartbeat. The enabled Kubernetes worker registers through the shared database; the controller rollout alone is not proof of registration or execution. [Run your first build](../../docs/getting-started.md) as an authorized user, inspect step logs, and compare the downloaded artifact to the expected bytes. Complete the [authenticated acceptance checks](../../docs/deployment.md#authenticated-checks) before broadening ingress access. Use [installation diagnostics](../docs/operations.md#diagnose-the-installation) if a check fails.
+Verify anonymous API and push denial again through restricted HTTPS ingress. Confirm `oidc` and deployment mode on each server. Sign in at `/auth/recovery/login`, mount the keyring and [verify and publish the complete initial catalog](../docs/native-authentication.md#onboard-an-exact-external-administrator). Stop the old-policy replicas, set `applicationConfiguration.mode: application` at the publication epoch, and verify the external administrator signs in via `/auth/login` and local recovery is denied.
 
-Verify a separate bound manual administrator in a fresh browser profile before clearing `auth.bootstrapAdminEmails` (and, on supporting releases, the three OIDC bootstrap fields). Apply the update and recheck both sign-ins. Keep the provider, callback URL and session secret unchanged. Use the matching release's procedure; see [administrator setup and recovery](../../docs/guides/identity-administration.md#establish-and-verify-administrators) for current releases. Keep [optional MCP](#optional-mcp-deployment) on private routing and verify its bearer authentication separately.
+Check **Workers** for a persisted heartbeat. [Run your first build](../../docs/getting-started.md), inspect logs, and verify the artifact bytes. Complete [authenticated acceptance](../../docs/deployment.md#authenticated-checks) before broadening ingress. Use [installation diagnostics](../docs/operations.md#diagnose-the-installation) for failures. Keep [optional MCP](#optional-mcp-deployment) private and verify its bearer authentication separately.
 
 ## Portable configuration reference
 
 Start with `examples/generic-values.yaml`. It contains placeholder image digests
-and Secret references, never credentials. Supply real digest-pinned images,
-an HTTPS OIDC issuer, client ID and callback/public URLs. Configure scoped
-bootstrap only for initial setup or recovery.
-OIDC remains required; the chart does not disable authentication for local use.
+and Secret references, never credentials. Supply digest-pinned images and a
+canonical HTTPS origin. `auth.mode: oidc` requires a local recovery Secret,
+browser signing material and explicit `applicationConfiguration.mode`.
+`header` uses a trusted authenticating proxy and is the only mode that accepts
+`auth.bootstrapAdminEmails`. `disabled` is for isolated evaluation only.
 
 Select the control-plane namespace using `helm --namespace`. Leave `namespace: ""`
 to use the release namespace; a nonempty override must match it. Set
@@ -188,12 +191,12 @@ worker, MCP and migration image all support `DATABASE_URL_FILE`. The optional
 GKE Cloud SQL proxy has a separate [transport and identity configuration](#gke-first-installation).
 
 Set `secrets.existingSecrets.<credential>.name` and `.key` for `databaseUrl`,
-`workspaceHelperCapability`, `oidcClient` (the client secret), and `session` in
+`workspaceHelperCapability` and `session` in
 the control-plane values. Set `worker.secrets.existingSecrets.databaseUrl.name`
 and `.key` for the worker's namespace-local database Secret. For GKE CSI instead,
 use `worker.secrets.project` and `worker.secrets.databaseUrl`. Do not configure
 both native and CSI references. Volumes expose only selected keys. MCP and migrations
-receive only the database key, not session, OIDC or helper signing credentials.
+receive only the database key, not session or helper signing credentials.
 Missing references fail rendering; missing Secret objects/keys prevent startup.
 Secret value changes generally require a workload restart to reload configuration.
 
@@ -259,7 +262,8 @@ once, irrespective of the worker's six execution slots.
 
 ### Install and validate
 
-Use the single Helm operation below with the desired application replicas.
+Use the staged Helm procedure for first native install or cutover. For an
+initialized deployment, use the usual Helm operation with the desired replicas.
 The blocking migration hook completes before ordinary application resources
 are created or updated. The Job does not mount the artifact PVC, so
 `WaitForFirstConsumer` storage does not block migrations. In generic mode it
@@ -277,19 +281,16 @@ of secret-like archive paths. Helm, Ruby, and Go are required for these local ch
 the schema tests parse rendered YAML and validate the provider JSON with the Go configuration loader. Use
 `make helm-schema-test` for a focused structural check.
 
-### Multiple OIDC Providers
+### Native authentication Secrets
 
-Use `auth.oidc.providers` for a deployment-managed registry. It accepts the [registry entry fields](../../backend/docs/oidc-provider-registration.md#provider-registry) except that each entry supplies `clientSecret: {name: oidc-secrets, key: provider-client-secret}` instead of an env or file reference. The chart injects each referenced key into the server only. Supply these Kubernetes Secrets in the release namespace, including on GKE when other control-plane secrets use CSI. Set `auth.publicURL` to the canonical browser origin, and `server.directory.registrationID` to the pinned Google Workspace registration when reconciliation is enabled. The `/auth` prefix includes every provider callback; configure external ingress or load balancer logging to omit query strings or exclude `/auth/callback` and `/auth/callback/*` entirely. Follow the [schema 72 upgrade and coordinated rollout procedure](../../backend/docs/oidc-provider-registration.md#login-requests-and-rollouts).
-
-For opt-in [GitHub.com human sign-in](../../backend/docs/oidc-provider-registration.md#githubcom-and-google-together), add a `kind: github` entry with `id`, `label`, `client_id`, `callback_uri: https://ci.example.org/auth/callback/github` (for ID `github`), and the same `clientSecret` reference shape. Omit issuer, scopes, and Google directory fields. Omitted `kind` still means `oidc`. Keep Google as the first entry when migrating it from legacy settings.
+Use `auth.localRecoverySecret: {name: coyote-local-recovery, key: recovery.yaml}` and, separately, `applicationConfiguration.keyringSecret: {name: coyote-application-keyring, key: keyring.yaml}` when enabling catalog verification or application mode. The pre-existing Kubernetes Secrets mount read-only only on the server, including when other credentials use GKE CSI. A usable keyring is required for application login, not local recovery. No OAuth clients or credentials belong in chart values. Add providers through the [catalog](../../backend/docs/oidc-provider-registration.md); configure `server.directory.registrationID` for any pinned Google Workspace integration. Disable auth-path logging and caching along the full proxy chain. Follow the [native runbook](../docs/native-authentication.md) for rollout, restore and rotation.
 `bash scripts/kind-helm-smoke.sh` creates a
 disposable Kind cluster, builds local OCI test images without pushing them,
-installs PostgreSQL/native Secrets and an HTTPS OIDC discovery fixture, and checks
+installs PostgreSQL/native Secrets, initializes and rotates a disposable local descriptor using one-off Pods, and checks
 automatic installation, no-op upgrade, failed migration/retry, rollout ordering, worker
 enable/disable, scoped RBAC, authenticated artifact downloads across a server
 restart, and Secret/PVC/namespace retention after uninstall. It seeds one artifact and metadata
-instead of duplicating the execution suite. The fixture is not an OIDC login
-test; only the test server image includes its local CA. PostgreSQL
+instead of duplicating the execution suite. This is not live OAuth acceptance. PostgreSQL
 uses plaintext transport only inside this isolated test cluster.
 
 The smoke script deletes its cluster by default and keeps logs and short-lived
@@ -321,7 +322,7 @@ isolated execution namespaces and Helm-managed replicas.
 ## GKE first installation
 
 For GKE integrations, provision external Cloud SQL, Secret Manager secrets,
-Workload Identity and IAM bindings, GCS buckets, OIDC, and optional Gateway
+Workload Identity and IAM bindings, GCS buckets, native authentication, and optional Gateway
 address, certificate, and DNS resources. See the [Cloud SQL](../docs/gcp-cloud-sql-postgres.md)
 and [GCS](../docs/gcp-gcs-artifacts.md) guides for prerequisites. The migration
 ServiceAccount needs Cloud SQL Client plus read access only to the database URL
@@ -382,7 +383,7 @@ TokenReview name helper prevents collisions for its cluster-scoped RBAC
 objects, but the chart does not make every namespaced resource safe for
 multiple Helm releases in one namespace.
 
-### Install in one operation
+### Migrate and install
 
 Provision the external PostgreSQL database, namespace-local Secrets, image-pull
 access, and network access before installing. With GKE CSI, provision the CSI
@@ -392,8 +393,12 @@ enabled. The chart does not provision these external prerequisites.
 
 The image overlay must supply `compatibility.schema_target`, matching the exact
 migration image. V3 release resolution supplies it; no source range is required.
-For other overlays, supply the target explicitly; the example `57` is illustrative,
-not a default for future images. Keep application replicas at their desired counts.
+For other overlays, supply the target explicitly. For first native install or
+cutover, stop incompatible existing workloads and disable external scaling,
+then add `--set server.replicas=0,frontend.replicas=0,worker.replicas=0,mcp.replicas=0`
+to the command below. Complete [explicit initialization](../docs/native-authentication.md#kubernetes-and-helm)
+with the matching DB connectivity and server image before rerunning at intended
+replica counts. Use desired counts directly only for initialized deployments.
 
 ```sh
 helm upgrade --install coyote-ci deploy/helm/coyote-ci \
@@ -470,13 +475,13 @@ use a forward fix or a separately planned database-and-artifact restore.
 
 ### GKE operations
 
-For the hosted 0.0.44 two-phase cutover, use the [production hostname migration runbook](../docs/production-hostname-migration.md). It starts from verified live values and a digest-pinned chart rather than applying the final overlay directly.
-
-The maintained GKE overlay scopes its bootstrap email to registration `default`
-and tenant `https://accounts.google.com`. Before upgrading to schema 71, follow
-the [OIDC cutover and recovery procedure](../../backend/docs/oidc-provider-registration.md#schema-71-cutover).
-Keep matching bootstrap scope for recovery, or clear the bootstrap email and
-scope in the desired site values after verifying a bound manual administrator.
+The [0.0.44 hostname change](../docs/production-hostname-migration.md) is historical.
+For current installs and upgrades, provision the local descriptor Secret,
+retain any exact provider and directory pins, and follow the [schema-76 native
+cutover](../docs/native-authentication.md#upgrade-a-pre-cutover-installation)
+before starting application replicas. The maintained GKE overlay starts in
+deployment mode; supply the correct epoch and verified catalog when moving to
+application mode.
 
 Use the maintained environment values and the resolved immutable image overlay:
 

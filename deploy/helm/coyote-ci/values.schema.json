@@ -24,10 +24,11 @@
     "cloudSql": {"type": "object", "required": ["enabled", "connectionName"], "properties": {"enabled": {"type": "boolean"}, "connectionName": {"type": "string"}}},
     "secrets": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["existingSecrets"],
       "properties": {
-        "project": {"type": "string"}, "databaseUrl": {"type": "string"}, "workspaceHelperCapability": {"type": "string"}, "oidcClient": {"type": "string"}, "session": {"type": "string"},
-        "existingSecrets": {"type": "object", "additionalProperties": false, "required": ["databaseUrl", "workspaceHelperCapability", "oidcClient", "session"], "properties": {"databaseUrl": {"$ref": "#/definitions/secretRef"}, "workspaceHelperCapability": {"$ref": "#/definitions/secretRef"}, "oidcClient": {"$ref": "#/definitions/secretRef"}, "session": {"$ref": "#/definitions/secretRef"}}}
+        "project": {"type": "string"}, "databaseUrl": {"type": "string"}, "workspaceHelperCapability": {"type": "string"}, "session": {"type": "string"},
+        "existingSecrets": {"type": "object", "additionalProperties": false, "required": ["databaseUrl", "workspaceHelperCapability", "session"], "properties": {"databaseUrl": {"$ref": "#/definitions/secretRef"}, "workspaceHelperCapability": {"$ref": "#/definitions/secretRef"}, "session": {"$ref": "#/definitions/secretRef"}}}
       }
     },
     "storage": {
@@ -50,27 +51,19 @@
       }
     },
     "auth": {
-      "type": "object", "required": ["mode", "bootstrapAdminEmails", "oidc", "publicURL", "serviceAccountCredentials"],
+      "type": "object", "additionalProperties": false, "required": ["mode", "bootstrapAdminEmails", "localRecoverySecret", "publicURL", "serviceAccountCredentials"],
       "properties": {
-        "mode": {"type": "string", "enum": ["oidc"]}, "bootstrapAdminEmails": {"type": "string"}, "publicURL": {"type": "string", "pattern": "^https://"},
-        "oidc": {"type": "object", "properties": {
-          "issuerURL": {"type": "string", "pattern": "^(|https://.+)$"}, "clientID": {"type": "string"}, "redirectURL": {"type": "string", "pattern": "^(|https://.+)$"},
-          "bootstrapRegistrationID": {"type": "string", "pattern": "^([a-z0-9][a-z0-9_-]{0,62})?$"}, "bootstrapTenant": {"type": "string"}, "bootstrapSubject": {"type": "string", "maxLength": 255},
-          "providers": {"type": "array", "items": {"type": "object", "additionalProperties": false,
-            "required": ["id", "label", "client_id", "callback_uri", "clientSecret"],
-            "properties": {
-              "kind": {"enum": ["oidc", "github"]},
-              "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"}, "label": {"type": "string", "minLength": 1, "maxLength": 128},
-              "issuer": {"type": "string", "pattern": "^https://"}, "client_id": {"type": "string", "minLength": 1}, "callback_uri": {"type": "string", "pattern": "^https://"},
-              "clientSecret": {"$ref": "#/definitions/secretRef"}, "scopes": {"type": "string"}, "revision": {"type": "string"},
-              "google_hosted_domain": {"type": "string"}, "directory_tenant_id": {"type": "string"}
-            },
-            "if": {"required": ["kind"], "properties": {"kind": {"const": "github"}}},
-            "then": {"not": {"anyOf": [{"required": ["issuer"]}, {"required": ["scopes"]}, {"required": ["google_hosted_domain"]}, {"required": ["directory_tenant_id"]}]}},
-            "else": {"required": ["issuer"]}
-          }}
-        }},
+        "mode": {"enum": ["oidc", "header", "disabled"]}, "bootstrapAdminEmails": {"type": "string"}, "publicURL": {"type": "string"},
+        "localRecoverySecret": {"$ref": "#/definitions/secretRef"},
         "serviceAccountCredentials": {"type": "object", "required": ["enabled", "defaultLifetime", "maxLifetime"], "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "defaultLifetime": {"type": "string", "minLength": 1}, "maxLifetime": {"type": "string", "minLength": 1}}}
+      }
+    },
+    "applicationConfiguration": {
+      "type": "object", "additionalProperties": false, "required": ["mode", "epoch", "keyringSecret"],
+      "properties": {
+        "mode": {"enum": ["", "deployment", "application", "recovery"]},
+        "epoch": {"type": "string", "pattern": "^(|[1-9][0-9]{0,18})$"},
+        "keyringSecret": {"$ref": "#/definitions/secretRef"}
       }
     },
     "execution": {

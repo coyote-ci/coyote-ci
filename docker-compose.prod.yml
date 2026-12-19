@@ -39,18 +39,9 @@ services:
         [ "$${#PUSH_EVENT_SECRET}" -eq 64 ] || { echo 'expected a 32-byte hex push event secret' >&2; exit 1; }
         case "$$PUSH_EVENT_SECRET" in ''|*[!0-9a-fA-F]*) echo 'expected a hex push event secret' >&2; exit 1;; esac
         export PUSH_EVENT_SECRET
-        if [ "$$AUTH_MODE" = oidc ]; then
-          if [ -z "$$OIDC_PROVIDERS" ]; then
-            : "$${OIDC_CLIENT_ID:?set OIDC client ID}" "$${OIDC_ISSUER_URL:?set OIDC issuer URL}"
-          fi
-          case "$$COYOTE_PUBLIC_URL" in https://?*) ;; *) echo 'set an HTTPS public URL' >&2; exit 1;; esac
-        fi
         exec /app/server
     depends_on: *after-migration
     restart: unless-stopped
-    env_file:
-      - path: ${OIDC_PROVIDER_ENV_FILE:-${SITE_DIR}/secrets/oidc-providers.env}
-        required: false
     environment:
       <<: *storage
       COYOTE_EXECUTION_PROFILES_JSON: ${COYOTE_EXECUTION_PROFILES_JSON:-}
@@ -58,16 +49,10 @@ services:
       COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED: "${COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED-false}"
       COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME: "${COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME-2160h}"
       COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME: "${COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME-2160h}"
-      BOOTSTRAP_ADMIN_EMAILS: ${BOOTSTRAP_ADMIN_EMAILS:-}
-      OIDC_BOOTSTRAP_REGISTRATION_ID: ${OIDC_BOOTSTRAP_REGISTRATION_ID:-}
-      OIDC_BOOTSTRAP_TENANT: ${OIDC_BOOTSTRAP_TENANT:-}
-      OIDC_BOOTSTRAP_SUBJECT: ${OIDC_BOOTSTRAP_SUBJECT:-}
       COYOTE_PUBLIC_URL: ${COYOTE_PUBLIC_URL:-}
-      OIDC_PROVIDERS: ${OIDC_PROVIDERS:-}
-      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
-      OIDC_REGISTRATION_ID: ${OIDC_REGISTRATION_ID:-}
-      OIDC_GOOGLE_HOSTED_DOMAIN: ${OIDC_GOOGLE_HOSTED_DOMAIN:-}
-      OIDC_DIRECTORY_TENANT_ID: ${OIDC_DIRECTORY_TENANT_ID:-}
+      COYOTE_APPLICATION_CONFIG_MODE: ${COYOTE_APPLICATION_CONFIG_MODE-deployment}
+      COYOTE_APPLICATION_CONFIG_EPOCH: ${COYOTE_APPLICATION_CONFIG_EPOCH-1}
+      COYOTE_LOCAL_AUTH_RECOVERY_FILE: /run/secrets/local_auth_recovery
       COYOTE_DIRECTORY_ENABLED: "${COYOTE_DIRECTORY_ENABLED:-false}"
       COYOTE_DIRECTORY_REGISTRATION_ID: ${COYOTE_DIRECTORY_REGISTRATION_ID:-}
       COYOTE_DIRECTORY_GOOGLE_SERVICE_ACCOUNT: ${COYOTE_DIRECTORY_GOOGLE_SERVICE_ACCOUNT:-}
@@ -75,13 +60,8 @@ services:
       COYOTE_DIRECTORY_REFRESH_INTERVAL: ${COYOTE_DIRECTORY_REFRESH_INTERVAL:-5m}
       COYOTE_DIRECTORY_STALE_AFTER: ${COYOTE_DIRECTORY_STALE_AFTER:-15m}
       COYOTE_DIRECTORY_EXPIRE_AFTER: ${COYOTE_DIRECTORY_EXPIRE_AFTER:-30m}
-      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
-      OIDC_REDIRECT_URL: ${COYOTE_PUBLIC_URL:-}/auth/callback
-      OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
-      OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client
       SESSION_SECRET_FILE: /run/secrets/session
-      SESSION_COOKIE_SECURE: 'true'
-    secrets: [database_url, oidc_client, session, push_event]
+    secrets: [database_url, local_auth_recovery, session, push_event]
     volumes:
       - artifact_data:/var/lib/coyote-artifacts
       - workspace_revision_data:/var/lib/coyote-workspaces
@@ -161,4 +141,4 @@ secrets:
   push_event: {file: '${SITE_DIR}/secrets/push_event'}
   database_url: {file: '${SITE_DIR:?set absolute site directory}/secrets/database_url'}
   session: {file: '${SITE_DIR}/secrets/session'}
-  oidc_client: {file: '${SITE_DIR}/secrets/oidc_client'}
+  local_auth_recovery: {file: '${SITE_DIR}/secrets/local-auth-recovery.yaml'}

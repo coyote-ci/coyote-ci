@@ -18,20 +18,13 @@ data:
   COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED: {{ .Values.auth.serviceAccountCredentials.enabled | quote }}
   COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME: {{ .Values.auth.serviceAccountCredentials.defaultLifetime | quote }}
   COYOTE_SERVICE_ACCOUNT_CREDENTIAL_MAX_LIFETIME: {{ .Values.auth.serviceAccountCredentials.maxLifetime | quote }}
+  {{- if eq .Values.auth.mode "header" }}
   BOOTSTRAP_ADMIN_EMAILS: {{ .Values.auth.bootstrapAdminEmails | quote }}
-  OIDC_BOOTSTRAP_REGISTRATION_ID: {{ .Values.auth.oidc.bootstrapRegistrationID | quote }}
-  OIDC_BOOTSTRAP_TENANT: {{ .Values.auth.oidc.bootstrapTenant | quote }}
-  OIDC_BOOTSTRAP_SUBJECT: {{ .Values.auth.oidc.bootstrapSubject | quote }}
-  OIDC_ISSUER_URL: {{ .Values.auth.oidc.issuerURL | quote }}
-  OIDC_REGISTRATION_ID: {{ .Values.auth.oidc.registrationID | quote }}
-  OIDC_GOOGLE_HOSTED_DOMAIN: {{ .Values.auth.oidc.googleHostedDomain | quote }}
-  OIDC_DIRECTORY_TENANT_ID: {{ .Values.auth.oidc.directoryTenantID | quote }}
-  OIDC_CLIENT_ID: {{ .Values.auth.oidc.clientID | quote }}
-  OIDC_REDIRECT_URL: {{ .Values.auth.oidc.redirectURL | quote }}
-  OIDC_SCOPES: {{ .Values.auth.oidc.scopes | quote }}
-  SESSION_COOKIE_NAME: coyote_session
-  SESSION_COOKIE_SECURE: "true"
-  SESSION_COOKIE_SAME_SITE: lax
+  {{- end }}
+  {{- with .Values.applicationConfiguration }}
+  COYOTE_APPLICATION_CONFIG_MODE: {{ .mode | quote }}
+  COYOTE_APPLICATION_CONFIG_EPOCH: {{ .epoch | quote }}
+  {{- end }}
   COYOTE_PUBLIC_URL: {{ .Values.auth.publicURL | quote }}
   COYOTE_WORKSPACE_HELPER_ENABLED: "true"
   WORKER_KUBERNETES_NAMESPACE: {{ .Values.executionNamespace | quote }}

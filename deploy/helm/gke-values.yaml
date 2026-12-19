@@ -9,7 +9,7 @@ gke:
   workloadIdentity: {enabled: true}
 
 compatibility:
-  schema_target: "57"
+  schema_target: "76"
 serviceAccounts:
   server: {name: coyote-server, gsaEmail: coyote-gke-server@bryanchoate.iam.gserviceaccount.com}
   migrate: {name: coyote-migrate, gsaEmail: coyote-gke-migrate@bryanchoate.iam.gserviceaccount.com}
@@ -23,7 +23,6 @@ secrets:
   project: bryanchoate
   databaseUrl: coyote-staging-database-url
   workspaceHelperCapability: coyote-workspace-helper-capability-secret
-  oidcClient: coyote-staging-oidc-client-secret
   session: coyote-staging-session-secret
 
 storage:
@@ -34,14 +33,11 @@ storage:
   workspaceRevisions: {bucket: bryanchoate-coyote-ci-artifacts, prefix: workspace-revisions}
 
 auth:
-  bootstrapAdminEmails: bryan.choate@gmail.com
-  oidc:
-    bootstrapRegistrationID: default
-    bootstrapTenant: https://accounts.google.com
-    issuerURL: https://accounts.google.com
-    clientID: 103285386186-l6i66iivpnhsa9a7036k8lleodogkncb.apps.googleusercontent.com
-    redirectURL: https://ci.coyote-ci.com/auth/callback
   publicURL: https://ci.coyote-ci.com
+  localRecoverySecret: {name: coyote-local-recovery, key: recovery.yaml}
+applicationConfiguration:
+  mode: deployment
+  epoch: "1"
 
 worker:
   enabled: true

@@ -2,43 +2,59 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export SITE_DIR=/tmp/coyote-structural WORKSPACE_ROOT=/tmp/coyote-structural/workspaces TRUSTED_PROXY_NETWORK=coyote-private-proxy
-export MIGRATION_SCHEMA_TARGET=62
+export MIGRATION_SCHEMA_TARGET=76
 digest=$(printf '%064d' 1)
 for component in SERVER FRONTEND WORKER MIGRATE MCP; do export "COYOTE_${component}_IMAGE=example.org/$component@sha256:$digest"; done
-registry='[{"id":"custom","label":"Custom","issuer":"https://issuer.example","client_id":"coyote","client_secret_env":"CUSTOM_OIDC_SECRET","callback_uri":"https://site.example/auth/callback/custom"}]'
 for database in external bundled; do
-  for auth in oidc oidc-registry header evaluation; do
+  for auth in application deployment recovery recovery-no-keyring header evaluation; do
     for profile in off on; do
       args=(-p coyote-structural -f docker-compose.prod.yml)
       [[ $database != bundled ]] || args+=(-f deploy/compose/postgres.yml)
-      [[ $auth == oidc ]] || args+=(-f "deploy/compose/$auth.yml")
+      case "$auth" in
+        application|recovery) args+=(-f deploy/compose/keyring.yml) ;;
+        header|evaluation) args+=(-f "deploy/compose/$auth.yml") ;;
+      esac
       [[ $profile == off ]] || args+=(--profile mcp)
-      providers=
-      [[ $auth != oidc-registry ]] || providers=$registry
-      OIDC_PROVIDERS="$providers" COYOTE_PUBLIC_URL=https://site.example docker compose "${args[@]}" config --format json | jq -e --arg db "$database" --arg auth "$auth" --arg profile "$profile" --arg registry "$providers" '
+      policy=${auth%-no-keyring}
+      [[ $auth != header && $auth != evaluation ]] || policy=
+      BOOTSTRAP_ADMIN_EMAILS=operator@example.invalid COYOTE_APPLICATION_CONFIG_MODE="$policy" COYOTE_APPLICATION_CONFIG_EPOCH=2 \
+        COYOTE_PUBLIC_URL=https://site.example docker compose --env-file /dev/null "${args[@]}" config --format json | jq -e --arg db "$database" --arg auth "$auth" --arg profile "$profile" --arg policy "$policy" '
         .services as $s | .name=="coyote-structural" and
         (($s|has("db"))==($db=="bundled")) and (($s|has("mcp"))==($profile=="on")) and
         (if $db=="bundled" then $s.migrate.depends_on.db.condition=="service_healthy" else true end) and
         all($s[]; .build==null and .container_name==null) and
         all($s|to_entries[]|select(.key!="frontend"); (.value.ports//[]|length)==0) and
         (if $auth=="header" then ($s.frontend.ports//[]|length)==0 else ($s.frontend.ports|length)==1 and $s.frontend.ports[0].host_ip=="127.0.0.1" end) and
-        ($s.server.environment.AUTH_MODE==(if $auth=="evaluation" then "disabled" elif $auth=="oidc-registry" then "oidc" else $auth end)) and
-        ([$s.server.secrets[].source]|sort)==(if $auth=="oidc" then ["database_url","oidc_client","push_event","session"] elif $auth=="oidc-registry" then ["database_url","push_event","session"] else ["database_url","push_event"] end) and
-        (if $auth=="oidc" then
-          $s.server.environment.OIDC_CLIENT_SECRET_FILE=="/run/secrets/oidc_client" and .secrets.oidc_client.file=="/tmp/coyote-structural/secrets/oidc_client"
-        elif $auth=="oidc-registry" then
-          $s.server.environment.OIDC_PROVIDERS==$registry and ($s.server.environment|has("OIDC_CLIENT_SECRET_FILE")|not) and (.secrets|has("oidc_client")|not)
-        else true end) and
+        ($s.server.environment.AUTH_MODE==(if $auth=="evaluation" then "disabled" elif $auth=="header" then "header" else "oidc" end)) and
+        ($s.server.environment.COYOTE_APPLICATION_CONFIG_MODE==$policy) and
+        (($s.server.environment.BOOTSTRAP_ADMIN_EMAILS // "")== (if $auth=="header" then "operator@example.invalid" else "" end)) and
+        ([$s.server.secrets[].source]|sort)==(if $auth=="application" or $auth=="recovery" then ["application_keyring","database_url","local_auth_recovery","push_event","session"] elif $policy!="" then ["database_url","local_auth_recovery","push_event","session"] else ["database_url","push_event"] end) and
+        (if $policy!="" then
+          $s.server.environment.COYOTE_LOCAL_AUTH_RECOVERY_FILE=="/run/secrets/local_auth_recovery" and .secrets.local_auth_recovery.file=="/tmp/coyote-structural/secrets/local-auth-recovery.yaml" and
+          $s.server.environment.SESSION_SECRET_FILE=="/run/secrets/session"
+        else ($s.server.environment|has("COYOTE_LOCAL_AUTH_RECOVERY_FILE") or has("SESSION_SECRET_FILE")|not) and (.secrets|has("local_auth_recovery")|not) end) and
+        (if $auth=="application" or $auth=="recovery" then
+          $s.server.environment.COYOTE_APPLICATION_CONFIG_KEYRING_FILE=="/run/secrets/application_keyring" and .secrets.application_keyring.file=="/tmp/coyote-structural/secrets/application-keyring.yaml"
+        else ($s.server.environment|has("COYOTE_APPLICATION_CONFIG_KEYRING_FILE")|not) end) and
+        all($s[]; all((.environment // {})|keys[]; test("^(OIDC_|SESSION_COOKIE_SECURE$|COYOTE_AUTH_PROVIDER_RECOVERY_FILE$)")|not)) and
+        all($s|to_entries[]|select(.key!="server"); all(.value.secrets[]?; .source!="local_auth_recovery" and .source!="application_keyring")) and
         ([$s|to_entries[]|select(any(.value.secrets[]?; .source=="push_event"))|.key]==["server"]) and
         all($s|to_entries[]|select(.key=="server" or .key=="worker" or .key=="mcp"); .value.depends_on.migrate.condition=="service_completed_successfully") and
-        $s.migrate.environment.MIGRATION_SCHEMA_TARGET=="62" and $s.worker.environment.WORKER_MOUNT_DOCKER_SOCKET=="false" and
+        $s.migrate.environment.MIGRATION_SCHEMA_TARGET=="76" and $s.worker.environment.WORKER_MOUNT_DOCKER_SOCKET=="false" and
         any($s.worker.volumes[]; .type=="bind" and .source==.target and .target==$s.worker.environment.WORKER_EXECUTION_WORKSPACE_ROOT) and
         ([$s|to_entries[]|select(any(.value.volumes[]?;.target=="/var/run/docker.sock"))|.key]==["worker"])' >/dev/null
     done
   done
 done
 if env -u COYOTE_MIGRATE_IMAGE docker compose --env-file /dev/null -f docker-compose.prod.yml config --quiet 2>/dev/null; then exit 1; fi
-printf 'Passed 16 database/auth/MCP render combinations and missing-image rejection.\n'
+printf 'Passed 24 database/auth/MCP render combinations and missing-image rejection.\n'
+BOOTSTRAP_ADMIN_EMAILS=operator@example.invalid SESSION_SECRET=synthetic-compose-fixture \
+  COYOTE_PUBLIC_URL=https://site.example docker compose --env-file /dev/null -f docker-compose.yml \
+  -f deploy/compose/native-development.yml -f deploy/compose/keyring.yml config --format json | jq -e '
+    .services.server.environment.AUTH_MODE=="oidc" and .services.server.environment.COYOTE_APPLICATION_CONFIG_MODE=="deployment" and
+    (.services.server.environment|has("BOOTSTRAP_ADMIN_EMAILS") or has("SESSION_SECRET")|not) and
+    ([.services.server.secrets[].source]|sort)==["application_keyring","local_auth_recovery","session"] and
+    all(.services|to_entries[]|select(.key!="server"); all(.value.secrets[]?; .source!="local_auth_recovery" and .source!="application_keyring"))' >/dev/null
 
 for compose_file in docker-compose.yml docker-compose.prod.yml; do
   for mode in defaults overrides empty; do
@@ -93,7 +109,7 @@ jq -n --arg digest "$digest" '
   {release:"1.2.3",schema_version:3,assembly:{build_id:"1",source:$source},
    components:(["frontend","worker","server","mcp","migrate"]|map({key:.,value:{version:"1.2.3",image:("registry.example/"+.+"@sha256:"+$digest),build:{id:"1",source:$source}}})|from_entries),
    helm:{name:"coyote-ci",version:"1.2.3",repository:"oci://registry.example/charts",digest:("sha256:"+$digest)},
-   compatibility:{maintenance:"active",schema_target:"62"},cli_artifacts:{"linux-arm64":{filename:"cli",url:"https://example.org/cli",size:1,sha256:$digest,build_id:"1"}}}' > good.json
+  compatibility:{maintenance:"active",schema_target:"76"},cli_artifacts:{"linux-arm64":{filename:"cli",url:"https://example.org/cli",size:1,sha256:$digest,build_id:"1"}}}' > good.json
 install_release() { sh "$repo/deploy/compose/install-assets.sh" 1.2.3; }
 for invalid in 'del(.components.worker)' '.release="2.0.0"' '.components.server.image="example.org/server:latest"' '.assembly.source.commit="main"' '.compatibility.schema_target="0"'; do
   jq "$invalid" good.json > "$FIXTURE"
@@ -105,13 +121,13 @@ install_release
 cmp good.json releases/1.2.3/manifest.json
 R=$scratch/releases/1.2.3
 SITE=$scratch/site
-cmp "$repo/deploy/compose/oidc-registry.yml" "$R/oidc-registry.yml"
+cmp "$repo/deploy/compose/keyring.yml" "$R/keyring.yml"
 sh "$R/install-assets.sh" init
 grep -Eq '^[0-9a-f]{64}$' site/secrets/push_event
 startup=$("$real_docker" compose -f "$R/docker-compose.prod.yml" config --format json | jq -r '
   .services.server.command[0] | gsub("\\$\\$";"$") | sub("/run/secrets/push_event";"fixture-push-event") | sub("exec /app/server";"exec printenv PUSH_EVENT_SECRET")')
 push_start() {
-  env -u PUSH_EVENT_SECRET AUTH_MODE=oidc BOOTSTRAP_ADMIN_EMAILS=operator@example.org OIDC_CLIENT_ID=test OIDC_ISSUER_URL=https://issuer.example COYOTE_PUBLIC_URL=https://site.example sh -ec "$startup"
+  env -u PUSH_EVENT_SECRET sh -ec "$startup"
 }
 if push_start >/dev/null 2>&1; then exit 1; fi
 for invalid in '' a "$(printf '%064d' 0 | tr 0 z)"; do

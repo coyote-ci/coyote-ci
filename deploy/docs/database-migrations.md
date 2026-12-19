@@ -107,8 +107,11 @@ and database-secret access. Database/network/image access are external prerequis
 
 ### Automatic Helm lifecycle
 
-Use one `helm upgrade --install ... --wait --timeout 15m` at desired replicas,
-as shown in the [Helm guide](../helm/README.md#install-in-one-operation).
+Use `helm upgrade --install ... --wait --timeout 15m` as shown in the
+[Helm guide](../helm/README.md#migrate-and-install). For first native install or
+schema-76 cutover, hold runtime replicas at zero until the hook succeeds and
+the [recovery operator initializes the descriptor](native-authentication.md#kubernetes-and-helm).
+Initialized installations can use the desired replica counts directly.
 Blocking `pre-install,pre-upgrade` hooks create the migrator ServiceAccount,
 optional SecretProviderClass, then Job. Deployments remain ordinary resources.
 There is no second worker release, manual migration phase, or application startup

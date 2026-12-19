@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 )
 
@@ -522,6 +523,164 @@ func TestOIDCLoginFlowCorrelationAndProtocol(t *testing.T) {
 			replay := url.Values{"state": {attempt.State}, "iss": {issuer}, "code": {originalCode}}
 			reject(flow, callback, attempt.BrowserBinding, replay, ErrOIDCInvalidCallback)
 		})
+	}
+}
+
+func TestOIDCCandidateVerificationProtocol(t *testing.T) {
+	var exchanges atomic.Int32
+	issuer, stop := newTestOIDCProtocolProvider(t, true, nil, func(request *http.Request, claims map[string]any) bool {
+		exchanges.Add(1)
+		clientID, secret, basic := request.BasicAuth()
+		if !basic {
+			clientID, secret = request.FormValue("client_id"), request.FormValue("client_secret")
+		}
+		code := strings.Split(request.FormValue("code"), ".")
+		if clientID != "client-id" || secret != "client-secret" || len(code) != 2 || request.FormValue("grant_type") != "authorization_code" ||
+			request.FormValue("redirect_uri") != "https://ci.example/auth/callback/custom" ||
+			oauth2.S256ChallengeFromVerifier(request.FormValue("code_verifier")) != code[1] {
+			return false
+		}
+		claims["nonce"] = code[0]
+		return true
+	})
+	t.Cleanup(stop)
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	flow, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{oidcTestConfig("custom", issuer, "/custom")}, "https://ci.example", false, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.New()
+	start, err := flow.BeginVerification(t.Context(), id, "custom")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorization, err := url.Parse(start.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := authorization.Query()
+	if operation, valid := ParseAuthProviderVerificationState(query.Get("state")); !valid || operation != id || query.Get("state") != start.State ||
+		query.Get("code_challenge_method") != "S256" || query.Get("nonce") != start.Attempt.Secrets.Nonce || len(store.requests) != 0 {
+		t.Fatal("candidate authorization did not use an isolated state, PKCE and nonce")
+	}
+	response := url.Values{"state": {start.State}, "iss": {issuer}, "code": {query.Get("nonce") + "." + query.Get("code_challenge")}}
+	if _, completeErr := flow.Complete(t.Context(), "/auth/callback/custom", start.BrowserBinding, response); !errors.Is(completeErr, ErrOIDCInvalidCallback) {
+		t.Fatalf("normal login accepted candidate state: %v", completeErr)
+	}
+	if _, beginErr := flow.BeginVerification(t.Context(), uuid.Nil, "custom"); !errors.Is(beginErr, ErrOIDCProviderUnavailable) {
+		t.Fatalf("missing verification ID triggered authorization: %v", beginErr)
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*domain.OIDCLoginCorrelation)
+	}{
+		{"invalid URI", func(key *domain.OIDCLoginCorrelation) { key.CallbackURI = "%" }},
+		{"unknown callback path", func(key *domain.OIDCLoginCorrelation) { key.CallbackURI += "-wrong" }},
+		{"different origin", func(key *domain.OIDCLoginCorrelation) {
+			key.CallbackURI = "https://elsewhere.example/auth/callback/custom"
+		}},
+		{"different provider", func(key *domain.OIDCLoginCorrelation) { key.RegistrationID = "other" }},
+		{"different revision", func(key *domain.OIDCLoginCorrelation) { key.Revision[0] ^= 1 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempt := start.Attempt
+			test.mutate(&attempt.Correlation)
+			if _, completeErr := flow.CompleteVerification(t.Context(), attempt, response); !errors.Is(completeErr, ErrOIDCInvalidCallback) || exchanges.Load() != 0 {
+				t.Fatalf("invalid callback reached token exchange: %v", completeErr)
+			}
+		})
+	}
+	adapter, err := flow.providers[0].adapter(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidcAdapter, ok := adapter.(*CoreOSOIDCAuthenticator)
+	if !ok {
+		t.Fatalf("unexpected candidate adapter: %T", adapter)
+	}
+	jwks := oidcAdapter.jwksURI
+	oidcAdapter.jwksURI += "-changed"
+	if endpoints, discoverErr := flow.DiscoverVerificationEndpoints(t.Context()); discoverErr != nil || endpoints["custom"] == start.Attempt.Endpoints {
+		t.Fatalf("publication discovery did not report changed endpoints: %v", discoverErr)
+	}
+	if _, completeErr := flow.CompleteVerification(t.Context(), start.Attempt, response); !errors.Is(completeErr, ErrOIDCLoginFailed) || exchanges.Load() != 0 {
+		t.Fatalf("changed discovery reached token exchange: %v", completeErr)
+	}
+	oidcAdapter.jwksURI = jwks
+	identity, err := flow.CompleteVerification(t.Context(), start.Attempt, response)
+	if err != nil || identity.Issuer != issuer || identity.Subject != "user-1" || exchanges.Load() == 0 {
+		t.Fatalf("candidate did not verify signed identity: %v", err)
+	}
+	oidcAdapter.oauthConfig.ClientSecret = "incorrect"
+	if _, completeErr := flow.CompleteVerification(t.Context(), start.Attempt, response); !errors.Is(completeErr, ErrOIDCLoginFailed) {
+		t.Fatalf("wrong candidate secret accepted: %v", completeErr)
+	}
+	flow.providers[0].build = func(context.Context) (loginProvider, error) {
+		return nil, errors.New("upstream discovery error")
+	}
+	if _, discoverErr := flow.DiscoverVerificationEndpoints(t.Context()); !errors.Is(discoverErr, domain.ErrApplicationConfigurationInvalid) {
+		t.Fatalf("publication did not sanitize discovery failure: %v", discoverErr)
+	}
+	if _, beginErr := flow.BeginVerification(t.Context(), id, "custom"); !errors.Is(beginErr, ErrOIDCLoginFailed) {
+		t.Fatalf("authorization did not sanitize discovery failure: %v", beginErr)
+	}
+	if _, completeErr := flow.CompleteVerification(t.Context(), start.Attempt, response); !errors.Is(completeErr, ErrOIDCLoginFailed) {
+		t.Fatalf("callback did not sanitize discovery failure: %v", completeErr)
+	}
+}
+
+func TestOIDCCandidateVerificationGitHub(t *testing.T) {
+	config := oidcTestConfig("github", "", "/github")
+	config.Kind = ProviderKindGitHub
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	flow, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{config}, "https://ci.example", false, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, ok := flow.providers[0].authenticator.(*githubOAuthProvider)
+	if !ok {
+		t.Fatal("expected GitHub adapter")
+	}
+	id := uuid.New()
+	if _, beginErr := flow.BeginVerification(t.Context(), id, "unknown"); !errors.Is(beginErr, ErrOIDCProviderUnavailable) {
+		t.Fatalf("unknown candidate accepted: %v", beginErr)
+	}
+	start, err := flow.BeginVerification(t.Context(), id, "github")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorization, err := url.Parse(start.URL)
+	if err != nil || authorization.Host != "github.com" || authorization.Query().Get("code_challenge") != oauth2.S256ChallengeFromVerifier(start.Attempt.Secrets.Verifier) {
+		t.Fatalf("unexpected GitHub authorization request: %v", err)
+	}
+	requests := 0
+	adapter.client.Transport = githubTestTransport(func(request *http.Request) (*http.Response, error) {
+		requests++
+		switch request.URL.String() {
+		case githubTokenURL:
+			if request.FormValue("client_secret") != config.ClientSecret || request.FormValue("code_verifier") != start.Attempt.Secrets.Verifier ||
+				request.FormValue("code") != "fixture-code" || request.FormValue("redirect_uri") != config.RedirectURL {
+				t.Fatal("GitHub exchange did not use the exact candidate credentials and callback")
+			}
+			return githubTestResponse(http.StatusOK, `{"access_token":"fixture-token","token_type":"bearer","scope":""}`), nil
+		case githubUserURL:
+			if request.Header.Get("Authorization") != "Bearer fixture-token" {
+				t.Fatal("GitHub profile lookup did not use the exchanged token")
+			}
+			return githubTestResponse(http.StatusOK, `{"id":9876,"type":"User","login":"not-a-subject"}`), nil
+		default:
+			return nil, errors.New("unexpected GitHub URL")
+		}
+	})
+	response := url.Values{"state": {start.State}, "code": {"fixture-code"}, "iss": {"https://github.com/login/oauth"}}
+	wrong := start.Attempt
+	wrong.Correlation.Revision[0] ^= 1
+	if _, completeErr := flow.CompleteVerification(t.Context(), wrong, response); !errors.Is(completeErr, ErrOIDCInvalidCallback) || requests != 0 {
+		t.Fatalf("wrong candidate revision reached GitHub: %v", completeErr)
+	}
+	proof, err := flow.CompleteVerification(t.Context(), start.Attempt, response)
+	if err != nil || proof.Issuer != githubIdentityNamespace || proof.Subject != "9876" || !proof.Admission.TenantVerified || requests != 2 || len(store.requests) != 0 {
+		t.Fatalf("GitHub did not verify an isolated immutable subject: %v", err)
 	}
 }
 

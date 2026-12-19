@@ -316,10 +316,10 @@ func main() {
 	loginRequests := repositorypostgres.NewOIDCLoginRepository(db)
 	if authMode == auth.ModeOIDC {
 		if cleanupErr := cleanOIDCLoginRequests(ctx, loginRequests); cleanupErr != nil {
-			log.Fatal("could not verify OIDC login request storage; verify database schema 72 and availability")
+			log.Fatal("could not verify OIDC login request storage; verify database schema 75 and availability")
 		}
 	}
-	oidcLogin, catalogEnabled, oidcErr := configureAuthProviderRuntime(ctx, cfg, authMode, userRepo, userService, loginRequests,
+	oidcLogin, catalogEnabled, authProviderAdmin, oidcErr := configureAuthProviderRuntimeWithAdministration(ctx, cfg, authMode, userRepo, userService, loginRequests,
 		repositorypostgres.NewAuthProviderCatalogRepository(db, userRepo))
 	if oidcErr != nil {
 		log.Fatal(oidcErr)
@@ -456,6 +456,7 @@ func main() {
 		apphttp.WithSCMHandler(scmHandler),
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
+		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(authProviderAdmin, oidcLogin, cfg.PublicURL)),
 		apphttp.WithAuditHandler(handler.NewAuditHandler(auditService, authMode)),
 		apphttp.WithDirectoryHandler(handler.NewDirectoryHandler(directoryAdmin, cfg.PublicURL)),
 		apphttp.WithServiceAccountHandler(serviceAccountHandler),
@@ -479,9 +480,7 @@ func main() {
 	go releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run(ctx)
 	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateRESTCredentials(router, mux)}
 	var wg sync.WaitGroup
-	if oidcLogin != nil {
-		wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
-	}
+	wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
 	if directoryReconciler != nil {
 		wg.Go(func() { directoryReconciler.Run(ctx) })
 	}

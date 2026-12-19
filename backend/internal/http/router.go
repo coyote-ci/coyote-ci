@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 )
@@ -39,7 +40,8 @@ func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 			(strings.HasPrefix(r.URL.Path, "/api/application-releases/") && strings.HasSuffix(r.URL.Path, "/channels/stable")))
 		jobMutation := ((r.URL.Path == "/api/jobs" || r.URL.Path == "/api/jobs/") && r.Method == nethttp.MethodPost) ||
 			(strings.HasPrefix(r.URL.Path, "/api/jobs/") && r.Method == nethttp.MethodPut)
-		if humanMutation || patMutation || projectMutation || credentialMutation || scmMutation || notificationMutation || executionMutation || artifactMutation || jobMutation || serviceAccountAdminPath(r.URL.Path) || humanBearerAttempt(r) {
+		providerMutation := authProviderAdminPath(r.URL.Path) && (r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPatch)
+		if humanMutation || patMutation || projectMutation || credentialMutation || scmMutation || notificationMutation || executionMutation || artifactMutation || jobMutation || providerMutation || serviceAccountAdminPath(r.URL.Path) || humanBearerAttempt(r) {
 			r = r.Clone(r.Context())
 			r.Header.Set(middleware.RequestIDHeader, uuid.NewString())
 		}
@@ -49,6 +51,11 @@ func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 
 func serviceAccountAdminPath(value string) bool {
 	const path = "/api/admin/service-accounts"
+	return value == path || strings.HasPrefix(value, path+"/")
+}
+
+func authProviderAdminPath(value string) bool {
+	const path = "/api/admin/auth/providers"
 	return value == path || strings.HasPrefix(value, path+"/")
 }
 
@@ -72,6 +79,7 @@ type routerConfig struct {
 	serviceAccountHandler     *handler.ServiceAccountHandler
 	auditHandler              *handler.AuditHandler
 	directoryHandler          *handler.DirectoryHandler
+	authProviderHandler       *handler.AuthProviderHandler
 	serverInfoHandler         *handler.ServerInfoHandler
 	apiTokenHandler           *handler.APITokenHandler
 	projectMembershipHandler  *handler.ProjectMembershipHandler
@@ -114,6 +122,10 @@ func WithAuditHandler(audit *handler.AuditHandler) RouterOption {
 
 func WithDirectoryHandler(directory *handler.DirectoryHandler) RouterOption {
 	return func(cfg *routerConfig) { cfg.directoryHandler = directory }
+}
+
+func WithAuthProviderHandler(providers *handler.AuthProviderHandler) RouterOption {
+	return func(cfg *routerConfig) { cfg.authProviderHandler = providers }
 }
 
 func WithNotificationHandler(notificationHandler *handler.NotificationHandler) RouterOption {
@@ -182,6 +194,16 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 
 	r.Use(administrationRequestID)
 	r.Use(middleware.RequestID)
+	if cfg.authProviderHandler != nil {
+		r.Use(func(next nethttp.Handler) nethttp.Handler {
+			return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, req *nethttp.Request) {
+				if authProviderAdminPath(req.URL.Path) {
+					w.Header().Set("Cache-Control", "no-store")
+				}
+				next.ServeHTTP(w, req)
+			})
+		})
+	}
 	if cfg.serviceAccountHandler != nil {
 		r.Use(recordServiceAccountAdministration)
 	}
@@ -197,8 +219,24 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	if cfg.authHandler != nil {
 		r.Get("/auth/login", cfg.authHandler.Login)
 		r.Get("/auth/login/{registrationID}", cfg.authHandler.Login)
-		r.Get("/auth/callback", cfg.authHandler.Callback)
-		r.Get("/auth/callback/{registrationID}", cfg.authHandler.Callback)
+		callback := cfg.authHandler.Callback
+		if cfg.authProviderHandler != nil && cfg.userHandler != nil && cfg.authMiddleware != nil {
+			verify := operations.authenticateInteractive(cfg.userHandler.RequireOIDCApprovalAdministrator(nethttp.HandlerFunc(cfg.authProviderHandler.Callback)))
+			r.Post("/auth/callback/{registrationID}", func(w nethttp.ResponseWriter, req *nethttp.Request) {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Referrer-Policy", "no-referrer")
+				verify.ServeHTTP(w, req)
+			})
+			callback = func(w nethttp.ResponseWriter, req *nethttp.Request) {
+				if auth.IsAuthProviderVerificationCallback(req.URL.Query()) {
+					cfg.authProviderHandler.Callback(w, req)
+					return
+				}
+				cfg.authHandler.Callback(w, req)
+			}
+		}
+		r.Get("/auth/callback", callback)
+		r.Get("/auth/callback/{registrationID}", callback)
 		r.Post("/auth/logout", cfg.authHandler.Logout)
 	}
 
@@ -296,6 +334,16 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 
 			if cfg.userHandler != nil {
 				r.With(cfg.userHandler.RequireOIDCApprovalAdministrator).Get("/admin/oidc/registrations", cfg.userHandler.ListOIDCRegistrations)
+				if providers := cfg.authProviderHandler; providers != nil {
+					r.With(cfg.userHandler.RequireOIDCApprovalAdministrator).Route("/admin/auth/providers", func(r chi.Router) {
+						r.Get("/", providers.Get)
+						r.Patch("/", providers.Patch)
+						r.Get("/revisions", providers.History)
+						r.Post("/verifications", providers.Create)
+						r.Get("/verifications/{id}", providers.Status)
+						r.Post("/verifications/{id}/providers/{provider_id}/authorize", providers.Authorize)
+					})
+				}
 				r.Get("/me", cfg.userHandler.GetMe)
 				if cfg.apiTokenHandler != nil {
 					r.Get("/me/tokens", cfg.apiTokenHandler.ListMyTokens)

@@ -29,7 +29,7 @@ func (r *OIDCLoginRepository) Consume(ctx context.Context, key domain.OIDCLoginC
 	var secrets domain.OIDCLoginSecrets
 	err := r.db.QueryRowContext(ctx, `DELETE FROM oidc_login_requests
 		WHERE state_digest=$1 AND browser_digest=$2 AND registration_id=$3 AND callback_uri=$4
-		AND revision=$5 AND expires_at > clock_timestamp() RETURNING nonce, pkce_verifier`,
+		AND revision=$5 AND verification_id IS NULL AND expires_at > clock_timestamp() RETURNING nonce, pkce_verifier`,
 		key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:]).Scan(&secrets.Nonce, &secrets.Verifier)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.OIDCLoginSecrets{}, false, nil
@@ -38,6 +38,15 @@ func (r *OIDCLoginRepository) Consume(ctx context.Context, key domain.OIDCLoginC
 }
 
 func (r *OIDCLoginRepository) DeleteExpired(ctx context.Context) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM oidc_login_requests WHERE expires_at <= statement_timestamp()`)
+	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+		if _, deleteErr := tx.ExecContext(ctx, `DELETE FROM auth_provider_verifications op WHERE expires_at <= statement_timestamp()
+			OR expected_revision < (SELECT active_revision FROM application_config_groups WHERE group_key=$1)
+			OR NOT EXISTS (SELECT 1 FROM users JOIN principals USING (id) WHERE id=op.administrator_id AND auth_generation=op.auth_generation
+				AND kind='human' AND status='active' AND global_role='admin')`, domain.AuthProviderCatalogKey); deleteErr != nil {
+			return struct{}{}, deleteErr
+		}
+		_, deleteErr := tx.ExecContext(ctx, `DELETE FROM oidc_login_requests WHERE expires_at <= statement_timestamp()`)
+		return struct{}{}, deleteErr
+	})
 	return err
 }

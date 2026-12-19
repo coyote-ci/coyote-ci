@@ -97,6 +97,11 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	setOIDCBrowserHeaders(w)
+	query, queryErr := url.ParseQuery(r.URL.RawQuery)
+	if queryErr != nil || auth.IsAuthProviderVerificationCallback(query) {
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid authentication provider verification callback")
+		return
+	}
 	if h.loginFlow != nil {
 		h.completeDurableLogin(w, r)
 		return

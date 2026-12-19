@@ -43,11 +43,11 @@ func NewOIDCRegistration(cfg OIDCRegistrationConfig) (OIDCRegistration, error) {
 		id = defaultOIDCRegistrationID
 	}
 	if !domain.ValidOIDCRegistrationID(id) {
-		return OIDCRegistration{}, errors.New("OIDC_REGISTRATION_ID must be a lowercase identifier of at most 63 characters")
+		return OIDCRegistration{}, errors.New("registration ID must be a lowercase identifier of at most 63 characters")
 	}
 	issuer := strings.TrimSpace(cfg.IssuerURL)
 	parsed, err := url.Parse(issuer)
-	issuerURLError := errors.New("OIDC_ISSUER_URL must be an absolute HTTPS issuer URL (HTTP is allowed on localhost and loopback IPs)")
+	issuerURLError := errors.New("issuer URL must be an absolute HTTPS URL (HTTP is allowed on localhost and loopback IPs)")
 	if err != nil || parsed.Hostname() == "" || parsed.User != nil || strings.ContainsAny(issuer, "?#") {
 		return OIDCRegistration{}, issuerURLError
 	}
@@ -58,10 +58,10 @@ func NewOIDCRegistration(cfg OIDCRegistrationConfig) (OIDCRegistration, error) {
 	}
 	domain := strings.ToLower(strings.TrimSpace(cfg.GoogleHostedDomain))
 	if domain != "" && (issuer != googleOIDCIssuer || len(domain) > 253 || !googleHostedDomainPattern.MatchString(domain)) {
-		return OIDCRegistration{}, errors.New("OIDC_GOOGLE_HOSTED_DOMAIN requires the Google issuer and an exact hosted domain")
+		return OIDCRegistration{}, errors.New("hosted domain requires the Google issuer and an exact domain")
 	}
 	if tenant := cfg.DirectoryTenantID; tenant != "" && (domain == "" || !googleWorkspaceCustomerIDPattern.MatchString(tenant) || cfg.ID == "") {
-		return OIDCRegistration{}, errors.New("OIDC_DIRECTORY_TENANT_ID requires an explicit registration ID, Google hosted domain, and stable Workspace customer ID")
+		return OIDCRegistration{}, errors.New("directory tenant requires an explicit registration ID, Google hosted domain, and stable Workspace customer ID")
 	}
 	return OIDCRegistration{id: id, issuer: issuer, googleHostedDomain: domain, directoryTenantID: cfg.DirectoryTenantID}, nil
 }

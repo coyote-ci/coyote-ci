@@ -53,13 +53,12 @@ func NewAuthProviderAdministration(catalog *AuthProviderCatalog, store authProvi
 }
 
 type AuthProviderAdminCatalog struct {
-	Settings         domain.AuthProviderCatalog
-	Owner            domain.ApplicationConfigurationOwner
-	Mode             string
-	Revision         int64
-	CanWrite         bool
-	ActivationOnly   bool
-	RecoveryProvider string
+	Settings       domain.AuthProviderCatalog
+	Owner          domain.ApplicationConfigurationOwner
+	Mode           string
+	Revision       int64
+	CanWrite       bool
+	ActivationOnly bool
 }
 
 type AuthProviderVerificationRequest struct {
@@ -84,14 +83,22 @@ type AuthProviderVerificationStatus struct {
 }
 
 func (admin *AuthProviderAdministration) current(ctx context.Context) (ResolvedApplicationConfiguration[domain.AuthProviderCatalog], error) {
-	if admin.recoveryMode() {
-		return admin.catalog.recoveryMetadata(ctx)
+	metadata, err := admin.catalog.metadata(ctx)
+	if err != nil || admin.recoveryMode() {
+		return metadata, err
 	}
-	return admin.catalog.configuration.ResolveSnapshot(ctx, admin.catalog.deployment)
+	if metadata.Ownership.ActivationEpoch > admin.catalog.policy.Epoch {
+		return metadata, domain.ErrApplicationConfigurationInvalid
+	}
+	if !metadata.Application || metadata.Ownership.ActivationEpoch != admin.catalog.policy.Epoch {
+		metadata.Application = false
+		return metadata, nil
+	}
+	return admin.catalog.configuration.ResolveSnapshot(ctx, nil)
 }
 
 func (admin *AuthProviderAdministration) recoveryMode() bool {
-	return admin.catalog.policy.Cutover && !admin.catalog.policy.Application
+	return !admin.catalog.policy.Application
 }
 
 func (admin *AuthProviderAdministration) mayWrite() bool {
@@ -117,16 +124,13 @@ func (admin *AuthProviderAdministration) Effective(ctx context.Context) (AuthPro
 	if current.Application {
 		owner = domain.ApplicationConfigurationApplication
 	}
-	canWrite, recoveryProvider := admin.mayWrite(), ""
+	canWrite := admin.mayWrite()
 	if admin.recoveryMode() && canWrite {
 		_, keyErr := admin.cipher()
 		canWrite = keyErr == nil
 	}
-	if len(admin.catalog.baseline.Settings.Providers) != 0 {
-		recoveryProvider = admin.catalog.baseline.Settings.Providers[0].ID
-	}
 	return AuthProviderAdminCatalog{Settings: current.Settings, Owner: owner, Mode: admin.mode, Revision: current.Revision,
-		CanWrite: canWrite, ActivationOnly: admin.catalog.policy.Application && !current.Application, RecoveryProvider: recoveryProvider}, nil
+		CanWrite: canWrite, ActivationOnly: admin.catalog.policy.Application && !current.Application}, nil
 }
 
 func (admin *AuthProviderAdministration) History(ctx context.Context, before int64) ([]domain.AuthProviderHistoricalRevision, error) {

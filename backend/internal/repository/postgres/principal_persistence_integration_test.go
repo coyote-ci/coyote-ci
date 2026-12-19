@@ -484,7 +484,7 @@ func TestPrincipalPersistenceGitHubAdmissionPostgres(t *testing.T) {
 	registrationID := uuid.NewString()
 	registrations, err := auth.ValidateOIDCProviders([]auth.OIDCProviderConfig{{Kind: auth.ProviderKindGitHub, Label: "GitHub", OIDCConfig: auth.OIDCConfig{
 		Registration: auth.OIDCRegistrationConfig{ID: registrationID}, ClientID: "test-client", ClientSecret: "test-secret", RedirectURL: origin + "/auth/callback/" + registrationID,
-	}}}, origin, false)
+	}}}, origin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +494,13 @@ func TestPrincipalPersistenceGitHubAdmissionPostgres(t *testing.T) {
 		t.Fatal(pinErr)
 	}
 	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM oidc_registrations WHERE id=$1`, registrationID) })
-	users := service.NewUserService(profiles).WithOIDCAdmission(profiles, registration.ValidateApproval)
+	users := service.NewUserService(profiles)
+	users.WithCatalogOIDCAdmission(profiles, func(ctx context.Context, id string, approval domain.OIDCApproval, actor domain.AuditActor, now time.Time) error {
+		if !registration.ValidateApproval(approval) {
+			return service.ErrInvalidOIDCApproval
+		}
+		return profiles.SetOIDCApproval(ctx, id, &approval, actor, now)
+	}, nil)
 	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
 	human := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
 	other := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)

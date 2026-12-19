@@ -23,33 +23,31 @@ import (
 )
 
 func TestNewOIDCAuthenticator_RequiresCompleteConfig(t *testing.T) {
-	_, err := NewOIDCAuthenticator(context.Background(), OIDCConfig{})
-	if err == nil || err.Error() != "OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and OIDC_REDIRECT_URL are required" {
+	_, err := newOIDCAuthenticator(context.Background(), OIDCConfig{}, OIDCOutboundPolicy{})
+	if err == nil || err.Error() != "OIDC issuer, client ID, client secret, and callback URL are required" {
 		t.Fatalf("expected validation error, got %v", err)
 	}
 }
 
-func TestDefaultAndParsedOIDCScopes(t *testing.T) {
+func newTestOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthenticator, error) {
+	return discoverOIDCAuthenticator(ctx, cfg, func(string) (*http.Client, func(string) bool, error) {
+		client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		return client, func(string) bool { return true }, nil
+	})
+}
+
+func TestDefaultOIDCScopes(t *testing.T) {
 	defaults := DefaultOIDCScopes()
 	if !reflect.DeepEqual(defaults, []string{"openid", "email", "profile"}) {
 		t.Fatalf("unexpected default scopes: %v", defaults)
 	}
-
-	parsed := ParseOIDCScopes(" profile email custom-scope ")
-	if !reflect.DeepEqual(parsed, []string{"profile", "email", "custom-scope"}) {
-		t.Fatalf("unexpected parsed scopes: %v", parsed)
-	}
-
-	if !reflect.DeepEqual(ParseOIDCScopes("   "), defaults) {
-		t.Fatalf("expected blank scopes to use defaults")
-	}
 }
 
-func TestCoreOSOIDCAuthenticator_AuthCodeURLIncludesNonce(t *testing.T) {
+func TestCoreOSOIDCAuthenticator_AuthorizationURLIncludesNonce(t *testing.T) {
 	authenticator := &CoreOSOIDCAuthenticator{
 		oauthConfig: oauth2.Config{
 			ClientID:    "client-id",
-			RedirectURL: "https://coyote.example.com/auth/callback",
+			RedirectURL: "https://coyote.example.com/auth/callback/test",
 			Endpoint: oauth2.Endpoint{
 				AuthURL: "https://issuer.example.com/auth",
 			},
@@ -57,7 +55,7 @@ func TestCoreOSOIDCAuthenticator_AuthCodeURLIncludesNonce(t *testing.T) {
 		},
 	}
 
-	rawURL := authenticator.AuthCodeURL("state-1", "nonce-1")
+	rawURL := authenticator.AuthorizationURL("state-1", "nonce-1", "verifier-1")
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		t.Fatalf("parse auth code url failed: %v", err)
@@ -81,7 +79,7 @@ func TestCoreOSOIDCAuthenticator_Exchange(t *testing.T) {
 	issuer, closeServer := newTestOIDCProvider(t, true, nil)
 	defer closeServer()
 
-	authenticator, err := NewOIDCAuthenticator(context.Background(), OIDCConfig{
+	authenticator, err := newTestOIDCAuthenticator(context.Background(), OIDCConfig{
 		Registration: OIDCRegistrationConfig{ID: "test-provider", IssuerURL: issuer},
 		ClientID:     "client-id",
 		ClientSecret: "client-secret",
@@ -91,7 +89,7 @@ func TestCoreOSOIDCAuthenticator_Exchange(t *testing.T) {
 		t.Fatalf("create oidc authenticator failed: %v", err)
 	}
 
-	identity, err := authenticator.Exchange(context.Background(), "code-1", "nonce-1")
+	identity, err := authenticator.ExchangeAuthorizationCode(context.Background(), "code-1", "nonce-1", "verifier-1")
 	if err != nil {
 		t.Fatalf("exchange failed: %v", err)
 	}
@@ -137,7 +135,7 @@ func TestCoreOSOIDCAuthenticator_GoogleFirstBinding(t *testing.T) {
 					&oidc.Config{ClientID: "client-id"}),
 				registration: registration,
 			}
-			identity, exchangeErr := authenticator.Exchange(t.Context(), "code-1", "nonce-1")
+			identity, exchangeErr := authenticator.ExchangeAuthorizationCode(t.Context(), "code-1", "nonce-1", "verifier-1")
 			if !registration.acceptsIssuer(test.issuer) {
 				if exchangeErr == nil {
 					t.Fatal("accepted an unregistered token issuer")
@@ -155,7 +153,7 @@ func TestCoreOSOIDCAuthenticator_ExchangeRequiresIDToken(t *testing.T) {
 	issuer, closeServer := newTestOIDCProvider(t, false, nil)
 	defer closeServer()
 
-	authenticator, err := NewOIDCAuthenticator(context.Background(), OIDCConfig{
+	authenticator, err := newTestOIDCAuthenticator(context.Background(), OIDCConfig{
 		Registration: OIDCRegistrationConfig{IssuerURL: issuer},
 		ClientID:     "client-id",
 		ClientSecret: "client-secret",
@@ -165,7 +163,7 @@ func TestCoreOSOIDCAuthenticator_ExchangeRequiresIDToken(t *testing.T) {
 		t.Fatalf("create oidc authenticator failed: %v", err)
 	}
 
-	_, err = authenticator.Exchange(context.Background(), "code-1", "nonce-1")
+	_, err = authenticator.ExchangeAuthorizationCode(context.Background(), "code-1", "nonce-1", "verifier-1")
 	if err == nil || !strings.Contains(err.Error(), "id_token") {
 		t.Fatalf("expected missing id_token error, got %v", err)
 	}

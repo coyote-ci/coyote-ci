@@ -285,11 +285,11 @@ func checkAuthProviderPublicationGuard(ctx context.Context, tx *sql.Tx, previous
 		groupID = uuid.Nil
 	}
 	revision, err := guard.Policy.Token(groupID, prepared.Snapshot.Revision, prepared.Snapshot.Ownership)
-	recovery := guard.Policy.Cutover && !guard.Policy.Application
+	recovery := !guard.Policy.Application
 	if recovery {
 		revision, err = guard.Policy.RecoveryToken(groupID, prepared.Snapshot.Revision, prepared.Snapshot.Ownership, prepared.Snapshot.Credentials)
 	}
-	if err != nil || revision != guard.Revision || (!guard.Policy.Application && !recovery) || prepared.Ownership.Owner != domain.ApplicationConfigurationApplication ||
+	if err != nil || revision != guard.Revision || prepared.Ownership.Owner != domain.ApplicationConfigurationApplication ||
 		prepared.Ownership.ActivationEpoch != guard.Policy.Epoch {
 		return domain.ErrApplicationConfigurationConflict
 	}

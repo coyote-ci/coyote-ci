@@ -16,7 +16,6 @@ import (
 )
 
 type AuthHandler struct {
-	authenticator      auth.OIDCAuthenticator
 	loginFlow          durableOIDCLoginFlow
 	sessions           auth.SessionManager
 	users              *service.UserService
@@ -35,7 +34,7 @@ type AuthHandlerConfig struct {
 	PostLogoutRedirectURL string
 }
 
-func NewAuthHandler(authenticator auth.OIDCAuthenticator, sessions auth.SessionManager, users *service.UserService, cfg AuthHandlerConfig) *AuthHandler {
+func NewDurableAuthHandler(flow durableOIDCLoginFlow, sessions auth.SessionManager, users *service.UserService, cfg AuthHandlerConfig) *AuthHandler {
 	postLoginRedirect := strings.TrimSpace(cfg.PostLoginRedirectURL)
 	if postLoginRedirect == "" {
 		postLoginRedirect = "/"
@@ -45,7 +44,7 @@ func NewAuthHandler(authenticator auth.OIDCAuthenticator, sessions auth.SessionM
 		postLogoutRedirect = "/"
 	}
 	return &AuthHandler{
-		authenticator:      authenticator,
+		loginFlow:          flow,
 		sessions:           sessions,
 		users:              users,
 		postLoginRedirect:  postLoginRedirect,
@@ -53,46 +52,22 @@ func NewAuthHandler(authenticator auth.OIDCAuthenticator, sessions auth.SessionM
 	}
 }
 
-func NewDurableAuthHandler(flow durableOIDCLoginFlow, sessions auth.SessionManager, users *service.UserService, cfg AuthHandlerConfig) *AuthHandler {
-	handler := NewAuthHandler(nil, sessions, users, cfg)
-	handler.loginFlow = flow
-	return handler
-}
-
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	setOIDCBrowserHeaders(w)
-	if h.loginFlow != nil {
-		attempt, err := h.loginFlow.Begin(r.Context(), r.URL.EscapedPath())
-		if err != nil {
-			writeOIDCLoginError(w, err)
-			return
-		}
-		cookie := h.oidcBindingCookie(attempt.State)
-		cookie.Value = attempt.BrowserBinding
-		cookie.MaxAge = int(domain.OIDCLoginLifetime.Seconds())
-		http.SetCookie(w, &cookie)
-		http.Redirect(w, r, attempt.URL, http.StatusFound)
-		return
-	}
-	if h.authenticator == nil || h.sessions == nil {
+	if h.loginFlow == nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "oidc auth is not configured")
 		return
 	}
-	state, stateErr := randomURLToken()
-	if stateErr != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "unable to create login state")
+	attempt, err := h.loginFlow.Begin(r.Context(), r.URL.EscapedPath())
+	if err != nil {
+		writeOIDCLoginError(w, err)
 		return
 	}
-	nonce, nonceErr := randomURLToken()
-	if nonceErr != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "unable to create login nonce")
-		return
-	}
-	if sessionErr := h.sessions.CreateAuthRequest(w, state, nonce); sessionErr != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "unable to start login")
-		return
-	}
-	http.Redirect(w, r, h.authenticator.AuthCodeURL(state, nonce), http.StatusFound)
+	cookie := h.oidcBindingCookie(attempt.State)
+	cookie.Value = attempt.BrowserBinding
+	cookie.MaxAge = int(domain.OIDCLoginLifetime.Seconds())
+	http.SetCookie(w, &cookie)
+	http.Redirect(w, r, attempt.URL, http.StatusFound)
 }
 
 func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
@@ -102,37 +77,16 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid authentication provider verification callback")
 		return
 	}
-	if h.loginFlow != nil {
-		h.completeDurableLogin(w, r)
-		return
-	}
-	if h.authenticator == nil || h.sessions == nil || h.users == nil {
+	if h.loginFlow == nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "oidc auth is not configured")
 		return
 	}
-	state := strings.TrimSpace(r.URL.Query().Get("state"))
-	code := strings.TrimSpace(r.URL.Query().Get("code"))
-	if state == "" || code == "" {
-		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "state and code are required")
-		return
-	}
-	nonce, nonceErr := h.sessions.VerifyAuthRequest(w, r, state)
-	if nonceErr != nil {
-		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "invalid oidc state")
-		return
-	}
-	identity, exchangeErr := h.authenticator.Exchange(r.Context(), code, nonce)
-	if exchangeErr != nil {
-		writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "oidc login failed")
-		return
-	}
-	h.createOIDCSession(w, r, identity)
+	h.completeDurableLogin(w, r, query)
 }
 
-func (h *AuthHandler) completeDurableLogin(w http.ResponseWriter, r *http.Request) {
-	response, err := url.ParseQuery(r.URL.RawQuery)
+func (h *AuthHandler) completeDurableLogin(w http.ResponseWriter, r *http.Request, response url.Values) {
 	state := response.Get("state")
-	if err != nil || !auth.ValidOIDCLoginToken(state) {
+	if !auth.ValidOIDCLoginToken(state) {
 		writeOIDCLoginError(w, auth.ErrOIDCInvalidCallback)
 		return
 	}
@@ -184,14 +138,10 @@ func writeOIDCLoginError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (h *AuthHandler) createOIDCSession(w http.ResponseWriter, r *http.Request, identity auth.OIDCIdentity, revisions ...[32]byte) {
+func (h *AuthHandler) createOIDCSession(w http.ResponseWriter, r *http.Request, identity auth.ExternalIdentityEvidence, revision [32]byte) {
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-ID", requestID)
 	ctx := domain.WithAuditRequestID(r.Context(), requestID)
-	var revision [32]byte
-	if len(revisions) != 0 {
-		revision = revisions[0]
-	}
 	user, resolveErr := h.users.AdmitOIDCUser(ctx, domain.AuthProviderAdmission{Revision: revision, Issuer: identity.Issuer, Subject: identity.Subject,
 		Email: identity.Email, DisplayName: identity.DisplayName, OIDC: identity.Admission})
 	if resolveErr != nil {

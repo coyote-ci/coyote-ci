@@ -109,7 +109,7 @@ func TestLocalAuthRecoveryStrictRelayChromePostgres(t *testing.T) {
 	}
 	server.Config.Handler = apphttp.NewRouter(nil, nil, nil, nil, nil, nil, nil, "",
 		apphttp.WithUserHandler(handler.NewUserHandler(userService, auth.ModeOIDC).WithAdministration(nil, appOrigin)),
-		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(admin, nil, appOrigin)),
+		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(admin, appOrigin)),
 		apphttp.WithAuthHandler(handler.NewDurableAuthHandler(nil, sessions, userService, handler.AuthHandlerConfig{})),
 		apphttp.WithLocalAuthRecoveryHandler(login), apphttp.WithoutOrdinaryOIDC(true),
 		apphttp.WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{

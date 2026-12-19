@@ -273,12 +273,13 @@ func TestLocalAuthRecoveryCatalogPublicationPostgres(t *testing.T) {
 		t.Fatal("missing Strict recovery session")
 	}
 	users := NewUserRepository(db)
-	userService := service.NewUserService(users).WithOIDCAdmission(users, nil)
+	userService := service.NewUserService(users)
+	userService.WithCatalogOIDCAdmission(users, nil, nil)
 	userService.WithRecoveryOIDCRegistrationPins(users.ListOIDCRegistrationPins)
 	browserRecovery := service.NewLocalAuthRecovery(recovery, mounted, auth.VerifyRecoveryPassword)
 	router := apphttp.NewRouter(nil, nil, nil, nil, nil, nil, nil, "",
 		apphttp.WithUserHandler(handler.NewUserHandler(userService, auth.ModeOIDC).WithAdministration(nil, recoveryTestOrigin)),
-		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(admin, nil, recoveryTestOrigin)),
+		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(admin, recoveryTestOrigin)),
 		apphttp.WithAuthHandler(handler.NewDurableAuthHandler(nil, sessions, userService, handler.AuthHandlerConfig{})),
 		apphttp.WithoutOrdinaryOIDC(true),
 		apphttp.WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{

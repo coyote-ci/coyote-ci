@@ -31,8 +31,8 @@ type effectiveDirectoryStore struct {
 }
 
 func (store effectiveDirectoryStore) registrationEffective(ctx context.Context, scope domain.DirectoryScope) bool {
-	if store.login == nil || !store.login.IsDynamic() {
-		return true
+	if store.login == nil {
+		return false
 	}
 	snapshot, err := store.login.Snapshot(ctx)
 	if err != nil {
@@ -57,6 +57,13 @@ func (store effectiveDirectoryStore) DirectoryRoleProvenance(ctx context.Context
 	return store.DirectoryRepository.DirectoryRoleProvenance(ctx, scope, issuers, projectID, principalID)
 }
 
+func (store effectiveDirectoryStore) ClaimDirectoryAttempts(ctx context.Context, scope domain.DirectoryScope, issuers []string, limit int, lease time.Duration) ([]domain.DirectoryAttempt, error) {
+	if !store.registrationEffective(ctx, scope) {
+		return nil, nil
+	}
+	return store.DirectoryRepository.ClaimDirectoryAttempts(ctx, scope, issuers, limit, lease)
+}
+
 func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.DB) (*service.DirectoryReconciler, *postgres.DirectoryRepository, error) {
 	settings, err := config.LoadDirectory()
 	if err != nil || !settings.Enabled {
@@ -65,23 +72,18 @@ func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.
 	if login == nil {
 		return nil, nil, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
 	}
-	registration, found := login.Registration(settings.RegistrationID)
 	store := postgres.NewDirectoryRepository(db)
-	if login.IsDynamic() {
-		pin, pinErr := store.PinnedGoogleRegistration(ctx, settings.RegistrationID)
+	pin, pinErr := store.PinnedGoogleRegistration(ctx, settings.RegistrationID)
+	if pinErr != nil {
 		if settings.RegistrationID == "" && errors.Is(pinErr, sql.ErrNoRows) {
-			return nil, nil, errors.New("set COYOTE_DIRECTORY_REGISTRATION_ID to the pinned Google Workspace registration before enabling the authentication catalog")
+			return nil, nil, errors.New("set COYOTE_DIRECTORY_REGISTRATION_ID to the pinned Google Workspace registration")
 		}
-		if pinErr == nil {
-			registration, pinErr = auth.NewOIDCRegistration(auth.OIDCRegistrationConfig{ID: pin.RegistrationID, IssuerURL: pin.Issuer,
-				GoogleHostedDomain: pin.HostedDomain, DirectoryTenantID: pin.DirectoryTenant})
-		}
-		found = pinErr == nil
-	} else if settings.RegistrationID == "" {
-		registration, found = login.LegacyRegistration()
+		return nil, nil, errors.New("directory reconciliation requires a durable Google Workspace registration pin")
 	}
+	registration, registrationErr := auth.NewOIDCRegistration(auth.OIDCRegistrationConfig{ID: pin.RegistrationID, IssuerURL: pin.Issuer,
+		GoogleHostedDomain: pin.HostedDomain, DirectoryTenantID: pin.DirectoryTenant})
 	_, tenant := registration.DirectoryRegistration()
-	if !found || registration.Kind() != auth.ProviderKindOIDC || tenant == "" {
+	if registrationErr != nil || tenant == "" {
 		return nil, nil, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
 	}
 	client, clientErr := googledirectory.DelegatedHTTPClient(ctx, settings.ServiceAccount, settings.DelegatedAdmin)
@@ -100,6 +102,6 @@ func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.
 		}
 		return nil, nil, errors.New("could not pin directory registration; verify database schema 70 and availability")
 	}
-	return &service.DirectoryReconciler{Provider: provider, Store: store, Issuers: registration.DirectoryIssuers(),
+	return &service.DirectoryReconciler{Provider: provider, Store: effectiveDirectoryStore{DirectoryRepository: store, login: login}, Issuers: registration.DirectoryIssuers(),
 		Refresh: settings.Refresh, Stale: settings.Stale, Expiry: settings.Expiry}, store, nil
 }

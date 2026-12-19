@@ -114,6 +114,9 @@ func main() {
 		return
 	}
 	cfg := config.Load()
+	if authConfigErr := config.ValidateServerAuthentication(cfg.AuthMode); authConfigErr != nil {
+		log.Fatal(authConfigErr)
+	}
 	machineCredentials, credentialConfigErr := config.LoadServiceAccountCredentials(cfg.AuthMode)
 	if credentialConfigErr != nil {
 		log.Fatalf("invalid service account credential configuration: %v", credentialConfigErr)
@@ -328,7 +331,6 @@ func main() {
 	var disableOrdinaryOIDC bool
 	var oidcLogin *auth.OIDCLoginFlow
 	var authProviderAdmin *service.AuthProviderAdministration
-	catalogEnabled := authMode == auth.ModeOIDC
 	loginRequests := repositorypostgres.NewOIDCLoginRepository(db)
 	if authMode == auth.ModeOIDC {
 		nativeAuth, nativeErr := configureNativeAuthentication(ctx, cfg, db, userRepo, userService, loginRequests)
@@ -357,12 +359,8 @@ func main() {
 			directoryReconciler.Issuers, directoryReconciler.Stale)
 	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
-	var bootstrapRegistration auth.OIDCRegistration
-	if oidcLogin != nil {
-		bootstrapRegistration, _ = oidcLogin.Registration(cfg.OIDCBootstrapRegistrationID)
-	}
-	if !catalogEnabled {
-		if bootstrapErr := bootstrapAdminsAtStartup(ctx, userService, bootstrapAdmins, authMode, bootstrapRegistration, cfg); bootstrapErr != nil {
+	if authMode == auth.ModeHeader {
+		if bootstrapErr := userService.BootstrapAdmins(ctx, bootstrapAdmins); bootstrapErr != nil {
 			log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
 		}
 	}
@@ -492,7 +490,7 @@ func main() {
 		apphttp.WithSCMHandler(scmHandler),
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
-		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(authProviderAdmin, oidcLogin, cfg.PublicURL)),
+		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(authProviderAdmin, cfg.PublicURL)),
 		apphttp.WithAuditHandler(handler.NewAuditHandler(auditService, authMode)),
 		apphttp.WithDirectoryHandler(handler.NewDirectoryHandler(directoryAdmin, cfg.PublicURL)),
 		apphttp.WithServiceAccountHandler(serviceAccountHandler),
@@ -705,64 +703,6 @@ func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repo
 	return handler.NewWorkspaceHelperHandler(capabilities), nil
 }
 
-func configureOIDCRuntime(ctx context.Context, cfg config.Config, mode auth.Mode, admission repository.OIDCAdmissionRepository, users *service.UserService, store auth.OIDCLoginStore) (*auth.OIDCLoginFlow, error) {
-	if mode != auth.ModeOIDC {
-		return nil, nil
-	}
-	configured, err := config.LoadOIDCProviders()
-	if err != nil {
-		return nil, err
-	}
-	legacy := len(configured) == 0
-	providers := make([]auth.OIDCProviderConfig, 0, max(1, len(configured)))
-	if legacy {
-		registration := auth.OIDCRegistrationConfig{ID: cfg.OIDCRegistrationID, IssuerURL: cfg.OIDCIssuerURL,
-			GoogleHostedDomain: cfg.OIDCGoogleHostedDomain, DirectoryTenantID: cfg.OIDCDirectoryTenantID}
-		secret, secretErr := cfg.OIDCClientSecretValue()
-		if secretErr != nil {
-			return nil, errors.New("failed to resolve OIDC client secret")
-		}
-		label := "OpenID Connect"
-		if strings.TrimSpace(cfg.OIDCIssuerURL) == "https://accounts.google.com" {
-			label = "Google"
-		}
-		providers = append(providers, auth.OIDCProviderConfig{Label: label, OIDCConfig: auth.OIDCConfig{
-			Registration: registration, ClientID: cfg.OIDCClientID, ClientSecret: secret,
-			RedirectURL: cfg.OIDCRedirectURL, Scopes: auth.ParseOIDCScopes(cfg.OIDCScopes),
-		}})
-	}
-	for index, provider := range configured {
-		secret, secretErr := provider.SecretValue()
-		if secretErr != nil {
-			return nil, fmt.Errorf("OIDC provider %d: %w", index+1, secretErr)
-		}
-		var scopes []string
-		if provider.Scopes != nil {
-			scopes = auth.ParseOIDCScopes(*provider.Scopes)
-		}
-		providers = append(providers, auth.OIDCProviderConfig{Kind: provider.Kind, Label: provider.Label, Revision: provider.Revision, OIDCConfig: auth.OIDCConfig{
-			Registration: auth.OIDCRegistrationConfig{ID: provider.ID, IssuerURL: provider.Issuer,
-				GoogleHostedDomain: provider.GoogleHostedDomain, DirectoryTenantID: provider.DirectoryTenantID},
-			ClientID: provider.ClientID, ClientSecret: secret, RedirectURL: provider.CallbackURI, Scopes: scopes,
-		}})
-	}
-	flow, err := auth.NewOIDCLoginFlow(ctx, providers, cfg.PublicURL, legacy, store)
-	if err != nil {
-		return nil, fmt.Errorf("failed to configure OIDC: %w", err)
-	}
-	for _, provider := range flow.Providers() {
-		registration, _ := flow.Registration(provider.ID)
-		if pinErr := admission.PinOIDCRegistration(ctx, registration.Pin()); pinErr != nil {
-			return nil, fmt.Errorf("could not pin OIDC registration %s; verify schema 71 and the configured authority: %w", provider.ID, pinErr)
-		}
-	}
-	users.WithOIDCAdmission(admission, func(approval domain.OIDCApproval) bool {
-		registration, found := flow.Registration(approval.RegistrationID)
-		return found && registration.ValidateApproval(approval)
-	})
-	return flow, nil
-}
-
 func cleanOIDCLoginRequests(ctx context.Context, store *repositorypostgres.OIDCLoginRepository) error {
 	cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -782,25 +722,6 @@ func runOIDCLoginCleanup(ctx context.Context, store *repositorypostgres.OIDCLogi
 			}
 		}
 	}
-}
-
-func bootstrapAdminsAtStartup(ctx context.Context, users *service.UserService, emails map[string]struct{}, mode auth.Mode, registration auth.OIDCRegistration, cfg config.Config) error {
-	if mode != auth.ModeOIDC {
-		return users.BootstrapAdmins(ctx, emails)
-	}
-	if len(emails) == 0 {
-		return nil
-	}
-	if registration.Kind() != auth.ProviderKindOIDC {
-		return service.ErrInvalidOIDCApproval
-	}
-	pin := registration.Pin()
-	approval := domain.OIDCApproval{OIDCAuthority: domain.OIDCAuthority{
-		RegistrationID: cfg.OIDCBootstrapRegistrationID, Tenant: cfg.OIDCBootstrapTenant}, Method: domain.OIDCVerifiedEmail}
-	if cfg.OIDCBootstrapSubject != "" {
-		approval.Method, approval.Issuer, approval.Subject = domain.OIDCExactSubject, pin.Issuer, cfg.OIDCBootstrapSubject
-	}
-	return users.BootstrapOIDCAdmins(ctx, emails, approval)
 }
 
 type scmStatusBuildStore interface {

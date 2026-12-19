@@ -40,12 +40,6 @@ func lockAuthProviderCatalog(ctx context.Context, tx *sql.Tx, shared bool) error
 	return err
 }
 
-// Publish commits inputs prepared by the auth provider catalog service. Callers must
-// use that service for structural validation, discovery, and credential preparation.
-func (repo *AuthProviderCatalogRepository) Publish(ctx context.Context, prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog], pins []domain.OIDCRegistrationPin) (int64, error) {
-	return repo.publish(ctx, prepared, pins, nil)
-}
-
 func (repo *AuthProviderCatalogRepository) PublishAsAdministrator(ctx context.Context, prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog],
 	pins []domain.OIDCRegistrationPin, guard domain.AuthProviderPublicationGuard) (int64, error) {
 	return repo.publish(ctx, prepared, pins, &guard)
@@ -108,12 +102,6 @@ func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared
 			if err := lockHumanAdministratorSet(ctx, tx); err != nil {
 				return err
 			}
-			if guard == nil || !guard.Policy.Cutover {
-				var id string
-				if err := tx.QueryRowContext(ctx, `SELECT user_id FROM auth_provider_recovery WHERE singleton`).Scan(&id); err != nil {
-					return domain.ErrApplicationConfigurationInvalid
-				}
-			}
 			if guard != nil {
 				if guardErr := checkAuthProviderPublicationGuard(ctx, tx, previous, prepared, *guard); guardErr != nil {
 					return guardErr
@@ -127,7 +115,7 @@ func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared
 					return err
 				}
 			}
-			if guard != nil && guard.Policy.Cutover && !guard.Policy.Application {
+			if guard != nil && !guard.Policy.Application {
 				return approveAuthProviderRecoveryTarget(ctx, tx, pins, *guard.Verification.Spec.RecoveryTarget, prepared.PreparedAt)
 			}
 			return nil
@@ -210,69 +198,17 @@ func validCatalogPublication(prepared domain.PreparedApplicationConfiguration[do
 	return true
 }
 
-func (repo *AuthProviderCatalogRepository) DesignateRecovery(ctx context.Context, userID string, pin domain.OIDCRegistrationPin) error {
-	_, err := auditTransaction(ctx, repo.db, func(tx *sql.Tx) (struct{}, error) {
-		if lockErr := lockAuthProviderCatalog(ctx, tx, false); lockErr != nil {
-			return struct{}{}, lockErr
-		}
-		if lockErr := lockHumanAdministratorSet(ctx, tx); lockErr != nil {
-			return struct{}{}, lockErr
-		}
-		principal, lockErr := lockHumanPrincipal(ctx, tx, userID)
-		if lockErr != nil || !principal.isActiveAdministrator() {
-			return struct{}{}, domain.ErrApplicationConfigurationInvalid
-		}
-		var issuer, subject string
-		if readErr := tx.QueryRowContext(ctx, `SELECT COALESCE(oidc_issuer, ''), COALESCE(oidc_subject, '') FROM users WHERE id=$1 FOR UPDATE`, userID).Scan(&issuer, &subject); readErr != nil || subject == "" ||
-			(issuer != pin.Issuer && (pin.Issuer != "https://accounts.google.com" || issuer != "accounts.google.com")) {
-			return struct{}{}, domain.ErrApplicationConfigurationInvalid
-		}
-		if pinErr := pinOIDCRegistration(ctx, tx, pin); pinErr != nil {
-			return struct{}{}, pinErr
-		}
-		result, writeErr := tx.ExecContext(ctx, `INSERT INTO auth_provider_recovery (user_id, registration_id, registration_issuer, binding_issuer, binding_subject)
-			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (singleton) DO NOTHING`, userID, pin.RegistrationID, pin.Issuer, issuer, subject)
-		if writeErr != nil {
-			return struct{}{}, writeErr
-		}
-		inserted, countErr := result.RowsAffected()
-		if countErr != nil {
-			return struct{}{}, countErr
-		}
-		if inserted == 0 {
-			var matches bool
-			if readErr := tx.QueryRowContext(ctx, `SELECT user_id=$1 AND registration_id=$2 AND registration_issuer=$3 AND binding_issuer=$4 AND binding_subject=$5 FROM auth_provider_recovery WHERE singleton`,
-				userID, pin.RegistrationID, pin.Issuer, issuer, subject).Scan(&matches); readErr != nil || !matches {
-				return struct{}{}, domain.ErrApplicationConfigurationInvalid
-			}
-			return struct{}{}, nil
-		}
-		actor := domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: uuid.NewString()}
-		return struct{}{}, appendAuditEvent(ctx, tx, domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(userID), domain.AuditHumanRecoveryDesignate, time.Now()))
-	})
-	return safeApplicationConfigurationError(err)
-}
-
 func (repo *AuthProviderCatalogRepository) Admit(ctx context.Context, policy domain.AuthProviderRevisionPolicy, evidence domain.AuthProviderAdmission, now time.Time) (domain.User, error) {
+	if !policy.Application {
+		return domain.User{}, repository.ErrInvalidHumanIdentity
+	}
 	return auditTransaction(ctx, repo.db, func(tx *sql.Tx) (domain.User, error) {
 		application, err := repo.fence(ctx, tx, policy, evidence.Revision)
 		if err != nil {
 			return domain.User{}, err
 		}
 		if !application {
-			if policy.Cutover {
-				return domain.User{}, repository.ErrInvalidHumanIdentity
-			}
-			if !evidence.OIDC.TenantVerified {
-				return domain.User{}, repository.ErrInvalidHumanIdentity
-			}
-			var matches bool
-			if readErr := tx.QueryRowContext(ctx, `SELECT recovery.binding_issuer=$1 AND recovery.binding_subject=$2 AND pin.id=$3 AND pin.tenant=$4
-				FROM auth_provider_recovery recovery JOIN oidc_registrations pin
-				ON pin.id=recovery.registration_id AND pin.issuer=recovery.registration_issuer WHERE recovery.singleton`,
-				evidence.Issuer, evidence.Subject, evidence.OIDC.RegistrationID, evidence.OIDC.Tenant).Scan(&matches); readErr != nil || !matches {
-				return domain.User{}, repository.ErrInvalidHumanIdentity
-			}
+			return domain.User{}, repository.ErrInvalidHumanIdentity
 		}
 		return repo.users.resolveOIDC(ctx, tx, evidence.Issuer, evidence.Subject, evidence.Email, evidence.DisplayName, now, evidence.OIDC)
 	})
@@ -291,10 +227,8 @@ func (repo *AuthProviderCatalogRepository) SetCatalogApproval(ctx context.Contex
 		if !application {
 			return struct{}{}, repository.ErrOIDCApprovalConflict
 		}
-		if policy.Cutover {
-			if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, id); guardErr != nil {
-				return struct{}{}, guardErr
-			}
+		if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, id); guardErr != nil {
+			return struct{}{}, guardErr
 		}
 		return struct{}{}, setOIDCApproval(ctx, tx, id, &approval, actor, now)
 	})

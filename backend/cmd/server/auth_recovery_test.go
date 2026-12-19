@@ -341,25 +341,32 @@ func TestAuthRecoveryServerDispatch(t *testing.T) {
 		return
 	}
 	output := filepath.Join(t.TempDir(), "recovery.phc")
+	const retiredValue = "synthetic-retired-config-value"
 	for _, tc := range []struct {
 		name string
 		args []string
 		want string
+		env  []string
 	}{
-		{"offline usage", []string{"auth-recovery", "initialize", "bad-option"}, errAuthRecoveryUsage.Error()},
-		{"offline terminal required", []string{"auth-recovery", "hash", "--output", output}, errAuthRecoveryTerminal.Error()},
-		{"initialize requires descriptor", []string{"auth-recovery", "initialize"}, "invalid local authentication recovery descriptor"},
-		{"upgrade requires descriptor", []string{"auth-recovery", "initialize", "--upgrade"}, "invalid local authentication recovery descriptor"},
-		{"generation requires descriptor", []string{"auth-recovery", "apply-generation"}, "invalid local authentication recovery descriptor"},
-		{"ordinary startup", nil, "invalid execution profile catalog"},
+		{name: "offline usage", args: []string{"auth-recovery", "initialize", "bad-option"}, want: errAuthRecoveryUsage.Error()},
+		{name: "offline terminal required", args: []string{"auth-recovery", "hash", "--output", output}, want: errAuthRecoveryTerminal.Error()},
+		{name: "initialize requires descriptor", args: []string{"auth-recovery", "initialize"}, want: "invalid local authentication recovery descriptor"},
+		{name: "upgrade requires descriptor", args: []string{"auth-recovery", "initialize", "--upgrade"}, want: "invalid local authentication recovery descriptor"},
+		{name: "generation requires descriptor", args: []string{"auth-recovery", "apply-generation"}, want: "invalid local authentication recovery descriptor"},
+		{name: "ordinary startup", want: "invalid execution profile catalog"},
+		{name: "unknown auth mode", want: "AUTH_MODE must be", env: []string{"AUTH_MODE=" + retiredValue}},
+		{name: "retired auth configuration", want: "OIDC_CLIENT_SECRET is no longer supported", env: []string{"AUTH_MODE=oidc", "OIDC_CLIENT_SECRET=" + retiredValue}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			childArgs := append([]string{"-test.run=^TestAuthRecoveryServerDispatch$", "--", "auth-recovery-test-child"}, tc.args...)
 			child := exec.CommandContext(ctx, os.Args[0], childArgs...)
-			child.Env = append(os.Environ(), "COYOTE_EXECUTION_PROFILES_JSON={", "COYOTE_LOCAL_AUTH_RECOVERY_FILE=")
+			child.Env = append([]string{"AUTH_MODE=disabled", "COYOTE_EXECUTION_PROFILES_JSON={", "COYOTE_LOCAL_AUTH_RECOVERY_FILE="}, tc.env...)
 			output, err := child.CombinedOutput()
+			if strings.Contains(string(output), retiredValue) {
+				t.Fatal("startup exposed the retired configuration value")
+			}
 			if err == nil || !strings.Contains(string(output), tc.want) {
 				t.Fatalf("unexpected dispatch result: error=%v, output=%s", err, output)
 			}

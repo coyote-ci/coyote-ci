@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -24,11 +23,6 @@ type OIDCConfig struct {
 }
 
 type OIDCIdentity = ExternalIdentityEvidence
-
-type OIDCAuthenticator interface {
-	AuthCodeURL(state string, nonce string) string
-	Exchange(ctx context.Context, code string, nonce string) (OIDCIdentity, error)
-}
 
 type CoreOSOIDCAuthenticator struct {
 	oauthConfig           oauth2.Config
@@ -48,16 +42,16 @@ type oidcClaims struct {
 	HostedDomain      json.RawMessage `json:"hd"`
 }
 
-func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthenticator, error) {
-	return newOIDCAuthenticator(ctx, cfg, nil)
+func newOIDCAuthenticator(ctx context.Context, cfg OIDCConfig, outbound OIDCOutboundPolicy) (*CoreOSOIDCAuthenticator, error) {
+	return discoverOIDCAuthenticator(ctx, cfg, outbound.client)
 }
 
-func newOIDCAuthenticator(ctx context.Context, cfg OIDCConfig, outbound *OIDCOutboundPolicy) (*CoreOSOIDCAuthenticator, error) {
+func discoverOIDCAuthenticator(ctx context.Context, cfg OIDCConfig, clientForIssuer func(string) (*http.Client, func(string) bool, error)) (*CoreOSOIDCAuthenticator, error) {
 	clientID := strings.TrimSpace(cfg.ClientID)
 	clientSecret := strings.TrimSpace(cfg.ClientSecret)
 	redirectURL := strings.TrimSpace(cfg.RedirectURL)
 	if strings.TrimSpace(cfg.Registration.IssuerURL) == "" || clientID == "" || clientSecret == "" || redirectURL == "" {
-		return nil, errors.New("OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and OIDC_REDIRECT_URL are required")
+		return nil, errors.New("OIDC issuer, client ID, client secret, and callback URL are required")
 	}
 	scopes := cfg.Scopes
 	if len(scopes) == 0 {
@@ -71,19 +65,9 @@ func newOIDCAuthenticator(ctx context.Context, cfg OIDCConfig, outbound *OIDCOut
 	if registrationErr != nil {
 		return nil, registrationErr
 	}
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	}}
-	var endpointAllowed func(string) bool
-	if outbound != nil {
-		secured, allowed, clientErr := outbound.client(registration.issuer)
-		if clientErr != nil {
-			return nil, clientErr
-		}
-		client, endpointAllowed = secured, allowed
+	client, endpointAllowed, clientErr := clientForIssuer(registration.issuer)
+	if clientErr != nil {
+		return nil, clientErr
 	}
 	provider, providerErr := oidc.NewProvider(oidc.ClientContext(ctx, client), registration.issuer)
 	if providerErr != nil {
@@ -98,7 +82,7 @@ func newOIDCAuthenticator(ctx context.Context, cfg OIDCConfig, outbound *OIDCOut
 	}
 	endpoint := provider.Endpoint()
 	for _, raw := range []string{endpoint.AuthURL, endpoint.TokenURL, metadata.JWKSURI} {
-		if endpointAllowed != nil && !endpointAllowed(raw) {
+		if !endpointAllowed(raw) {
 			return nil, errOIDCOutbound
 		}
 		address, parseErr := url.Parse(raw)
@@ -131,22 +115,6 @@ func DefaultOIDCScopes() []string {
 	return []string{oidc.ScopeOpenID, "email", "profile"}
 }
 
-func ParseOIDCScopes(value string) []string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return DefaultOIDCScopes()
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) == 0 {
-		return DefaultOIDCScopes()
-	}
-	return fields
-}
-
-func (a *CoreOSOIDCAuthenticator) AuthCodeURL(state string, nonce string) string {
-	return a.oauthConfig.AuthCodeURL(state, oidc.Nonce(nonce))
-}
-
 func (a *CoreOSOIDCAuthenticator) AuthorizationURL(state, nonce, verifier string) string {
 	return a.oauthConfig.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier))
 }
@@ -163,22 +131,14 @@ func (a *CoreOSOIDCAuthenticator) AcceptsResponseIssuer(issuer string, present b
 	return issuer == a.registration.issuer
 }
 
-func (a *CoreOSOIDCAuthenticator) Exchange(ctx context.Context, code string, nonce string) (OIDCIdentity, error) {
-	return a.exchange(ctx, code, nonce)
-}
-
 func (a *CoreOSOIDCAuthenticator) ExchangeAuthorizationCode(ctx context.Context, code, nonce, verifier string) (OIDCIdentity, error) {
 	if nonce == "" || verifier == "" {
 		return OIDCIdentity{}, errors.New("incomplete OIDC login request")
 	}
-	return a.exchange(ctx, code, nonce, oauth2.VerifierOption(verifier))
-}
-
-func (a *CoreOSOIDCAuthenticator) exchange(ctx context.Context, code, nonce string, options ...oauth2.AuthCodeOption) (OIDCIdentity, error) {
 	if a.httpClient != nil {
 		ctx = oidc.ClientContext(ctx, a.httpClient)
 	}
-	token, exchangeErr := a.oauthConfig.Exchange(ctx, code, options...)
+	token, exchangeErr := a.oauthConfig.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if exchangeErr != nil {
 		return OIDCIdentity{}, errors.New("OIDC token exchange failed")
 	}

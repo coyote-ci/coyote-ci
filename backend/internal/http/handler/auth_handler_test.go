@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -22,27 +23,39 @@ type fakeOIDCAuthenticator struct {
 	denyFirstBinding bool
 	err              error
 	lastState        string
-	lastNonce        string
+	beginErr         error
 }
 
-func (f *fakeOIDCAuthenticator) AuthCodeURL(state string, nonce string) string {
-	f.lastState = state
-	f.lastNonce = nonce
-	return "/provider/auth?state=" + state
+func (f *fakeOIDCAuthenticator) Begin(context.Context, string) (auth.OIDCLoginStart, error) {
+	f.lastState = strings.Repeat("A", 43)
+	return auth.OIDCLoginStart{URL: "/provider/auth?state=" + f.lastState, State: f.lastState, BrowserBinding: strings.Repeat("Y", 43)}, f.beginErr
 }
 
-func (f *fakeOIDCAuthenticator) Exchange(_ context.Context, _ string, nonce string) (auth.OIDCIdentity, error) {
+func (f *fakeOIDCAuthenticator) SecureCookies() bool { return true }
+
+func (f *fakeOIDCAuthenticator) CompleteWithRevision(_ context.Context, path, binding string, response url.Values) (auth.ExternalIdentityEvidence, [32]byte, error) {
+	if path != "/auth/callback/google" || binding != strings.Repeat("Y", 43) || response.Get("state") != f.lastState || response.Get("code") != "code" {
+		return auth.ExternalIdentityEvidence{}, [32]byte{}, auth.ErrOIDCInvalidCallback
+	}
 	if f.err != nil {
-		return auth.OIDCIdentity{}, f.err
+		return auth.ExternalIdentityEvidence{}, [32]byte{}, f.err
 	}
-	if nonce != f.lastNonce {
-		return auth.OIDCIdentity{}, errors.New("nonce mismatch")
-	}
-	return auth.OIDCIdentity{Issuer: "https://accounts.google.com", Subject: "subject", Email: f.email, DisplayName: f.displayName,
-		Admission: domain.OIDCAdmission{OIDCAuthority: callbackAuthority, TenantVerified: !f.denyFirstBinding, EmailVerified: true}}, nil
+	return auth.ExternalIdentityEvidence{Issuer: "https://accounts.google.com", Subject: "subject", Email: f.email, DisplayName: f.displayName,
+		Admission: domain.OIDCAdmission{OIDCAuthority: callbackAuthority, TenantVerified: !f.denyFirstBinding, EmailVerified: true}}, [32]byte{1}, nil
 }
 
 var callbackAuthority = domain.OIDCAuthority{RegistrationID: "google", Tenant: "example.com"}
+
+func callbackUsers(repo repository.UserRepository) *service.UserService {
+	users := service.NewUserService(repo)
+	users.WithCatalogOIDCAdmission(nil, nil, func(ctx context.Context, evidence domain.AuthProviderAdmission, now time.Time) (domain.User, error) {
+		if evidence.Revision != ([32]byte{1}) {
+			return domain.User{}, domain.ErrApplicationConfigurationConflict
+		}
+		return repo.ResolveOIDC(ctx, evidence.Issuer, evidence.Subject, evidence.Email, evidence.DisplayName, now, evidence.OIDC)
+	})
+	return users
+}
 
 func callbackUserRepository(t *testing.T) (*memory.UserRepository, domain.OIDCApproval) {
 	t.Helper()
@@ -54,20 +67,24 @@ func callbackUserRepository(t *testing.T) (*memory.UserRepository, domain.OIDCAp
 	return repo, domain.OIDCApproval{OIDCAuthority: callbackAuthority, Method: domain.OIDCVerifiedEmail}
 }
 
-func TestAuthHandler_CallbackTenantAdmissionAndBootstrapRecovery(t *testing.T) {
+func TestAuthHandler_CallbackTenantAdmissionAndEstablishedBinding(t *testing.T) {
 	repo, approval := callbackUserRepository(t)
-	users := service.NewUserService(repo).WithOIDCAdmission(repo, func(candidate domain.OIDCApproval) bool { return candidate == approval })
+	users := callbackUsers(repo)
 	const email = "admin@example.com"
-	if err := users.BootstrapOIDCAdmins(t.Context(), map[string]struct{}{email: {}}, approval); err != nil {
+	admin, err := users.CreateUser(t.Context(), service.CreateUserInput{Email: email, GlobalRole: "admin"})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if approveErr := repo.SetOIDCApproval(t.Context(), admin.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
 	}
 	provider := &fakeOIDCAuthenticator{email: email, denyFirstBinding: true}
 	sessions := newTestSessionManager(t)
-	handler := NewAuthHandler(provider, sessions, users, AuthHandlerConfig{})
+	handler := NewDurableAuthHandler(provider, sessions, users, AuthHandlerConfig{})
 	callback := func() *httptest.ResponseRecorder {
 		login := httptest.NewRecorder()
 		handler.Login(login, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
-		request := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+provider.lastState+"&code=code", nil)
+		request := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+provider.lastState+"&code=code", nil)
 		for _, cookie := range login.Result().Cookies() {
 			request.AddCookie(cookie)
 		}
@@ -76,22 +93,22 @@ func TestAuthHandler_CallbackTenantAdmissionAndBootstrapRecovery(t *testing.T) {
 		return response
 	}
 	if response := callback(); response.Code != http.StatusForbidden {
-		t.Fatalf("out-of-tenant bootstrap first bind returned %d", response.Code)
+		t.Fatalf("out-of-tenant first bind returned %d", response.Code)
 	}
 	provider.denyFirstBinding = false
 	if response := callback(); response.Code != http.StatusFound {
-		t.Fatalf("eligible bootstrap first bind returned %d", response.Code)
+		t.Fatalf("eligible first bind returned %d", response.Code)
 	}
 	provider.denyFirstBinding = true
 	provider.email = ""
 	if response := callback(); response.Code != http.StatusFound {
-		t.Fatalf("established recovery admin returned %d", response.Code)
+		t.Fatalf("established ordinary admin returned %d", response.Code)
 	}
 }
 
 func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 	repo, approval := callbackUserRepository(t)
-	userService := service.NewUserService(callbackSnapshotRepository{UserRepository: repo})
+	userService := callbackUsers(callbackSnapshotRepository{UserRepository: repo})
 	sessions := newTestSessionManager(t)
 	displayName := "Admin User"
 	fakeOIDC := &fakeOIDCAuthenticator{email: "ADMIN@example.com", displayName: &displayName}
@@ -102,7 +119,7 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 	if approveErr := repo.SetOIDCApproval(t.Context(), created.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
 		t.Fatal(approveErr)
 	}
-	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
+	h := NewDurableAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
 	loginRes := httptest.NewRecorder()
 	h.Login(loginRes, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
@@ -110,7 +127,7 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 		t.Fatalf("expected login redirect, got %d", loginRes.Code)
 	}
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+fakeOIDC.lastState+"&code=code", nil)
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -163,14 +180,14 @@ func (repo callbackSnapshotRepository) GetByID(ctx context.Context, id string) (
 }
 
 func TestAuthHandler_CallbackRejectsUnknownUserWithoutSession(t *testing.T) {
-	userService := service.NewUserService(memory.NewUserRepository())
+	userService := callbackUsers(memory.NewUserRepository())
 	sessions := newTestSessionManager(t)
 	fakeOIDC := &fakeOIDCAuthenticator{email: "unknown@example.com"}
-	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
+	h := NewDurableAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
 	loginRes := httptest.NewRecorder()
 	h.Login(loginRes, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+fakeOIDC.lastState+"&code=code", nil)
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -199,7 +216,7 @@ func TestAuthHandler_CallbackRejectsUnknownUserWithoutSession(t *testing.T) {
 
 func TestAuthHandler_CallbackRedirectsConfiguredFrontend(t *testing.T) {
 	repo, approval := callbackUserRepository(t)
-	userService := service.NewUserService(repo)
+	userService := callbackUsers(repo)
 	user, createErr := userService.CreateUser(context.Background(), service.CreateUserInput{Email: "user@example.com"})
 	if createErr != nil {
 		t.Fatalf("preauthorize user failed: %v", createErr)
@@ -209,14 +226,14 @@ func TestAuthHandler_CallbackRedirectsConfiguredFrontend(t *testing.T) {
 	}
 	sessions := newTestSessionManager(t)
 	fakeOIDC := &fakeOIDCAuthenticator{email: "user@example.com"}
-	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{
+	h := NewDurableAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{
 		PostLoginRedirectURL: "http://localhost:3000/",
 	})
 
 	loginRes := httptest.NewRecorder()
 	h.Login(loginRes, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+fakeOIDC.lastState+"&code=code", nil)
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -234,12 +251,12 @@ func TestAuthHandler_CallbackRejectsInvalidState(t *testing.T) {
 	userService := service.NewUserService(memory.NewUserRepository())
 	sessions := newTestSessionManager(t)
 	fakeOIDC := &fakeOIDCAuthenticator{email: "user@example.com"}
-	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
+	h := NewDurableAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
 	loginRes := httptest.NewRecorder()
 	h.Login(loginRes, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state=wrong&code=code", nil)
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state=wrong&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -251,7 +268,7 @@ func TestAuthHandler_CallbackRejectsInvalidState(t *testing.T) {
 }
 
 func TestAuthHandler_LoginRejectsUnconfiguredAuth(t *testing.T) {
-	h := NewAuthHandler(nil, nil, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
+	h := NewDurableAuthHandler(nil, nil, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
 	response := httptest.NewRecorder()
 
 	h.Login(response, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
@@ -260,8 +277,8 @@ func TestAuthHandler_LoginRejectsUnconfiguredAuth(t *testing.T) {
 	}
 }
 
-func TestAuthHandler_LoginRejectsSessionStartFailure(t *testing.T) {
-	h := NewAuthHandler(&fakeOIDCAuthenticator{}, stubSessionManager{createAuthRequestErr: errors.New("boom")}, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
+func TestAuthHandler_LoginRejectsAttemptStartFailure(t *testing.T) {
+	h := NewDurableAuthHandler(&fakeOIDCAuthenticator{beginErr: errors.New("persist failed")}, nil, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
 	response := httptest.NewRecorder()
 
 	h.Login(response, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
@@ -271,25 +288,51 @@ func TestAuthHandler_LoginRejectsSessionStartFailure(t *testing.T) {
 }
 
 func TestAuthHandler_CallbackRequiresStateAndCode(t *testing.T) {
-	h := NewAuthHandler(&fakeOIDCAuthenticator{}, newTestSessionManager(t), service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
+	h := NewDurableAuthHandler(&fakeOIDCAuthenticator{}, newTestSessionManager(t), service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
 	response := httptest.NewRecorder()
 
-	h.Callback(response, httptest.NewRequest(http.MethodGet, "/auth/callback", nil))
+	h.Callback(response, httptest.NewRequest(http.MethodGet, "/auth/callback/google", nil))
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, response.Code)
 	}
 }
 
+func TestAuthHandler_CallbackRequiresCatalogAdmission(t *testing.T) {
+	repo, approval := callbackUserRepository(t)
+	users := service.NewUserService(repo)
+	const email = "invited@example.com"
+	user, err := users.CreateUser(t.Context(), service.CreateUserInput{Email: email, GlobalRole: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approveErr := repo.SetOIDCApproval(t.Context(), user.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	provider := &fakeOIDCAuthenticator{email: email}
+	handler := NewDurableAuthHandler(provider, newTestSessionManager(t), users, AuthHandlerConfig{})
+	login := httptest.NewRecorder()
+	handler.Login(login, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+	callback := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+provider.lastState+"&code=code", nil)
+	for _, cookie := range login.Result().Cookies() {
+		callback.AddCookie(cookie)
+	}
+	response := httptest.NewRecorder()
+	handler.Callback(response, callback)
+	if response.Code != http.StatusForbidden || len(response.Result().Cookies()) != 1 || response.Result().Cookies()[0].MaxAge != -1 {
+		t.Fatalf("callback bypassed catalog admission: status=%d", response.Code)
+	}
+}
+
 func TestAuthHandler_CallbackRejectsUnapprovedIdentityWithoutEmail(t *testing.T) {
-	userService := service.NewUserService(memory.NewUserRepository())
+	userService := callbackUsers(memory.NewUserRepository())
 	sessions := newTestSessionManager(t)
 	fakeOIDC := &fakeOIDCAuthenticator{}
-	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
+	h := NewDurableAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
 	loginRes := httptest.NewRecorder()
 	h.Login(loginRes, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+fakeOIDC.lastState+"&code=code", nil)
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -303,13 +346,13 @@ func TestAuthHandler_CallbackRejectsUnapprovedIdentityWithoutEmail(t *testing.T)
 func TestAuthHandler_CallbackConcealsProviderError(t *testing.T) {
 	userService := service.NewUserService(memory.NewUserRepository())
 	sessions := newTestSessionManager(t)
-	fakeOIDC := &fakeOIDCAuthenticator{err: errors.New("private provider error")}
-	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
+	fakeOIDC := &fakeOIDCAuthenticator{err: errors.Join(auth.ErrOIDCLoginFailed, errors.New("private provider error"))}
+	h := NewDurableAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
 	loginRes := httptest.NewRecorder()
 	h.Login(loginRes, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+fakeOIDC.lastState+"&code=code", nil)
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -323,17 +366,17 @@ func TestAuthHandler_CallbackConcealsProviderError(t *testing.T) {
 	}
 }
 
-func TestAuthHandler_CallbackRejectsNonceMismatch(t *testing.T) {
+func TestAuthHandler_CallbackRejectsInvalidProviderProof(t *testing.T) {
 	userService := service.NewUserService(memory.NewUserRepository())
 	sessions := newTestSessionManager(t)
 	fakeOIDC := &fakeOIDCAuthenticator{email: "user@example.com"}
-	h := NewAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
+	h := NewDurableAuthHandler(fakeOIDC, sessions, userService, AuthHandlerConfig{})
 
 	loginRes := httptest.NewRecorder()
 	h.Login(loginRes, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
-	fakeOIDC.lastNonce = "different-nonce"
+	fakeOIDC.err = auth.ErrOIDCLoginFailed
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+fakeOIDC.lastState+"&code=code", nil)
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -349,7 +392,7 @@ func TestAuthHandler_CallbackRejectsNonceMismatch(t *testing.T) {
 
 func TestAuthHandler_LogoutClearsSession(t *testing.T) {
 	sessions := newTestSessionManager(t)
-	h := NewAuthHandler(&fakeOIDCAuthenticator{}, sessions, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
+	h := NewDurableAuthHandler(&fakeOIDCAuthenticator{}, sessions, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{})
 
 	res := httptest.NewRecorder()
 	h.Logout(res, httptest.NewRequest(http.MethodPost, "/auth/logout", nil))
@@ -363,7 +406,7 @@ func TestAuthHandler_LogoutClearsSession(t *testing.T) {
 
 func TestAuthHandler_LogoutRedirectsHTMLClients(t *testing.T) {
 	sessions := newTestSessionManager(t)
-	h := NewAuthHandler(&fakeOIDCAuthenticator{}, sessions, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{PostLogoutRedirectURL: "/signed-out"})
+	h := NewDurableAuthHandler(&fakeOIDCAuthenticator{}, sessions, service.NewUserService(memory.NewUserRepository()), AuthHandlerConfig{PostLogoutRedirectURL: "/signed-out"})
 	request := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
 	request.Header.Set("Accept", "text/html")
 	response := httptest.NewRecorder()
@@ -384,29 +427,4 @@ func newTestSessionManager(t *testing.T) *auth.CookieSessionManager {
 		t.Fatalf("create session manager failed: %v", err)
 	}
 	return sessions
-}
-
-type stubSessionManager struct {
-	createAuthRequestErr error
-	verifyAuthRequestErr error
-	createSessionErr     error
-	clearCalled          bool
-}
-
-func (s stubSessionManager) CreateSession(_ http.ResponseWriter, _ string, _ int64) error {
-	return s.createSessionErr
-}
-
-func (s stubSessionManager) ClearSession(_ http.ResponseWriter) {}
-
-func (s stubSessionManager) Session(_ *http.Request) (auth.Session, error) {
-	return auth.Session{}, auth.ErrSessionNotFound
-}
-
-func (s stubSessionManager) CreateAuthRequest(_ http.ResponseWriter, _ string, _ string) error {
-	return s.createAuthRequestErr
-}
-
-func (s stubSessionManager) VerifyAuthRequest(_ http.ResponseWriter, _ *http.Request, _ string) (string, error) {
-	return "", s.verifyAuthRequestErr
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -45,8 +44,7 @@ type ExternalIdentityEvidence struct {
 
 type oidcLoginProvider struct {
 	OIDCProviderRegistration
-	authenticator loginProvider
-	build         func(context.Context) (loginProvider, error)
+	build func(context.Context) (loginProvider, error)
 }
 
 const maxCachedOIDCAdapters = 32
@@ -116,7 +114,6 @@ type OIDCLoginFlow struct {
 	loginPaths    map[string]int
 	callbackPaths map[string]int
 	secureCookies bool
-	legacy        bool
 	resolve       func(context.Context) (*OIDCLoginFlow, error)
 	revision      [32]byte
 	adapters      *oidcAdapterCache
@@ -126,38 +123,6 @@ type OIDCLoginStart struct {
 	URL            string
 	State          string
 	BrowserBinding string
-}
-
-func NewOIDCLoginFlow(ctx context.Context, configs []OIDCProviderConfig, publicURL string, legacy bool, store OIDCLoginStore) (*OIDCLoginFlow, error) {
-	registrations, err := ValidateOIDCProviders(configs, publicURL, legacy)
-	if err != nil {
-		return nil, err
-	}
-	if store == nil {
-		return nil, errors.New("OIDC login requires a request store")
-	}
-	flow := &OIDCLoginFlow{store: store, loginPaths: map[string]int{"/auth/login": 0}, callbackPaths: make(map[string]int),
-		secureCookies: strings.HasPrefix(registrations[0].CallbackURI, "https://"), legacy: legacy}
-	for index, registration := range registrations {
-		cfg := configs[index].OIDCConfig
-		var provider loginProvider
-		if registration.Kind() == ProviderKindGitHub {
-			provider = newGitHubOAuthProvider(cfg.ClientID, cfg.ClientSecret, registration.CallbackURI, registration.Pin().OIDCAuthority)
-		} else {
-			discoveryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			var providerErr error
-			provider, providerErr = NewOIDCAuthenticator(discoveryCtx, cfg)
-			cancel()
-			if providerErr != nil {
-				return nil, fmt.Errorf("OIDC provider %s: %w", registration.Info.ID, providerErr)
-			}
-		}
-		callback, _ := url.Parse(registration.CallbackURI)
-		flow.loginPaths[registration.Info.LoginURL] = index
-		flow.callbackPaths[callback.Path] = index
-		flow.providers = append(flow.providers, oidcLoginProvider{OIDCProviderRegistration: registration, authenticator: provider})
-	}
-	return flow, nil
 }
 
 func NewDynamicOIDCLoginFlow(publicURL string, resolve func(context.Context) (*OIDCLoginFlow, error)) *OIDCLoginFlow {
@@ -176,23 +141,19 @@ func NewCatalogOIDCLoginFlow(configs []OIDCProviderConfig, registrations []OIDCP
 		flow.callbackPaths[callback.Path] = index
 		flow.providers = append(flow.providers, oidcLoginProvider{OIDCProviderRegistration: registration, build: func(ctx context.Context) (loginProvider, error) {
 			if registration.Kind() == ProviderKindGitHub {
-				provider := newGitHubOAuthProvider(cfg.ClientID, cfg.ClientSecret, registration.CallbackURI, registration.Pin().OIDCAuthority)
 				client, _, err := (OIDCOutboundPolicy{ExtraOrigins: []string{"https://api.github.com"}}).client("https://github.com")
 				if err != nil {
 					return nil, err
 				}
-				provider.client = client
-				return provider, nil
+				return newGitHubOAuthProvider(cfg.ClientID, cfg.ClientSecret, registration.CallbackURI, registration.Pin().OIDCAuthority, client), nil
 			}
-			return newOIDCAuthenticator(ctx, cfg, &outbound)
+			return newOIDCAuthenticator(ctx, cfg, outbound)
 		}})
 	}
 	return flow
 }
 
 func (f *OIDCLoginFlow) CatalogRevision() [32]byte { return f.revision }
-
-func (f *OIDCLoginFlow) IsDynamic() bool { return f.resolve != nil }
 
 func (f *OIDCLoginFlow) Snapshot(ctx context.Context) (*OIDCLoginFlow, error) {
 	if f.resolve != nil {
@@ -223,9 +184,6 @@ func (f *OIDCLoginFlow) DiscoverVerificationEndpoints(ctx context.Context) (map[
 }
 
 func (p oidcLoginProvider) adapter(ctx context.Context, cache *oidcAdapterCache) (loginProvider, error) {
-	if p.build == nil {
-		return p.authenticator, nil
-	}
 	if cache == nil {
 		return p.build(ctx)
 	}
@@ -245,13 +203,6 @@ func (f *OIDCLoginFlow) Registration(id string) (OIDCRegistration, bool) {
 		if provider.Info.ID == id {
 			return provider.OIDCRegistration, true
 		}
-	}
-	return OIDCRegistration{}, false
-}
-
-func (f *OIDCLoginFlow) LegacyRegistration() (OIDCRegistration, bool) {
-	if f.legacy {
-		return f.providers[0].OIDCRegistration, true
 	}
 	return OIDCRegistration{}, false
 }

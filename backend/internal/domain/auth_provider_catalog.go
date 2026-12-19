@@ -68,37 +68,18 @@ func (catalog AuthProviderCatalog) CredentialSlots() (map[string]bool, error) {
 type AuthProviderRevisionPolicy struct {
 	Application bool
 	Epoch       int64
-	Generation  string
-	Cutover     bool
 }
 
 func (policy AuthProviderRevisionPolicy) Token(group uuid.UUID, revision int64, ownership ApplicationConfigurationOwnership) ([32]byte, error) {
-	source, generation := "recovery", policy.Generation
-	if policy.Cutover && !policy.Application {
-		if ownership.ActivationEpoch > policy.Epoch {
-			return [32]byte{}, ErrApplicationConfigurationInvalid
-		}
-		source = "local-recovery"
-	} else if policy.Application {
-		source = "deployment"
-		if ownership.ActivationEpoch > policy.Epoch {
-			return [32]byte{}, ErrApplicationConfigurationInvalid
-		}
-		if ownership.Owner == ApplicationConfigurationApplication && ownership.ActivationEpoch == policy.Epoch {
-			source, generation = "application", ""
-		}
-		if policy.Cutover {
-			source = "cutover-" + source
-		}
-	} else {
-		group, revision, ownership = uuid.Nil, 0, ApplicationConfigurationOwnership{}
+	if ownership.ActivationEpoch > policy.Epoch {
+		return [32]byte{}, ErrApplicationConfigurationInvalid
 	}
 	encoded, _ := json.Marshal(struct {
-		Source, Generation string
-		Group              uuid.UUID
-		Revision, Epoch    int64
-		Ownership          ApplicationConfigurationOwnership
-	}{source, generation, group, revision, policy.Epoch, ownership})
+		Application     bool
+		Group           uuid.UUID
+		Revision, Epoch int64
+		Ownership       ApplicationConfigurationOwnership
+	}{policy.Application, group, revision, policy.Epoch, ownership})
 	return sha256.Sum256(encoded), nil
 }
 

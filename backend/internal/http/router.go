@@ -261,7 +261,6 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 			}
 		}
 		if ordinaryOIDC {
-			r.Get("/auth/callback", callback)
 			r.Post("/auth/logout", cfg.authHandler.Logout)
 		}
 		r.Get("/auth/callback/{registrationID}", callback)

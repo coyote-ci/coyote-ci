@@ -62,7 +62,7 @@ func newRESTOperationPolicies() operationPolicies {
 	}}
 	for method, patterns := range map[string][]string{
 		nethttp.MethodGet: {
-			"/health", "/healthz", "/auth/login", "/auth/callback", "/api/health", "/api/healthz",
+			"/health", "/healthz", "/auth/login", "/api/health", "/api/healthz",
 			"/auth/login/{registrationID}", "/auth/callback/{registrationID}",
 			"/api/auth/config", "/api/public/projects", "/api/public/projects/{slug}",
 			"/api/public/projects/{slug}/builds", "/api/public/projects/{slug}/builds/{buildID}",

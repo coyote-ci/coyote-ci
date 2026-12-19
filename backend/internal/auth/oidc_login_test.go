@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -43,22 +42,37 @@ func oidcTestConfig(id, issuer, route string) OIDCProviderConfig {
 		ClientID: "client-id", ClientSecret: "client-secret", RedirectURL: "https://ci.example/auth/callback" + route}}
 }
 
-func TestOIDCRegistryValidation(t *testing.T) {
-	first := oidcTestConfig("default", googleOIDCIssuer, "")
-	second := oidcTestConfig("custom", "https://id.example/realm", "/custom")
-	providers, err := ValidateOIDCProviders([]OIDCProviderConfig{first}, "", true)
-	if err != nil || providers[0].Info.LoginURL != "/auth/login" || providers[0].CallbackURI != first.RedirectURL {
-		t.Fatalf("unexpected legacy Google configuration: %v", err)
+func newTestCatalogFlow(t *testing.T, configs []OIDCProviderConfig, revision byte, store OIDCLoginStore) *OIDCLoginFlow {
+	t.Helper()
+	const origin = "https://ci.example"
+	registrations, err := ValidateOIDCProviders(configs, origin)
+	if err != nil {
+		t.Fatal(err)
 	}
-	legacyRevision := providers[0].Revision
-	first.Kind = ProviderKindOIDC
-	providers, err = ValidateOIDCProviders([]OIDCProviderConfig{first, second}, "https://ci.example", false)
+	flow := NewCatalogOIDCLoginFlow(configs, registrations, [32]byte{revision}, store, OIDCOutboundPolicy{})
+	for index, registration := range registrations {
+		provider := &flow.providers[index]
+		var adapter loginProvider
+		var buildErr error
+		if registration.Kind() == ProviderKindGitHub {
+			adapter, buildErr = provider.build(t.Context())
+		} else {
+			adapter, buildErr = newTestOIDCAuthenticator(t.Context(), configs[index].OIDCConfig)
+		}
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		provider.build = func(context.Context) (loginProvider, error) { return adapter, nil }
+	}
+	return flow
+}
+
+func TestOIDCRegistryValidation(t *testing.T) {
+	first := oidcTestConfig("default", googleOIDCIssuer, "/default")
+	second := oidcTestConfig("custom", "https://id.example/realm", "/custom")
+	providers, err := ValidateOIDCProviders([]OIDCProviderConfig{first, second}, "https://ci.example")
 	if err != nil || providers[0].Info.LoginURL != "/auth/login/default" || providers[1].Info.LoginURL != "/auth/login/custom" {
 		t.Fatalf("unexpected multi-provider configuration: %v", err)
-	}
-	if providers[0].Revision != legacyRevision || hex.EncodeToString(legacyRevision[:]) != "609c227e3d076b257ce55c5337743ee41600518789a76368868dcd9d5ba4df48" ||
-		hex.EncodeToString(providers[1].Revision[:]) != "100930ae79791c932c126d46a3b1e9c5f318c05dcd4b2de84c5464aadda7d4c4" {
-		t.Fatal("OIDC attempt revisions changed across the provider extraction or legacy-to-registry transition")
 	}
 	for _, test := range []struct {
 		name   string
@@ -67,6 +81,7 @@ func TestOIDCRegistryValidation(t *testing.T) {
 		{"duplicate ID", func(cfg *OIDCProviderConfig) { cfg.Registration.ID = "default" }},
 		{"duplicate issuer", func(cfg *OIDCProviderConfig) { cfg.Registration.IssuerURL = googleOIDCIssuer }},
 		{"duplicate callback", func(cfg *OIDCProviderConfig) { cfg.RedirectURL = first.RedirectURL }},
+		{"unqualified callback", func(cfg *OIDCProviderConfig) { cfg.RedirectURL = "https://ci.example/auth/callback" }},
 		{"missing ID", func(cfg *OIDCProviderConfig) { cfg.Registration.ID = "" }},
 		{"unknown scope set", func(cfg *OIDCProviderConfig) { cfg.Scopes = []string{"email"} }},
 		{"cross origin callback", func(cfg *OIDCProviderConfig) { cfg.RedirectURL = "https://elsewhere.example/auth/callback/custom" }},
@@ -76,7 +91,7 @@ func TestOIDCRegistryValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			candidate := second
 			test.change(&candidate)
-			if _, validateErr := ValidateOIDCProviders([]OIDCProviderConfig{first, candidate}, "https://ci.example", false); validateErr == nil {
+			if _, validateErr := ValidateOIDCProviders([]OIDCProviderConfig{first, candidate}, "https://ci.example"); validateErr == nil {
 				t.Fatal("accepted invalid registry")
 			}
 		})
@@ -87,7 +102,7 @@ func TestGitHubRegistryAndApproval(t *testing.T) {
 	const origin = "https://ci.example"
 	github := oidcTestConfig("github", "", "/github")
 	github.Kind = ProviderKindGitHub
-	registrations, err := ValidateOIDCProviders([]OIDCProviderConfig{github}, origin, false)
+	registrations, err := ValidateOIDCProviders([]OIDCProviderConfig{github}, origin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,16 +111,11 @@ func TestGitHubRegistryAndApproval(t *testing.T) {
 	if registration.Kind() != ProviderKindGitHub || pin.Issuer != githubIdentityNamespace || pin.Tenant != githubIdentityNamespace || registration.Info.LoginURL != "/auth/login/github" || len(registration.DirectoryIssuers()) != 0 {
 		t.Fatalf("unexpected GitHub registration: %+v", registration)
 	}
-	for _, change := range []func(*OIDCProviderConfig){
-		func(cfg *OIDCProviderConfig) { cfg.ClientID = "other-client" },
-		func(cfg *OIDCProviderConfig) { cfg.Revision = "new-epoch" },
-	} {
-		changed := github
-		change(&changed)
-		updated, updateErr := ValidateOIDCProviders([]OIDCProviderConfig{changed}, origin, false)
-		if updateErr != nil || updated[0].Revision == registration.Revision || updated[0].Pin() != pin {
-			t.Fatalf("configuration change did not invalidate attempts without changing the pin: %v", updateErr)
-		}
+	changed := github
+	changed.ClientID = "other-client"
+	updated, updateErr := ValidateOIDCProviders([]OIDCProviderConfig{changed}, origin)
+	if updateErr != nil || updated[0].Pin() != pin {
+		t.Fatalf("client ID change altered the authority pin: %v", updateErr)
 	}
 	for _, test := range []struct {
 		name   string
@@ -127,13 +137,10 @@ func TestGitHubRegistryAndApproval(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			candidate := github
 			test.change(&candidate)
-			if _, invalidErr := ValidateOIDCProviders([]OIDCProviderConfig{candidate}, origin, false); invalidErr == nil {
+			if _, invalidErr := ValidateOIDCProviders([]OIDCProviderConfig{candidate}, origin); invalidErr == nil {
 				t.Fatal("accepted invalid provider")
 			}
 		})
-	}
-	if _, legacyErr := ValidateOIDCProviders([]OIDCProviderConfig{github}, origin, true); legacyErr == nil {
-		t.Fatal("accepted GitHub in legacy mode")
 	}
 	approval := domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCExactSubject, Issuer: pin.Issuer, Subject: "9223372036854775807"}
 	if !registration.ValidateApproval(approval) {
@@ -177,7 +184,7 @@ func TestOIDCDynamicAdapterCache(t *testing.T) {
 	const origin = "https://ci.example"
 	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
 	configs := []OIDCProviderConfig{oidcTestConfig("first", googleOIDCIssuer, "/first"), oidcTestConfig("second", "https://id.example", "/second")}
-	registrations, err := ValidateOIDCProviders(configs, origin, false)
+	registrations, err := ValidateOIDCProviders(configs, origin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,16 +387,10 @@ func TestOIDCLoginFlowDispatchesThroughProvider(t *testing.T) {
 	issuer, stop := newTestOIDCProvider(t, true, nil)
 	t.Cleanup(stop)
 	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
-	flow, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{oidcTestConfig("default", issuer, "")}, "", true, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, beginErr := flow.Begin(t.Context(), "/auth/login/default"); !errors.Is(beginErr, ErrOIDCProviderUnavailable) {
-		t.Fatalf("legacy named login returned %v", beginErr)
-	}
+	flow := newTestCatalogFlow(t, []OIDCProviderConfig{oidcTestConfig("default", issuer, "/default")}, 1, store)
 	var state, nonce, verifier string
 	var validations, exchanges int
-	flow.providers[0].authenticator = testLoginProvider{
+	provider := testLoginProvider{
 		authorize: func(sentState, sentNonce, sentVerifier string) string {
 			state, nonce, verifier = sentState, sentNonce, sentVerifier
 			return "https://id.example/authorize"
@@ -406,6 +407,7 @@ func TestOIDCLoginFlowDispatchesThroughProvider(t *testing.T) {
 			return ExternalIdentityEvidence{}, errors.New("provider verification failed")
 		},
 	}
+	flow.providers[0].build = func(context.Context) (loginProvider, error) { return provider, nil }
 	for _, test := range []struct {
 		parameter string
 		want      error
@@ -416,14 +418,14 @@ func TestOIDCLoginFlowDispatchesThroughProvider(t *testing.T) {
 	} {
 		attempt, beginErr := flow.Begin(t.Context(), "/auth/login")
 		if beginErr != nil || attempt.URL != "https://id.example/authorize" || attempt.State != state || nonce == "" || verifier == "" {
-			t.Fatalf("legacy login did not delegate authorization URL: %v", beginErr)
+			t.Fatalf("default login did not delegate authorization URL: %v", beginErr)
 		}
 		query := url.Values{"state": {state}, "code": {"test-code"}, "provider_parameter": {test.parameter}}
 		before := validations
-		if _, callbackErr := flow.Complete(t.Context(), "/auth/callback", attempt.BrowserBinding, query); !errors.Is(callbackErr, test.want) || validations != before+1 || exchanges != test.exchanges {
+		if _, callbackErr := flow.Complete(t.Context(), "/auth/callback/default", attempt.BrowserBinding, query); !errors.Is(callbackErr, test.want) || validations != before+1 || exchanges != test.exchanges {
 			t.Fatalf("callback returned %v; wanted %v with %d exchanges, got %d", callbackErr, test.want, test.exchanges, exchanges)
 		}
-		if _, replayErr := flow.Complete(t.Context(), "/auth/callback", attempt.BrowserBinding, query); !errors.Is(replayErr, ErrOIDCInvalidCallback) || validations != before+1 || exchanges != test.exchanges {
+		if _, replayErr := flow.Complete(t.Context(), "/auth/callback/default", attempt.BrowserBinding, query); !errors.Is(replayErr, ErrOIDCInvalidCallback) || validations != before+1 || exchanges != test.exchanges {
 			t.Fatalf("replayed callback reached provider or returned the wrong error: %v", replayErr)
 		}
 	}
@@ -446,15 +448,7 @@ func TestOIDCLoginFlowCorrelationAndProtocol(t *testing.T) {
 	t.Cleanup(stopOther)
 	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
 	configs := []OIDCProviderConfig{oidcTestConfig("other", otherIssuer, "/other"), oidcTestConfig("custom", issuer, "/custom")}
-	newFlow := func(configs []OIDCProviderConfig) *OIDCLoginFlow {
-		t.Helper()
-		flow, err := NewOIDCLoginFlow(t.Context(), configs, "https://ci.example", false, store)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return flow
-	}
-	flow := newFlow(configs)
+	flow := newTestCatalogFlow(t, configs, 1, store)
 	begin := func() (OIDCLoginStart, url.Values) {
 		t.Helper()
 		attempt, err := flow.Begin(t.Context(), "/auth/login/custom")
@@ -489,11 +483,11 @@ func TestOIDCLoginFlowCorrelationAndProtocol(t *testing.T) {
 	second, secondResponse := begin()
 	reject(flow, "/auth/callback/other", first.BrowserBinding, firstResponse, ErrOIDCInvalidCallback)
 	reject(flow, callback, second.BrowserBinding, firstResponse, ErrOIDCInvalidCallback)
-	retired := newFlow(configs[:1])
+	retired := newTestCatalogFlow(t, configs[:1], 2, store)
 	reject(retired, callback, first.BrowserBinding, firstResponse, ErrOIDCProviderUnavailable)
 	drifted := slices.Clone(configs)
 	drifted[1].ClientID = "replacement-client"
-	reject(newFlow(drifted), callback, first.BrowserBinding, firstResponse, ErrOIDCInvalidCallback)
+	reject(newTestCatalogFlow(t, drifted, 3, store), callback, first.BrowserBinding, firstResponse, ErrOIDCInvalidCallback)
 	for _, attempt := range []struct {
 		start OIDCLoginStart
 		query url.Values
@@ -545,10 +539,7 @@ func TestOIDCCandidateVerificationProtocol(t *testing.T) {
 	})
 	t.Cleanup(stop)
 	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
-	flow, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{oidcTestConfig("custom", issuer, "/custom")}, "https://ci.example", false, store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	flow := newTestCatalogFlow(t, []OIDCProviderConfig{oidcTestConfig("custom", issuer, "/custom")}, 1, store)
 	id := uuid.New()
 	start, err := flow.BeginVerification(t.Context(), id, "custom")
 	if err != nil {
@@ -633,11 +624,12 @@ func TestOIDCCandidateVerificationGitHub(t *testing.T) {
 	config := oidcTestConfig("github", "", "/github")
 	config.Kind = ProviderKindGitHub
 	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
-	flow, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{config}, "https://ci.example", false, store)
-	if err != nil {
-		t.Fatal(err)
+	flow := newTestCatalogFlow(t, []OIDCProviderConfig{config}, 1, store)
+	login, buildErr := flow.providers[0].adapter(t.Context(), nil)
+	if buildErr != nil {
+		t.Fatal(buildErr)
 	}
-	adapter, ok := flow.providers[0].authenticator.(*githubOAuthProvider)
+	adapter, ok := login.(*githubOAuthProvider)
 	if !ok {
 		t.Fatal("expected GitHub adapter")
 	}
@@ -703,7 +695,7 @@ func TestOIDCAuthorizationCodeTokenValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			issuer, stop := newTestOIDCProvider(t, true, func(claims map[string]any) { claims[test.claim] = test.value })
 			t.Cleanup(stop)
-			provider, err := NewOIDCAuthenticator(t.Context(), oidcTestConfig("test", issuer, "/test").OIDCConfig)
+			provider, err := newTestOIDCAuthenticator(t.Context(), oidcTestConfig("test", issuer, "/test").OIDCConfig)
 			if err != nil {
 				t.Fatal(err)
 			}

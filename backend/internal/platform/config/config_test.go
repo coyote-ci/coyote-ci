@@ -50,35 +50,6 @@ func TestLoadServiceAccountCredentials(t *testing.T) {
 	}
 }
 
-func TestLoadSessionCookieSecure(t *testing.T) {
-	for _, test := range []struct {
-		name, publicURL, legacyCallback, override string
-		registry, secure                          bool
-	}{
-		{name: "registry HTTP loopback", publicURL: "http://127.0.0.2:3000", registry: true},
-		{name: "registry IPv6 loopback ignores legacy HTTPS callback", publicURL: "http://[::1]:3000", legacyCallback: "https://old.example/auth/callback", registry: true},
-		{name: "registry HTTPS ignores legacy HTTP callback", publicURL: "https://ci.example", legacyCallback: "http://localhost:3000/auth/callback", registry: true, secure: true},
-		{name: "registry explicit true", publicURL: "http://localhost:3000", override: "true", registry: true, secure: true},
-		{name: "registry explicit false", publicURL: "https://ci.example", override: "false", registry: true},
-		{name: "legacy HTTP callback", publicURL: "https://ci.example", legacyCallback: "http://localhost:3000/auth/callback"},
-		{name: "legacy secure fallback", secure: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			providers := ""
-			if test.registry {
-				providers = `[{"id":"work","callback_uri":"` + test.publicURL + `/auth/callback/work"}]`
-			}
-			t.Setenv("OIDC_PROVIDERS", providers)
-			t.Setenv("COYOTE_PUBLIC_URL", test.publicURL)
-			t.Setenv("OIDC_REDIRECT_URL", test.legacyCallback)
-			t.Setenv("SESSION_COOKIE_SECURE", test.override)
-			if got := Load().SessionCookieSecure; got != test.secure {
-				t.Fatalf("SessionCookieSecure = %t, want %t", got, test.secure)
-			}
-		})
-	}
-}
-
 func TestLoad(t *testing.T) {
 	defaultWorkspaceRoot := filepath.Join(os.TempDir(), "coyote-builds")
 	defaultCacheRoot := filepath.Join(os.TempDir(), "coyote-cache")
@@ -170,9 +141,7 @@ func TestLoad(t *testing.T) {
 				GitHubWebhookSecret:                    "",
 				GitHubStatusToken:                      "",
 				AuthMode:                               "disabled",
-				OIDCScopes:                             "openid email profile",
 				SessionCookieName:                      "coyote_session",
-				SessionCookieSecure:                    true,
 				SessionCookieSameSite:                  "lax",
 				AuthPostLoginRedirectURL:               "",
 				AuthPostLogoutRedirectURL:              "",
@@ -223,15 +192,6 @@ func TestLoad(t *testing.T) {
 				"GITHUB_WEBHOOK_SECRET":                              "github-secret",
 				"AUTH_MODE":                                          "header",
 				"BOOTSTRAP_ADMIN_EMAILS":                             "Admin@Example.com,ops@example.com",
-				"OIDC_ISSUER_URL":                                    "https://accounts.google.com",
-				"OIDC_REGISTRATION_ID":                               "example-oidc",
-				"OIDC_GOOGLE_HOSTED_DOMAIN":                          "example.com",
-				"OIDC_DIRECTORY_TENANT_ID":                           "C0123abc",
-				"OIDC_CLIENT_ID":                                     "coyote",
-				"OIDC_CLIENT_SECRET":                                 "secret",
-				"OIDC_CLIENT_SECRET_FILE":                            "/run/secrets/coyote/oidc-client-secret",
-				"OIDC_REDIRECT_URL":                                  "http://localhost:8080/auth/callback",
-				"OIDC_SCOPES":                                        "openid email",
 				"SESSION_SECRET":                                     "session-secret",
 				"SESSION_SECRET_FILE":                                "/run/secrets/coyote/session-secret",
 				"SESSION_COOKIE_NAME":                                "custom_session",
@@ -282,19 +242,9 @@ func TestLoad(t *testing.T) {
 				GitHubStatusToken:                      "",
 				AuthMode:                               "header",
 				BootstrapAdminEmails:                   "Admin@Example.com,ops@example.com",
-				OIDCIssuerURL:                          "https://accounts.google.com",
-				OIDCRegistrationID:                     "example-oidc",
-				OIDCGoogleHostedDomain:                 "example.com",
-				OIDCDirectoryTenantID:                  "C0123abc",
-				OIDCClientID:                           "coyote",
-				OIDCClientSecret:                       "secret",
-				OIDCClientSecretFile:                   "/run/secrets/coyote/oidc-client-secret",
-				OIDCRedirectURL:                        "http://localhost:8080/auth/callback",
-				OIDCScopes:                             "openid email",
 				SessionSecret:                          "session-secret",
 				SessionSecretFile:                      "/run/secrets/coyote/session-secret",
 				SessionCookieName:                      "custom_session",
-				SessionCookieSecure:                    false,
 				SessionCookieSameSite:                  "strict",
 				AuthPostLoginRedirectURL:               "http://localhost:3000/",
 				AuthPostLogoutRedirectURL:              "http://localhost:3000/",
@@ -382,9 +332,7 @@ func TestLoad(t *testing.T) {
 				GitHubWebhookSecret:                    "",
 				GitHubStatusToken:                      "",
 				AuthMode:                               "disabled",
-				OIDCScopes:                             "openid email profile",
 				SessionCookieName:                      "coyote_session",
-				SessionCookieSecure:                    true,
 				SessionCookieSameSite:                  "lax",
 				AuthPostLoginRedirectURL:               "",
 				AuthPostLogoutRedirectURL:              "",
@@ -453,9 +401,7 @@ func TestLoad(t *testing.T) {
 				GitHubWebhookSecret:                    "",
 				GitHubStatusToken:                      "",
 				AuthMode:                               "disabled",
-				OIDCScopes:                             "openid email profile",
 				SessionCookieName:                      "coyote_session",
-				SessionCookieSecure:                    true,
 				SessionCookieSameSite:                  "lax",
 				EmailNotificationsEnabled:              true,
 				EmailNotificationRecipients:            "dev@localhost",
@@ -530,16 +476,6 @@ func TestLoad(t *testing.T) {
 		"KUBECONFIG",
 		"NOTIFICATION_RECOVERY_BATCH_SIZE",
 		"NOTIFICATION_RECOVERY_INTERVAL",
-		"OIDC_CLIENT_ID",
-		"OIDC_CLIENT_SECRET",
-		"OIDC_CLIENT_SECRET_FILE",
-		"OIDC_ISSUER_URL",
-		"OIDC_PROVIDERS",
-		"OIDC_REGISTRATION_ID",
-		"OIDC_GOOGLE_HOSTED_DOMAIN",
-		"OIDC_DIRECTORY_TENANT_ID",
-		"OIDC_REDIRECT_URL",
-		"OIDC_SCOPES",
 		"PUSH_EVENT_SECRET",
 		"SCM_STATUS_RECOVERY_BATCH_SIZE",
 		"SCM_STATUS_RECOVERY_INTERVAL",
@@ -697,45 +633,55 @@ func TestWorkspaceHelperCapabilitySecretValuePrefersFile(t *testing.T) {
 	}
 }
 
-func TestOIDCAndSessionSecretValuesPreferFiles(t *testing.T) {
-	oidcSecretFile := filepath.Join(t.TempDir(), "oidc-client-secret")
-	if writeErr := os.WriteFile(oidcSecretFile, []byte("oidc-file-secret\n"), 0o600); writeErr != nil {
-		t.Fatalf("write OIDC secret file: %v", writeErr)
-	}
+func TestSessionSecretValuePrefersFiles(t *testing.T) {
 	sessionSecretFile := filepath.Join(t.TempDir(), "session-secret")
 	if writeErr := os.WriteFile(sessionSecretFile, []byte("session-file-secret\n"), 0o600); writeErr != nil {
 		t.Fatalf("write session secret file: %v", writeErr)
 	}
 
 	cfg := Config{
-		OIDCClientSecret:     "environment-oidc-secret",
-		OIDCClientSecretFile: oidcSecretFile,
-		SessionSecret:        "environment-session-secret",
-		SessionSecretFile:    sessionSecretFile,
-	}
-	oidcSecret, oidcSecretErr := cfg.OIDCClientSecretValue()
-	if oidcSecretErr != nil || oidcSecret != "oidc-file-secret" {
-		t.Fatalf("OIDC secret=%q err=%v", oidcSecret, oidcSecretErr)
+		SessionSecret:     "environment-session-secret",
+		SessionSecretFile: sessionSecretFile,
 	}
 	sessionSecret, sessionSecretErr := cfg.SessionSecretValue()
 	if sessionSecretErr != nil || sessionSecret != "session-file-secret" {
 		t.Fatalf("session secret=%q err=%v", sessionSecret, sessionSecretErr)
 	}
 
-	if _, missingErr := (Config{OIDCClientSecretFile: filepath.Join(t.TempDir(), "missing")}).OIDCClientSecretValue(); missingErr == nil {
-		t.Fatal("expected unreadable OIDC secret file error")
-	}
 	if _, missingErr := (Config{SessionSecretFile: filepath.Join(t.TempDir(), "missing")}).SessionSecretValue(); missingErr == nil {
 		t.Fatal("expected unreadable session secret file error")
 	}
 
-	oidcSecret, oidcSecretErr = (Config{OIDCClientSecret: "environment-oidc-secret"}).OIDCClientSecretValue()
-	if oidcSecretErr != nil || oidcSecret != "environment-oidc-secret" {
-		t.Fatalf("environment OIDC secret=%q err=%v", oidcSecret, oidcSecretErr)
-	}
 	sessionSecret, sessionSecretErr = (Config{SessionSecret: "environment-session-secret"}).SessionSecretValue()
 	if sessionSecretErr != nil || sessionSecret != "environment-session-secret" {
 		t.Fatalf("environment session secret=%q err=%v", sessionSecret, sessionSecretErr)
+	}
+}
+
+func TestValidateServerAuthentication(t *testing.T) {
+	for _, test := range []struct{ mode, key, want string }{
+		{mode: "unknown-secret", want: "AUTH_MODE"},
+		{mode: " OIDC "},
+		{mode: "header", key: "BOOTSTRAP_ADMIN_EMAILS"},
+		{mode: "disabled"},
+		{mode: "oidc", key: "BOOTSTRAP_ADMIN_EMAILS", want: "BOOTSTRAP_ADMIN_EMAILS"},
+		{mode: "oidc", key: "COYOTE_AUTH_PROVIDER_RECOVERY_FILE", want: "COYOTE_AUTH_PROVIDER_RECOVERY_FILE"},
+		{mode: "oidc", key: "OIDC_PROVIDERS", want: "OIDC_PROVIDERS"},
+		{mode: "oidc", key: "OIDC_CLIENT_SECRET_FILE", want: "OIDC_CLIENT_SECRET_FILE"},
+	} {
+		t.Run(test.mode+"/"+test.key, func(t *testing.T) {
+			t.Setenv("BOOTSTRAP_ADMIN_EMAILS", "")
+			for _, key := range obsoleteNativeAuthenticationKeys {
+				t.Setenv(key, "")
+			}
+			if test.key != "" {
+				t.Setenv(test.key, "unknown-secret")
+			}
+			err := ValidateServerAuthentication(test.mode)
+			if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "unknown-secret")) {
+				t.Fatalf("startup validation got %v; want sanitized error mentioning %q", err, test.want)
+			}
+		})
 	}
 }
 

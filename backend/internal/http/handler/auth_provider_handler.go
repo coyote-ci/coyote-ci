@@ -22,12 +22,11 @@ import (
 
 type AuthProviderHandler struct {
 	admin     *service.AuthProviderAdministration
-	login     *auth.OIDCLoginFlow
 	publicURL string
 }
 
-func NewAuthProviderHandler(admin *service.AuthProviderAdministration, login *auth.OIDCLoginFlow, publicURL string) *AuthProviderHandler {
-	return &AuthProviderHandler{admin: admin, login: login, publicURL: strings.TrimSuffix(publicURL, "/")}
+func NewAuthProviderHandler(admin *service.AuthProviderAdministration, publicURL string) *AuthProviderHandler {
+	return &AuthProviderHandler{admin: admin, publicURL: strings.TrimSuffix(publicURL, "/")}
 }
 
 // @Summary Read effective authentication provider configuration
@@ -38,29 +37,19 @@ func NewAuthProviderHandler(admin *service.AuthProviderAdministration, login *au
 // @Failure 401,403,503 {object} api.ErrorResponse
 // @Router /admin/auth/providers [get]
 func (handler *AuthProviderHandler) Get(w http.ResponseWriter, r *http.Request) {
-	result := api.ManagedAuthProviderCatalog{Providers: []api.ManagedAuthProvider{}, Owner: "deployment", Mode: "deployment"}
-	if handler.admin != nil {
-		catalog, err := handler.admin.Effective(r.Context())
-		if err != nil {
-			writeAuthProviderUnavailable(w)
-			return
-		}
-		result.Providers = handler.viewProviders(catalog.Settings.Providers)
-		result.Owner, result.Mode = string(catalog.Owner), catalog.Mode
-		if catalog.Revision != 0 {
-			result.Revision = &catalog.Revision
-		}
-		result.CanWrite, result.ActivationOnly = catalog.CanWrite, catalog.ActivationOnly
-	} else if handler.login != nil {
-		for _, provider := range handler.login.Providers() {
-			registration, exists := handler.login.Registration(provider.ID)
-			if exists {
-				pin := registration.Pin()
-				settings := domain.AuthProviderSettings{ID: provider.ID, Label: provider.Label, Kind: registration.Kind(), Issuer: pin.Issuer,
-					GoogleHostedDomain: pin.HostedDomain, DirectoryTenantID: pin.DirectoryTenant}
-				result.Providers = append(result.Providers, api.ManagedAuthProvider{AuthProviderSettings: settings})
-			}
-		}
+	if handler.admin == nil {
+		writeAuthProviderUnavailable(w)
+		return
+	}
+	catalog, err := handler.admin.Effective(r.Context())
+	if err != nil {
+		writeAuthProviderUnavailable(w)
+		return
+	}
+	result := api.ManagedAuthProviderCatalog{Providers: handler.viewProviders(catalog.Settings.Providers), Owner: string(catalog.Owner), Mode: catalog.Mode,
+		CanWrite: catalog.CanWrite, ActivationOnly: catalog.ActivationOnly}
+	if catalog.Revision != 0 {
+		result.Revision = &catalog.Revision
 	}
 	if len(result.Providers) > 0 {
 		result.DefaultID = result.Providers[0].ID

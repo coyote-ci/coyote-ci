@@ -10,7 +10,7 @@ import (
 
 func TestAuthProviderCandidateSettings(t *testing.T) {
 	catalog := domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{{ID: "existing", Kind: "oidc", Label: "Existing"}}}
-	admin := &AuthProviderAdministration{catalog: &AuthProviderCatalog{}}
+	admin := &AuthProviderAdministration{catalog: &AuthProviderCatalog{policy: domain.AuthProviderRevisionPolicy{Application: true, Epoch: 1}}}
 	provider := domain.AuthProviderSettings{ID: "existing", Label: " New label ", ClientID: " client ",
 		Issuer: " https://id.example.test ", GoogleHostedDomain: " Example.TEST "}
 	updated, err := admin.candidateSettings(t.Context(), ResolvedApplicationConfiguration[domain.AuthProviderCatalog]{Settings: catalog, Application: true},
@@ -29,7 +29,7 @@ func TestAuthProviderCandidateSettings(t *testing.T) {
 		request AuthProviderVerificationRequest
 		want    error
 	}{
-		{"upsert in recovery", false, AuthProviderVerificationRequest{Kind: "upsert_provider", Provider: &provider}, ErrApplicationConfigurationIneligible},
+		{"upsert without active catalog", false, AuthProviderVerificationRequest{Kind: "upsert_provider", Provider: &provider}, ErrApplicationConfigurationIneligible},
 		{"activate existing application", true, AuthProviderVerificationRequest{Kind: "activate_catalog"}, ErrApplicationConfigurationIneligible},
 		{"mixed upsert shape", true, AuthProviderVerificationRequest{Kind: "upsert_provider", Provider: &provider, HistoricalRevision: 1}, domain.ErrApplicationConfigurationInvalid},
 		{"mixed restore shape", true, AuthProviderVerificationRequest{Kind: "restore_revision", Provider: &provider}, domain.ErrApplicationConfigurationInvalid},

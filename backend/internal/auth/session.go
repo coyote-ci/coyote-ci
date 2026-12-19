@@ -19,7 +19,6 @@ var ErrSessionInvalid = errors.New("session invalid")
 const (
 	defaultSessionCookieName = "coyote_session"
 	defaultSessionTTL        = 24 * time.Hour
-	defaultAuthRequestTTL    = 10 * time.Minute
 	localRecoverySessionTTL  = 15 * time.Minute
 )
 
@@ -27,8 +26,6 @@ type SessionManager interface {
 	CreateSession(w http.ResponseWriter, userID string, generation int64) error
 	ClearSession(w http.ResponseWriter)
 	Session(r *http.Request) (Session, error)
-	CreateAuthRequest(w http.ResponseWriter, state string, nonce string) error
-	VerifyAuthRequest(w http.ResponseWriter, r *http.Request, receivedState string) (string, error)
 }
 
 type CookieSessionConfig struct {
@@ -40,14 +37,12 @@ type CookieSessionConfig struct {
 }
 
 type CookieSessionManager struct {
-	secret         []byte
-	cookieName     string
-	authCookieName string
-	secure         bool
-	sameSite       http.SameSite
-	now            func() time.Time
-	sessionTTL     time.Duration
-	authRequestTTL time.Duration
+	secret     []byte
+	cookieName string
+	secure     bool
+	sameSite   http.SameSite
+	now        func() time.Time
+	sessionTTL time.Duration
 }
 
 type Session struct {
@@ -55,12 +50,6 @@ type Session struct {
 	ExpiresAt          int64  `json:"expires_at"`
 	Generation         int64  `json:"generation"`
 	RecoveryGeneration int64  `json:"local_recovery_generation,omitempty"`
-}
-
-type authRequestPayload struct {
-	State     string `json:"state"`
-	Nonce     string `json:"nonce"`
-	ExpiresAt int64  `json:"expires_at"`
 }
 
 func NewCookieSessionManager(cfg CookieSessionConfig) (*CookieSessionManager, error) {
@@ -77,7 +66,7 @@ func NewCookieSessionManager(cfg CookieSessionConfig) (*CookieSessionManager, er
 		sameSite = http.SameSiteLaxMode
 	}
 	if sameSite == http.SameSiteNoneMode && !cfg.Secure {
-		return nil, errors.New("SESSION_COOKIE_SECURE must be true when SESSION_COOKIE_SAME_SITE=none")
+		return nil, errors.New("SameSite=None requires a Secure session cookie")
 	}
 	now := cfg.Now
 	if now == nil {
@@ -85,14 +74,12 @@ func NewCookieSessionManager(cfg CookieSessionConfig) (*CookieSessionManager, er
 	}
 
 	return &CookieSessionManager{
-		secret:         []byte(secret),
-		cookieName:     cookieName,
-		authCookieName: cookieName + "_oidc",
-		secure:         cfg.Secure,
-		sameSite:       sameSite,
-		now:            now,
-		sessionTTL:     defaultSessionTTL,
-		authRequestTTL: defaultAuthRequestTTL,
+		secret:     []byte(secret),
+		cookieName: cookieName,
+		secure:     cfg.Secure,
+		sameSite:   sameSite,
+		now:        now,
+		sessionTTL: defaultSessionTTL,
 	}, nil
 }
 
@@ -160,46 +147,6 @@ func (m *CookieSessionManager) Session(r *http.Request) (Session, error) {
 	return payload, nil
 }
 
-func (m *CookieSessionManager) CreateAuthRequest(w http.ResponseWriter, state string, nonce string) error {
-	trimmedState := strings.TrimSpace(state)
-	trimmedNonce := strings.TrimSpace(nonce)
-	if trimmedState == "" || trimmedNonce == "" {
-		return ErrSessionInvalid
-	}
-	value, encodeErr := m.encode(authRequestPayload{
-		State:     trimmedState,
-		Nonce:     trimmedNonce,
-		ExpiresAt: m.now().UTC().Add(m.authRequestTTL).Unix(),
-	})
-	if encodeErr != nil {
-		return encodeErr
-	}
-	http.SetCookie(w, m.cookieWithNameAndSameSite(m.authCookieName, value, m.authRequestTTL, "/auth", m.authRequestSameSite()))
-	return nil
-}
-
-func (m *CookieSessionManager) VerifyAuthRequest(w http.ResponseWriter, r *http.Request, receivedState string) (string, error) {
-	defer http.SetCookie(w, m.expiredCookieWithSameSite(m.authCookieName, "/auth", m.authRequestSameSite()))
-	cookie, cookieErr := r.Cookie(m.authCookieName)
-	if cookieErr != nil {
-		return "", ErrSessionNotFound
-	}
-	var payload authRequestPayload
-	if decodeErr := m.decode(cookie.Value, &payload); decodeErr != nil {
-		return "", decodeErr
-	}
-	if payload.ExpiresAt <= m.now().UTC().Unix() {
-		return "", ErrSessionInvalid
-	}
-	if !constantTimeStringEqual(payload.State, strings.TrimSpace(receivedState)) {
-		return "", ErrSessionInvalid
-	}
-	if strings.TrimSpace(payload.Nonce) == "" {
-		return "", ErrSessionInvalid
-	}
-	return payload.Nonce, nil
-}
-
 func (m *CookieSessionManager) cookie(value string, maxAge time.Duration, path string) *http.Cookie {
 	return m.cookieWithName(m.cookieName, value, maxAge, path)
 }
@@ -234,13 +181,6 @@ func (m *CookieSessionManager) expiredCookieWithSameSite(name string, path strin
 		Secure:   m.secure,
 		SameSite: sameSite,
 	}
-}
-
-func (m *CookieSessionManager) authRequestSameSite() http.SameSite {
-	if m.sameSite == http.SameSiteStrictMode {
-		return http.SameSiteLaxMode
-	}
-	return m.sameSite
 }
 
 func (m *CookieSessionManager) encode(payload any) (string, error) {

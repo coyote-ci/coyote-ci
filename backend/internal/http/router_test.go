@@ -522,7 +522,7 @@ func TestNewRouter_AuthRoutesAreRegisteredWhenHandlerIsInjected(t *testing.T) {
 		t.Fatalf("create session manager failed: %v", err)
 	}
 	userService := service.NewUserService(repositorymemory.NewUserRepository())
-	authHandler := handler.NewAuthHandler(nil, sessions, userService, handler.AuthHandlerConfig{})
+	authHandler := handler.NewDurableAuthHandler(nil, sessions, userService, handler.AuthHandlerConfig{})
 	r := newIdentityTestRouter(auth.ModeDisabled, "push-secret", "github-secret", WithAuthHandler(authHandler))
 	request := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
 	response := httptest.NewRecorder()

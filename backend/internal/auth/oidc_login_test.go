@@ -171,6 +171,82 @@ func (provider testLoginProvider) ExchangeAuthorizationCode(ctx context.Context,
 	return provider.exchange(ctx, code, nonce, verifier)
 }
 
+func TestOIDCCatalogLoginRevision(t *testing.T) {
+	const origin = "https://ci.example"
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	catalog := domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{
+		{ID: "github", Label: "GitHub", Kind: "github", ClientID: "client"},
+	}}
+	credentials := map[string][]byte{domain.AuthProviderCredentialSlot("github"): []byte("fixture-credential")}
+	policy := OIDCOutboundPolicy{}
+	configs, registrations, err := CatalogOIDCProviders(catalog, credentials, origin, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins, err := CatalogOIDCPins(catalog, origin, policy)
+	if err != nil || len(pins) != 1 || pins[0] != registrations[0].Pin() {
+		t.Fatalf("catalog pins differ from runtime authority: %v", err)
+	}
+	for _, candidate := range []domain.AuthProviderCatalog{{}, {Providers: []domain.AuthProviderSettings{catalog.Providers[0], catalog.Providers[0]}},
+		{Providers: []domain.AuthProviderSettings{{ID: "github", Kind: "oidc", Issuer: "http://localhost", Label: "OIDC", ClientID: "client"}}}} {
+		if _, _, invalidErr := CatalogOIDCProviders(candidate, credentials, origin, policy); !errors.Is(invalidErr, domain.ErrApplicationConfigurationInvalid) {
+			t.Fatalf("invalid catalog accepted: %v", invalidErr)
+		}
+	}
+	if _, _, missingErr := CatalogOIDCProviders(catalog, nil, origin, policy); !errors.Is(missingErr, domain.ErrApplicationConfigurationInvalid) {
+		t.Fatal("catalog accepted absent credentials")
+	}
+	var revision [32]byte
+	var resolveErr error
+	var exchanges int
+	flow := NewDynamicOIDCLoginFlow(origin, func(context.Context) (*OIDCLoginFlow, error) {
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		snapshot := NewCatalogOIDCLoginFlow(configs, registrations, revision, store, policy)
+		if verifyErr := snapshot.ValidateDiscovery(t.Context()); verifyErr != nil {
+			t.Fatal(verifyErr)
+		}
+		if revision[0] > 1 {
+			snapshot.providers[0].build = func(context.Context) (loginProvider, error) {
+				return testLoginProvider{authorize: func(string, string, string) string { return "https://github.com/login/oauth/authorize" },
+					validate: func(url.Values) bool { return true },
+					exchange: func(context.Context, string, string, string) (ExternalIdentityEvidence, error) {
+						exchanges++
+						return ExternalIdentityEvidence{Issuer: githubIdentityNamespace, Subject: "42"}, nil
+					}}, nil
+			}
+		}
+		return snapshot, nil
+	})
+	revision[0] = 1
+	attempt, err := flow.Begin(t.Context(), "/auth/login/github")
+	if err != nil || !strings.HasPrefix(attempt.URL, "https://github.com/login/oauth/authorize?") {
+		t.Fatalf("dynamic GitHub did not use the fixed HTTPS endpoint: %v", err)
+	}
+	revision[0] = 2
+	query := url.Values{"state": {attempt.State}, "code": {"fixture-code"}}
+	if _, _, staleErr := flow.CompleteWithRevision(t.Context(), "/auth/callback/github", attempt.BrowserBinding, query); !errors.Is(staleErr, ErrOIDCInvalidCallback) || exchanges != 0 {
+		t.Fatalf("obsolete attempt reached exchange: %v", staleErr)
+	}
+	current, err := flow.Begin(t.Context(), "/auth/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	query.Set("state", current.State)
+	identity, admittedRevision, err := flow.CompleteWithRevision(t.Context(), "/auth/callback/github", current.BrowserBinding, query)
+	if err != nil || admittedRevision != revision || identity.Subject != "42" || exchanges != 1 {
+		t.Fatalf("callback did not return verified evidence and the catalog revision: %v", err)
+	}
+	resolveErr = errors.New("catalog unavailable")
+	if _, beginErr := flow.Begin(t.Context(), "/auth/login"); !errors.Is(beginErr, resolveErr) {
+		t.Fatalf("login did not fail closed: %v", beginErr)
+	}
+	if _, _, callbackErr := flow.CompleteWithRevision(t.Context(), "/auth/callback/github", current.BrowserBinding, query); !errors.Is(callbackErr, resolveErr) {
+		t.Fatalf("callback did not fail closed: %v", callbackErr)
+	}
+}
+
 func TestOIDCLoginFlowDispatchesThroughProvider(t *testing.T) {
 	issuer, stop := newTestOIDCProvider(t, true, nil)
 	t.Cleanup(stop)

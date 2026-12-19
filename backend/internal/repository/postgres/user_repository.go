@@ -26,14 +26,15 @@ const humanUserColumns = `u.id, u.email, u.display_name, u.created_at, u.updated
 const selectHumanUser = `SELECT ` + humanUserColumns + ` FROM users u LEFT JOIN principals p ON p.id = u.id`
 
 func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.User, error) {
+		return r.resolveOIDC(ctx, tx, issuer, subject, email, name, now, admission)
+	})
+}
+
+func (r *UserRepository) resolveOIDC(ctx context.Context, tx *sql.Tx, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
 	if issuer == "" || subject == "" {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
-	tx, err := r.beginUserMutation(ctx, false)
-	if err != nil {
-		return domain.User{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
 	var id string
 	var method string
 	lookupErr := tx.QueryRowContext(ctx, `SELECT id, method FROM (
@@ -106,9 +107,6 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 	user, readErr := scanUser(tx.QueryRowContext(ctx, selectHumanUser+` WHERE u.id = $1`, id))
 	if readErr != nil {
 		return domain.User{}, readErr
-	}
-	if commitErr := tx.Commit(); commitErr != nil {
-		return domain.User{}, commitErr
 	}
 	return user, nil
 }
@@ -204,7 +202,7 @@ func (r *UserRepository) Update(ctx context.Context, id string, patch repository
 	}
 	if patch.GlobalRole != nil {
 		if _, roleErr := tx.ExecContext(ctx, `UPDATE principals SET global_role = $2, updated_at = $3 WHERE id = $1`, id, patch.GlobalRole, patch.UpdatedAt); roleErr != nil {
-			return domain.User{}, roleErr
+			return domain.User{}, recoveryPrincipalMutationError(roleErr)
 		}
 	}
 	var nameChanged bool
@@ -278,7 +276,7 @@ func (r *UserRepository) SetHumanStatus(ctx context.Context, id string, status d
 		return current, tx.Commit()
 	}
 	if _, updateErr := tx.ExecContext(ctx, `UPDATE principals SET status = $2, updated_at = $3 WHERE id = $1`, id, status, now); updateErr != nil {
-		return domain.User{}, updateErr
+		return domain.User{}, recoveryPrincipalMutationError(updateErr)
 	}
 	event := domain.NewAuditEvent(actor, domain.PrincipalAuditTarget(current.PrincipalID), domain.AuditHumanUserReactivate, now)
 	if status == domain.PrincipalStatusInactive {
@@ -338,12 +336,25 @@ func (r *UserRepository) beginUserMutation(ctx context.Context, lockAdministrato
 		return nil, err
 	}
 	if lockAdministratorSet {
-		if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1::int, $2::int)`, humanAdministratorLockClass, humanAdministratorLockObject); lockErr != nil {
+		if lockErr := lockHumanAdministratorSet(ctx, tx); lockErr != nil {
 			_ = tx.Rollback()
 			return nil, lockErr
 		}
 	}
 	return tx, nil
+}
+
+func lockHumanAdministratorSet(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1::int, $2::int)`, humanAdministratorLockClass, humanAdministratorLockObject)
+	return err
+}
+
+func recoveryPrincipalMutationError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.ConstraintName == "auth_provider_recovery_principal_fkey" {
+		return repository.ErrLastActiveHumanAdministrator
+	}
+	return err
 }
 
 type lockedHumanPrincipal struct {

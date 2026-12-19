@@ -141,6 +141,7 @@ const (
 	AuditHumanPATRevoke                 AuditOperation = "human_pat.revoke"
 	AuditHumanOIDCBind                  AuditOperation = "human_user.oidc_bind"
 	AuditOIDCRegistrationPin            AuditOperation = "oidc_registration.pin"
+	AuditHumanRecoveryDesignate         AuditOperation = "human_user.recovery_designate"
 	AuditHumanOIDCApprove               AuditOperation = "human_user.oidc_approve"
 	AuditHumanOIDCRevoke                AuditOperation = "human_user.oidc_revoke"
 	AuditProjectMembershipGrant         AuditOperation = "project_membership.grant"
@@ -241,6 +242,11 @@ func (event AuditEvent) Validate() error {
 	case AuditOIDCRegistrationPin:
 		target = AuditTargetOIDCRegistration
 		if event.Actor.Origin != AuditOriginSystem {
+			return ErrInvalidAuditEvent
+		}
+	case AuditHumanRecoveryDesignate:
+		target = AuditTargetPrincipal
+		if event.Actor.Origin != AuditOriginSystem || event.Metadata != nil {
 			return ErrInvalidAuditEvent
 		}
 	case AuditServiceAccountCredentialIssue, AuditServiceAccountCredentialRevoke, AuditHumanPATIssue, AuditHumanPATRevoke:

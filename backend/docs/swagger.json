@@ -530,6 +530,12 @@
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -1778,6 +1784,12 @@
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.AuthConfigEnvelope"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
                         }
                     }
                 }
@@ -10657,6 +10669,7 @@
                 "human_pat.revoke",
                 "human_user.oidc_bind",
                 "oidc_registration.pin",
+                "human_user.recovery_designate",
                 "human_user.oidc_approve",
                 "human_user.oidc_revoke",
                 "project_membership.grant",
@@ -10720,6 +10733,7 @@
                 "AuditHumanPATRevoke",
                 "AuditHumanOIDCBind",
                 "AuditOIDCRegistrationPin",
+                "AuditHumanRecoveryDesignate",
                 "AuditHumanOIDCApprove",
                 "AuditHumanOIDCRevoke",
                 "AuditProjectMembershipGrant",

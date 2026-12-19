@@ -1,9 +1,12 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
@@ -118,6 +121,24 @@ func TestUserHandler_GetAuthConfig(t *testing.T) {
 				t.Fatalf("expected login url %v, got %v", tc.expectedLoginURL, payload.Data.LoginURL)
 			}
 		})
+	}
+}
+
+func TestUserHandler_AuthConfigCatalogUnavailable(t *testing.T) {
+	handler := NewUserHandler(service.NewUserService(memory.NewUserRepository()), auth.ModeOIDC)
+	handler.oidcLogin = auth.NewDynamicOIDCLoginFlow("https://ci.example", func(context.Context) (*auth.OIDCLoginFlow, error) {
+		return nil, errors.New("synthetic credential failure")
+	})
+	response := httptest.NewRecorder()
+	handler.GetAuthConfig(response, httptest.NewRequest(http.MethodGet, "/api/auth/config", nil))
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Cache-Control") != "no-store" ||
+		strings.Contains(response.Body.String(), "synthetic credential") || strings.Contains(response.Body.String(), "/auth/login") {
+		t.Fatalf("catalog failure was not sanitized: status=%d", response.Code)
+	}
+	response = httptest.NewRecorder()
+	handler.ListOIDCRegistrations(response, httptest.NewRequest(http.MethodGet, "/api/admin/oidc/registrations", nil))
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "synthetic credential") {
+		t.Fatalf("onboarding summary failed open: status=%d", response.Code)
 	}
 }
 

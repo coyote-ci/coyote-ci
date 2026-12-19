@@ -259,7 +259,7 @@ func TestApplicationConfigurationRetiredCredentialSlot(t *testing.T) {
 			if test.stored {
 				snapshot.Credentials = map[string]domain.StoredApplicationCredential{"retired": {}}
 			}
-			envelopes, stageErr := configService.stageMutation(snapshot, test.changes)
+			envelopes, stageErr := configService.stageMutation(context.Background(), snapshot, test.changes)
 			if !test.wantClear {
 				if !errors.Is(stageErr, domain.ErrApplicationConfigurationInvalid) || envelopes != nil {
 					t.Fatalf("expected an invalid configuration with no staged change, got %v", stageErr)

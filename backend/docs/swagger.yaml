@@ -2642,6 +2642,7 @@ definitions:
     - human_pat.revoke
     - human_user.oidc_bind
     - oidc_registration.pin
+    - human_user.recovery_designate
     - human_user.oidc_approve
     - human_user.oidc_revoke
     - project_membership.grant
@@ -2705,6 +2706,7 @@ definitions:
     - AuditHumanPATRevoke
     - AuditHumanOIDCBind
     - AuditOIDCRegistrationPin
+    - AuditHumanRecoveryDesignate
     - AuditHumanOIDCApprove
     - AuditHumanOIDCRevoke
     - AuditProjectMembershipGrant
@@ -3278,6 +3280,10 @@ paths:
             $ref: '#/definitions/api.ErrorResponse'
         "403":
           description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
           schema:
             $ref: '#/definitions/api.ErrorResponse'
       summary: List active sign-in registrations for onboarding
@@ -4131,6 +4137,10 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/api.AuthConfigEnvelope'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
       summary: Get public browser authentication configuration
       tags:
       - auth

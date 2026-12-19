@@ -13,14 +13,16 @@ import (
 )
 
 func (r *UserRepository) PinOIDCRegistration(ctx context.Context, pin domain.OIDCRegistrationPin) error {
-	tx, err := r.beginUserMutation(ctx, false)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1869177955, hashtext($1))`, pin.Issuer); lockErr != nil {
-		return lockErr
-	}
+	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+		if lockErr := lockAuthProviderCatalog(ctx, tx, false); lockErr != nil {
+			return struct{}{}, lockErr
+		}
+		return struct{}{}, pinOIDCRegistration(ctx, tx, pin)
+	})
+	return err
+}
+
+func pinOIDCRegistration(ctx context.Context, tx *sql.Tx, pin domain.OIDCRegistrationPin) error {
 	var conflict bool
 	if readErr := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM directory_registrations
 		WHERE registration_id = $1 AND (provider <> 'google_workspace' OR tenant_id <> $2 OR $3 <> 'https://accounts.google.com'))
@@ -55,12 +57,15 @@ func (r *UserRepository) PinOIDCRegistration(ctx context.Context, pin domain.OID
 		return nil
 	}
 	actor := domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: uuid.NewString()}
+	if caller, found := domain.AuditActorFromContext(ctx); found {
+		actor.RequestID = caller.RequestID
+	}
 	event := domain.NewAuditEvent(actor, domain.AuditTarget{Kind: domain.AuditTargetOIDCRegistration, ID: auditID}, domain.AuditOIDCRegistrationPin, time.Now().UTC())
 	event.Metadata = domain.OIDCAdmissionAuditMetadata{RegistrationID: pin.RegistrationID}
 	if auditErr := appendAuditEvent(ctx, tx, event); auditErr != nil {
 		return auditErr
 	}
-	return tx.Commit()
+	return nil
 }
 
 type oidcApprovalReader interface {
@@ -86,11 +91,13 @@ func (r *UserRepository) GetOIDCApproval(ctx context.Context, id string) (*domai
 }
 
 func (r *UserRepository) SetOIDCApproval(ctx context.Context, id string, approval *domain.OIDCApproval, actor domain.AuditActor, now time.Time) error {
-	tx, err := r.beginUserMutation(ctx, false)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+		return struct{}{}, setOIDCApproval(ctx, tx, id, approval, actor, now)
+	})
+	return err
+}
+
+func setOIDCApproval(ctx context.Context, tx *sql.Tx, id string, approval *domain.OIDCApproval, actor domain.AuditActor, now time.Time) error {
 	principal, err := lockHumanPrincipal(ctx, tx, id)
 	if err != nil {
 		return err
@@ -152,5 +159,5 @@ func (r *UserRepository) SetOIDCApproval(ctx context.Context, id string, approva
 	if auditErr := appendAuditEvent(ctx, tx, event); auditErr != nil {
 		return auditErr
 	}
-	return tx.Commit()
+	return nil
 }

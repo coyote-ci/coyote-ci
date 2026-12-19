@@ -48,6 +48,10 @@ type oidcClaims struct {
 }
 
 func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthenticator, error) {
+	return newOIDCAuthenticator(ctx, cfg, nil)
+}
+
+func newOIDCAuthenticator(ctx context.Context, cfg OIDCConfig, outbound *OIDCOutboundPolicy) (*CoreOSOIDCAuthenticator, error) {
 	clientID := strings.TrimSpace(cfg.ClientID)
 	clientSecret := strings.TrimSpace(cfg.ClientSecret)
 	redirectURL := strings.TrimSpace(cfg.RedirectURL)
@@ -72,6 +76,14 @@ func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthe
 		}
 		return nil
 	}}
+	var endpointAllowed func(string) bool
+	if outbound != nil {
+		secured, allowed, clientErr := outbound.client(registration.issuer)
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		client, endpointAllowed = secured, allowed
+	}
 	provider, providerErr := oidc.NewProvider(oidc.ClientContext(ctx, client), registration.issuer)
 	if providerErr != nil {
 		return nil, errors.New("OIDC provider discovery failed")
@@ -85,6 +97,9 @@ func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*CoreOSOIDCAuthe
 	}
 	endpoint := provider.Endpoint()
 	for _, raw := range []string{endpoint.AuthURL, endpoint.TokenURL, metadata.JWKSURI} {
+		if endpointAllowed != nil && !endpointAllowed(raw) {
+			return nil, errOIDCOutbound
+		}
 		address, parseErr := url.Parse(raw)
 		if parseErr != nil || address.User != nil || strings.Contains(raw, "#") {
 			return nil, errors.New("invalid OIDC discovery endpoint")

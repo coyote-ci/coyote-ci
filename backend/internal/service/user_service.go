@@ -18,10 +18,12 @@ var ErrUserGlobalRoleInvalid = errors.New("global_role must be one of admin, use
 var ErrUserNotPreauthorized = errors.New("user is not preauthorized")
 
 type UserService struct {
-	admission     repository.OIDCAdmissionRepository
-	validApproval func(domain.OIDCApproval) bool
-	users         repository.UserRepository
-	now           func() time.Time
+	admission       repository.OIDCAdmissionRepository
+	validApproval   func(domain.OIDCApproval) bool
+	catalogApproval func(context.Context, string, domain.OIDCApproval, domain.AuditActor, time.Time) error
+	catalogAdmit    func(context.Context, domain.AuthProviderAdmission, time.Time) (domain.User, error)
+	users           repository.UserRepository
+	now             func() time.Time
 }
 
 func NewUserService(users repository.UserRepository) *UserService {
@@ -116,6 +118,19 @@ func (s *UserService) ResolveOIDCUser(ctx context.Context, issuer, subject, emai
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
 	user, err := s.users.ResolveOIDC(ctx, issuer, subject, email, normalizeStringPtr(displayName), s.now().UTC(), admission)
+	if errors.Is(err, repository.ErrUserNotFound) {
+		return domain.User{}, ErrUserNotPreauthorized
+	}
+	return user, err
+}
+
+func (s *UserService) AdmitOIDCUser(ctx context.Context, evidence domain.AuthProviderAdmission) (domain.User, error) {
+	if s.catalogAdmit == nil {
+		return s.ResolveOIDCUser(ctx, evidence.Issuer, evidence.Subject, evidence.Email, evidence.DisplayName, evidence.OIDC)
+	}
+	evidence.Email = NormalizeEmail(evidence.Email)
+	evidence.DisplayName = normalizeStringPtr(evidence.DisplayName)
+	user, err := s.catalogAdmit(ctx, evidence, s.now().UTC())
 	if errors.Is(err, repository.ErrUserNotFound) {
 		return domain.User{}, ErrUserNotPreauthorized
 	}

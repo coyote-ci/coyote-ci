@@ -298,14 +298,21 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 // @Tags auth
 // @Produce json
 // @Success 200 {object} api.AuthConfigEnvelope
+// @Failure 503 {object} api.ErrorResponse
 // @Router /auth/config [get]
-func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, _ *http.Request) {
+func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	response := api.AuthConfigResponse{AuthMode: string(h.authMode)}
 	if h.authMode == auth.ModeOIDC {
 		url := "/auth/login"
 		response.LoginURL = &url
 		if h.oidcLogin != nil {
-			for _, provider := range h.oidcLogin.Providers() {
+			snapshot, err := h.oidcLogin.Snapshot(r.Context())
+			if err != nil {
+				writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "authentication configuration unavailable")
+				return
+			}
+			for _, provider := range snapshot.Providers() {
 				response.Providers = append(response.Providers, api.AuthProvider{ID: provider.ID, Label: provider.Label, LoginURL: provider.LoginURL})
 			}
 		}

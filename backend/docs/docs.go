@@ -534,6 +534,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -1782,6 +1788,12 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/api.AuthConfigEnvelope"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
                         }
                     }
                 }
@@ -10661,6 +10673,7 @@ const docTemplate = `{
                 "human_pat.revoke",
                 "human_user.oidc_bind",
                 "oidc_registration.pin",
+                "human_user.recovery_designate",
                 "human_user.oidc_approve",
                 "human_user.oidc_revoke",
                 "project_membership.grant",
@@ -10724,6 +10737,7 @@ const docTemplate = `{
                 "AuditHumanPATRevoke",
                 "AuditHumanOIDCBind",
                 "AuditOIDCRegistrationPin",
+                "AuditHumanRecoveryDesignate",
                 "AuditHumanOIDCApprove",
                 "AuditHumanOIDCRevoke",
                 "AuditProjectMembershipGrant",

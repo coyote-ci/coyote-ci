@@ -94,9 +94,12 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "auth-recovery" {
-		if commandErr := runAuthRecoveryCommand(os.Args[2:], func() ([]byte, error) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		commandErr := dispatchAuthRecoveryCommand(ctx, os.Args[2:], func() ([]byte, error) {
 			return promptAuthRecoveryPassword(os.Stdin, os.Stderr)
-		}); commandErr != nil {
+		})
+		stop()
+		if commandErr != nil {
 			log.Fatal(commandErr)
 		}
 		return
@@ -321,20 +324,28 @@ func main() {
 	authMode := auth.ParseMode(cfg.AuthMode)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var localRecovery *service.LocalAuthRecovery
+	var disableOrdinaryOIDC bool
+	var oidcLogin *auth.OIDCLoginFlow
+	var authProviderAdmin *service.AuthProviderAdministration
+	catalogEnabled := authMode == auth.ModeOIDC
 	loginRequests := repositorypostgres.NewOIDCLoginRepository(db)
 	if authMode == auth.ModeOIDC {
-		if cleanupErr := cleanOIDCLoginRequests(ctx, loginRequests); cleanupErr != nil {
-			log.Fatal("could not verify OIDC login request storage; verify database schema 75 and availability")
+		nativeAuth, nativeErr := configureNativeAuthentication(ctx, cfg, db, userRepo, userService, loginRequests)
+		if nativeErr != nil {
+			log.Fatal(nativeErr)
 		}
+		localRecovery, disableOrdinaryOIDC = nativeAuth.recovery, nativeAuth.disableOrdinaryOIDC
+		oidcLogin, authProviderAdmin = nativeAuth.login, nativeAuth.providers
 	}
-	oidcLogin, catalogEnabled, authProviderAdmin, oidcErr := configureAuthProviderRuntimeWithAdministration(ctx, cfg, authMode, userRepo, userService, loginRequests,
-		repositorypostgres.NewAuthProviderCatalogRepository(db, userRepo))
-	if oidcErr != nil {
-		log.Fatal(oidcErr)
-	}
-	directoryReconciler, directoryStore, directoryErr := configureDirectory(ctx, oidcLogin, db)
-	if directoryErr != nil {
-		log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
+	var directoryReconciler *service.DirectoryReconciler
+	var directoryStore *repositorypostgres.DirectoryRepository
+	if !disableOrdinaryOIDC {
+		var directoryErr error
+		directoryReconciler, directoryStore, directoryErr = configureDirectory(ctx, oidcLogin, db)
+		if directoryErr != nil {
+			log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
+		}
 	}
 	var projectRoles auth.ProjectRoleLookup = projectMembershipService
 	directoryAdmin := service.NewDirectoryAdministration(projectMembershipService, nil, domain.DirectoryScope{}, nil, 0)
@@ -361,6 +372,9 @@ func main() {
 	jobHandler.SetAuthorization(authMode, projectRoles)
 	projectHandler.SetAuthorization(authMode, projectRoles)
 	userHandler := handler.NewUserHandler(userService, authMode).WithAdministration(projectMembershipService, cfg.PublicURL).WithOIDCLogin(oidcLogin)
+	if localRecovery != nil {
+		userHandler.WithLocalRecoveryLogin()
+	}
 	serviceAccountRepo := repositorypostgres.NewServiceAccountRepository(db)
 	serviceAccountService := service.NewServiceAccountService(serviceAccountRepo)
 	credentialService := service.NewServiceAccountCredentialService(serviceAccountRepo, machineCredentials.Enabled, machineCredentials.DefaultLifetime, machineCredentials.MaxLifetime)
@@ -414,6 +428,8 @@ func main() {
 
 	var sessionManager *auth.CookieSessionManager
 	var authHandler *handler.AuthHandler
+	var localRecoveryHandler *handler.LocalAuthRecoveryHandler
+	var recoverySessions auth.LocalRecoverySessionAuthenticator
 	auditService, sessionSecret, auditErr := configureAuditReads(cfg, authMode, repositorypostgres.NewAuditEventRepository(db),
 		authorization.NewAuthorizer(false, projectMembershipService))
 	if auditErr != nil {
@@ -430,13 +446,21 @@ func main() {
 		createdSessionManager, sessionErr := auth.NewCookieSessionManager(auth.CookieSessionConfig{
 			Secret:     sessionSecret,
 			CookieName: cfg.SessionCookieName,
-			Secure:     catalogEnabled || cfg.SessionCookieSecure,
+			Secure:     true,
 			SameSite:   sameSite,
 		})
 		if sessionErr != nil {
 			log.Fatalf("failed to configure sessions: %v", sessionErr)
 		}
 		sessionManager = createdSessionManager
+		recoveryHandler, recoveryErr := handler.NewLocalAuthRecoveryHandler(localRecovery, sessionManager, cfg.PublicURL)
+		if recoveryErr != nil {
+			log.Fatal("native authentication requires a canonical HTTPS public origin")
+		}
+		if localRecovery != nil {
+			localRecoveryHandler = recoveryHandler
+			recoverySessions = localRecovery
+		}
 
 		authHandler = handler.NewDurableAuthHandler(oidcLogin, sessionManager, userService, handler.AuthHandlerConfig{
 			PostLoginRedirectURL:  cfg.AuthPostLoginRedirectURL,
@@ -445,9 +469,11 @@ func main() {
 	}
 
 	authMiddleware := auth.Middleware(auth.MiddlewareConfig{
-		Mode:      authMode,
-		Sessions:  sessionManager,
-		APITokens: apiTokenService,
+		Mode:                authMode,
+		Sessions:            sessionManager,
+		APITokens:           apiTokenService,
+		LocalRecovery:       recoverySessions,
+		DisableOIDCSessions: disableOrdinaryOIDC,
 	}, userService)
 	router := apphttp.NewRouter(
 		buildHandler,
@@ -459,6 +485,8 @@ func main() {
 		eventHandler,
 		cfg.PushEventSecret,
 		apphttp.WithAuthHandler(authHandler),
+		apphttp.WithLocalAuthRecoveryHandler(localRecoveryHandler),
+		apphttp.WithoutOrdinaryOIDC(disableOrdinaryOIDC),
 		apphttp.WithAuthMiddleware(authMiddleware),
 		apphttp.WithMachineCredentials(credentialService),
 		apphttp.WithSCMHandler(scmHandler),

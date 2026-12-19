@@ -10,7 +10,7 @@ import (
 
 func TestAuthProviderCandidateSettings(t *testing.T) {
 	catalog := domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{{ID: "existing", Kind: "oidc", Label: "Existing"}}}
-	admin := &AuthProviderAdministration{}
+	admin := &AuthProviderAdministration{catalog: &AuthProviderCatalog{}}
 	provider := domain.AuthProviderSettings{ID: "existing", Label: " New label ", ClientID: " client ",
 		Issuer: " https://id.example.test ", GoogleHostedDomain: " Example.TEST "}
 	updated, err := admin.candidateSettings(t.Context(), ResolvedApplicationConfiguration[domain.AuthProviderCatalog]{Settings: catalog, Application: true},

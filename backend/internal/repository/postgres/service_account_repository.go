@@ -25,6 +25,9 @@ const selectServiceAccount = `SELECT sa.id, sa.slug, sa.display_name, sa.descrip
 	FROM service_accounts sa JOIN principals p ON p.service_account_profile_id = sa.id`
 
 func (repo *ServiceAccountRepository) Create(ctx context.Context, account domain.ServiceAccount, actor domain.AuditActor) (domain.ServiceAccount, error) {
+	if guardErr := rejectLocalRecoveryCredentialWrite(ctx, actor); guardErr != nil {
+		return domain.ServiceAccount{}, guardErr
+	}
 	return serviceAccountTransaction(ctx, repo.db, func(tx *sql.Tx) (domain.ServiceAccount, error) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO principals (id,kind,global_role,status,created_at,updated_at)
 			VALUES ($1,'service_account','user','active',$2,$2)`, account.ID, account.CreatedAt); err != nil {

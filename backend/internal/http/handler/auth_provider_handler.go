@@ -130,6 +130,14 @@ func (handler *AuthProviderHandler) Create(w http.ResponseWriter, r *http.Reques
 	}
 	request := service.AuthProviderVerificationRequest{Kind: input.Kind, ExpectedRevision: *input.ExpectedRevision,
 		Providers: input.Providers, Provider: input.Provider, HistoricalRevision: input.HistoricalRevision, Replacements: make(map[string][]byte)}
+	if input.Target != nil {
+		if _, parseErr := authProviderVerificationID(input.Target.UserID); parseErr != nil {
+			writeAuthProviderError(w, parseErr)
+			return
+		}
+		request.RecoveryTarget = &domain.AuthProviderRecoveryTarget{ID: input.Target.UserID, RegistrationID: input.Target.RegistrationID,
+			Issuer: input.Target.Issuer, Subject: input.Target.Subject}
+	}
 	defer func() {
 		for _, value := range request.Replacements {
 			clear(value)
@@ -157,7 +165,7 @@ func candidateCredentialTarget(input api.AuthProviderVerificationInput, id strin
 	switch input.Kind {
 	case "upsert_provider":
 		return input.Provider != nil && input.Provider.ID == id
-	case "activate_catalog":
+	case "activate_catalog", "repair_catalog":
 		for _, provider := range input.Providers {
 			if provider.ID == id {
 				return true
@@ -247,6 +255,10 @@ func (handler *AuthProviderHandler) Patch(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var err error
+	if actor.RecoveryGeneration > 0 && input.Kind != "publish_verified" {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "recovery requires verified catalog publication")
+		return
+	}
 	switch {
 	case input.Kind == "publish_verified" && input.ProviderID == "" && len(input.ProviderIDs) == 0:
 		id, parseErr := authProviderVerificationID(input.VerificationID)
@@ -289,6 +301,14 @@ func (handler *AuthProviderHandler) Callback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if r.Method == http.MethodGet {
+		if handler.admin == nil {
+			writeAuthProviderUnavailable(w)
+			return
+		}
+		if checkErr := handler.admin.CheckCallback(r.Context(), id, chi.URLParam(r, "registrationID"), r.Host, r.URL.EscapedPath(), states[0], binding.Value); checkErr != nil {
+			writeAuthProviderError(w, checkErr)
+			return
+		}
 		writeAuthProviderCallbackRelay(w)
 		return
 	}
@@ -314,6 +334,7 @@ func writeAuthProviderCallbackRelay(w http.ResponseWriter) {
 	const script = "document.getElementById('complete').submit();"
 	digest := sha256.Sum256([]byte(script))
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'sha256-"+base64.StdEncoding.EncodeToString(digest[:])+"'")
+	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Complete provider verification</title>`+
 		`<form id="complete" method="post"><button type="submit">Complete verification</button></form><script>`+script+`</script></html>`)
@@ -331,6 +352,15 @@ func (handler *AuthProviderHandler) actor(w http.ResponseWriter, r *http.Request
 	}
 	user, found := auth.CurrentUser(r.Context())
 	principal, err := auth.PrincipalFromContext(r.Context())
+	if identity, recovery := domain.LocalRecoveryIdentityFromContext(r.Context()); recovery {
+		if found && err == nil && principal.IsGlobalAdmin() && !hasBearerIdentity(r.Context()) &&
+			user.ID == principal.ID && user.ID == identity.UserID && user.AuthGeneration == identity.AuthGeneration &&
+			(r.Method == http.MethodGet || exactRecoveryOrigin(r, handler.publicURL)) {
+			return domain.AuthProviderAdministrator{ID: identity.UserID, Generation: identity.AuthGeneration, RecoveryGeneration: identity.CredentialGeneration}, true
+		}
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "an active same-origin recovery administrator session is required")
+		return domain.AuthProviderAdministrator{}, false
+	}
 	if !found || err != nil || !principal.IsNativeOIDCSession() || !principal.IsGlobalAdmin() || hasBearerIdentity(r.Context()) || user.AuthGeneration <= 0 || user.ID != principal.ID {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "an active OIDC administrator session is required")
 		return domain.AuthProviderAdministrator{}, false

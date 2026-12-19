@@ -1,27 +1,82 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
+	"database/sql"
 	"errors"
 	"io"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
 	"golang.org/x/term"
 )
 
 var (
-	errAuthRecoveryUsage            = errors.New("usage: server auth-recovery hash --output <new-file>")
+	errAuthRecoveryUsage            = errors.New("usage: server auth-recovery {hash --output <new-file>|initialize [--upgrade]|apply-generation}")
 	errAuthRecoveryTerminal         = errors.New("recovery password input requires a working interactive terminal")
 	errAuthRecoveryInput            = errors.New("invalid or interrupted recovery password input")
 	errAuthRecoveryMismatch         = errors.New("recovery passwords do not match")
 	errAuthRecoveryOutput           = errors.New("could not save recovery password hash to a new protected file")
 	errAuthRecoveryIncompleteOutput = errors.New("recovery password hash output may be incomplete; do not use it, and retry with a new output path")
+	errAuthRecoveryDatabase         = errors.New("local authentication recovery requires an available, migrated PostgreSQL database")
 )
+
+func dispatchAuthRecoveryCommand(ctx context.Context, args []string, promptPassword func() ([]byte, error)) error {
+	if len(args) > 0 && args[0] == "hash" {
+		return runAuthRecoveryCommand(args, promptPassword)
+	}
+	initialize := len(args) == 1 && args[0] == "initialize"
+	upgrade := len(args) == 2 && args[0] == "initialize" && args[1] == "--upgrade"
+	apply := len(args) == 1 && args[0] == "apply-generation"
+	if !initialize && !upgrade && !apply {
+		return errAuthRecoveryUsage
+	}
+	descriptor, err := config.LoadMountedLocalAuthRecovery()
+	if err != nil {
+		return err
+	}
+	dsn, err := config.Load().DatabaseURL()
+	if err != nil {
+		return errAuthRecoveryDatabase
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return errAuthRecoveryDatabase
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	identity := domain.LocalRecoveryDescriptorIdentity{
+		AdministratorID: descriptor.AdministratorID, Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint(),
+	}
+	requestID, err := uuid.NewRandom()
+	if err != nil {
+		return errAuthRecoveryDatabase
+	}
+	actor := domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: requestID.String()}
+	repo := postgres.NewLocalAuthRecoveryRepository(db)
+	if apply {
+		err = repo.ApplyGeneration(ctx, identity, actor)
+	} else {
+		err = repo.Initialize(ctx, identity, upgrade, actor)
+	}
+	if err == nil || errors.Is(err, domain.ErrLocalRecoveryState) || errors.Is(err, domain.ErrLocalRecoveryNotInitialized) {
+		return err
+	}
+	return errAuthRecoveryDatabase
+}
 
 func runAuthRecoveryCommand(args []string, promptPassword func() ([]byte, error)) error {
 	if len(args) != 3 || args[0] != "hash" || args[1] != "--output" || args[2] == "" || strings.HasPrefix(args[2], "-") {

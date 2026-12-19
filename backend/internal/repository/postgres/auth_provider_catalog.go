@@ -53,6 +53,12 @@ func (repo *AuthProviderCatalogRepository) PublishAsAdministrator(ctx context.Co
 
 func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog],
 	pins []domain.OIDCRegistrationPin, guard *domain.AuthProviderPublicationGuard) (int64, error) {
+	if guard == nil {
+		actor, _ := domain.AuditActorFromContext(ctx)
+		if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); recovery || actor.Origin == domain.AuditOriginLocalRecovery {
+			return 0, domain.ErrApplicationConfigurationConflict
+		}
+	}
 	if !prepared.Ownership.Valid() || (prepared.Snapshot.Revision == 0) != (prepared.InitialGroupID != uuid.Nil) ||
 		prepared.HistoricalRevision < 0 || (prepared.HistoricalRevision > 0 && (prepared.HistoricalRevision >= prepared.Snapshot.Revision || prepared.Ownership != prepared.Snapshot.Ownership)) {
 		return 0, domain.ErrApplicationConfigurationInvalid
@@ -102,9 +108,11 @@ func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared
 			if err := lockHumanAdministratorSet(ctx, tx); err != nil {
 				return err
 			}
-			var id string
-			if err := tx.QueryRowContext(ctx, `SELECT user_id FROM auth_provider_recovery WHERE singleton`).Scan(&id); err != nil {
-				return domain.ErrApplicationConfigurationInvalid
+			if guard == nil || !guard.Policy.Cutover {
+				var id string
+				if err := tx.QueryRowContext(ctx, `SELECT user_id FROM auth_provider_recovery WHERE singleton`).Scan(&id); err != nil {
+					return domain.ErrApplicationConfigurationInvalid
+				}
 			}
 			if guard != nil {
 				if guardErr := checkAuthProviderPublicationGuard(ctx, tx, previous, prepared, *guard); guardErr != nil {
@@ -119,8 +127,27 @@ func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared
 					return err
 				}
 			}
+			if guard != nil && guard.Policy.Cutover && !guard.Policy.Application {
+				return approveAuthProviderRecoveryTarget(ctx, tx, pins, *guard.Verification.Spec.RecoveryTarget, prepared.PreparedAt)
+			}
 			return nil
 		})
+}
+
+func approveAuthProviderRecoveryTarget(ctx context.Context, tx *sql.Tx, pins []domain.OIDCRegistrationPin, target domain.AuthProviderRecoveryTarget, now time.Time) error {
+	for _, pin := range pins {
+		if pin.RegistrationID != target.RegistrationID || !pin.AcceptsExactSubject(target.Issuer, target.Subject) {
+			continue
+		}
+		_, bound, err := readAuthProviderTarget(ctx, tx, target, true)
+		if err != nil || bound {
+			return err
+		}
+		actor, _ := domain.AuditActorFromContext(ctx)
+		approval := domain.OIDCApproval{RegistrationID: pin.RegistrationID, Tenant: pin.Tenant, Method: "exact_subject", Issuer: target.Issuer, Subject: target.Subject}
+		return setOIDCApproval(ctx, tx, target.ID, &approval, actor, now)
+	}
+	return domain.ErrApplicationConfigurationConflict
 }
 
 func validCatalogPublication(prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog], pins []domain.OIDCRegistrationPin) bool {
@@ -233,6 +260,9 @@ func (repo *AuthProviderCatalogRepository) Admit(ctx context.Context, policy dom
 			return domain.User{}, err
 		}
 		if !application {
+			if policy.Cutover {
+				return domain.User{}, repository.ErrInvalidHumanIdentity
+			}
 			if !evidence.OIDC.TenantVerified {
 				return domain.User{}, repository.ErrInvalidHumanIdentity
 			}
@@ -260,6 +290,11 @@ func (repo *AuthProviderCatalogRepository) SetCatalogApproval(ctx context.Contex
 		}
 		if !application {
 			return struct{}{}, repository.ErrOIDCApprovalConflict
+		}
+		if policy.Cutover {
+			if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, id); guardErr != nil {
+				return struct{}{}, guardErr
+			}
 		}
 		return struct{}{}, setOIDCApproval(ctx, tx, id, &approval, actor, now)
 	})

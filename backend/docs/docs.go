@@ -7639,6 +7639,23 @@ const docTemplate = `{
                 }
             }
         },
+        "api.AuthProviderRecoveryTargetInput": {
+            "type": "object",
+            "properties": {
+                "issuer": {
+                    "type": "string"
+                },
+                "registration_id": {
+                    "type": "string"
+                },
+                "subject": {
+                    "type": "string"
+                },
+                "user_id": {
+                    "type": "string"
+                }
+            }
+        },
         "api.AuthProviderVerificationEnvelope": {
             "type": "object",
             "properties": {
@@ -7667,7 +7684,8 @@ const docTemplate = `{
                     "enum": [
                         "activate_catalog",
                         "upsert_provider",
-                        "restore_revision"
+                        "restore_revision",
+                        "repair_catalog"
                     ]
                 },
                 "provider": {
@@ -7678,6 +7696,9 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/domain.AuthProviderSettings"
                     }
+                },
+                "target": {
+                    "$ref": "#/definitions/api.AuthProviderRecoveryTargetInput"
                 }
             }
         },
@@ -11287,6 +11308,9 @@ const docTemplate = `{
                 "human_user.oidc_bind",
                 "oidc_registration.pin",
                 "human_user.recovery_designate",
+                "local_auth_recovery.initialize",
+                "local_auth_recovery.apply_generation",
+                "local_auth_recovery.login",
                 "human_user.oidc_approve",
                 "human_user.oidc_revoke",
                 "project_membership.grant",
@@ -11351,6 +11375,9 @@ const docTemplate = `{
                 "AuditHumanOIDCBind",
                 "AuditOIDCRegistrationPin",
                 "AuditHumanRecoveryDesignate",
+                "AuditLocalRecoveryInitialize",
+                "AuditLocalRecoveryApplyGeneration",
+                "AuditLocalRecoveryLogin",
                 "AuditHumanOIDCApprove",
                 "AuditHumanOIDCRevoke",
                 "AuditProjectMembershipGrant",
@@ -11400,6 +11427,7 @@ const docTemplate = `{
             "enum": [
                 "legacy",
                 "oidc",
+                "local_recovery",
                 "trusted_header",
                 "human_pat",
                 "machine_credential",
@@ -11410,6 +11438,7 @@ const docTemplate = `{
             "x-enum-varnames": [
                 "AuditOriginLegacy",
                 "AuditOriginOIDC",
+                "AuditOriginLocalRecovery",
                 "AuditOriginTrustedHeader",
                 "AuditOriginHumanPAT",
                 "AuditOriginMachine",

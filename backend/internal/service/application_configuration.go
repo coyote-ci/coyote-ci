@@ -36,6 +36,7 @@ type ResolvedApplicationConfiguration[Settings domain.NonsecretApplicationSettin
 	Revision    int64
 	Ownership   domain.ApplicationConfigurationOwnership
 	Application bool
+	storage     map[string]domain.StoredApplicationCredential
 }
 
 type applicationConfigurationStore[Settings domain.NonsecretApplicationSettings] interface {

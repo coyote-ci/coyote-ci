@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -91,17 +90,11 @@ func (r OIDCRegistration) ValidateApproval(approval domain.OIDCApproval) bool {
 	if r.issuer == "" || approval.OIDCAuthority != r.Pin().OIDCAuthority {
 		return false
 	}
-	if r.Kind() == ProviderKindGitHub {
-		id, err := strconv.ParseInt(approval.Subject, 10, 64)
-		return approval.Method == domain.OIDCExactSubject && approval.Issuer == githubIdentityNamespace &&
-			err == nil && id > 0 && strconv.FormatInt(id, 10) == approval.Subject
-	}
 	switch approval.Method {
 	case domain.OIDCVerifiedEmail:
 		return r.issuer == googleOIDCIssuer && approval.Issuer == "" && approval.Subject == ""
 	case domain.OIDCExactSubject:
-		return r.acceptsIssuer(approval.Issuer) && strings.TrimSpace(approval.Subject) != "" && len(approval.Subject) <= 255 &&
-			strings.IndexFunc(approval.Subject, func(char rune) bool { return char < ' ' || char > '~' }) < 0
+		return r.Pin().AcceptsExactSubject(approval.Issuer, approval.Subject)
 	}
 	return false
 }

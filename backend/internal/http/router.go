@@ -74,6 +74,8 @@ type routerConfig struct {
 	machineCredentials        MachineCredentials
 	authMiddleware            func(nethttp.Handler) nethttp.Handler
 	authHandler               *handler.AuthHandler
+	localRecoveryHandler      *handler.LocalAuthRecoveryHandler
+	disableOrdinaryOIDC       bool
 	notificationHandler       *handler.NotificationHandler
 	userHandler               *handler.UserHandler
 	serviceAccountHandler     *handler.ServiceAccountHandler
@@ -152,6 +154,14 @@ func WithAuthHandler(authHandler *handler.AuthHandler) RouterOption {
 	}
 }
 
+func WithLocalAuthRecoveryHandler(recovery *handler.LocalAuthRecoveryHandler) RouterOption {
+	return func(cfg *routerConfig) { cfg.localRecoveryHandler = recovery }
+}
+
+func WithoutOrdinaryOIDC(disabled bool) RouterOption {
+	return func(cfg *routerConfig) { cfg.disableOrdinaryOIDC = disabled }
+}
+
 func WithProjectMembershipHandler(projectMembershipHandler *handler.ProjectMembershipHandler) RouterOption {
 	return func(cfg *routerConfig) {
 		cfg.projectMembershipHandler = projectMembershipHandler
@@ -216,10 +226,24 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	// Keep bare health endpoints for simple infra probes.
 	r.Get("/health", handler.Health)
 	r.Get("/healthz", handler.Health)
+	if cfg.localRecoveryHandler != nil {
+		r.Get("/auth/recovery/login", cfg.localRecoveryHandler.Login)
+		r.Post("/auth/recovery/login", cfg.localRecoveryHandler.Login)
+		r.Post("/auth/logout", cfg.localRecoveryHandler.Logout)
+	}
 	if cfg.authHandler != nil {
-		r.Get("/auth/login", cfg.authHandler.Login)
-		r.Get("/auth/login/{registrationID}", cfg.authHandler.Login)
-		callback := cfg.authHandler.Callback
+		ordinaryOIDC := !cfg.disableOrdinaryOIDC && cfg.localRecoveryHandler == nil
+		if ordinaryOIDC {
+			r.Get("/auth/login", cfg.authHandler.Login)
+			r.Get("/auth/login/{registrationID}", cfg.authHandler.Login)
+		}
+		callback := func(w nethttp.ResponseWriter, req *nethttp.Request) {
+			if !ordinaryOIDC {
+				nethttp.NotFound(w, req)
+				return
+			}
+			cfg.authHandler.Callback(w, req)
+		}
 		if cfg.authProviderHandler != nil && cfg.userHandler != nil && cfg.authMiddleware != nil {
 			verify := operations.authenticateInteractive(cfg.userHandler.RequireOIDCApprovalAdministrator(nethttp.HandlerFunc(cfg.authProviderHandler.Callback)))
 			r.Post("/auth/callback/{registrationID}", func(w nethttp.ResponseWriter, req *nethttp.Request) {
@@ -227,17 +251,20 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 				w.Header().Set("Referrer-Policy", "no-referrer")
 				verify.ServeHTTP(w, req)
 			})
+			ordinary := callback
 			callback = func(w nethttp.ResponseWriter, req *nethttp.Request) {
 				if auth.IsAuthProviderVerificationCallback(req.URL.Query()) {
 					cfg.authProviderHandler.Callback(w, req)
 					return
 				}
-				cfg.authHandler.Callback(w, req)
+				ordinary(w, req)
 			}
 		}
-		r.Get("/auth/callback", callback)
+		if ordinaryOIDC {
+			r.Get("/auth/callback", callback)
+			r.Post("/auth/logout", cfg.authHandler.Logout)
+		}
 		r.Get("/auth/callback/{registrationID}", callback)
-		r.Post("/auth/logout", cfg.authHandler.Logout)
 	}
 
 	r.Route("/api", func(r chi.Router) {

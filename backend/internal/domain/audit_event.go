@@ -22,6 +22,7 @@ const (
 
 	AuditOriginLegacy        AuditOrigin = "legacy"
 	AuditOriginOIDC          AuditOrigin = "oidc"
+	AuditOriginLocalRecovery AuditOrigin = "local_recovery"
 	AuditOriginTrustedHeader AuditOrigin = "trusted_header"
 	AuditOriginHumanPAT      AuditOrigin = "human_pat"
 	AuditOriginMachine       AuditOrigin = "machine_credential"
@@ -142,6 +143,9 @@ const (
 	AuditHumanOIDCBind                  AuditOperation = "human_user.oidc_bind"
 	AuditOIDCRegistrationPin            AuditOperation = "oidc_registration.pin"
 	AuditHumanRecoveryDesignate         AuditOperation = "human_user.recovery_designate"
+	AuditLocalRecoveryInitialize        AuditOperation = "local_auth_recovery.initialize"
+	AuditLocalRecoveryApplyGeneration   AuditOperation = "local_auth_recovery.apply_generation"
+	AuditLocalRecoveryLogin             AuditOperation = "local_auth_recovery.login"
 	AuditHumanOIDCApprove               AuditOperation = "human_user.oidc_approve"
 	AuditHumanOIDCRevoke                AuditOperation = "human_user.oidc_revoke"
 	AuditProjectMembershipGrant         AuditOperation = "project_membership.grant"
@@ -206,7 +210,7 @@ func (actor AuditActor) valid() bool {
 		return false
 	}
 	switch actor.Origin {
-	case AuditOriginOIDC, AuditOriginTrustedHeader:
+	case AuditOriginOIDC, AuditOriginTrustedHeader, AuditOriginLocalRecovery:
 		return actor.Kind == AuditActorHuman && validAuditID(actor.PrincipalID) && actor.CredentialID == ""
 	case AuditOriginHumanPAT:
 		return actor.Kind == AuditActorHuman && validAuditID(actor.PrincipalID) && validAuditID(actor.CredentialID)
@@ -236,7 +240,8 @@ func (event AuditEvent) Validate() error {
 		target = AuditTargetPrincipal
 	case AuditHumanOIDCApprove, AuditHumanOIDCRevoke:
 		target = AuditTargetPrincipal
-		if event.Actor.Origin != AuditOriginOIDC && (event.Operation != AuditHumanOIDCApprove || event.Actor.Origin != AuditOriginBootstrap) {
+		if event.Actor.Origin != AuditOriginOIDC && event.Actor.Origin != AuditOriginLocalRecovery &&
+			(event.Operation != AuditHumanOIDCApprove || event.Actor.Origin != AuditOriginBootstrap) {
 			return ErrInvalidAuditEvent
 		}
 	case AuditOIDCRegistrationPin:
@@ -244,9 +249,14 @@ func (event AuditEvent) Validate() error {
 		if event.Actor.Origin != AuditOriginSystem {
 			return ErrInvalidAuditEvent
 		}
-	case AuditHumanRecoveryDesignate:
+	case AuditHumanRecoveryDesignate, AuditLocalRecoveryInitialize, AuditLocalRecoveryApplyGeneration:
 		target = AuditTargetPrincipal
 		if event.Actor.Origin != AuditOriginSystem || event.Metadata != nil {
+			return ErrInvalidAuditEvent
+		}
+	case AuditLocalRecoveryLogin:
+		target = AuditTargetPrincipal
+		if event.Actor.Origin != AuditOriginLocalRecovery || event.Target.ID != event.Actor.PrincipalID || event.Metadata != nil {
 			return ErrInvalidAuditEvent
 		}
 	case AuditServiceAccountCredentialIssue, AuditServiceAccountCredentialRevoke, AuditHumanPATIssue, AuditHumanPATRevoke:

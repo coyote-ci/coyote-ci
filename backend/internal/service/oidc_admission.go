@@ -35,12 +35,26 @@ func (s *UserService) OIDCApproval(ctx context.Context, id string) (*domain.OIDC
 	return s.admission.GetOIDCApproval(ctx, id)
 }
 
+func (s *UserService) WithRecoveryOIDCRegistrationPins(list func(context.Context) ([]domain.OIDCRegistrationPin, error)) {
+	s.recoveryPins = list
+}
+
+func (s *UserService) RecoveryOIDCRegistrationPins(ctx context.Context) ([]domain.OIDCRegistrationPin, error) {
+	if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); !recovery || s.recoveryPins == nil {
+		return nil, ErrInvalidOIDCApproval
+	}
+	return s.recoveryPins(ctx)
+}
+
 func (s *UserService) SetOIDCApproval(ctx context.Context, id string, approval *domain.OIDCApproval, actor domain.AuditActor) error {
 	if uuid.Validate(id) != nil {
 		return repository.ErrUserNotFound
 	}
 	if s.admission == nil {
 		return ErrInvalidOIDCApproval
+	}
+	if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); recovery {
+		return s.admission.SetOIDCApproval(ctx, id, approval, actor, s.now().UTC())
 	}
 	if approval != nil {
 		if s.catalogApproval != nil {

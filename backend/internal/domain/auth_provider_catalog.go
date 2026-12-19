@@ -69,17 +69,26 @@ type AuthProviderRevisionPolicy struct {
 	Application bool
 	Epoch       int64
 	Generation  string
+	Cutover     bool
 }
 
 func (policy AuthProviderRevisionPolicy) Token(group uuid.UUID, revision int64, ownership ApplicationConfigurationOwnership) ([32]byte, error) {
 	source, generation := "recovery", policy.Generation
-	if policy.Application {
+	if policy.Cutover && !policy.Application {
+		if ownership.ActivationEpoch > policy.Epoch {
+			return [32]byte{}, ErrApplicationConfigurationInvalid
+		}
+		source = "local-recovery"
+	} else if policy.Application {
 		source = "deployment"
 		if ownership.ActivationEpoch > policy.Epoch {
 			return [32]byte{}, ErrApplicationConfigurationInvalid
 		}
 		if ownership.Owner == ApplicationConfigurationApplication && ownership.ActivationEpoch == policy.Epoch {
 			source, generation = "application", ""
+		}
+		if policy.Cutover {
+			source = "cutover-" + source
 		}
 	} else {
 		group, revision, ownership = uuid.Nil, 0, ApplicationConfigurationOwnership{}
@@ -91,4 +100,21 @@ func (policy AuthProviderRevisionPolicy) Token(group uuid.UUID, revision int64, 
 		Ownership          ApplicationConfigurationOwnership
 	}{source, generation, group, revision, policy.Epoch, ownership})
 	return sha256.Sum256(encoded), nil
+}
+
+func (policy AuthProviderRevisionPolicy) RecoveryToken(group uuid.UUID, revision int64, ownership ApplicationConfigurationOwnership, credentials map[string]StoredApplicationCredential) ([32]byte, error) {
+	base, err := policy.Token(group, revision, ownership)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	type slotRevision struct {
+		Version    int64
+		Generation uuid.UUID
+	}
+	slots := make(map[string]slotRevision, len(credentials))
+	for slot, credential := range credentials {
+		slots[slot] = slotRevision{credential.LogicalVersion, credential.StorageGeneration}
+	}
+	encoded, _ := json.Marshal(slots)
+	return sha256.Sum256(append(base[:], encoded...)), nil
 }

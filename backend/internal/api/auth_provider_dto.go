@@ -47,12 +47,20 @@ type AuthProviderCredentialInput struct {
 }
 
 type AuthProviderVerificationInput struct {
-	Kind               string                                 `json:"kind" enums:"activate_catalog,upsert_provider,restore_revision"`
+	Kind               string                                 `json:"kind" enums:"activate_catalog,upsert_provider,restore_revision,repair_catalog"`
 	ExpectedRevision   *int64                                 `json:"expected_revision"`
 	Providers          []domain.AuthProviderSettings          `json:"providers,omitempty"`
 	Provider           *domain.AuthProviderSettings           `json:"provider,omitempty"`
 	HistoricalRevision int64                                  `json:"historical_revision,omitempty"`
 	Credentials        map[string]AuthProviderCredentialInput `json:"credentials,omitempty"`
+	Target             *AuthProviderRecoveryTargetInput       `json:"target,omitempty"`
+}
+
+type AuthProviderRecoveryTargetInput struct {
+	UserID         string `json:"user_id"`
+	RegistrationID string `json:"registration_id"`
+	Issuer         string `json:"issuer"`
+	Subject        string `json:"subject"`
 }
 
 type AuthProviderVerificationView struct {

@@ -20,11 +20,12 @@ import (
 )
 
 type UserHandler struct {
-	users        *service.UserService
-	memberships  *service.ProjectMembershipService
-	authMode     auth.Mode
-	publicOrigin string
-	oidcLogin    *auth.OIDCLoginFlow
+	localRecoveryLogin bool
+	users              *service.UserService
+	memberships        *service.ProjectMembershipService
+	authMode           auth.Mode
+	publicOrigin       string
+	oidcLogin          *auth.OIDCLoginFlow
 }
 
 func NewUserHandler(users *service.UserService, authMode auth.Mode) *UserHandler {
@@ -35,6 +36,10 @@ func (h *UserHandler) WithAdministration(memberships *service.ProjectMembershipS
 	h.memberships = memberships
 	h.publicOrigin = browserPublicOrigin(publicURL)
 	return h
+}
+
+func (h *UserHandler) WithLocalRecoveryLogin() {
+	h.localRecoveryLogin = true
 }
 
 func (h *UserHandler) WithOIDCLogin(flow *auth.OIDCLoginFlow) *UserHandler {
@@ -267,8 +272,12 @@ func (h *UserHandler) requireHumanAdministrator(w http.ResponseWriter, r *http.R
 		return false
 	}
 	method, _ := auth.CurrentAuthMethod(r.Context())
-	if !principal.IsGlobalAdmin() || (method != auth.MethodOIDC && method != auth.MethodHeader) {
+	if !principal.IsGlobalAdmin() || (method != auth.MethodOIDC && method != auth.MethodHeader && method != auth.MethodLocalRecovery) {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "active human administrator required")
+		return false
+	}
+	if method == auth.MethodLocalRecovery && r.Method != http.MethodGet && !exactRecoveryOrigin(r, h.publicOrigin) {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin recovery request required")
 		return false
 	}
 	return true
@@ -303,6 +312,12 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	response := api.AuthConfigResponse{AuthMode: string(h.authMode)}
+	if h.localRecoveryLogin {
+		url := localRecoveryLoginPath
+		response.LoginURL = &url
+		writeDataJSON(w, http.StatusOK, response)
+		return
+	}
 	if h.authMode == auth.ModeOIDC {
 		url := "/auth/login"
 		response.LoginURL = &url
@@ -360,6 +375,8 @@ func interactiveAuditOrigin(method auth.Method) domain.AuditOrigin {
 	switch method {
 	case auth.MethodOIDC:
 		return domain.AuditOriginOIDC
+	case auth.MethodLocalRecovery:
+		return domain.AuditOriginLocalRecovery
 	case auth.MethodHeader:
 		return domain.AuditOriginTrustedHeader
 	}
@@ -367,6 +384,10 @@ func interactiveAuditOrigin(method auth.Method) domain.AuditOrigin {
 }
 
 func (h *UserHandler) writeUserError(w http.ResponseWriter, err error) {
+	if errors.Is(err, domain.ErrLocalRecoveryState) {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "recovery session is not permitted on this operation")
+		return
+	}
 	if errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
 		writeErrorJSON(w, http.StatusConflict, "conflict", "The designated recovery administrator cannot be demoted or disabled.")
 		return

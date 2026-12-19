@@ -33,8 +33,7 @@ type catalogDBFixture struct {
 
 func newCatalogDBFixture(t *testing.T) catalogDBFixture {
 	t.Helper()
-	db, ctx := principalTestDB(t)
-	otherDB, _ := humanAuthTestConnection(t, ctx)
+	db, otherDB, ctx := authCatalogTestDB(t, "00075")
 	fixture := catalogDBFixture{db: db, repo: NewAuthProviderCatalogRepository(db, NewUserRepository(db)),
 		replica: NewAuthProviderCatalogRepository(otherDB, NewUserRepository(otherDB)),
 		ctx:     domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: uuid.NewString()}),

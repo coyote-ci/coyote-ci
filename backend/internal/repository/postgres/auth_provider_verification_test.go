@@ -82,7 +82,11 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
-	fakeOAuth := service.AuthProviderVerificationOAuth{
+	return service.NewAuthProviderAdministration(catalog, repo, verificationOAuthFixture(discover), mode, verificationOrigin)
+}
+
+func verificationOAuthFixture(discover func(context.Context, verificationCatalogValues) (map[string][32]byte, error)) service.AuthProviderVerificationOAuth {
+	return service.AuthProviderVerificationOAuth{
 		Discover: discover,
 		Begin: func(_ context.Context, _ verificationCatalogValues, revision [32]byte, id uuid.UUID, providerID string) (domain.AuthProviderVerificationStart, error) {
 			state, browser := "coyote-verify."+id.String()+"."+oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
@@ -102,6 +106,9 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 			}
 			for _, provider := range values.Settings.Providers {
 				if provider.ID == providerID {
+					if issuer := response.Get("issuer"); issuer != "" {
+						return issuer, subject, nil
+					}
 					if provider.Kind == auth.ProviderKindGitHub {
 						return "urn:coyote:identity:github.com", subject, nil
 					}
@@ -111,7 +118,6 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 			return "", "", errors.New("provider missing")
 		},
 	}
-	return service.NewAuthProviderAdministration(catalog, repo, fakeOAuth, mode, verificationOrigin)
 }
 
 func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
@@ -234,7 +240,11 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
-		if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Referrer-Policy") != "no-referrer" {
+		referrerPolicy := "no-referrer"
+		if method == http.MethodGet && response.Code == http.StatusOK {
+			referrerPolicy = "strict-origin"
+		}
+		if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Referrer-Policy") != referrerPolicy {
 			t.Fatalf("missing callback security headers: %+v", response.Header())
 		}
 		return response
@@ -699,13 +709,15 @@ func TestOIDCCandidateAdministratorRepromotionPostgres(t *testing.T) {
 	admin := verificationAdminFixture(t, fixture, fixture.repo, "1")
 	setRole := func(role domain.GlobalRole) domain.AuthProviderAdministrator {
 		t.Helper()
-		audit := domain.HumanAuditActor(fixture.recovery.ID, domain.AuditOriginOIDC, uuid.NewString())
-		user, updateErr := fixture.repo.users.Update(ctx, fixture.invited.ID,
-			repository.UserPatch{GlobalRole: &role, UpdatedAt: time.Now(), AuditActor: &audit, RequireActive: true})
+		var generation int64
+		updateErr := fixture.db.QueryRowContext(ctx, `WITH role_change AS (
+			UPDATE principals SET global_role=$2 WHERE id=$1 RETURNING id
+		) UPDATE users SET auth_generation=auth_generation+1 FROM role_change WHERE users.id=role_change.id
+		RETURNING auth_generation`, fixture.invited.ID, role).Scan(&generation)
 		if updateErr != nil {
 			t.Fatal(updateErr)
 		}
-		return domain.AuthProviderAdministrator{ID: user.ID, Generation: user.AuthGeneration}
+		return domain.AuthProviderAdministrator{ID: fixture.invited.ID, Generation: generation}
 	}
 	actor := setRole(domain.GlobalRoleAdmin)
 	provider := verificationProvider(fixture.pin)

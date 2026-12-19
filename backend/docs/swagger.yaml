@@ -416,6 +416,17 @@ definitions:
       provider_id:
         type: string
     type: object
+  api.AuthProviderRecoveryTargetInput:
+    properties:
+      issuer:
+        type: string
+      registration_id:
+        type: string
+      subject:
+        type: string
+      user_id:
+        type: string
+    type: object
   api.AuthProviderVerificationEnvelope:
     properties:
       data:
@@ -436,6 +447,7 @@ definitions:
         - activate_catalog
         - upsert_provider
         - restore_revision
+        - repair_catalog
         type: string
       provider:
         $ref: '#/definitions/domain.AuthProviderSettings'
@@ -443,6 +455,8 @@ definitions:
         items:
           $ref: '#/definitions/domain.AuthProviderSettings'
         type: array
+      target:
+        $ref: '#/definitions/api.AuthProviderRecoveryTargetInput'
     type: object
   api.AuthProviderVerificationView:
     properties:
@@ -2811,6 +2825,9 @@ definitions:
     - human_user.oidc_bind
     - oidc_registration.pin
     - human_user.recovery_designate
+    - local_auth_recovery.initialize
+    - local_auth_recovery.apply_generation
+    - local_auth_recovery.login
     - human_user.oidc_approve
     - human_user.oidc_revoke
     - project_membership.grant
@@ -2875,6 +2892,9 @@ definitions:
     - AuditHumanOIDCBind
     - AuditOIDCRegistrationPin
     - AuditHumanRecoveryDesignate
+    - AuditLocalRecoveryInitialize
+    - AuditLocalRecoveryApplyGeneration
+    - AuditLocalRecoveryLogin
     - AuditHumanOIDCApprove
     - AuditHumanOIDCRevoke
     - AuditProjectMembershipGrant
@@ -2921,6 +2941,7 @@ definitions:
     enum:
     - legacy
     - oidc
+    - local_recovery
     - trusted_header
     - human_pat
     - machine_credential
@@ -2931,6 +2952,7 @@ definitions:
     x-enum-varnames:
     - AuditOriginLegacy
     - AuditOriginOIDC
+    - AuditOriginLocalRecovery
     - AuditOriginTrustedHeader
     - AuditOriginHumanPAT
     - AuditOriginMachine

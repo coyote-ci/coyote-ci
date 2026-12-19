@@ -1,6 +1,10 @@
 package domain
 
-import "regexp"
+import (
+	"regexp"
+	"strconv"
+	"strings"
+)
 
 var oidcRegistrationIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
@@ -16,6 +20,18 @@ type OIDCRegistrationPin struct {
 	Issuer          string
 	HostedDomain    string
 	DirectoryTenant string
+}
+
+func (pin OIDCRegistrationPin) AcceptsExactSubject(issuer, subject string) bool {
+	if pin.Issuer == "" || (pin.Issuer != issuer && (pin.Issuer != "https://accounts.google.com" || issuer != "accounts.google.com")) {
+		return false
+	}
+	if pin.Issuer == "urn:coyote:identity:github.com" {
+		id, err := strconv.ParseInt(subject, 10, 64)
+		return err == nil && id > 0 && strconv.FormatInt(id, 10) == subject
+	}
+	return strings.TrimSpace(subject) != "" && len(subject) <= 255 &&
+		strings.IndexFunc(subject, func(char rune) bool { return char < ' ' || char > '~' }) < 0
 }
 
 type OIDCApprovalMethod string

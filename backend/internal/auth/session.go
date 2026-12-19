@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
 
 var ErrSessionNotFound = errors.New("session not found")
@@ -18,6 +20,7 @@ const (
 	defaultSessionCookieName = "coyote_session"
 	defaultSessionTTL        = 24 * time.Hour
 	defaultAuthRequestTTL    = 10 * time.Minute
+	localRecoverySessionTTL  = 15 * time.Minute
 )
 
 type SessionManager interface {
@@ -48,9 +51,10 @@ type CookieSessionManager struct {
 }
 
 type Session struct {
-	UserID     string `json:"user_id"`
-	ExpiresAt  int64  `json:"expires_at"`
-	Generation int64  `json:"generation"`
+	UserID             string `json:"user_id"`
+	ExpiresAt          int64  `json:"expires_at"`
+	Generation         int64  `json:"generation"`
+	RecoveryGeneration int64  `json:"local_recovery_generation,omitempty"`
 }
 
 type authRequestPayload struct {
@@ -126,6 +130,21 @@ func (m *CookieSessionManager) ClearSession(w http.ResponseWriter) {
 	http.SetCookie(w, m.expiredCookie(m.cookieName, "/"))
 }
 
+func (m *CookieSessionManager) CreateLocalRecoverySession(w http.ResponseWriter, identity domain.LocalRecoverySessionIdentity) error {
+	if strings.TrimSpace(identity.UserID) == "" || identity.AuthGeneration <= 0 || identity.CredentialGeneration <= 0 {
+		return ErrSessionInvalid
+	}
+	value, err := m.encode(Session{UserID: identity.UserID, ExpiresAt: m.now().Add(localRecoverySessionTTL).Unix(),
+		Generation: identity.AuthGeneration, RecoveryGeneration: identity.CredentialGeneration})
+	if err != nil {
+		return err
+	}
+	cookie := m.cookieWithNameAndSameSite(m.cookieName, value, localRecoverySessionTTL, "/", http.SameSiteStrictMode)
+	cookie.Secure = true
+	http.SetCookie(w, cookie)
+	return nil
+}
+
 func (m *CookieSessionManager) Session(r *http.Request) (Session, error) {
 	cookie, cookieErr := r.Cookie(m.cookieName)
 	if cookieErr != nil {
@@ -135,7 +154,7 @@ func (m *CookieSessionManager) Session(r *http.Request) (Session, error) {
 	if decodeErr := m.decode(cookie.Value, &payload); decodeErr != nil {
 		return Session{}, decodeErr
 	}
-	if strings.TrimSpace(payload.UserID) == "" || payload.Generation <= 0 || payload.ExpiresAt <= m.now().UTC().Unix() {
+	if strings.TrimSpace(payload.UserID) == "" || payload.Generation <= 0 || payload.RecoveryGeneration < 0 || payload.ExpiresAt <= m.now().UTC().Unix() {
 		return Session{}, ErrSessionInvalid
 	}
 	return payload, nil

@@ -20,16 +20,21 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 			return
 		}
-		if h.authMode != auth.ModeOIDC || hasBearerIdentity(r.Context()) || !principal.IsNativeOIDCSession() || !principal.IsGlobalAdmin() {
+		_, recovery := domain.LocalRecoveryIdentityFromContext(r.Context())
+		if h.authMode != auth.ModeOIDC || hasBearerIdentity(r.Context()) || (!principal.IsNativeOIDCSession() && !recovery) || !principal.IsGlobalAdmin() {
 			writeErrorJSON(w, http.StatusForbidden, "forbidden", "an OIDC administrator session is required")
 			return
 		}
-		if r.Method != http.MethodGet && !sameOrigin(r, h.publicOrigin) {
+		if r.Method != http.MethodGet && ((!recovery && !sameOrigin(r, h.publicOrigin)) || (recovery && !exactRecoveryOrigin(r, h.publicOrigin))) {
 			writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin request required")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func exactRecoveryOrigin(r *http.Request, origin string) bool {
+	return origin == "https://"+r.Host && len(r.Header.Values("Origin")) == 1 && sameOrigin(r, origin)
 }
 
 // @Summary List active sign-in registrations for onboarding
@@ -41,6 +46,26 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 // @Router /admin/oidc/registrations [get]
 func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, r *http.Request) {
 	registrations := make([]api.OIDCOnboardingRegistration, 0)
+	if _, recovery := domain.LocalRecoveryIdentityFromContext(r.Context()); recovery {
+		pins, err := h.users.RecoveryOIDCRegistrationPins(r.Context())
+		if err != nil {
+			writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "authentication registrations unavailable")
+			return
+		}
+		for _, pin := range pins {
+			kind := "oidc"
+			switch pin.Issuer {
+			case "https://accounts.google.com":
+				kind = "google"
+			case "urn:coyote:identity:github.com":
+				kind = "github"
+			}
+			registrations = append(registrations, api.OIDCOnboardingRegistration{ID: pin.RegistrationID, Kind: kind, Label: pin.RegistrationID,
+				Issuer: pin.Issuer, Tenant: pin.Tenant, ApprovalMethods: []string{string(domain.OIDCExactSubject)}})
+		}
+		writeDataJSON(w, http.StatusOK, registrations)
+		return
+	}
 	if h.oidcLogin != nil {
 		snapshot, err := h.oidcLogin.Snapshot(r.Context())
 		if err != nil {

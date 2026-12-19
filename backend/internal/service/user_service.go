@@ -22,6 +22,7 @@ type UserService struct {
 	validApproval   func(domain.OIDCApproval) bool
 	catalogApproval func(context.Context, string, domain.OIDCApproval, domain.AuditActor, time.Time) error
 	catalogAdmit    func(context.Context, domain.AuthProviderAdmission, time.Time) (domain.User, error)
+	recoveryPins    func(context.Context) ([]domain.OIDCRegistrationPin, error)
 	users           repository.UserRepository
 	now             func() time.Time
 }

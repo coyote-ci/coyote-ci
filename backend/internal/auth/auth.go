@@ -41,6 +41,7 @@ type Method string
 const (
 	MethodHeader            Method = "header"
 	MethodOIDC              Method = "oidc"
+	MethodLocalRecovery     Method = "local_recovery"
 	MethodAPIToken          Method = "api_token"
 	MethodMachineCredential Method = "machine_credential"
 )
@@ -51,9 +52,15 @@ type UserResolver interface {
 }
 
 type MiddlewareConfig struct {
-	Mode      Mode
-	Sessions  SessionManager
-	APITokens APITokenAuthenticator
+	Mode                Mode
+	Sessions            SessionManager
+	APITokens           APITokenAuthenticator
+	LocalRecovery       LocalRecoverySessionAuthenticator
+	DisableOIDCSessions bool
+}
+
+type LocalRecoverySessionAuthenticator interface {
+	AuthenticateSession(context.Context, domain.LocalRecoverySessionIdentity) (domain.User, error)
 }
 
 type APITokenAuthenticator interface {
@@ -146,6 +153,26 @@ func Middleware(cfg MiddlewareConfig, resolver UserResolver) func(http.Handler) 
 
 				session, sessionErr := cfg.Sessions.Session(r)
 				if sessionErr != nil {
+					writeUnauthorized(w, "authentication required")
+					return
+				}
+				if session.RecoveryGeneration > 0 {
+					if cfg.LocalRecovery == nil {
+						writeUnauthorized(w, "authentication required")
+						return
+					}
+					identity := domain.LocalRecoverySessionIdentity{UserID: session.UserID, AuthGeneration: session.Generation, CredentialGeneration: session.RecoveryGeneration}
+					user, resolveErr := cfg.LocalRecovery.AuthenticateSession(r.Context(), identity)
+					ctx, identityErr := WithValidatedHuman(r.Context(), user, session.UserID)
+					if resolveErr != nil || identityErr != nil || user.GlobalRole != domain.GlobalRoleAdmin || user.AuthGeneration != session.Generation {
+						writeUnauthorized(w, "authentication required")
+						return
+					}
+					ctx = WithAuthMethod(domain.WithLocalRecoveryIdentity(ctx, identity), MethodLocalRecovery)
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+				if cfg.DisableOIDCSessions {
 					writeUnauthorized(w, "authentication required")
 					return
 				}

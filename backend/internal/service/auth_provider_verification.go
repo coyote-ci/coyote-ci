@@ -22,9 +22,11 @@ type authProviderVerificationStore interface {
 	CreateVerification(context.Context, domain.AuthProviderVerification) error
 	GetVerification(context.Context, uuid.UUID, domain.AuthProviderAdministrator) (domain.AuthProviderVerification, error)
 	CreateVerificationAttempt(context.Context, uuid.UUID, domain.AuthProviderAdministrator, domain.AuthProviderVerificationAttempt) error
+	CheckVerificationAttempt(context.Context, uuid.UUID, domain.OIDCLoginCorrelation) error
 	ClaimVerificationAttempt(context.Context, uuid.UUID, domain.AuthProviderAdministrator, domain.OIDCLoginCorrelation) (domain.AuthProviderVerificationAttempt, error)
 	RecordVerificationResult(context.Context, uuid.UUID, domain.AuthProviderAdministrator, domain.AuthProviderVerificationAttempt, bool, bool) error
 	VerificationAdministratorBinding(context.Context, domain.AuthProviderAdministrator) (string, string, error)
+	VerificationTargetGeneration(context.Context, domain.AuthProviderRecoveryTarget) (int64, error)
 	ProviderRevisionHistory(context.Context, uuid.UUID, int64) ([]domain.AuthProviderHistoricalRevision, error)
 	PublishAsAdministrator(context.Context, domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog], []domain.OIDCRegistrationPin, domain.AuthProviderPublicationGuard) (int64, error)
 }
@@ -67,6 +69,7 @@ type AuthProviderVerificationRequest struct {
 	Provider           *domain.AuthProviderSettings
 	HistoricalRevision int64
 	Replacements       map[string][]byte
+	RecoveryTarget     *domain.AuthProviderRecoveryTarget
 }
 
 type AuthProviderVerificationStatus struct {
@@ -81,7 +84,27 @@ type AuthProviderVerificationStatus struct {
 }
 
 func (admin *AuthProviderAdministration) current(ctx context.Context) (ResolvedApplicationConfiguration[domain.AuthProviderCatalog], error) {
+	if admin.recoveryMode() {
+		return admin.catalog.recoveryMetadata(ctx)
+	}
 	return admin.catalog.configuration.ResolveSnapshot(ctx, admin.catalog.deployment)
+}
+
+func (admin *AuthProviderAdministration) recoveryMode() bool {
+	return admin.catalog.policy.Cutover && !admin.catalog.policy.Application
+}
+
+func (admin *AuthProviderAdministration) mayWrite() bool {
+	return admin.catalog.policy.Application || (admin.recoveryMode() && admin.catalog.policy.Epoch > 0)
+}
+
+func (admin *AuthProviderAdministration) actorAllowed(ctx context.Context, actor domain.AuthProviderAdministrator) bool {
+	identity, recovery := domain.LocalRecoveryIdentityFromContext(ctx)
+	if !admin.recoveryMode() {
+		return !recovery && actor.RecoveryGeneration == 0
+	}
+	return recovery && actor.RecoveryGeneration > 0 && identity.UserID == actor.ID &&
+		identity.AuthGeneration == actor.Generation && identity.CredentialGeneration == actor.RecoveryGeneration
 }
 
 func (admin *AuthProviderAdministration) Effective(ctx context.Context) (AuthProviderAdminCatalog, error) {
@@ -94,9 +117,16 @@ func (admin *AuthProviderAdministration) Effective(ctx context.Context) (AuthPro
 	if current.Application {
 		owner = domain.ApplicationConfigurationApplication
 	}
+	canWrite, recoveryProvider := admin.mayWrite(), ""
+	if admin.recoveryMode() && canWrite {
+		_, keyErr := admin.cipher()
+		canWrite = keyErr == nil
+	}
+	if len(admin.catalog.baseline.Settings.Providers) != 0 {
+		recoveryProvider = admin.catalog.baseline.Settings.Providers[0].ID
+	}
 	return AuthProviderAdminCatalog{Settings: current.Settings, Owner: owner, Mode: admin.mode, Revision: current.Revision,
-		CanWrite: admin.catalog.policy.Application, ActivationOnly: admin.catalog.policy.Application && !current.Application,
-		RecoveryProvider: admin.catalog.baseline.Settings.Providers[0].ID}, nil
+		CanWrite: canWrite, ActivationOnly: admin.catalog.policy.Application && !current.Application, RecoveryProvider: recoveryProvider}, nil
 }
 
 func (admin *AuthProviderAdministration) History(ctx context.Context, before int64) ([]domain.AuthProviderHistoricalRevision, error) {
@@ -116,6 +146,9 @@ func (admin *AuthProviderAdministration) History(ctx context.Context, before int
 
 func (admin *AuthProviderAdministration) Create(ctx context.Context, actor domain.AuthProviderAdministrator, request AuthProviderVerificationRequest) (AuthProviderVerificationStatus, error) {
 	defer clearApplicationCredentials(request.Replacements)
+	if !admin.actorAllowed(ctx, actor) {
+		return AuthProviderVerificationStatus{}, ErrApplicationConfigurationIneligible
+	}
 	current, revision, err := admin.currentForWrite(ctx, request.ExpectedRevision)
 	if err != nil {
 		return AuthProviderVerificationStatus{}, err
@@ -126,9 +159,31 @@ func (admin *AuthProviderAdministration) Create(ctx context.Context, actor domai
 		return AuthProviderVerificationStatus{}, err
 	}
 	activate := request.Kind == "activate_catalog"
+	var target *domain.AuthProviderRecoveryTarget
+	if admin.recoveryMode() {
+		if request.RecoveryTarget == nil || request.RecoveryTarget.ID == actor.ID || uuid.Validate(request.RecoveryTarget.ID) != nil ||
+			request.RecoveryTarget.Issuer == "" || request.RecoveryTarget.Subject == "" || providerIndex(settings.Providers, request.RecoveryTarget.RegistrationID) < 0 {
+			return AuthProviderVerificationStatus{}, domain.ErrApplicationConfigurationInvalid
+		}
+		intent := *request.RecoveryTarget
+		pins, pinErr := admin.catalog.pinsFor(settings)
+		if pinErr != nil || !slices.ContainsFunc(pins, func(pin domain.OIDCRegistrationPin) bool {
+			return pin.RegistrationID == intent.RegistrationID && pin.AcceptsExactSubject(intent.Issuer, intent.Subject)
+		}) {
+			return AuthProviderVerificationStatus{}, domain.ErrApplicationConfigurationInvalid
+		}
+		intent.Generation, err = admin.store.VerificationTargetGeneration(ctx, intent)
+		if err != nil {
+			return AuthProviderVerificationStatus{}, err
+		}
+		target = &intent
+		activate = !current.Application || current.Ownership.ActivationEpoch != admin.catalog.policy.Epoch
+	} else if request.RecoveryTarget != nil {
+		return AuthProviderVerificationStatus{}, domain.ErrApplicationConfigurationInvalid
+	}
 	verification := domain.AuthProviderVerification{ID: uuid.New(), Administrator: actor, ExpectedRevision: request.ExpectedRevision, EffectiveRevision: revision,
 		Spec: domain.AuthProviderVerificationSpec{Settings: settings, HistoricalRevision: request.HistoricalRevision, Activate: activate,
-			RequireAdminMatch: activate, Callbacks: make(map[string]string)}}
+			RequireAdminMatch: activate || target != nil, Callbacks: make(map[string]string), RecoveryGeneration: actor.RecoveryGeneration, RecoveryTarget: target}}
 	replacements := make(ApplicationCredentialChanges, len(request.Replacements))
 	for providerID, replacement := range request.Replacements {
 		if len(bytes.TrimSpace(replacement)) == 0 || len(replacement) > secret.MaxCredentialBytes ||
@@ -139,7 +194,7 @@ func (admin *AuthProviderAdministration) Create(ctx context.Context, actor domai
 	}
 	for _, provider := range settings.Providers {
 		index := providerIndex(current.Settings.Providers, provider.ID)
-		if activate || index < 0 || replacements[domain.AuthProviderCredentialSlot(provider.ID)] != nil ||
+		if target != nil || activate || index < 0 || replacements[domain.AuthProviderCredentialSlot(provider.ID)] != nil ||
 			!sameOAuthSettings(current.Settings.Providers[index], provider) {
 			verification.Spec.Callbacks[provider.ID] = admin.publicURL + "/auth/callback/" + provider.ID
 		}
@@ -166,6 +221,16 @@ func (admin *AuthProviderAdministration) Create(ctx context.Context, actor domai
 }
 
 func (admin *AuthProviderAdministration) candidateSettings(ctx context.Context, current ResolvedApplicationConfiguration[domain.AuthProviderCatalog], request AuthProviderVerificationRequest) (domain.AuthProviderCatalog, error) {
+	if admin.recoveryMode() {
+		if request.Kind != "repair_catalog" || request.Provider != nil || request.HistoricalRevision != 0 || len(request.Providers) == 0 || len(request.Providers) > maxManagedAuthProviders {
+			return domain.AuthProviderCatalog{}, domain.ErrApplicationConfigurationInvalid
+		}
+		settings := domain.AuthProviderCatalog{Providers: make([]domain.AuthProviderSettings, 0, len(request.Providers))}
+		for _, provider := range request.Providers {
+			settings.Providers = append(settings.Providers, normalizedAuthProvider(provider))
+		}
+		return settings, nil
+	}
 	if current.Application == (request.Kind == "activate_catalog") {
 		return domain.AuthProviderCatalog{}, ErrApplicationConfigurationIneligible
 	}
@@ -234,7 +299,7 @@ func providerIndex(providers []domain.AuthProviderSettings, id string) int {
 
 func (admin *AuthProviderAdministration) currentForWrite(ctx context.Context, expected int64) (ResolvedApplicationConfiguration[domain.AuthProviderCatalog], [32]byte, error) {
 	var zero ResolvedApplicationConfiguration[domain.AuthProviderCatalog]
-	if !admin.catalog.policy.Application {
+	if !admin.mayWrite() {
 		return zero, [32]byte{}, ErrApplicationConfigurationIneligible
 	}
 	current, err := admin.current(ctx)
@@ -242,6 +307,9 @@ func (admin *AuthProviderAdministration) currentForWrite(ctx context.Context, ex
 		return zero, [32]byte{}, domain.ErrApplicationConfigurationPersistence
 	}
 	revision, err := admin.catalog.policy.Token(current.GroupID, current.Revision, current.Ownership)
+	if admin.recoveryMode() {
+		revision, err = admin.catalog.policy.RecoveryToken(current.GroupID, current.Revision, current.Ownership, current.storage)
+	}
 	if err != nil || current.Revision != expected {
 		clearApplicationCredentials(current.Credentials)
 		return zero, [32]byte{}, domain.ErrApplicationConfigurationConflict
@@ -255,6 +323,8 @@ func (admin *AuthProviderAdministration) candidateValues(current ResolvedApplica
 		slot := domain.AuthProviderCredentialSlot(provider.ID)
 		if replacement, exists := replacements[slot]; exists {
 			values.Credentials[slot] = replacement
+		} else if spec.RecoveryTarget != nil {
+			return ApplicationConfigurationValues[domain.AuthProviderCatalog]{}, domain.ErrApplicationConfigurationInvalid
 		} else if !spec.Activate {
 			index := providerIndex(current.Settings.Providers, provider.ID)
 			if index < 0 {
@@ -340,7 +410,7 @@ func verificationStatus(verification domain.AuthProviderVerification) AuthProvid
 }
 
 func (admin *AuthProviderAdministration) Status(ctx context.Context, actor domain.AuthProviderAdministrator, id uuid.UUID) (AuthProviderVerificationStatus, error) {
-	if !admin.catalog.policy.Application {
+	if !admin.mayWrite() || !admin.actorAllowed(ctx, actor) {
 		return AuthProviderVerificationStatus{}, ErrApplicationConfigurationIneligible
 	}
 	verification, err := admin.store.GetVerification(ctx, id, actor)
@@ -367,7 +437,7 @@ func (admin *AuthProviderAdministration) Status(ctx context.Context, actor domai
 
 func (admin *AuthProviderAdministration) pending(ctx context.Context, actor domain.AuthProviderAdministrator, id uuid.UUID) (domain.AuthProviderVerification, ResolvedApplicationConfiguration[domain.AuthProviderCatalog], error) {
 	var zero ResolvedApplicationConfiguration[domain.AuthProviderCatalog]
-	if !admin.catalog.policy.Application {
+	if !admin.mayWrite() || !admin.actorAllowed(ctx, actor) {
 		return domain.AuthProviderVerification{}, zero, ErrApplicationConfigurationIneligible
 	}
 	verification, err := admin.store.GetVerification(ctx, id, actor)
@@ -418,6 +488,18 @@ func (admin *AuthProviderAdministration) Authorize(ctx context.Context, actor do
 	return start, nil
 }
 
+func (admin *AuthProviderAdministration) CheckCallback(ctx context.Context, id uuid.UUID, providerID, host, path, state, browser string) error {
+	callback := admin.publicURL + "/auth/callback/" + providerID
+	expected, err := url.Parse(callback)
+	if admin.store == nil || err != nil || !domain.ValidOIDCRegistrationID(providerID) || expected.Host != host || expected.EscapedPath() != path {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	return admin.store.CheckVerificationAttempt(ctx, id, domain.OIDCLoginCorrelation{
+		StateDigest: sha256.Sum256([]byte(state)), BrowserDigest: sha256.Sum256([]byte(browser)),
+		RegistrationID: providerID, CallbackURI: callback,
+	})
+}
+
 func (admin *AuthProviderAdministration) Complete(ctx context.Context, actor domain.AuthProviderAdministrator, id uuid.UUID, providerID, path, state, browser string, response url.Values) error {
 	verification, current, err := admin.pending(ctx, actor, id)
 	if err != nil {
@@ -450,6 +532,11 @@ func (admin *AuthProviderAdministration) Complete(ctx context.Context, actor dom
 			return recordErr
 		}
 		return domain.ErrApplicationConfigurationInvalid
+	}
+	if target := verification.Spec.RecoveryTarget; target != nil {
+		selected := target.RegistrationID == providerID
+		matched := selected && target.Issuer == issuer && target.Subject == subject
+		return admin.store.RecordVerificationResult(ctx, id, actor, attempt, !selected || matched, matched)
 	}
 	boundIssuer, boundSubject, err := admin.store.VerificationAdministratorBinding(ctx, actor)
 	if err != nil {
@@ -511,6 +598,9 @@ func (admin *AuthProviderAdministration) Publish(ctx context.Context, actor doma
 }
 
 func (admin *AuthProviderAdministration) Arrange(ctx context.Context, actor domain.AuthProviderAdministrator, expected int64, order []string, retire string) (int64, error) {
+	if admin.recoveryMode() || !admin.actorAllowed(ctx, actor) {
+		return 0, ErrApplicationConfigurationIneligible
+	}
 	current, revision, err := admin.currentForWrite(ctx, expected)
 	if err != nil {
 		return 0, err
@@ -554,7 +644,11 @@ func (admin *AuthProviderAdministration) commit(guard domain.AuthProviderPublica
 		if err != nil {
 			return 0, err
 		}
-		actor := domain.HumanAuditActor(guard.Administrator.ID, domain.AuditOriginOIDC, domain.AuditRequestID(ctx))
+		origin := domain.AuditOriginOIDC
+		if guard.Administrator.RecoveryGeneration > 0 {
+			origin = domain.AuditOriginLocalRecovery
+		}
+		actor := domain.HumanAuditActor(guard.Administrator.ID, origin, domain.AuditRequestID(ctx))
 		return admin.store.PublishAsAdministrator(domain.WithAuditActor(ctx, actor), prepared, pins, guard)
 	}
 }

@@ -29,6 +29,12 @@ func (r *APITokenRepository) Create(ctx context.Context, token domain.APIToken) 
 
 func (r *APITokenRepository) CreateAudited(ctx context.Context, token domain.APIToken, actor domain.AuditActor) (domain.APIToken, error) {
 	return serviceAccountTransaction(ctx, r.db, func(tx *sql.Tx) (domain.APIToken, error) {
+		if guardErr := rejectLocalRecoveryCredentialWrite(ctx, actor); guardErr != nil {
+			return domain.APIToken{}, guardErr
+		}
+		if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, actor.PrincipalID); guardErr != nil {
+			return domain.APIToken{}, guardErr
+		}
 		created, createErr := insertAPIToken(ctx, tx, token)
 		if createErr != nil {
 			return domain.APIToken{}, createErr
@@ -40,12 +46,18 @@ func (r *APITokenRepository) CreateAudited(ctx context.Context, token domain.API
 }
 
 func insertAPIToken(ctx context.Context, tx *sql.Tx, token domain.APIToken) (domain.APIToken, error) {
+	if guardErr := rejectLocalRecoveryCredentialWrite(ctx, domain.AuditActor{}); guardErr != nil {
+		return domain.APIToken{}, guardErr
+	}
 	owner, lockErr := lockHumanPrincipal(ctx, tx, token.UserID)
 	if lockErr != nil {
 		return domain.APIToken{}, lockErr
 	}
 	if owner.status != domain.PrincipalStatusActive {
 		return domain.APIToken{}, repository.ErrInactiveHumanIdentity
+	}
+	if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, token.UserID); guardErr != nil {
+		return domain.APIToken{}, guardErr
 	}
 	const query = `
 		INSERT INTO api_tokens (id, user_id, name, scopes, token_hash, token_prefix, expires_at, last_used_at, revoked_at, created_at, updated_at)

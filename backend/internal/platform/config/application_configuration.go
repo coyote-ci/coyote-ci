@@ -40,6 +40,10 @@ func (policy ApplicationConfigurationPolicy) AllowsApplication() bool {
 	return policy.mode == "application"
 }
 
+func (policy ApplicationConfigurationPolicy) AllowsLocalRecovery() bool {
+	return !policy.AllowsApplication()
+}
+
 func (policy ApplicationConfigurationPolicy) Epoch() int64 {
 	return policy.epoch
 }

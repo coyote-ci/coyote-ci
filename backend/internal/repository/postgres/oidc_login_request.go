@@ -42,7 +42,13 @@ func (r *OIDCLoginRepository) DeleteExpired(ctx context.Context) error {
 		if _, deleteErr := tx.ExecContext(ctx, `DELETE FROM auth_provider_verifications op WHERE expires_at <= statement_timestamp()
 			OR expected_revision < (SELECT active_revision FROM application_config_groups WHERE group_key=$1)
 			OR NOT EXISTS (SELECT 1 FROM users JOIN principals USING (id) WHERE id=op.administrator_id AND auth_generation=op.auth_generation
-				AND kind='human' AND status='active' AND global_role='admin')`, domain.AuthProviderCatalogKey); deleteErr != nil {
+				AND kind='human' AND status='active' AND global_role='admin')
+			OR (operation ? 'RecoveryTarget' AND NOT EXISTS (
+				SELECT 1 FROM users u JOIN principals p ON p.id=u.id
+				WHERE u.id::text=op.operation#>>'{RecoveryTarget,ID}' AND u.auth_generation::text=op.operation#>>'{RecoveryTarget,Generation}'
+				AND p.kind='human' AND p.status='active' AND p.global_role='admin'
+				AND ((u.oidc_issuer IS NULL AND u.oidc_subject IS NULL) OR
+					(u.oidc_issuer=op.operation#>>'{RecoveryTarget,Issuer}' AND u.oidc_subject=op.operation#>>'{RecoveryTarget,Subject}'))))`, domain.AuthProviderCatalogKey); deleteErr != nil {
 			return struct{}{}, deleteErr
 		}
 		_, deleteErr := tx.ExecContext(ctx, `DELETE FROM oidc_login_requests WHERE expires_at <= statement_timestamp()`)

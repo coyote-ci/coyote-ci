@@ -16,6 +16,12 @@ const credentialColumns = `c.id,c.service_account_id,c.name,c.display_prefix,arr
 
 func (repo *ServiceAccountRepository) IssueCredential(ctx context.Context, credential domain.ServiceAccountCredential, hash string, actor domain.AuditActor) (domain.ServiceAccountCredential, error) {
 	return serviceAccountTransaction(ctx, repo.db, func(tx *sql.Tx) (domain.ServiceAccountCredential, error) {
+		if guardErr := rejectLocalRecoveryCredentialWrite(ctx, actor); guardErr != nil {
+			return domain.ServiceAccountCredential{}, guardErr
+		}
+		if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, actor.PrincipalID); guardErr != nil {
+			return domain.ServiceAccountCredential{}, guardErr
+		}
 		account, err := lockServiceAccount(ctx, tx, credential.ServiceAccountID)
 		if err != nil {
 			return domain.ServiceAccountCredential{}, err

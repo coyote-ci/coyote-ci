@@ -35,19 +35,24 @@ func (repo *ApplicationConfigurationRepository[Settings]) GetMutationSnapshot(ct
 
 func (repo *ApplicationConfigurationRepository[Settings]) GetEffective(ctx context.Context, epoch int64) (domain.ApplicationConfigurationSnapshot[Settings], error) {
 	return applicationConfigurationRead(ctx, repo.db, func(tx *sql.Tx) (domain.ApplicationConfigurationSnapshot[Settings], error) {
-		var result domain.ApplicationConfigurationSnapshot[Settings]
-		err := tx.QueryRowContext(ctx, `SELECT config.id, revision.revision, revision.owner, COALESCE(revision.activation_epoch, 0)
-			FROM application_config_groups config JOIN application_config_revisions revision
-			ON (revision.group_id, revision.revision) = (config.id, config.active_revision) WHERE config.group_key = $1`, repo.groupKey).
-			Scan(&result.GroupID, &result.Revision, &result.Ownership.Owner, &result.Ownership.ActivationEpoch)
-		if errors.Is(err, sql.ErrNoRows) {
-			return result, domain.ErrApplicationConfigurationNotFound
-		}
+		result, err := repo.getMetadata(ctx, tx)
 		if err != nil || result.Ownership.Owner != domain.ApplicationConfigurationApplication || result.Ownership.ActivationEpoch != epoch {
 			return result, err
 		}
 		return repo.get(ctx, tx, true)
 	})
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) getMetadata(ctx context.Context, tx *sql.Tx) (domain.ApplicationConfigurationSnapshot[Settings], error) {
+	var result domain.ApplicationConfigurationSnapshot[Settings]
+	err := tx.QueryRowContext(ctx, `SELECT config.id, revision.revision, revision.owner, COALESCE(revision.activation_epoch, 0)
+		FROM application_config_groups config JOIN application_config_revisions revision
+		ON (revision.group_id, revision.revision) = (config.id, config.active_revision) WHERE config.group_key = $1`, repo.groupKey).
+		Scan(&result.GroupID, &result.Revision, &result.Ownership.Owner, &result.Ownership.ActivationEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = domain.ErrApplicationConfigurationNotFound
+	}
+	return result, err
 }
 
 func (repo *ApplicationConfigurationRepository[Settings]) GetRestoreSnapshot(ctx context.Context, expected, historicalRevision int64) (domain.ApplicationConfigurationSnapshot[Settings], error) {
@@ -185,6 +190,15 @@ func (repo *ApplicationConfigurationRepository[Settings]) Restore(ctx context.Co
 
 func (repo *ApplicationConfigurationRepository[Settings]) mutate(ctx context.Context, expected int64, initialGroupID uuid.UUID, ownership domain.ApplicationConfigurationOwnership,
 	settings string, restore int64, credentials map[string]*domain.EncryptedApplicationCredential, now time.Time) (int64, error) {
+	if repo.groupKey == domain.AuthProviderCatalogKey {
+		return 0, domain.ErrApplicationConfigurationInvalid
+	}
+	return repo.guardedMutation(ctx, expected, initialGroupID, ownership, settings, restore, credentials, now, nil, nil)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) guardedMutation(ctx context.Context, expected int64, initialGroupID uuid.UUID, ownership domain.ApplicationConfigurationOwnership,
+	settings string, restore int64, credentials map[string]*domain.EncryptedApplicationCredential, now time.Time,
+	beforeGroup func(*sql.Tx) error, afterGroup func(*sql.Tx, uuid.UUID, int64) error) (int64, error) {
 	if expected < 0 || now.IsZero() {
 		return 0, domain.ErrApplicationConfigurationInvalid
 	}
@@ -194,12 +208,22 @@ func (repo *ApplicationConfigurationRepository[Settings]) mutate(ctx context.Con
 		}
 	}
 	revision, err := auditTransaction(ctx, repo.db, func(tx *sql.Tx) (int64, error) {
+		if beforeGroup != nil {
+			if beforeErr := beforeGroup(tx); beforeErr != nil {
+				return 0, beforeErr
+			}
+		}
 		groupID, current, lockErr := repo.lockGroup(ctx, tx, initialGroupID)
 		if lockErr != nil {
 			return 0, lockErr
 		}
 		if expected != current || (expected == 0 && groupID != initialGroupID) {
 			return 0, domain.ErrApplicationConfigurationConflict
+		}
+		if afterGroup != nil {
+			if guardErr := afterGroup(tx, groupID, current); guardErr != nil {
+				return 0, guardErr
+			}
 		}
 		operation := domain.AuditOperation(domain.AuditApplicationConfigurationActivate)
 		if current > 0 {

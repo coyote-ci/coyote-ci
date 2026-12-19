@@ -20,19 +20,46 @@ type DirectoryRepository struct{ db *sql.DB }
 func NewDirectoryRepository(db *sql.DB) *DirectoryRepository { return &DirectoryRepository{db: db} }
 
 func (repo *DirectoryRepository) PinScope(ctx context.Context, scope domain.DirectoryScope) error {
-	if _, err := repo.db.ExecContext(ctx, `INSERT INTO directory_registrations (registration_id,provider,tenant_id)
-		VALUES ($1,$2,$3) ON CONFLICT (registration_id) DO NOTHING`, scope.RegistrationID, scope.Provider, scope.TenantID); err != nil {
-		return err
-	}
-	var matches bool
-	if err := repo.db.QueryRowContext(ctx, `SELECT provider=$2 AND tenant_id=$3 FROM directory_registrations
-		WHERE registration_id=$1`, scope.RegistrationID, scope.Provider, scope.TenantID).Scan(&matches); err != nil {
-		return err
-	}
-	if !matches {
-		return ErrDirectoryScopeConflict
-	}
-	return nil
+	_, err := auditTransaction(ctx, repo.db, func(tx *sql.Tx) (struct{}, error) {
+		if lockErr := lockAuthProviderCatalog(ctx, tx, false); lockErr != nil {
+			return struct{}{}, lockErr
+		}
+		var conflict bool
+		if readErr := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM oidc_registrations WHERE id=$1
+			AND ($2 <> 'google_workspace' OR issuer <> 'https://accounts.google.com' OR directory_tenant <> $3))`,
+			scope.RegistrationID, scope.Provider, scope.TenantID).Scan(&conflict); readErr != nil {
+			return struct{}{}, readErr
+		}
+		if conflict {
+			return struct{}{}, ErrDirectoryScopeConflict
+		}
+		if _, writeErr := tx.ExecContext(ctx, `INSERT INTO directory_registrations (registration_id,provider,tenant_id)
+			VALUES ($1,$2,$3) ON CONFLICT (registration_id) DO NOTHING`, scope.RegistrationID, scope.Provider, scope.TenantID); writeErr != nil {
+			return struct{}{}, writeErr
+		}
+		var matches bool
+		if readErr := tx.QueryRowContext(ctx, `SELECT provider=$2 AND tenant_id=$3 FROM directory_registrations
+			WHERE registration_id=$1`, scope.RegistrationID, scope.Provider, scope.TenantID).Scan(&matches); readErr != nil {
+			return struct{}{}, readErr
+		}
+		if !matches {
+			return struct{}{}, ErrDirectoryScopeConflict
+		}
+		return struct{}{}, nil
+	})
+	return err
+}
+
+func (repo *DirectoryRepository) PinnedGoogleRegistration(ctx context.Context, id string) (domain.OIDCRegistrationPin, error) {
+	var pin domain.OIDCRegistrationPin
+	err := repo.db.QueryRowContext(ctx, `SELECT pin.id, pin.issuer, pin.tenant, pin.hosted_domain, pin.directory_tenant
+		FROM oidc_registrations pin
+		WHERE pin.issuer='https://accounts.google.com' AND pin.directory_tenant<>''
+		AND (pin.id=$1 OR ($1='' AND EXISTS (
+			SELECT FROM directory_registrations WHERE provider='google_workspace'
+			HAVING count(*)=1 AND min(registration_id)=pin.id AND min(tenant_id)=pin.directory_tenant
+		)))`, id).Scan(&pin.RegistrationID, &pin.Issuer, &pin.Tenant, &pin.HostedDomain, &pin.DirectoryTenant)
+	return pin, err
 }
 
 func (repo *DirectoryRepository) CreateMapping(ctx context.Context, mapping domain.DirectoryMapping, actor domain.AuditActor, now time.Time) (domain.DirectoryMapping, error) {

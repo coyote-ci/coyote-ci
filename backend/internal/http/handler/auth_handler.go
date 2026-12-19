@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -16,11 +17,17 @@ import (
 
 type AuthHandler struct {
 	authenticator      auth.OIDCAuthenticator
-	loginFlow          *auth.OIDCLoginFlow
+	loginFlow          durableOIDCLoginFlow
 	sessions           auth.SessionManager
 	users              *service.UserService
 	postLoginRedirect  string
 	postLogoutRedirect string
+}
+
+type durableOIDCLoginFlow interface {
+	Begin(context.Context, string) (auth.OIDCLoginStart, error)
+	CompleteWithRevision(context.Context, string, string, url.Values) (auth.ExternalIdentityEvidence, [32]byte, error)
+	SecureCookies() bool
 }
 
 type AuthHandlerConfig struct {
@@ -46,7 +53,7 @@ func NewAuthHandler(authenticator auth.OIDCAuthenticator, sessions auth.SessionM
 	}
 }
 
-func NewDurableAuthHandler(flow *auth.OIDCLoginFlow, sessions auth.SessionManager, users *service.UserService, cfg AuthHandlerConfig) *AuthHandler {
+func NewDurableAuthHandler(flow durableOIDCLoginFlow, sessions auth.SessionManager, users *service.UserService, cfg AuthHandlerConfig) *AuthHandler {
 	handler := NewAuthHandler(nil, sessions, users, cfg)
 	handler.loginFlow = flow
 	return handler
@@ -130,7 +137,7 @@ func (h *AuthHandler) completeDurableLogin(w http.ResponseWriter, r *http.Reques
 		writeOIDCLoginError(w, auth.ErrOIDCInvalidCallback)
 		return
 	}
-	identity, completeErr := h.loginFlow.Complete(r.Context(), r.URL.EscapedPath(), binding.Value, response)
+	identity, revision, completeErr := h.loginFlow.CompleteWithRevision(r.Context(), r.URL.EscapedPath(), binding.Value, response)
 	if completeErr != nil {
 		// A crossed callback must not clear the cookie for the correct provider.
 		if errors.Is(completeErr, auth.ErrOIDCLoginFailed) {
@@ -142,7 +149,7 @@ func (h *AuthHandler) completeDurableLogin(w http.ResponseWriter, r *http.Reques
 	}
 	cookie.MaxAge = -1
 	http.SetCookie(w, &cookie)
-	h.createOIDCSession(w, r, identity)
+	h.createOIDCSession(w, r, identity, revision)
 }
 
 func (h *AuthHandler) oidcBindingCookie(state string) http.Cookie {
@@ -172,12 +179,21 @@ func writeOIDCLoginError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (h *AuthHandler) createOIDCSession(w http.ResponseWriter, r *http.Request, identity auth.OIDCIdentity) {
+func (h *AuthHandler) createOIDCSession(w http.ResponseWriter, r *http.Request, identity auth.OIDCIdentity, revisions ...[32]byte) {
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-ID", requestID)
 	ctx := domain.WithAuditRequestID(r.Context(), requestID)
-	user, resolveErr := h.users.ResolveOIDCUser(ctx, identity.Issuer, identity.Subject, identity.Email, identity.DisplayName, identity.Admission)
+	var revision [32]byte
+	if len(revisions) != 0 {
+		revision = revisions[0]
+	}
+	user, resolveErr := h.users.AdmitOIDCUser(ctx, domain.AuthProviderAdmission{Revision: revision, Issuer: identity.Issuer, Subject: identity.Subject,
+		Email: identity.Email, DisplayName: identity.DisplayName, OIDC: identity.Admission})
 	if resolveErr != nil {
+		if errors.Is(resolveErr, domain.ErrApplicationConfigurationConflict) {
+			writeOIDCLoginError(w, auth.ErrOIDCInvalidCallback)
+			return
+		}
 		status := http.StatusInternalServerError
 		code := "internal_error"
 		message := "internal server error"

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
@@ -14,6 +15,11 @@ var ErrInvalidOIDCApproval = errors.New("invalid OIDC approval for the active re
 func (s *UserService) WithOIDCAdmission(store repository.OIDCAdmissionRepository, validate func(domain.OIDCApproval) bool) *UserService {
 	s.admission, s.validApproval = store, validate
 	return s
+}
+
+func (s *UserService) WithCatalogOIDCAdmission(store repository.OIDCAdmissionRepository, approve func(context.Context, string, domain.OIDCApproval, domain.AuditActor, time.Time) error,
+	admit func(context.Context, domain.AuthProviderAdmission, time.Time) (domain.User, error)) {
+	s.admission, s.catalogApproval, s.catalogAdmit = store, approve, admit
 }
 
 func (s *UserService) OIDCApproval(ctx context.Context, id string) (*domain.OIDCApproval, error) {
@@ -33,8 +39,16 @@ func (s *UserService) SetOIDCApproval(ctx context.Context, id string, approval *
 	if uuid.Validate(id) != nil {
 		return repository.ErrUserNotFound
 	}
-	if s.admission == nil || (approval != nil && !s.validApproval(*approval)) {
+	if s.admission == nil {
 		return ErrInvalidOIDCApproval
+	}
+	if approval != nil {
+		if s.catalogApproval != nil {
+			return s.catalogApproval(ctx, id, *approval, actor, s.now().UTC())
+		}
+		if s.validApproval == nil || !s.validApproval(*approval) {
+			return ErrInvalidOIDCApproval
+		}
 	}
 	return s.admission.SetOIDCApproval(ctx, id, approval, actor, s.now().UTC())
 }

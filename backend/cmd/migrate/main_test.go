@@ -710,6 +710,64 @@ func TestPostgresApplicationConfigurationMigration73(t *testing.T) {
 	}
 }
 
+func TestPostgresAuthProviderRecoveryMigration74(t *testing.T) {
+	for _, populated := range []bool{false, true} {
+		name := "fresh"
+		if populated {
+			name = "populated_upgrade"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := migrationDatabase(t)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const admin = "00000000-0000-4000-8000-000000000074"
+			execSQL := func(query string, args ...any) {
+				t.Helper()
+				if _, execErr := db.ExecContext(ctx, query, args...); execErr != nil {
+					t.Fatal(execErr)
+				}
+			}
+			if populated {
+				if _, upErr := provider.UpTo(ctx, 68); upErr != nil {
+					t.Fatal(upErr)
+				}
+				seedLegacyHumanAuthentication(t, ctx, db, admin, "existing-admin@example.test", service.APITokenPrefix+"migration-74")
+				if _, upErr := provider.UpTo(ctx, 73); upErr != nil {
+					t.Fatal(upErr)
+				}
+				execSQL(`UPDATE users SET oidc_issuer='accounts.google.com', oidc_subject='existing-subject', auth_generation=4 WHERE id=$1`, admin)
+				const issuer = "https://accounts.google.com"
+				if pinErr := postgres.NewUserRepository(db).PinOIDCRegistration(ctx, domain.OIDCRegistrationPin{
+					OIDCAuthority: domain.OIDCAuthority{RegistrationID: "google", Tenant: issuer}, Issuer: issuer,
+				}); pinErr != nil {
+					t.Fatal(pinErr)
+				}
+			}
+			if _, upErr := provider.UpTo(ctx, 74); upErr != nil {
+				t.Fatal(upErr)
+			}
+			var empty bool
+			if checkErr := db.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT FROM auth_provider_recovery)`).Scan(&empty); checkErr != nil || !empty {
+				t.Fatalf("migration must not designate a recovery administrator: empty=%v err=%v", empty, checkErr)
+			}
+			if populated {
+				var preserved bool
+				if checkErr := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM users WHERE id=$1 AND oidc_issuer='accounts.google.com'
+					AND oidc_subject='existing-subject' AND auth_generation=4)
+					AND EXISTS (SELECT FROM oidc_registrations WHERE id='google' AND issuer='https://accounts.google.com')`, admin).Scan(&preserved); checkErr != nil || !preserved {
+					t.Fatalf("legacy binding, generation and pin must be preserved: preserved=%v err=%v", preserved, checkErr)
+				}
+				execSQL(`INSERT INTO auth_provider_recovery (user_id,registration_id,registration_issuer,binding_issuer,binding_subject)
+					VALUES ($1,'google','https://accounts.google.com','accounts.google.com','existing-subject')`, admin)
+			}
+		})
+	}
+}
+
 func TestPostgresOIDCLoginPreservationMigration72(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

@@ -37,13 +37,18 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.OIDCOnboardingRegistrationsEnvelope
-// @Failure 401,403 {object} api.ErrorResponse
+// @Failure 401,403,503 {object} api.ErrorResponse
 // @Router /admin/oidc/registrations [get]
-func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, _ *http.Request) {
+func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, r *http.Request) {
 	registrations := make([]api.OIDCOnboardingRegistration, 0)
 	if h.oidcLogin != nil {
-		for _, provider := range h.oidcLogin.Providers() {
-			registration, _ := h.oidcLogin.Registration(provider.ID)
+		snapshot, err := h.oidcLogin.Snapshot(r.Context())
+		if err != nil {
+			writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "authentication configuration unavailable")
+			return
+		}
+		for _, provider := range snapshot.Providers() {
+			registration, _ := snapshot.Registration(provider.ID)
 			pin := registration.Pin()
 			methods := []string{string(domain.OIDCExactSubject)}
 			if registration.ValidateApproval(domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCVerifiedEmail}) {

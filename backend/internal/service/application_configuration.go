@@ -30,6 +30,14 @@ type ApplicationConfigurationValues[Settings domain.NonsecretApplicationSettings
 	Credentials map[string][]byte
 }
 
+type ResolvedApplicationConfiguration[Settings domain.NonsecretApplicationSettings] struct {
+	ApplicationConfigurationValues[Settings]
+	GroupID     uuid.UUID
+	Revision    int64
+	Ownership   domain.ApplicationConfigurationOwnership
+	Application bool
+}
+
 type applicationConfigurationStore[Settings domain.NonsecretApplicationSettings] interface {
 	GetMutationSnapshot(context.Context) (domain.ApplicationConfigurationSnapshot[Settings], error)
 	GetEffective(context.Context, int64) (domain.ApplicationConfigurationSnapshot[Settings], error)
@@ -44,7 +52,10 @@ type ApplicationConfiguration[Settings domain.NonsecretApplicationSettings] stru
 	policy     config.ApplicationConfigurationPolicy
 	loadCipher func() (*secret.CredentialCipher, error)
 	slots      map[string]bool
+	slotsFor   func(Settings) (map[string]bool, error)
 	validate   func(ApplicationConfigurationValues[Settings]) error
+	prepare    func(context.Context, ApplicationConfigurationValues[Settings]) error
+	commit     func(context.Context, domain.PreparedApplicationConfiguration[Settings]) (int64, error)
 }
 
 // NewApplicationConfiguration uses the same validator for application and deployment values.
@@ -65,28 +76,46 @@ func NewApplicationConfiguration[Settings domain.NonsecretApplicationSettings](s
 	return &ApplicationConfiguration[Settings]{store: store, policy: policy, loadCipher: loadCipher, slots: registered, validate: validate}, nil
 }
 
+func newDynamicApplicationConfiguration[Settings domain.NonsecretApplicationSettings](store applicationConfigurationStore[Settings], policy config.ApplicationConfigurationPolicy,
+	loadCipher func() (*secret.CredentialCipher, error), slotsFor func(Settings) (map[string]bool, error),
+	validate func(ApplicationConfigurationValues[Settings]) error, prepare func(context.Context, ApplicationConfigurationValues[Settings]) error,
+	commit func(context.Context, domain.PreparedApplicationConfiguration[Settings]) (int64, error)) *ApplicationConfiguration[Settings] {
+	return &ApplicationConfiguration[Settings]{store: store, policy: policy, loadCipher: loadCipher, slotsFor: slotsFor, validate: validate, prepare: prepare, commit: commit}
+}
+
 func (service *ApplicationConfiguration[Settings]) Resolve(ctx context.Context,
 	deployment func(context.Context) (ApplicationConfigurationValues[Settings], error)) (ApplicationConfigurationValues[Settings], error) {
-	var zero ApplicationConfigurationValues[Settings]
+	resolved, err := service.ResolveSnapshot(ctx, deployment)
+	return resolved.ApplicationConfigurationValues, err
+}
+
+func (service *ApplicationConfiguration[Settings]) ResolveSnapshot(ctx context.Context,
+	deployment func(context.Context) (ApplicationConfigurationValues[Settings], error)) (ResolvedApplicationConfiguration[Settings], error) {
+	var resolved ResolvedApplicationConfiguration[Settings]
 	if !service.policy.AllowsApplication() {
-		return service.resolveDeployment(ctx, deployment)
+		values, err := service.resolveDeployment(ctx, deployment)
+		resolved.ApplicationConfigurationValues = values
+		return resolved, err
 	}
 	snapshot, err := service.store.GetEffective(ctx, service.policy.Epoch())
-	if errors.Is(err, domain.ErrApplicationConfigurationNotFound) {
-		return service.resolveDeployment(ctx, deployment)
+	missing := errors.Is(err, domain.ErrApplicationConfigurationNotFound)
+	if err != nil && !missing {
+		return resolved, err
 	}
-	if err != nil {
-		return zero, err
+	resolved.GroupID, resolved.Revision, resolved.Ownership = snapshot.GroupID, snapshot.Revision, snapshot.Ownership
+	if !missing {
+		eligible, eligibilityErr := service.eligible(snapshot.Ownership)
+		if eligibilityErr != nil {
+			return resolved, eligibilityErr
+		}
+		resolved.Application = eligible
 	}
-	eligible, err := service.eligible(snapshot.Ownership)
-	if err != nil {
-		return zero, err
+	if !resolved.Application {
+		resolved.ApplicationConfigurationValues, err = service.resolveDeployment(ctx, deployment)
+	} else {
+		resolved.ApplicationConfigurationValues, _, err = service.stage(snapshot.GroupID, snapshot.Settings, snapshot.Credentials, nil)
 	}
-	if !eligible {
-		return service.resolveDeployment(ctx, deployment)
-	}
-	values, _, err := service.stage(snapshot.GroupID, snapshot.Settings, snapshot.Credentials, nil)
-	return values, err
+	return resolved, err
 }
 
 func (service *ApplicationConfiguration[Settings]) resolveDeployment(ctx context.Context,
@@ -152,13 +181,16 @@ func (service *ApplicationConfiguration[Settings]) publish(ctx context.Context, 
 		}
 	}
 	current.Settings = candidate.Settings
-	changes, err := service.stageMutation(current, candidate.Credentials)
+	changes, err := service.stageMutation(ctx, current, candidate.Credentials)
 	if err != nil {
 		return 0, err
 	}
-	return service.store.Update(ctx, expected, initialID, domain.ApplicationConfigurationOwnership{
-		Owner: domain.ApplicationConfigurationApplication, ActivationEpoch: service.policy.Epoch(),
-	}, candidate.Settings, changes, time.Now())
+	ownership := domain.ApplicationConfigurationOwnership{Owner: domain.ApplicationConfigurationApplication, ActivationEpoch: service.policy.Epoch()}
+	if service.commit != nil {
+		return service.commit(ctx, domain.PreparedApplicationConfiguration[Settings]{Snapshot: current, InitialGroupID: initialID,
+			Ownership: ownership, Credentials: changes, PreparedAt: time.Now()})
+	}
+	return service.store.Update(ctx, expected, initialID, ownership, candidate.Settings, changes, time.Now())
 }
 
 func (service *ApplicationConfiguration[Settings]) Restore(ctx context.Context, expected, historicalRevision int64, changes ApplicationCredentialChanges) (int64, error) {
@@ -176,9 +208,13 @@ func (service *ApplicationConfiguration[Settings]) Restore(ctx context.Context, 
 	if !eligible {
 		return 0, ErrApplicationConfigurationIneligible
 	}
-	envelopes, err := service.stageMutation(snapshot, changes)
+	envelopes, err := service.stageMutation(ctx, snapshot, changes)
 	if err != nil {
 		return 0, err
+	}
+	if service.commit != nil {
+		return service.commit(ctx, domain.PreparedApplicationConfiguration[Settings]{Snapshot: snapshot, Ownership: snapshot.Ownership,
+			HistoricalRevision: historicalRevision, Credentials: envelopes, PreparedAt: time.Now()})
 	}
 	return service.store.Restore(ctx, expected, historicalRevision, envelopes, time.Now())
 }
@@ -207,6 +243,10 @@ func (service *ApplicationConfiguration[Settings]) UseDeployment(ctx context.Con
 	if _, baselineErr := service.resolveDeployment(ctx, deployment); baselineErr != nil {
 		return 0, baselineErr
 	}
+	if service.commit != nil {
+		return service.commit(ctx, domain.PreparedApplicationConfiguration[Settings]{Snapshot: current,
+			Ownership: domain.ApplicationConfigurationOwnership{Owner: domain.ApplicationConfigurationDeployment}, PreparedAt: time.Now()})
+	}
 	return service.store.UseDeployment(ctx, expected, time.Now())
 }
 
@@ -220,14 +260,40 @@ func (service *ApplicationConfiguration[Settings]) eligible(ownership domain.App
 	return ownership.Owner == domain.ApplicationConfigurationApplication && ownership.ActivationEpoch == service.policy.Epoch(), nil
 }
 
-func (service *ApplicationConfiguration[Settings]) stageMutation(snapshot domain.ApplicationConfigurationSnapshot[Settings], changes ApplicationCredentialChanges) (map[string]*domain.EncryptedApplicationCredential, error) {
+func (service *ApplicationConfiguration[Settings]) stageMutation(ctx context.Context, snapshot domain.ApplicationConfigurationSnapshot[Settings], changes ApplicationCredentialChanges) (map[string]*domain.EncryptedApplicationCredential, error) {
+	if service.slotsFor != nil {
+		slots, err := service.slotsFor(snapshot.Settings)
+		if err != nil {
+			return nil, domain.ErrApplicationConfigurationInvalid
+		}
+		retirements := make(ApplicationCredentialChanges, len(changes))
+		for slot, replacement := range changes {
+			retirements[slot] = replacement
+		}
+		for slot := range snapshot.Credentials {
+			if _, touched := retirements[slot]; !touched && !slots[slot] {
+				retirements[slot] = nil
+			}
+		}
+		changes = retirements
+	}
 	values, envelopes, err := service.stage(snapshot.GroupID, snapshot.Settings, snapshot.Credentials, changes)
-	clearApplicationCredentials(values.Credentials)
+	defer clearApplicationCredentials(values.Credentials)
+	if err == nil && service.prepare != nil {
+		err = service.prepare(ctx, values)
+	}
 	return envelopes, err
 }
 
 func (service *ApplicationConfiguration[Settings]) stage(groupID uuid.UUID, settings Settings, stored map[string]domain.StoredApplicationCredential,
 	changes ApplicationCredentialChanges) (values ApplicationConfigurationValues[Settings], envelopes map[string]*domain.EncryptedApplicationCredential, err error) {
+	slots := service.slots
+	if service.slotsFor != nil {
+		slots, err = service.slotsFor(settings)
+		if err != nil {
+			return values, nil, domain.ErrApplicationConfigurationInvalid
+		}
+	}
 	values = ApplicationConfigurationValues[Settings]{Settings: settings, Credentials: make(map[string][]byte)}
 	defer func() {
 		if err != nil {
@@ -250,7 +316,7 @@ func (service *ApplicationConfiguration[Settings]) stage(groupID uuid.UUID, sett
 		return secret.ErrInvalidKeyring
 	}
 	for slot, replacement := range changes {
-		if !service.slots[slot] {
+		if !slots[slot] {
 			if _, exists := stored[slot]; replacement != nil || !exists {
 				return values, nil, domain.ErrApplicationConfigurationInvalid
 			}
@@ -266,7 +332,7 @@ func (service *ApplicationConfiguration[Settings]) stage(groupID uuid.UUID, sett
 		if _, touched := changes[slot]; touched {
 			continue
 		}
-		if !service.slots[slot] {
+		if !slots[slot] {
 			return values, nil, domain.ErrApplicationConfigurationInvalid
 		}
 		if loadErr := load(); loadErr != nil {

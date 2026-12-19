@@ -319,7 +319,8 @@ func main() {
 			log.Fatal("could not verify OIDC login request storage; verify database schema 72 and availability")
 		}
 	}
-	oidcLogin, oidcErr := configureOIDCRuntime(ctx, cfg, authMode, userRepo, userService, loginRequests)
+	oidcLogin, catalogEnabled, oidcErr := configureAuthProviderRuntime(ctx, cfg, authMode, userRepo, userService, loginRequests,
+		repositorypostgres.NewAuthProviderCatalogRepository(db, userRepo))
 	if oidcErr != nil {
 		log.Fatal(oidcErr)
 	}
@@ -330,9 +331,10 @@ func main() {
 	var projectRoles auth.ProjectRoleLookup = projectMembershipService
 	directoryAdmin := service.NewDirectoryAdministration(projectMembershipService, nil, domain.DirectoryScope{}, nil, 0)
 	if directoryReconciler != nil {
-		projectRoles = directoryProjectRoles{ProjectMembershipService: projectMembershipService, store: directoryStore,
+		effectiveDirectory := effectiveDirectoryStore{DirectoryRepository: directoryStore, login: oidcLogin}
+		projectRoles = directoryProjectRoles{ProjectMembershipService: projectMembershipService, store: effectiveDirectory,
 			scope: directoryReconciler.Provider.Scope(), issuers: directoryReconciler.Issuers}
-		directoryAdmin = service.NewDirectoryAdministration(projectMembershipService, directoryStore, directoryReconciler.Provider.Scope(),
+		directoryAdmin = service.NewDirectoryAdministration(projectMembershipService, effectiveDirectory, directoryReconciler.Provider.Scope(),
 			directoryReconciler.Issuers, directoryReconciler.Stale)
 	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
@@ -340,8 +342,10 @@ func main() {
 	if oidcLogin != nil {
 		bootstrapRegistration, _ = oidcLogin.Registration(cfg.OIDCBootstrapRegistrationID)
 	}
-	if bootstrapErr := bootstrapAdminsAtStartup(ctx, userService, bootstrapAdmins, authMode, bootstrapRegistration, cfg); bootstrapErr != nil {
-		log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
+	if !catalogEnabled {
+		if bootstrapErr := bootstrapAdminsAtStartup(ctx, userService, bootstrapAdmins, authMode, bootstrapRegistration, cfg); bootstrapErr != nil {
+			log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
+		}
 	}
 	buildHandler.SetAuthorization(authMode, projectRoles)
 	applicationReleaseHandler.SetAuthorization(authMode, projectRoles)
@@ -418,7 +422,7 @@ func main() {
 		createdSessionManager, sessionErr := auth.NewCookieSessionManager(auth.CookieSessionConfig{
 			Secret:     sessionSecret,
 			CookieName: cfg.SessionCookieName,
-			Secure:     cfg.SessionCookieSecure,
+			Secure:     catalogEnabled || cfg.SessionCookieSecure,
 			SameSite:   sameSite,
 		})
 		if sessionErr != nil {

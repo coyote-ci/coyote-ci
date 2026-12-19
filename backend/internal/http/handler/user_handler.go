@@ -298,14 +298,21 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 // @Tags auth
 // @Produce json
 // @Success 200 {object} api.AuthConfigEnvelope
+// @Failure 503 {object} api.ErrorResponse
 // @Router /auth/config [get]
-func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, _ *http.Request) {
+func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	response := api.AuthConfigResponse{AuthMode: string(h.authMode)}
 	if h.authMode == auth.ModeOIDC {
 		url := "/auth/login"
 		response.LoginURL = &url
 		if h.oidcLogin != nil {
-			for _, provider := range h.oidcLogin.Providers() {
+			snapshot, err := h.oidcLogin.Snapshot(r.Context())
+			if err != nil {
+				writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "authentication configuration unavailable")
+				return
+			}
+			for _, provider := range snapshot.Providers() {
 				response.Providers = append(response.Providers, api.AuthProvider{ID: provider.ID, Label: provider.Label, LoginURL: provider.LoginURL})
 			}
 		}
@@ -360,6 +367,10 @@ func interactiveAuditOrigin(method auth.Method) domain.AuditOrigin {
 }
 
 func (h *UserHandler) writeUserError(w http.ResponseWriter, err error) {
+	if errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
+		writeErrorJSON(w, http.StatusConflict, "conflict", "The designated recovery administrator cannot be demoted or disabled.")
+		return
+	}
 	if errors.Is(err, repository.ErrLastActiveHumanAdministrator) {
 		writeErrorJSON(w, http.StatusConflict, "conflict", "Promote another active human administrator before removing this one.")
 		return

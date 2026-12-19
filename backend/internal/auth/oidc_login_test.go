@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"golang.org/x/oauth2"
@@ -169,6 +170,209 @@ func (provider testLoginProvider) ValidateCallbackParameters(response url.Values
 
 func (provider testLoginProvider) ExchangeAuthorizationCode(ctx context.Context, code, nonce, verifier string) (ExternalIdentityEvidence, error) {
 	return provider.exchange(ctx, code, nonce, verifier)
+}
+
+func TestOIDCDynamicAdapterCache(t *testing.T) {
+	const origin = "https://ci.example"
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	configs := []OIDCProviderConfig{oidcTestConfig("first", googleOIDCIssuer, "/first"), oidcTestConfig("second", "https://id.example", "/second")}
+	registrations, err := ValidateOIDCProviders(configs, origin, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revision [32]byte
+	var builds atomic.Int32
+	flow := NewDynamicOIDCLoginFlow(origin, func(context.Context) (*OIDCLoginFlow, error) {
+		snapshot := NewCatalogOIDCLoginFlow(configs, registrations, revision, store, OIDCOutboundPolicy{})
+		for index := range snapshot.providers {
+			snapshot.providers[index].build = func(context.Context) (loginProvider, error) {
+				builds.Add(1)
+				return testLoginProvider{
+					authorize: func(string, string, string) string { return "https://id.example/authorize" },
+					validate:  func(url.Values) bool { return true },
+					exchange: func(context.Context, string, string, string) (ExternalIdentityEvidence, error) {
+						return ExternalIdentityEvidence{Subject: "fixture"}, nil
+					},
+				}, nil
+			}
+		}
+		return snapshot, nil
+	})
+	begin := func(provider string) OIDCLoginStart {
+		t.Helper()
+		attempt, beginErr := flow.Begin(t.Context(), "/auth/login/"+provider)
+		if beginErr != nil {
+			t.Fatal(beginErr)
+		}
+		return attempt
+	}
+	complete := func(attempt OIDCLoginStart) (ExternalIdentityEvidence, [32]byte, error) {
+		return flow.CompleteWithRevision(t.Context(), "/auth/callback/first", attempt.BrowserBinding,
+			url.Values{"state": {attempt.State}, "code": {"fixture-code"}})
+	}
+	revision[0] = 1
+	attempt := begin("first")
+	if identity, actual, completeErr := complete(attempt); completeErr != nil || actual != revision || identity.Subject != "fixture" {
+		t.Fatalf("callback did not use revision %v: identity=%+v revision=%v err=%v", revision, identity, actual, completeErr)
+	}
+	stale := begin("first")
+	if count := builds.Load(); count != 1 {
+		t.Fatalf("built the same provider revision %d times across starts and callback; want 1", count)
+	}
+	begin("second")
+	revision[0] = 2
+	if _, _, completeErr := complete(stale); !errors.Is(completeErr, ErrOIDCInvalidCallback) {
+		t.Fatalf("old correlation survived a catalog change: %v", completeErr)
+	}
+	begin("first")
+	if count := builds.Load(); count != 3 {
+		t.Fatalf("built %d adapters; want one per provider and revision used", count)
+	}
+}
+
+func TestOIDCAdapterCacheCoalescesDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := &oidcAdapterCache{entries: make(map[oidcAdapterKey]*oidcAdapterBuild)}
+		var builds atomic.Int32
+		release := make(chan struct{})
+		discoveryErr := errors.New("discovery unavailable")
+		adapter := &testLoginProvider{}
+		provider := oidcLoginProvider{build: func(ctx context.Context) (loginProvider, error) {
+			if builds.Add(1) == 1 {
+				<-release
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, discoveryErr
+			}
+			return adapter, nil
+		}}
+		start := func(ctx context.Context) <-chan error {
+			result := make(chan error, 1)
+			go func() {
+				_, err := cache.get(ctx, provider)
+				result <- err
+			}()
+			return result
+		}
+		leaderCtx, cancel := context.WithCancel(t.Context())
+		leader := start(leaderCtx)
+		synctest.Wait()
+		follower := start(t.Context())
+		synctest.Wait()
+		cancel()
+		if cancelErr := <-leader; !errors.Is(cancelErr, context.Canceled) {
+			t.Errorf("canceled waiter got %v, want context cancellation", cancelErr)
+		}
+		if count := builds.Load(); count != 1 {
+			t.Errorf("concurrent waiters started %d builds, want 1", count)
+		}
+		close(release)
+		if buildErr := <-follower; !errors.Is(buildErr, discoveryErr) {
+			t.Fatalf("remaining waiter did not get the shared discovery result: %v", buildErr)
+		}
+		if _, cancelErr := cache.get(leaderCtx, provider); !errors.Is(cancelErr, context.Canceled) {
+			t.Fatalf("already canceled request was accepted: %v", cancelErr)
+		}
+		for range 2 {
+			if actual, getErr := cache.get(t.Context(), provider); getErr != nil || actual != adapter {
+				t.Fatalf("retry did not return the reusable adapter: %v", getErr)
+			}
+		}
+		if count := builds.Load(); count != 2 {
+			t.Fatalf("built %d times, want one failed build and one successful retry", count)
+		}
+	})
+}
+
+func TestOIDCAdapterCacheBoundsRetainedRevisions(t *testing.T) {
+	cache := &oidcAdapterCache{entries: make(map[oidcAdapterKey]*oidcAdapterBuild)}
+	provider := oidcLoginProvider{build: func(context.Context) (loginProvider, error) { return &testLoginProvider{}, nil }}
+	for revision := range maxCachedOIDCAdapters + 1 {
+		provider.Revision[0] = byte(revision)
+		if _, err := cache.get(t.Context(), provider); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count := len(cache.entries); count != maxCachedOIDCAdapters {
+		t.Fatalf("retained %d adapters, want %d", count, maxCachedOIDCAdapters)
+	}
+}
+
+func TestOIDCCatalogLoginRevision(t *testing.T) {
+	const origin = "https://ci.example"
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	catalog := domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{
+		{ID: "github", Label: "GitHub", Kind: "github", ClientID: "client"},
+	}}
+	credentials := map[string][]byte{domain.AuthProviderCredentialSlot("github"): []byte("fixture-credential")}
+	policy := OIDCOutboundPolicy{}
+	configs, registrations, err := CatalogOIDCProviders(catalog, credentials, origin, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins, err := CatalogOIDCPins(catalog, origin, policy)
+	if err != nil || len(pins) != 1 || pins[0] != registrations[0].Pin() {
+		t.Fatalf("catalog pins differ from runtime authority: %v", err)
+	}
+	for _, candidate := range []domain.AuthProviderCatalog{{}, {Providers: []domain.AuthProviderSettings{catalog.Providers[0], catalog.Providers[0]}},
+		{Providers: []domain.AuthProviderSettings{{ID: "github", Kind: "oidc", Issuer: "http://localhost", Label: "OIDC", ClientID: "client"}}}} {
+		if _, _, invalidErr := CatalogOIDCProviders(candidate, credentials, origin, policy); !errors.Is(invalidErr, domain.ErrApplicationConfigurationInvalid) {
+			t.Fatalf("invalid catalog accepted: %v", invalidErr)
+		}
+	}
+	if _, _, missingErr := CatalogOIDCProviders(catalog, nil, origin, policy); !errors.Is(missingErr, domain.ErrApplicationConfigurationInvalid) {
+		t.Fatal("catalog accepted absent credentials")
+	}
+	var revision [32]byte
+	var resolveErr error
+	var exchanges int
+	flow := NewDynamicOIDCLoginFlow(origin, func(context.Context) (*OIDCLoginFlow, error) {
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		snapshot := NewCatalogOIDCLoginFlow(configs, registrations, revision, store, policy)
+		if verifyErr := snapshot.ValidateDiscovery(t.Context()); verifyErr != nil {
+			t.Fatal(verifyErr)
+		}
+		if revision[0] > 1 {
+			snapshot.providers[0].build = func(context.Context) (loginProvider, error) {
+				return testLoginProvider{authorize: func(string, string, string) string { return "https://github.com/login/oauth/authorize" },
+					validate: func(url.Values) bool { return true },
+					exchange: func(context.Context, string, string, string) (ExternalIdentityEvidence, error) {
+						exchanges++
+						return ExternalIdentityEvidence{Issuer: githubIdentityNamespace, Subject: "42"}, nil
+					}}, nil
+			}
+		}
+		return snapshot, nil
+	})
+	revision[0] = 1
+	attempt, err := flow.Begin(t.Context(), "/auth/login/github")
+	if err != nil || !strings.HasPrefix(attempt.URL, "https://github.com/login/oauth/authorize?") {
+		t.Fatalf("dynamic GitHub did not use the fixed HTTPS endpoint: %v", err)
+	}
+	revision[0] = 2
+	query := url.Values{"state": {attempt.State}, "code": {"fixture-code"}}
+	if _, _, staleErr := flow.CompleteWithRevision(t.Context(), "/auth/callback/github", attempt.BrowserBinding, query); !errors.Is(staleErr, ErrOIDCInvalidCallback) || exchanges != 0 {
+		t.Fatalf("obsolete attempt reached exchange: %v", staleErr)
+	}
+	current, err := flow.Begin(t.Context(), "/auth/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	query.Set("state", current.State)
+	identity, admittedRevision, err := flow.CompleteWithRevision(t.Context(), "/auth/callback/github", current.BrowserBinding, query)
+	if err != nil || admittedRevision != revision || identity.Subject != "42" || exchanges != 1 {
+		t.Fatalf("callback did not return verified evidence and the catalog revision: %v", err)
+	}
+	resolveErr = errors.New("catalog unavailable")
+	if _, beginErr := flow.Begin(t.Context(), "/auth/login"); !errors.Is(beginErr, resolveErr) {
+		t.Fatalf("login did not fail closed: %v", beginErr)
+	}
+	if _, _, callbackErr := flow.CompleteWithRevision(t.Context(), "/auth/callback/github", current.BrowserBinding, query); !errors.Is(callbackErr, resolveErr) {
+		t.Fatalf("callback did not fail closed: %v", callbackErr)
+	}
 }
 
 func TestOIDCLoginFlowDispatchesThroughProvider(t *testing.T) {

@@ -39,6 +39,51 @@ type OIDCProviderRegistration struct {
 	Revision    [32]byte
 }
 
+func CatalogOIDCProviders(catalog domain.AuthProviderCatalog, credentials map[string][]byte, publicURL string, outbound OIDCOutboundPolicy) ([]OIDCProviderConfig, []OIDCProviderRegistration, error) {
+	slots, err := catalog.CredentialSlots()
+	if err != nil || len(slots) != len(credentials) {
+		return nil, nil, domain.ErrApplicationConfigurationInvalid
+	}
+	configs := make([]OIDCProviderConfig, 0, len(catalog.Providers))
+	for _, entry := range catalog.Providers {
+		credential := credentials[domain.AuthProviderCredentialSlot(entry.ID)]
+		if len(credential) == 0 || strings.TrimSpace(string(credential)) == "" {
+			return nil, nil, domain.ErrApplicationConfigurationInvalid
+		}
+		if entry.Kind != ProviderKindGitHub {
+			if entry.Issuer == githubIdentityNamespace || outbound.ValidateIssuer(entry.Issuer) != nil {
+				return nil, nil, domain.ErrApplicationConfigurationInvalid
+			}
+		}
+		configs = append(configs, OIDCProviderConfig{Kind: entry.Kind, Label: entry.Label, OIDCConfig: OIDCConfig{
+			Registration: OIDCRegistrationConfig{ID: entry.ID, IssuerURL: entry.Issuer, GoogleHostedDomain: entry.GoogleHostedDomain, DirectoryTenantID: entry.DirectoryTenantID},
+			ClientID:     entry.ClientID, ClientSecret: string(credential), RedirectURL: strings.TrimSuffix(publicURL, "/") + "/auth/callback/" + entry.ID,
+			Scopes: entry.Scopes,
+		}})
+	}
+	registrations, err := ValidateOIDCProviders(configs, publicURL, false)
+	if err != nil {
+		return nil, nil, domain.ErrApplicationConfigurationInvalid
+	}
+	return configs, registrations, nil
+}
+
+func CatalogOIDCPins(catalog domain.AuthProviderCatalog, publicURL string, outbound OIDCOutboundPolicy) ([]domain.OIDCRegistrationPin, error) {
+	credentials := make(map[string][]byte, len(catalog.Providers))
+	for _, entry := range catalog.Providers {
+		credentials[domain.AuthProviderCredentialSlot(entry.ID)] = []byte("not used for pin derivation")
+	}
+	_, registrations, err := CatalogOIDCProviders(catalog, credentials, publicURL, outbound)
+	if err != nil {
+		return nil, err
+	}
+	pins := make([]domain.OIDCRegistrationPin, 0, len(registrations))
+	for _, registration := range registrations {
+		pins = append(pins, registration.Pin())
+	}
+	return pins, nil
+}
+
 func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legacy bool) ([]OIDCProviderRegistration, error) {
 	if len(configs) == 0 || (legacy && len(configs) != 1) {
 		return nil, errors.New("invalid OIDC provider configuration")

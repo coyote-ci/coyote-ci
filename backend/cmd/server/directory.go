@@ -16,13 +16,45 @@ import (
 
 type directoryProjectRoles struct {
 	*service.ProjectMembershipService
-	store   *postgres.DirectoryRepository
+	store   effectiveDirectoryStore
 	scope   domain.DirectoryScope
 	issuers []string
 }
 
 func (roles directoryProjectRoles) DirectoryProjectRoles(ctx context.Context, principalID string, generation int64, projectIDs []string) (map[string]domain.ProjectMemberRole, error) {
 	return roles.store.EffectiveDirectoryRoles(ctx, roles.scope, roles.issuers, principalID, generation, projectIDs)
+}
+
+type effectiveDirectoryStore struct {
+	*postgres.DirectoryRepository
+	login *auth.OIDCLoginFlow
+}
+
+func (store effectiveDirectoryStore) registrationEffective(ctx context.Context, scope domain.DirectoryScope) bool {
+	if store.login == nil || !store.login.IsDynamic() {
+		return true
+	}
+	snapshot, err := store.login.Snapshot(ctx)
+	if err != nil {
+		return false
+	}
+	registration, found := snapshot.Registration(scope.RegistrationID)
+	_, tenant := registration.DirectoryRegistration()
+	return found && registration.Kind() == auth.ProviderKindOIDC && tenant != "" && tenant == scope.TenantID
+}
+
+func (store effectiveDirectoryStore) EffectiveDirectoryRoles(ctx context.Context, scope domain.DirectoryScope, issuers []string, principalID string, generation int64, projectIDs []string) (map[string]domain.ProjectMemberRole, error) {
+	if !store.registrationEffective(ctx, scope) {
+		return nil, nil
+	}
+	return store.DirectoryRepository.EffectiveDirectoryRoles(ctx, scope, issuers, principalID, generation, projectIDs)
+}
+
+func (store effectiveDirectoryStore) DirectoryRoleProvenance(ctx context.Context, scope domain.DirectoryScope, issuers []string, projectID, principalID string) (domain.ProjectMemberRole, error) {
+	if !store.registrationEffective(ctx, scope) {
+		return "", nil
+	}
+	return store.DirectoryRepository.DirectoryRoleProvenance(ctx, scope, issuers, projectID, principalID)
 }
 
 func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.DB) (*service.DirectoryReconciler, *postgres.DirectoryRepository, error) {
@@ -34,7 +66,18 @@ func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.
 		return nil, nil, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
 	}
 	registration, found := login.Registration(settings.RegistrationID)
-	if settings.RegistrationID == "" {
+	store := postgres.NewDirectoryRepository(db)
+	if login.IsDynamic() {
+		pin, pinErr := store.PinnedGoogleRegistration(ctx, settings.RegistrationID)
+		if settings.RegistrationID == "" && errors.Is(pinErr, sql.ErrNoRows) {
+			return nil, nil, errors.New("set COYOTE_DIRECTORY_REGISTRATION_ID to the pinned Google Workspace registration before enabling the authentication catalog")
+		}
+		if pinErr == nil {
+			registration, pinErr = auth.NewOIDCRegistration(auth.OIDCRegistrationConfig{ID: pin.RegistrationID, IssuerURL: pin.Issuer,
+				GoogleHostedDomain: pin.HostedDomain, DirectoryTenantID: pin.DirectoryTenant})
+		}
+		found = pinErr == nil
+	} else if settings.RegistrationID == "" {
 		registration, found = login.LegacyRegistration()
 	}
 	_, tenant := registration.DirectoryRegistration()
@@ -49,7 +92,6 @@ func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.
 	if providerErr != nil {
 		return nil, nil, providerErr
 	}
-	store := postgres.NewDirectoryRepository(db)
 	pinCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if pinErr := store.PinScope(pinCtx, provider.Scope()); pinErr != nil {

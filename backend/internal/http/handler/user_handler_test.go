@@ -1,17 +1,45 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
+
+func TestUserHandler_AdministratorProtectionConflict(t *testing.T) {
+	handler := &UserHandler{}
+	for _, test := range []struct {
+		name    string
+		err     error
+		message string
+	}{
+		{"designated recovery administrator", repository.ErrRecoveryAdministratorProtected, "The designated recovery administrator cannot be demoted or disabled."},
+		{"last active administrator", repository.ErrLastActiveHumanAdministrator, "Promote another active human administrator before removing this one."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			handler.writeUserError(response, test.err)
+			var payload api.ErrorResponse
+			if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if response.Code != http.StatusConflict || payload.Error.Code != "conflict" || payload.Error.Message != test.message {
+				t.Fatalf("expected conflict %q, got status %d and %+v", test.message, response.Code, payload.Error)
+			}
+		})
+	}
+}
 
 func TestUserHandler_GetMeUsesCurrentUser(t *testing.T) {
 	handler := NewUserHandler(service.NewUserService(memory.NewUserRepository()), auth.ModeOIDC)
@@ -118,6 +146,24 @@ func TestUserHandler_GetAuthConfig(t *testing.T) {
 				t.Fatalf("expected login url %v, got %v", tc.expectedLoginURL, payload.Data.LoginURL)
 			}
 		})
+	}
+}
+
+func TestUserHandler_AuthConfigCatalogUnavailable(t *testing.T) {
+	handler := NewUserHandler(service.NewUserService(memory.NewUserRepository()), auth.ModeOIDC)
+	handler.oidcLogin = auth.NewDynamicOIDCLoginFlow("https://ci.example", func(context.Context) (*auth.OIDCLoginFlow, error) {
+		return nil, errors.New("synthetic credential failure")
+	})
+	response := httptest.NewRecorder()
+	handler.GetAuthConfig(response, httptest.NewRequest(http.MethodGet, "/api/auth/config", nil))
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Cache-Control") != "no-store" ||
+		strings.Contains(response.Body.String(), "synthetic credential") || strings.Contains(response.Body.String(), "/auth/login") {
+		t.Fatalf("catalog failure was not sanitized: status=%d", response.Code)
+	}
+	response = httptest.NewRecorder()
+	handler.ListOIDCRegistrations(response, httptest.NewRequest(http.MethodGet, "/api/admin/oidc/registrations", nil))
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "synthetic credential") {
+		t.Fatalf("onboarding summary failed open: status=%d", response.Code)
 	}
 }
 

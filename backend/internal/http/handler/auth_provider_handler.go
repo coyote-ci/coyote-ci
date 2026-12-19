@@ -2,6 +2,7 @@ package handler
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -270,10 +271,6 @@ func (handler *AuthProviderHandler) Patch(w http.ResponseWriter, r *http.Request
 
 func (handler *AuthProviderHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	setOIDCBrowserHeaders(w)
-	actor, ok := handler.actor(w, r)
-	if !ok {
-		return
-	}
 	response, queryErr := url.ParseQuery(r.URL.RawQuery)
 	states := response["state"]
 	if queryErr != nil || len(states) != 1 {
@@ -291,6 +288,18 @@ func (handler *AuthProviderHandler) Callback(w http.ResponseWriter, r *http.Requ
 		writeAuthProviderError(w, domain.ErrApplicationConfigurationConflict)
 		return
 	}
+	if r.Method == http.MethodGet {
+		writeAuthProviderCallbackRelay(w)
+		return
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin provider verification completion required")
+		return
+	}
+	actor, ok := handler.actor(w, r)
+	if !ok {
+		return
+	}
 	cookie.MaxAge = -1
 	http.SetCookie(w, &cookie)
 	err = handler.admin.Complete(r.Context(), actor, id, chi.URLParam(r, "registrationID"), r.URL.EscapedPath(), states[0], binding.Value, response)
@@ -299,6 +308,15 @@ func (handler *AuthProviderHandler) Callback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	http.Redirect(w, r, "/settings/authentication-providers#verification="+id.String(), http.StatusSeeOther)
+}
+
+func writeAuthProviderCallbackRelay(w http.ResponseWriter) {
+	const script = "document.getElementById('complete').submit();"
+	digest := sha256.Sum256([]byte(script))
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'sha256-"+base64.StdEncoding.EncodeToString(digest[:])+"'")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Complete provider verification</title>`+
+		`<form id="complete" method="post"><button type="submit">Complete verification</button></form><script>`+script+`</script></html>`)
 }
 
 func candidateBindingCookie(state string) http.Cookie {

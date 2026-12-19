@@ -60,16 +60,6 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 	}
 	recovery := config.AuthProviderRecovery{Provider: verificationProvider(fixture.recoveryPin), Generation: fixture.policy.Generation, ClientSecret: recoverySecret}
 	outbound := auth.OIDCOutboundPolicy{}
-	catalog, err := service.NewAuthProviderCatalog(repo, policy, func() (*secret.CredentialCipher, error) { return ring, nil }, recovery,
-		func(values verificationCatalogValues) error {
-			_, _, validateErr := auth.CatalogOIDCProviders(values.Settings, values.Credentials, verificationOrigin, outbound)
-			return validateErr
-		}, func(context.Context, verificationCatalogValues) error { return nil }, func(settings domain.AuthProviderCatalog) ([]domain.OIDCRegistrationPin, error) {
-			return auth.CatalogOIDCPins(settings, verificationOrigin, outbound)
-		})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if discover == nil {
 		discover = func(_ context.Context, values verificationCatalogValues) (map[string][32]byte, error) {
 			endpoints := make(map[string][32]byte, len(values.Settings.Providers))
@@ -78,6 +68,19 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 			}
 			return endpoints, nil
 		}
+	}
+	catalog, err := service.NewAuthProviderCatalog(repo, policy, func() (*secret.CredentialCipher, error) { return ring, nil }, recovery,
+		func(values verificationCatalogValues) error {
+			_, _, validateErr := auth.CatalogOIDCProviders(values.Settings, values.Credentials, verificationOrigin, outbound)
+			return validateErr
+		}, func(ctx context.Context, values verificationCatalogValues) error {
+			_, discoverErr := discover(ctx, values)
+			return discoverErr
+		}, func(settings domain.AuthProviderCatalog) ([]domain.OIDCRegistrationPin, error) {
+			return auth.CatalogOIDCPins(settings, verificationOrigin, outbound)
+		})
+	if err != nil {
+		t.Fatal(err)
 	}
 	fakeOAuth := service.AuthProviderVerificationOAuth{
 		Discover: discover,
@@ -115,7 +118,7 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 	fixture := newCatalogDBFixture(t)
 	admin := verificationAdminFixture(t, fixture, fixture.repo, "1")
 	users := service.NewUserService(fixture.repo.users)
-	sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "signed session fixture"})
+	sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "signed session fixture", Secure: true, SameSite: http.SameSiteStrictMode})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +129,9 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 		t.Fatal(sessionErr)
 	}
 	actorCookie := base.Result().Cookies()[0]
+	if actorCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected a Strict session cookie, got %v", actorCookie.SameSite)
+	}
 	routerFor := func(administration *service.AuthProviderAdministration) http.Handler {
 		return apihttp.NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
 			&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture",
@@ -212,20 +218,53 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 		return callback, bindings[0]
 	}
 	failedCallback, failedCookie := authorize("rejected-code")
-	request(http.MethodGet, failedCallback, "", http.StatusSeeOther, failedCookie)
+	request(http.MethodPost, failedCallback, "", http.StatusSeeOther, failedCookie)
 	var verified api.AuthProviderVerificationEnvelope
 	decode(request(http.MethodGet, path, "", http.StatusOK), &verified)
 	if verified.Data.State != "failed" {
 		t.Fatalf("failed exchange was not reported by status: %+v", verified.Data)
 	}
 	callback, binding := authorize("fixture-code")
-	response := request(http.MethodGet, callback, "", http.StatusSeeOther, binding)
+	callbackRequest := func(method, site string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, verificationOrigin+callback, nil)
+		req.Header.Set("Sec-Fetch-Site", site)
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("missing callback security headers: %+v", response.Header())
+		}
+		return response
+	}
+	relay := callbackRequest(http.MethodGet, "cross-site", binding)
+	if body := relay.Body.String(); relay.Code != http.StatusOK || relay.Header().Get("Location") != "" || len(relay.Result().Cookies()) != 0 ||
+		!strings.Contains(body, `method="post"`) || strings.Contains(body, "fixture-code") || strings.Contains(body, operation.ID) ||
+		!strings.Contains(relay.Header().Get("Content-Security-Policy"), "form-action 'self'") {
+		t.Fatalf("cross-site callback did not return a nonsecret relay: status=%d headers=%+v", relay.Code, relay.Header())
+	}
+	if denied := callbackRequest(http.MethodPost, "same-origin", binding); denied.Code != http.StatusUnauthorized || len(denied.Result().Cookies()) != 0 {
+		t.Fatalf("anonymous completion was not rejected: %d", denied.Code)
+	}
+	if denied := callbackRequest(http.MethodPost, "same-origin", actorCookie); denied.Code != http.StatusConflict || len(denied.Result().Cookies()) != 0 {
+		t.Fatalf("completion without a candidate binding was not rejected: %d", denied.Code)
+	}
+	if denied := callbackRequest(http.MethodPost, "same-site", binding, actorCookie); denied.Code != http.StatusForbidden || len(denied.Result().Cookies()) != 0 {
+		t.Fatalf("cross-origin completion was not rejected: %d", denied.Code)
+	}
+	decode(request(http.MethodGet, path, "", http.StatusOK), &verified)
+	if verified.Data.State != "failed" || verified.Data.PublicationEligible {
+		t.Fatalf("relay or rejected POST changed proof: %+v", verified.Data)
+	}
+	response := callbackRequest(http.MethodPost, "same-origin", binding, actorCookie)
 	replies := response.Result().Cookies()
-	if len(replies) != 1 || replies[0].Name != binding.Name || replies[0].MaxAge != -1 ||
+	if response.Code != http.StatusSeeOther || len(replies) != 1 || replies[0].Name != binding.Name || replies[0].MaxAge != -1 ||
 		response.Header().Get("Location") != "/settings/authentication-providers#verification="+operation.ID {
 		t.Fatalf("callback did not only clear the browser binding and redirect: %+v", response.Header())
 	}
-	request(http.MethodGet, callback, "", http.StatusConflict, binding)
+	request(http.MethodPost, callback, "", http.StatusConflict, binding)
 	decode(request(http.MethodGet, path, "", http.StatusOK), &verified)
 	if verified.Data.State != "verified" || !verified.Data.AdminMatchRequired || !verified.Data.AdminMatchSatisfied ||
 		!verified.Data.PublicationEligible || verified.Data.Providers[provider.ID] != "verified" {
@@ -292,10 +331,22 @@ func verificationProvider(pin domain.OIDCRegistrationPin) domain.AuthProviderSet
 
 func TestOIDCCandidateVerificationPublicationPostgres(t *testing.T) {
 	fixture := newCatalogDBFixture(t)
-	main, replica := verificationAdminFixture(t, fixture, fixture.repo, "1"), verificationAdminFixture(t, fixture, fixture.replica, "1")
 	ctx := fixture.ctx
 	actor := domain.AuthProviderAdministrator{ID: fixture.recovery.ID, Generation: fixture.recovery.AuthGeneration}
 	recoveryProvider, newProvider := verificationProvider(fixture.recoveryPin), verificationProvider(fixture.pin)
+	var recoveryOffline bool
+	discover := func(_ context.Context, values verificationCatalogValues) (map[string][32]byte, error) {
+		endpoints := make(map[string][32]byte, len(values.Settings.Providers))
+		for _, provider := range values.Settings.Providers {
+			if recoveryOffline && provider.ID == recoveryProvider.ID {
+				return nil, errors.New("unrelated provider is offline")
+			}
+			endpoints[provider.ID] = sha256.Sum256([]byte(provider.ID))
+		}
+		return endpoints, nil
+	}
+	main := verificationAdminFixtureWithDiscovery(t, fixture, fixture.repo, "application", "1", discover)
+	replica := verificationAdminFixtureWithDiscovery(t, fixture, fixture.replica, "application", "1", discover)
 	operation := func(admin *service.AuthProviderAdministration, request service.AuthProviderVerificationRequest) uuid.UUID {
 		t.Helper()
 		status, err := admin.Create(ctx, actor, request)
@@ -431,6 +482,7 @@ func TestOIDCCandidateVerificationPublicationPostgres(t *testing.T) {
 		AND actor_principal_id=$1 AND actor_origin='oidc')`, actor.ID).Scan(&attributed); auditErr != nil || !attributed {
 		t.Fatalf("publication audit not attributed: exists=%v err=%v", attributed, auditErr)
 	}
+	recoveryOffline = true
 	added := operation(main, service.AuthProviderVerificationRequest{Kind: "upsert_provider", ExpectedRevision: 1, Provider: &newProvider,
 		Replacements: map[string][]byte{newProvider.ID: []byte("new-secret")}})
 	verify(replica, added, newProvider.ID, "new-secret", "other-subject")
@@ -461,6 +513,7 @@ func TestOIDCCandidateVerificationPublicationPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	recoveryOffline = false
 	if _, err = main.Create(ctx, actor, service.AuthProviderVerificationRequest{Kind: "restore_revision", ExpectedRevision: retiredRevision, HistoricalRevision: addedRevision}); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
 		t.Fatalf("restore reused a retired secret: %v", err)
 	}
@@ -588,9 +641,13 @@ func TestOIDCCandidateGoogleGitHubActivationPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	actor := domain.AuthProviderAdministrator{ID: actorUser.ID, Generation: actorUser.AuthGeneration}
-	if _, bindErr := fixture.db.ExecContext(ctx, `UPDATE users SET oidc_issuer='accounts.google.com',oidc_subject='google-admin' WHERE id=$1`, actor.ID); bindErr != nil {
-		t.Fatal(bindErr)
+	bindGoogleIssuer := func(issuer string) {
+		t.Helper()
+		if _, bindErr := fixture.db.ExecContext(ctx, `UPDATE users SET oidc_issuer=$2,oidc_subject='google-admin' WHERE id=$1`, actor.ID, issuer); bindErr != nil {
+			t.Fatal(bindErr)
+		}
 	}
+	bindGoogleIssuer("accounts.google.com")
 	google := domain.AuthProviderSettings{ID: fixture.pin.RegistrationID, Kind: auth.ProviderKindOIDC, Label: "Google", Issuer: "https://accounts.google.com", ClientID: "google-client"}
 	github := domain.AuthProviderSettings{ID: uuid.NewString(), Kind: auth.ProviderKindGitHub, Label: "GitHub", ClientID: "github-client"}
 	t.Cleanup(func() {
@@ -613,17 +670,20 @@ func TestOIDCCandidateGoogleGitHubActivationPostgres(t *testing.T) {
 		}
 	}
 	verify(github, "github-secret", "123456")
-	verify(google, "google-secret", "different-google-user")
-	current, err := admin.Status(ctx, actor, status.ID)
-	if err != nil || current.State != "pending" || !current.AdminMatchRequired || current.AdminMatchSatisfied || current.PublicationEligible ||
-		current.Providers[google.ID] != "verified" || current.Providers[github.ID] != "verified" {
-		t.Fatalf("expected successful provider tests without an administrator match: %+v, %v", current, err)
+	for _, subject := range []string{"different-google-user", "google-admin"} {
+		verify(google, "google-secret", subject)
+		current, statusErr := admin.Status(ctx, actor, status.ID)
+		if statusErr != nil || current.State != "pending" || !current.AdminMatchRequired || current.AdminMatchSatisfied || current.PublicationEligible ||
+			current.Providers[google.ID] != "verified" || current.Providers[github.ID] != "verified" {
+			t.Fatalf("expected successful provider tests without an exact binding for %s: %+v, %v", subject, current, statusErr)
+		}
+		if _, publishErr := admin.Publish(ctx, actor, status.ID, 0); !errors.Is(publishErr, domain.ErrApplicationConfigurationConflict) {
+			t.Fatalf("publication accepted a mismatched identity for %s: %v", subject, publishErr)
+		}
 	}
-	if _, publishErr := admin.Publish(ctx, actor, status.ID, 0); !errors.Is(publishErr, domain.ErrApplicationConfigurationConflict) {
-		t.Fatalf("publication accepted two different identities: %v", publishErr)
-	}
+	bindGoogleIssuer(google.Issuer)
 	verify(google, "google-secret", "google-admin")
-	current, err = admin.Status(ctx, actor, status.ID)
+	current, err := admin.Status(ctx, actor, status.ID)
 	if err != nil || current.State != "verified" || !current.AdminMatchSatisfied || !current.PublicationEligible ||
 		current.Providers[google.ID] != "verified" || current.Providers[github.ID] != "verified" {
 		t.Fatalf("one match should make both verified providers publishable: %+v, %v", current, err)

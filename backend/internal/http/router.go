@@ -222,11 +222,14 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 		callback := cfg.authHandler.Callback
 		if cfg.authProviderHandler != nil && cfg.userHandler != nil && cfg.authMiddleware != nil {
 			verify := operations.authenticateInteractive(cfg.userHandler.RequireOIDCApprovalAdministrator(nethttp.HandlerFunc(cfg.authProviderHandler.Callback)))
+			r.Post("/auth/callback/{registrationID}", func(w nethttp.ResponseWriter, req *nethttp.Request) {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Referrer-Policy", "no-referrer")
+				verify.ServeHTTP(w, req)
+			})
 			callback = func(w nethttp.ResponseWriter, req *nethttp.Request) {
 				if auth.IsAuthProviderVerificationCallback(req.URL.Query()) {
-					w.Header().Set("Cache-Control", "no-store")
-					w.Header().Set("Referrer-Policy", "no-referrer")
-					verify.ServeHTTP(w, req)
+					cfg.authProviderHandler.Callback(w, req)
 					return
 				}
 				cfg.authHandler.Callback(w, req)

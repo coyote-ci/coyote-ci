@@ -256,6 +256,14 @@ func (admin *AuthProviderAdministration) candidateValues(current ResolvedApplica
 		if replacement, exists := replacements[slot]; exists {
 			values.Credentials[slot] = replacement
 		} else if !spec.Activate {
+			index := providerIndex(current.Settings.Providers, provider.ID)
+			if index < 0 {
+				return ApplicationConfigurationValues[domain.AuthProviderCatalog]{}, domain.ErrApplicationConfigurationInvalid
+			}
+			previous, candidate := normalizedAuthProvider(current.Settings.Providers[index]), normalizedAuthProvider(provider)
+			if previous.Kind != candidate.Kind || previous.Issuer != candidate.Issuer {
+				return ApplicationConfigurationValues[domain.AuthProviderCatalog]{}, domain.ErrApplicationConfigurationInvalid
+			}
 			values.Credentials[slot] = current.Credentials[slot]
 		}
 	}
@@ -447,13 +455,8 @@ func (admin *AuthProviderAdministration) Complete(ctx context.Context, actor dom
 	if err != nil {
 		return err
 	}
-	matched := verification.Spec.RequireAdminMatch && subject == boundSubject &&
-		(issuer == boundIssuer || (googleBindingIssuer(issuer) && googleBindingIssuer(boundIssuer)))
+	matched := verification.Spec.RequireAdminMatch && issuer == boundIssuer && subject == boundSubject
 	return admin.store.RecordVerificationResult(ctx, id, actor, attempt, true, matched)
-}
-
-func googleBindingIssuer(issuer string) bool {
-	return issuer == "https://accounts.google.com" || issuer == "accounts.google.com"
 }
 
 func (admin *AuthProviderAdministration) Publish(ctx context.Context, actor domain.AuthProviderAdministrator, id uuid.UUID, expected int64) (int64, error) {
@@ -476,9 +479,18 @@ func (admin *AuthProviderAdministration) Publish(ctx context.Context, actor doma
 	guard := domain.AuthProviderPublicationGuard{Administrator: actor, Policy: admin.catalog.policy, Revision: verification.EffectiveRevision, Verification: &verification}
 	commit := admin.commit(guard)
 	configuration := *admin.catalog.configuration
+	configuration.prepare = nil
 	if len(verification.Spec.Callbacks) != 0 {
 		configuration.prepare = func(ctx context.Context, values ApplicationConfigurationValues[domain.AuthProviderCatalog]) error {
-			endpoints, discoverErr := admin.oauth.Discover(ctx, values)
+			tested := ApplicationConfigurationValues[domain.AuthProviderCatalog]{Credentials: make(map[string][]byte, len(verification.Spec.Callbacks))}
+			for _, provider := range values.Settings.Providers {
+				if _, required := verification.Spec.Callbacks[provider.ID]; required {
+					tested.Settings.Providers = append(tested.Settings.Providers, provider)
+					slot := domain.AuthProviderCredentialSlot(provider.ID)
+					tested.Credentials[slot] = values.Credentials[slot]
+				}
+			}
+			endpoints, discoverErr := admin.oauth.Discover(ctx, tested)
 			if discoverErr != nil {
 				return domain.ErrApplicationConfigurationInvalid
 			}
@@ -531,7 +543,9 @@ func (admin *AuthProviderAdministration) Arrange(ctx context.Context, actor doma
 		}
 	}
 	guard := domain.AuthProviderPublicationGuard{Administrator: actor, Policy: admin.catalog.policy, Revision: revision}
-	return admin.catalog.configuration.publishWith(ctx, expected, ApplicationConfigurationCandidate[domain.AuthProviderCatalog]{Settings: settings}, false, admin.commit(guard))
+	configuration := *admin.catalog.configuration
+	configuration.prepare = nil
+	return configuration.publishWith(ctx, expected, ApplicationConfigurationCandidate[domain.AuthProviderCatalog]{Settings: settings}, false, admin.commit(guard))
 }
 
 func (admin *AuthProviderAdministration) commit(guard domain.AuthProviderPublicationGuard) func(context.Context, domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog]) (int64, error) {

@@ -480,9 +480,7 @@ func main() {
 	go releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run(ctx)
 	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateRESTCredentials(router, mux)}
 	var wg sync.WaitGroup
-	if oidcLogin != nil {
-		wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
-	}
+	wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
 	if directoryReconciler != nil {
 		wg.Go(func() { directoryReconciler.Run(ctx) })
 	}

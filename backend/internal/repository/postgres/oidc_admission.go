@@ -72,6 +72,23 @@ type oidcApprovalReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+func (r *UserRepository) ListOIDCRegistrationPins(ctx context.Context) ([]domain.OIDCRegistrationPin, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT id, issuer, tenant, hosted_domain, directory_tenant FROM oidc_registrations ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var pins []domain.OIDCRegistrationPin
+	for rows.Next() {
+		var pin domain.OIDCRegistrationPin
+		if scanErr := rows.Scan(&pin.RegistrationID, &pin.Issuer, &pin.Tenant, &pin.HostedDomain, &pin.DirectoryTenant); scanErr != nil {
+			return nil, scanErr
+		}
+		pins = append(pins, pin)
+	}
+	return pins, rows.Err()
+}
+
 func readOIDCApproval(ctx context.Context, reader oidcApprovalReader, id string) (*domain.OIDCApproval, error) {
 	var approval domain.OIDCApproval
 	err := reader.QueryRowContext(ctx, `SELECT registration_id, tenant, method, COALESCE(issuer,''), COALESCE(subject,'')
@@ -92,12 +109,24 @@ func (r *UserRepository) GetOIDCApproval(ctx context.Context, id string) (*domai
 
 func (r *UserRepository) SetOIDCApproval(ctx context.Context, id string, approval *domain.OIDCApproval, actor domain.AuditActor, now time.Time) error {
 	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+		if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, id); guardErr != nil {
+			return struct{}{}, guardErr
+		}
 		return struct{}{}, setOIDCApproval(ctx, tx, id, approval, actor, now)
 	})
 	return err
 }
 
 func setOIDCApproval(ctx context.Context, tx *sql.Tx, id string, approval *domain.OIDCApproval, actor domain.AuditActor, now time.Time) error {
+	_, recovery := domain.LocalRecoveryIdentityFromContext(ctx)
+	if recovery || actor.Origin == domain.AuditOriginLocalRecovery {
+		if lockErr := lockHumanAdministratorSet(ctx, tx); lockErr != nil {
+			return lockErr
+		}
+		if actorErr := checkLocalRecoveryUserMutation(ctx, tx, &actor, id); actorErr != nil {
+			return actorErr
+		}
+	}
 	principal, err := lockHumanPrincipal(ctx, tx, id)
 	if err != nil {
 		return err
@@ -105,6 +134,26 @@ func setOIDCApproval(ctx context.Context, tx *sql.Tx, id string, approval *domai
 	current, err := readOIDCApproval(ctx, tx, id)
 	if err != nil {
 		return err
+	}
+	if recovery {
+		intended := approval
+		if intended == nil {
+			intended = current
+		}
+		if principal.role != domain.GlobalRoleAdmin || (intended != nil && (intended.Method != "exact_subject" || intended.Subject == "")) {
+			return domain.ErrLocalRecoveryState
+		}
+		if intended != nil {
+			var pin domain.OIDCRegistrationPin
+			if readErr := tx.QueryRowContext(ctx, `SELECT issuer FROM oidc_registrations WHERE id=$1 AND tenant=$2`, intended.RegistrationID, intended.Tenant).Scan(&pin.Issuer); errors.Is(readErr, sql.ErrNoRows) {
+				return repository.ErrOIDCApprovalConflict
+			} else if readErr != nil {
+				return readErr
+			}
+			if !pin.AcceptsExactSubject(intended.Issuer, intended.Subject) {
+				return repository.ErrOIDCApprovalConflict
+			}
+		}
 	}
 	operation := domain.AuditHumanOIDCApprove
 	if approval == nil {

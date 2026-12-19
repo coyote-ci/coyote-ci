@@ -32,6 +32,9 @@ func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email
 }
 
 func (r *UserRepository) resolveOIDC(ctx context.Context, tx *sql.Tx, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
+	if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); recovery {
+		return domain.User{}, domain.ErrLocalRecoveryState
+	}
 	if issuer == "" || subject == "" {
 		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
@@ -126,11 +129,18 @@ func (r *UserRepository) CreateAudited(ctx context.Context, user domain.User, ac
 }
 
 func (r *UserRepository) create(ctx context.Context, user domain.User, actor *domain.AuditActor) (domain.User, error) {
-	tx, err := r.beginUserMutation(ctx, user.GlobalRole == domain.GlobalRoleAdmin)
+	_, recovery := domain.LocalRecoveryIdentityFromContext(ctx)
+	tx, err := r.beginUserMutation(ctx, recovery || user.GlobalRole == domain.GlobalRoleAdmin)
 	if err != nil {
 		return domain.User{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if actorErr := checkLocalRecoveryUserMutation(ctx, tx, actor, user.ID); actorErr != nil {
+		return domain.User{}, actorErr
+	}
+	if recovery && user.GlobalRole != domain.GlobalRoleAdmin {
+		return domain.User{}, domain.ErrLocalRecoveryState
+	}
 	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO principals (id, kind, global_role, status, created_at, updated_at)
 		VALUES ($1, 'human', $2, 'active', $3, $4)`, user.ID, user.GlobalRole, user.CreatedAt, user.UpdatedAt); insertErr != nil {
 		return domain.User{}, insertErr
@@ -188,14 +198,21 @@ func (r *UserRepository) List(ctx context.Context) (users []domain.User, err err
 }
 
 func (r *UserRepository) Update(ctx context.Context, id string, patch repository.UserPatch) (domain.User, error) {
-	tx, err := r.beginUserMutation(ctx, patch.GlobalRole != nil)
+	_, recovery := domain.LocalRecoveryIdentityFromContext(ctx)
+	tx, err := r.beginUserMutation(ctx, recovery || patch.GlobalRole != nil)
 	if err != nil {
 		return domain.User{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if actorErr := checkLocalRecoveryUserMutation(ctx, tx, patch.AuditActor, id); actorErr != nil {
+		return domain.User{}, actorErr
+	}
 	principal, lockErr := lockHumanPrincipal(ctx, tx, id)
 	if lockErr != nil {
 		return domain.User{}, lockErr
+	}
+	if recovery && principal.role != domain.GlobalRoleAdmin && (patch.GlobalRole == nil || *patch.GlobalRole != domain.GlobalRoleAdmin) {
+		return domain.User{}, domain.ErrLocalRecoveryState
 	}
 	if patch.RequireActive && principal.status != domain.PrincipalStatusActive {
 		return domain.User{}, repository.ErrInactiveHumanIdentity
@@ -269,9 +286,15 @@ func (r *UserRepository) SetHumanStatus(ctx context.Context, id string, status d
 		return domain.User{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if actorErr := checkLocalRecoveryUserMutation(ctx, tx, &actor, id); actorErr != nil {
+		return domain.User{}, actorErr
+	}
 	principal, lockErr := lockHumanPrincipal(ctx, tx, id)
 	if lockErr != nil {
 		return domain.User{}, lockErr
+	}
+	if actor.Origin == domain.AuditOriginLocalRecovery && principal.role != domain.GlobalRoleAdmin {
+		return domain.User{}, domain.ErrLocalRecoveryState
 	}
 	current, readErr := scanUser(tx.QueryRowContext(ctx, selectHumanUser+` WHERE u.id = $1`, id))
 	if readErr != nil {
@@ -356,7 +379,7 @@ func lockHumanAdministratorSet(ctx context.Context, tx *sql.Tx) error {
 
 func recoveryPrincipalMutationError(err error) error {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.ConstraintName == "auth_provider_recovery_principal_fkey" {
+	if errors.As(err, &pgErr) && pgErr.ConstraintName == "local_auth_recovery_principal_fkey" {
 		return repository.ErrRecoveryAdministratorProtected
 	}
 	return err
@@ -385,7 +408,8 @@ func lockHumanPrincipal(ctx context.Context, tx *sql.Tx, id string) (lockedHuman
 func requireActiveHumanAdministrator(ctx context.Context, tx *sql.Tx) error {
 	var exists bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM principals p JOIN users u ON u.id = p.human_profile_id
-		WHERE p.kind = 'human' AND p.global_role = 'admin' AND p.status = 'active')`).Scan(&exists)
+		WHERE p.kind = 'human' AND p.global_role = 'admin' AND p.status = 'active'
+		AND NOT EXISTS (SELECT 1 FROM local_auth_recovery recovery WHERE recovery.user_id = p.id))`).Scan(&exists)
 	if err != nil {
 		return err
 	}

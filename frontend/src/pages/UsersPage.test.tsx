@@ -79,14 +79,21 @@ function AuthState() {
   );
 }
 
-function renderPage(mode: "oidc" | "header" | "disabled" = "oidc") {
+function renderPage(
+  mode: "oidc" | "header" | "disabled" = "oidc",
+  recovery = false,
+) {
   vi.mocked(getAuthConfig).mockResolvedValue({
     auth_mode: mode,
     login_url: mode === "oidc" ? "/auth/login" : null,
   });
   vi.mocked(getMe).mockResolvedValue({
     auth_mode: mode,
-    auth_method: mode === "disabled" ? undefined : mode,
+    auth_method: recovery
+      ? "local_recovery"
+      : mode === "disabled"
+        ? undefined
+        : mode,
     email_verified: null,
     user: { ...admin, id: "current-admin" },
   });
@@ -114,6 +121,85 @@ describe("UsersPage", () => {
   const mockedCreateUser = vi.mocked(createUser);
   const mockedListUsers = vi.mocked(listUsers);
   const mockedUpdateUser = vi.mocked(updateUser);
+
+  it("creates and promotes separate administrators without editing the recovery principal or loading memberships", async () => {
+    const local = {
+      ...admin,
+      id: "current-admin",
+      email: "local@example.test",
+    };
+    const separate = {
+      ...inactive,
+      id: "human",
+      email: "separate@example.test",
+      status: "active",
+    } as const;
+    mockedListUsers.mockResolvedValue([local, separate]);
+    mockedUpdateUser.mockResolvedValue({ ...separate, global_role: "admin" });
+    renderPage("oidc", true);
+    const localRow = await screen.findByRole("row", {
+      name: /local@example.test/,
+    });
+    const separateRow = screen.getByRole("row", {
+      name: /separate@example.test/,
+    });
+    expect(within(localRow).getByRole("textbox")).toBeDisabled();
+    expect(within(localRow).getByRole("combobox")).toBeDisabled();
+    expect(within(localRow).queryByRole("button")).not.toBeInTheDocument();
+    expect(
+      within(separateRow).queryByRole("button", { name: "Sign-in approval" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Memberships" }),
+    ).not.toBeInTheDocument();
+    expect(listUserMemberships).not.toHaveBeenCalled();
+    expect(listProjects).not.toHaveBeenCalled();
+
+    const createRole = screen.getByLabelText("Global Role", { exact: true });
+    expect(createRole).toHaveValue("admin");
+    expect(createRole).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Email", { exact: true }), {
+      target: { value: "dev@example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create User" }));
+    await waitFor(() =>
+      expect(mockedCreateUser).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: "dev@example.com",
+          global_role: "admin",
+        }),
+      ),
+    );
+
+    fireEvent.change(within(separateRow).getByRole("textbox"), {
+      target: { value: "Separate admin" },
+    });
+    const save = within(separateRow).getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    fireEvent.change(within(separateRow).getByRole("combobox"), {
+      target: { value: "admin" },
+    });
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(mockedUpdateUser).toHaveBeenCalledWith(separate.id, {
+        global_role: "admin",
+        display_name: "Separate admin",
+      }),
+    );
+  });
+
+  it("allows reactivation of an inactive separate administrator but not an ordinary user", async () => {
+    const inactiveAdmin = { ...admin, status: "inactive" } as const;
+    mockedListUsers.mockResolvedValue([inactiveAdmin, inactive]);
+    vi.mocked(reactivateUser).mockResolvedValue(admin);
+    renderPage("oidc", true);
+    await screen.findByRole("row", { name: /inactive@example.com/ });
+    fireEvent.click(screen.getByRole("button", { name: "Reactivate" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm reactivation" }),
+    );
+    await waitFor(() => expect(reactivateUser).toHaveBeenCalledWith(admin.id));
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -702,6 +788,60 @@ describe("OIDC first-binding approvals", () => {
 
   beforeEach(() => vi.mocked(listUsers).mockResolvedValue([admin]));
   afterEach(() => vi.restoreAllMocks());
+
+  it("allows recovery to create and revoke only exact approvals against durable pins", async () => {
+    const { fetchMock } = mockApprovalAPI();
+    renderPage("oidc", true);
+    const panel = await openApprovals();
+    await panel.findByRole("option", { name: /Research SSO/ });
+    selectRegistration(panel);
+    expect(panel.getByText("Approval method: Exact subject")).toBeVisible();
+    expect(
+      panel.queryByRole("option", { name: "Verified email" }),
+    ).not.toBeInTheDocument();
+    expect(panel.getByLabelText("Exact issuer")).toHaveAttribute("readonly");
+    fireEvent.change(panel.getByLabelText("Exact subject"), {
+      target: { value: "fixed-subject" },
+    });
+    fireEvent.click(panel.getByRole("checkbox"));
+    fireEvent.click(panel.getByRole("button", { name: "Create approval" }));
+    expect(await panel.findByText("fixed-subject")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(
+      path,
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({
+          registration_id: registration.id,
+          tenant: registration.tenant,
+          method: "exact_subject",
+          issuer: registration.issuer,
+          subject: "fixed-subject",
+        }),
+      }),
+    );
+    fireEvent.click(panel.getByRole("button", { name: "Revoke approval" }));
+    fireEvent.click(panel.getByRole("button", { name: "Confirm revoke" }));
+    expect(await panel.findByText("No pending approval")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(
+      path,
+      expect.objectContaining({ method: "DELETE" }),
+    );
+  });
+
+  it("does not offer recovery revocation of an existing verified-email approval", async () => {
+    const { fetchMock } = mockApprovalAPI(emailApproval);
+    renderPage("oidc", true);
+    const panel = await openApprovals();
+    expect(
+      await panel.findByText(
+        "This approval cannot be revoked from a local recovery session.",
+      ),
+    ).toBeVisible();
+    expect(
+      panel.queryByRole("button", { name: "Revoke approval" }),
+    ).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+  });
 
   it.each(["header", "disabled"] as const)(
     "keeps manual Users access without approval administration in %s mode",

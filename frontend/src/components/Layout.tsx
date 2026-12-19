@@ -2,10 +2,12 @@ import { Suspense, useState } from "react";
 import { Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { AppShell, type AppShellNavigationSection } from "./AppShell";
 import {
-  canAdministerNativeOIDC,
+  canAdministerLocalRecovery,
+  canManageAuthenticationProviders,
   canManageDirectoryGroups,
   canManageServiceAccounts,
   canReadSystemAudit,
+  isLocalRecoverySession,
   useAuth,
 } from "../auth-context";
 import { useTheme } from "../theme-context";
@@ -36,6 +38,15 @@ const publicNavigation: AppShellNavigationSection[] = [
   { to: "/projects", label: "Projects" },
 ];
 
+const sessionRoute = "/settings/profile";
+const recoveryAdminNavigation = [
+  { to: "/settings/users", label: "Users" },
+  {
+    to: "/settings/authentication-providers",
+    label: "Authentication Providers",
+  },
+];
+
 function isPublicRoute(pathname: string): boolean {
   return (
     pathname === "/projects" ||
@@ -60,6 +71,14 @@ export function Layout() {
     refreshCurrentUser,
   } = auth;
   const isAnonymous = authStatus === "unauthenticated";
+  const recovery = isLocalRecoverySession(auth);
+  const recoveryNavigation = [
+    { to: sessionRoute, label: "Session" },
+    ...(canAdministerLocalRecovery(auth) ? recoveryAdminNavigation : []),
+  ];
+  const recoveryRouteAllowed = recoveryNavigation.some(
+    ({ to }) => to === location.pathname,
+  );
   const [choosingProvider, setChoosingProvider] = useState(false);
   const [loginFailed, setLoginFailed] = useState(false);
   const showProviderSelection =
@@ -116,7 +135,7 @@ export function Layout() {
     {
       to: "/settings/authentication-providers",
       label: "Authentication Providers",
-      visible: canAdministerNativeOIDC(auth),
+      visible: canManageAuthenticationProviders(auth),
     },
   ];
 
@@ -124,14 +143,18 @@ export function Layout() {
     <div className="app">
       <header className="header">
         <div className="header-row">
-          <NavLink to="/" className="logo" aria-label="Coyote CI home">
+          <NavLink
+            to={recovery ? sessionRoute : "/"}
+            className="logo"
+            aria-label="Coyote CI home"
+          >
             <img src="/coyote-wordmark.svg" width="109" height="28" alt="" />
           </NavLink>
           <div className="header-actions">
             {authStatus === "authenticated" && displayName && (
               <div className="identity-chip">
                 <span>{displayName}</span>
-                {authMode === "oidc" && (
+                {(authMode === "oidc" || recovery) && (
                   <button
                     type="button"
                     className="header-secondary-button"
@@ -226,20 +249,26 @@ export function Layout() {
         {isAnonymous && !isPublicRoute(location.pathname) && (
           <Navigate to="/projects" replace />
         )}
-        {(authStatus === "authenticated" ||
+        {recovery && !recoveryRouteAllowed && (
+          <Navigate to={sessionRoute} replace />
+        )}
+        {((authStatus === "authenticated" &&
+          (!recovery || recoveryRouteAllowed)) ||
           (isAnonymous && isPublicRoute(location.pathname))) && (
           <AppShell
             primaryNavigation={
-              showNavigation
-                ? [
-                    ...primaryNavigation,
-                    {
-                      to: "/settings/profile",
-                      label: "Settings",
-                      children: settingsNavigation,
-                    },
-                  ]
-                : publicNavigation
+              recovery
+                ? recoveryNavigation
+                : showNavigation
+                  ? [
+                      ...primaryNavigation,
+                      {
+                        to: "/settings/profile",
+                        label: "Settings",
+                        children: settingsNavigation,
+                      },
+                    ]
+                  : publicNavigation
             }
           >
             <Suspense fallback={<RouteLoadingPanel />}>

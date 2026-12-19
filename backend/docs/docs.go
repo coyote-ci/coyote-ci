@@ -117,7 +117,7 @@ const docTemplate = `{
         },
         "/admin/auth/providers": {
             "get": {
-                "description": "Requires an active native browser-session global administrator. Returns nonsecret settings and ownership and recovery status.",
+                "description": "Requires an active native OIDC or local recovery global administrator session. Returns nonsecret catalog metadata, policy mode, write capability, and revision (null if unpublished). Unavailable or invalid metadata returns 503, not an empty catalog.",
                 "produces": [
                     "application/json"
                 ],
@@ -153,7 +153,7 @@ const docTemplate = `{
                 }
             },
             "patch": {
-                "description": "Requires a native global administrator session, a same-origin request, and the expected catalog revision. The first provider is the default.",
+                "description": "Requires an active native OIDC or local recovery global administrator session, same-origin evidence, and the expected catalog revision. The first provider is the default.\nLocal recovery only accepts publish_verified. Publication explicitly rechecks the revision, provider proofs, and exact external administrator eligibility. It does not enable ordinary OAuth or switch policy mode. The selected administrator completes binding at first ordinary sign-in after a coordinated operator rollout.",
                 "consumes": [
                     "application/json"
                 ],
@@ -217,7 +217,7 @@ const docTemplate = `{
         },
         "/admin/auth/providers/revisions": {
             "get": {
-                "description": "Requires an active native browser-session global administrator. Returns at most 20 historical application revisions, newest first.",
+                "description": "Requires an active native OIDC or local recovery global administrator session. Returns at most 20 nonsecret historical application revisions, newest first.",
                 "produces": [
                     "application/json"
                 ],
@@ -269,7 +269,7 @@ const docTemplate = `{
         },
         "/admin/auth/providers/verifications": {
             "post": {
-                "description": "Requires a native global administrator session and a same-origin request. Credentials are write-only. Does not publish the catalog.",
+                "description": "Requires an active native OIDC or local recovery global administrator session and same-origin evidence. Credentials are write-only. Staging does not publish.\nLocal recovery only accepts repair_catalog: a complete ordered catalog and replacement credential for every provider, plus the exact external administrator target. The target must be a separate active human global administrator and name a candidate registration and its exact issuer and subject. GitHub uses issuer urn:coyote:identity:github.com and a canonical positive decimal int64 account ID, not a username or email. Use the current server revision, or 0 if unpublished.",
                 "consumes": [
                     "application/json"
                 ],
@@ -339,7 +339,7 @@ const docTemplate = `{
         },
         "/admin/auth/providers/verifications/{id}": {
             "get": {
-                "description": "Only the initiating active native administrator can read this temporary operation. No tested identity or credentials are returned.",
+                "description": "Only the initiating active native OIDC or local recovery administrator can read this temporary operation. Returns provider proof states, whether administrator matching is required and satisfied, and current publication eligibility; no tested identity or credentials are returned.",
                 "produces": [
                     "application/json"
                 ],
@@ -404,7 +404,7 @@ const docTemplate = `{
         },
         "/admin/auth/providers/verifications/{id}/providers/{provider_id}/authorize": {
             "post": {
-                "description": "Requires the initiating native administrator session and same-origin evidence. Sets a temporary browser binding, not a Coyote session.",
+                "description": "Requires the initiating native OIDC or local recovery administrator session and same-origin evidence. Sets a temporary browser binding, not a Coyote session. Continue in the same tab; the callback resumes using the opaque verification ID.",
                 "produces": [
                     "application/json"
                 ],
@@ -867,7 +867,7 @@ const docTemplate = `{
         },
         "/admin/oidc/registrations": {
             "get": {
-                "description": "Requires an active native browser-session global administrator. Returns provider kind, authority and first-binding methods, not OAuth credentials.",
+                "description": "Requires an active native OIDC or local recovery global administrator session. Returns provider kind, authority and first-binding methods, not OAuth credentials. Recovery returns existing durable registration pins and exact_subject only.",
                 "produces": [
                     "application/json"
                 ],
@@ -4071,7 +4071,7 @@ const docTemplate = `{
         },
         "/me": {
             "get": {
-                "description": "Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic.",
+                "description": "Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic. Local recovery sessions report auth_method local_recovery, distinct from native oidc sessions. Recovery credential metadata is not returned.",
                 "produces": [
                     "application/json"
                 ],
@@ -6373,7 +6373,7 @@ const docTemplate = `{
         },
         "/users": {
             "get": {
-                "description": "Lists Coyote users.",
+                "description": "Lists Coyote users. Local recovery sessions may inspect human profiles but not project memberships or persistent credentials.",
                 "produces": [
                     "application/json"
                 ],
@@ -6421,7 +6421,7 @@ const docTemplate = `{
                 }
             },
             "post": {
-                "description": "Creates a user without storing credentials.",
+                "description": "Creates a user without storing credentials. Local recovery may only create a separate human global administrator and requires an exact same-origin browser request.",
                 "consumes": [
                     "application/json"
                 ],
@@ -6524,7 +6524,7 @@ const docTemplate = `{
                 }
             },
             "patch": {
-                "description": "Updates display name and global role. The provisioning email cannot be changed.",
+                "description": "Updates display name and global role. The provisioning email cannot be changed. Local recovery can repair a separate human administrator or promote a human to global administrator, with exact same-origin evidence. The local recovery principal cannot be changed through this operation.",
                 "consumes": [
                     "application/json"
                 ],
@@ -6595,7 +6595,7 @@ const docTemplate = `{
         },
         "/users/{id}/disable": {
             "post": {
-                "description": "Disables access and revokes personal credentials without deleting the user. Requires an authenticated human administrator and a same-origin browser request.",
+                "description": "Disables access and revokes personal credentials without deleting the user. Requires an authenticated human administrator and a same-origin browser request. Local recovery is limited to eligible separate human global administrators.",
                 "produces": [
                     "application/json"
                 ],
@@ -6712,7 +6712,7 @@ const docTemplate = `{
         },
         "/users/{id}/oidc-approval": {
             "get": {
-                "description": "Requires an active native OIDC global administrator. Returns a null approval if none is pending.",
+                "description": "Requires an active native OIDC or local recovery global administrator session. Returns a null approval if none is pending.",
                 "produces": [
                     "application/json"
                 ],
@@ -6763,7 +6763,7 @@ const docTemplate = `{
                 }
             },
             "put": {
-                "description": "Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.\nGitHub supports exact_subject only, with the fixed urn:coyote:identity:github.com issuer and tenant and a canonical positive decimal int64 subject.",
+                "description": "Requires an active native OIDC or local recovery global administrator session and same-origin evidence. In recovery, approve only a separate active human global administrator with exact_subject against an existing durable pin. Revoke a conflicting pending approval before replacing it.\nGitHub supports exact_subject only, with the fixed urn:coyote:identity:github.com issuer and tenant and a canonical positive decimal int64 subject.",
                 "consumes": [
                     "application/json"
                 ],
@@ -6835,7 +6835,7 @@ const docTemplate = `{
                 }
             },
             "delete": {
-                "description": "Requires an active native OIDC global administrator and same-origin evidence. Does not remove existing bindings.",
+                "description": "Requires an active native OIDC or local recovery global administrator session and same-origin evidence. In recovery, revoke only exact_subject approvals for separate human global administrators against existing durable pins. Does not remove existing bindings.",
                 "produces": [
                     "application/json"
                 ],
@@ -6885,7 +6885,7 @@ const docTemplate = `{
         },
         "/users/{id}/reactivate": {
             "post": {
-                "description": "Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request.",
+                "description": "Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request. Local recovery is limited to eligible separate human global administrators.",
                 "produces": [
                     "application/json"
                 ],
@@ -7628,14 +7628,27 @@ const docTemplate = `{
                 }
             }
         },
-        "api.AuthProviderRecoveryStatus": {
+        "api.AuthProviderRecoveryTargetInput": {
             "type": "object",
+            "required": [
+                "issuer",
+                "registration_id",
+                "subject",
+                "user_id"
+            ],
             "properties": {
-                "configured": {
-                    "type": "boolean"
-                },
-                "provider_id": {
+                "issuer": {
                     "type": "string"
+                },
+                "registration_id": {
+                    "type": "string"
+                },
+                "subject": {
+                    "type": "string"
+                },
+                "user_id": {
+                    "type": "string",
+                    "format": "uuid"
                 }
             }
         },
@@ -7667,7 +7680,8 @@ const docTemplate = `{
                     "enum": [
                         "activate_catalog",
                         "upsert_provider",
-                        "restore_revision"
+                        "restore_revision",
+                        "repair_catalog"
                     ]
                 },
                 "provider": {
@@ -7678,6 +7692,9 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/domain.AuthProviderSettings"
                     }
+                },
+                "target": {
+                    "$ref": "#/definitions/api.AuthProviderRecoveryTargetInput"
                 }
             }
         },
@@ -9523,11 +9540,9 @@ const docTemplate = `{
                         "$ref": "#/definitions/api.ManagedAuthProvider"
                     }
                 },
-                "recovery": {
-                    "$ref": "#/definitions/api.AuthProviderRecoveryStatus"
-                },
                 "revision": {
-                    "type": "integer"
+                    "type": "integer",
+                    "x-nullable": true
                 }
             }
         },
@@ -9579,7 +9594,13 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "auth_method": {
-                    "type": "string"
+                    "type": "string",
+                    "enum": [
+                        "header",
+                        "oidc",
+                        "api_token",
+                        "local_recovery"
+                    ]
                 },
                 "auth_mode": {
                     "type": "string"
@@ -11287,6 +11308,9 @@ const docTemplate = `{
                 "human_user.oidc_bind",
                 "oidc_registration.pin",
                 "human_user.recovery_designate",
+                "local_auth_recovery.initialize",
+                "local_auth_recovery.apply_generation",
+                "local_auth_recovery.login",
                 "human_user.oidc_approve",
                 "human_user.oidc_revoke",
                 "project_membership.grant",
@@ -11351,6 +11375,9 @@ const docTemplate = `{
                 "AuditHumanOIDCBind",
                 "AuditOIDCRegistrationPin",
                 "AuditHumanRecoveryDesignate",
+                "AuditLocalRecoveryInitialize",
+                "AuditLocalRecoveryApplyGeneration",
+                "AuditLocalRecoveryLogin",
                 "AuditHumanOIDCApprove",
                 "AuditHumanOIDCRevoke",
                 "AuditProjectMembershipGrant",
@@ -11400,6 +11427,7 @@ const docTemplate = `{
             "enum": [
                 "legacy",
                 "oidc",
+                "local_recovery",
                 "trusted_header",
                 "human_pat",
                 "machine_credential",
@@ -11410,6 +11438,7 @@ const docTemplate = `{
             "x-enum-varnames": [
                 "AuditOriginLegacy",
                 "AuditOriginOIDC",
+                "AuditOriginLocalRecovery",
                 "AuditOriginTrustedHeader",
                 "AuditOriginHumanPAT",
                 "AuditOriginMachine",

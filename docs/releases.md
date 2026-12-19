@@ -159,11 +159,14 @@ public read access configured on the GCS prefix, produces public archive URLs.
 The existing manifest URLs are immutable; see the documented `0.0.34` mirror
 exception above.
 
-`release/compatibility.json` currently declares Goose target 58 and the existing
-0.0.11 maintenance-cutover baseline (`>=0.0.11 <0.0.12`). Review that declaration
-for each supported upgrade; it does not certify online-safe DDL or authorize
-deployment. No infrastructure changes, production publication or promotion are
-part of local validation.
+The current [compatibility declaration](../release/compatibility.json) targets
+Goose schema 76. The matching migration image must report `76` from `target`.
+Native cutover uses the matching server, migrator and deployment assets and
+requires an explicit operator initialization after migration, before listeners
+start. Older servers must not serve against schema 76. See the
+[native cutover and restore runbook](../deploy/docs/native-authentication.md#upgrade-a-pre-cutover-installation).
+The target does not certify online-safe DDL, publish a release, or authorize
+deployment.
 
 Recovery of a pending [generic application release](../backend/docs/application-releases.md) can reconcile immutable output versions. It does not replay artifact channel movements, publish Coyote, promote a product channel or deploy a release.
 

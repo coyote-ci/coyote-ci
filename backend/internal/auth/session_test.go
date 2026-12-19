@@ -22,7 +22,7 @@ func TestNewCookieSessionManager_DefaultsAndValidation(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected validation error, got nil")
 	}
-	if err.Error() != "SESSION_COOKIE_SECURE must be true when SESSION_COOKIE_SAME_SITE=none" {
+	if err.Error() != "SameSite=None requires a Secure session cookie" {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -32,9 +32,6 @@ func TestNewCookieSessionManager_DefaultsAndValidation(t *testing.T) {
 	}
 	if manager.cookieName != defaultSessionCookieName {
 		t.Fatalf("expected default cookie name %q, got %q", defaultSessionCookieName, manager.cookieName)
-	}
-	if manager.authCookieName != defaultSessionCookieName+"_oidc" {
-		t.Fatalf("unexpected auth cookie name %q", manager.authCookieName)
 	}
 	if manager.sameSite != http.SameSiteLaxMode {
 		t.Fatalf("expected lax same-site default, got %v", manager.sameSite)
@@ -191,97 +188,6 @@ func TestCookieSessionManager_UserIDRejectsInvalidSessions(t *testing.T) {
 	}
 }
 
-func TestCookieSessionManager_CreateAndVerifyAuthRequest(t *testing.T) {
-	now := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
-	manager := newCookieSessionManagerForTest(t, now)
-	manager.sameSite = http.SameSiteStrictMode
-
-	response := httptest.NewRecorder()
-	if err := manager.CreateAuthRequest(response, " state-1 ", " nonce-1 "); err != nil {
-		t.Fatalf("create auth request failed: %v", err)
-	}
-
-	cookies := response.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatalf("expected one auth cookie, got %d", len(cookies))
-	}
-	cookie := cookies[0]
-	if cookie.Name != manager.authCookieName {
-		t.Fatalf("expected auth cookie name %q, got %q", manager.authCookieName, cookie.Name)
-	}
-	if cookie.Path != "/auth" {
-		t.Fatalf("expected auth cookie path '/auth', got %q", cookie.Path)
-	}
-	if cookie.MaxAge != int(defaultAuthRequestTTL.Seconds()) {
-		t.Fatalf("expected auth max age %d, got %d", int(defaultAuthRequestTTL.Seconds()), cookie.MaxAge)
-	}
-	if cookie.SameSite != http.SameSiteLaxMode {
-		t.Fatalf("expected auth request cookie to relax strict same-site to lax, got %v", cookie.SameSite)
-	}
-
-	request := httptest.NewRequest(http.MethodGet, "/auth/callback?state=state-1", nil)
-	request.AddCookie(cookie)
-	verifyResponse := httptest.NewRecorder()
-	nonce, err := manager.VerifyAuthRequest(verifyResponse, request, " state-1 ")
-	if err != nil {
-		t.Fatalf("verify auth request failed: %v", err)
-	}
-	if nonce != "nonce-1" {
-		t.Fatalf("expected nonce %q, got %q", "nonce-1", nonce)
-	}
-	clearingCookies := verifyResponse.Result().Cookies()
-	if len(clearingCookies) != 1 || clearingCookies[0].Name != manager.authCookieName || clearingCookies[0].MaxAge != -1 {
-		t.Fatalf("expected expired auth cookie, got %#v", clearingCookies)
-	}
-	if clearingCookies[0].SameSite != http.SameSiteLaxMode {
-		t.Fatalf("expected auth cleanup cookie to use lax same-site, got %v", clearingCookies[0].SameSite)
-	}
-
-	if err := manager.CreateAuthRequest(httptest.NewRecorder(), " ", "nonce"); !errors.Is(err, ErrSessionInvalid) {
-		t.Fatalf("expected ErrSessionInvalid for blank state, got %v", err)
-	}
-	if err := manager.CreateAuthRequest(httptest.NewRecorder(), "state", " "); !errors.Is(err, ErrSessionInvalid) {
-		t.Fatalf("expected ErrSessionInvalid for blank nonce, got %v", err)
-	}
-}
-
-func TestCookieSessionManager_VerifyAuthRequestRejectsInvalidValues(t *testing.T) {
-	now := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
-	manager := newCookieSessionManagerForTest(t, now)
-
-	tests := []struct {
-		name        string
-		cookieValue string
-		state       string
-		expectedErr error
-	}{
-		{name: "missing cookie", expectedErr: ErrSessionNotFound},
-		{name: "tampered cookie", cookieValue: "invalid.value", state: "state-1", expectedErr: ErrSessionInvalid},
-		{name: "expired auth request", cookieValue: mustEncodeAuthRequest(t, manager, authRequestPayload{State: "state-1", Nonce: "nonce-1", ExpiresAt: now.Add(-time.Minute).Unix()}), state: "state-1", expectedErr: ErrSessionInvalid},
-		{name: "wrong state", cookieValue: mustEncodeAuthRequest(t, manager, authRequestPayload{State: "state-1", Nonce: "nonce-1", ExpiresAt: now.Add(time.Minute).Unix()}), state: "other-state", expectedErr: ErrSessionInvalid},
-		{name: "blank nonce", cookieValue: mustEncodeAuthRequest(t, manager, authRequestPayload{State: "state-1", Nonce: " ", ExpiresAt: now.Add(time.Minute).Unix()}), state: "state-1", expectedErr: ErrSessionInvalid},
-	}
-
-	for _, tc := range tests {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, "/auth/callback", nil)
-			if tc.cookieValue != "" {
-				request.AddCookie(&http.Cookie{Name: manager.authCookieName, Value: tc.cookieValue})
-			}
-			response := httptest.NewRecorder()
-			_, err := manager.VerifyAuthRequest(response, request, tc.state)
-			if !errors.Is(err, tc.expectedErr) {
-				t.Fatalf("expected %v, got %v", tc.expectedErr, err)
-			}
-			clearingCookies := response.Result().Cookies()
-			if len(clearingCookies) != 1 || clearingCookies[0].Name != manager.authCookieName || clearingCookies[0].MaxAge != -1 {
-				t.Fatalf("expected auth cookie cleanup, got %#v", clearingCookies)
-			}
-		})
-	}
-}
-
 func newCookieSessionManagerForTest(t *testing.T, now time.Time) *CookieSessionManager {
 	t.Helper()
 	manager, err := NewCookieSessionManager(CookieSessionConfig{
@@ -294,13 +200,4 @@ func newCookieSessionManagerForTest(t *testing.T, now time.Time) *CookieSessionM
 		t.Fatalf("create session manager failed: %v", err)
 	}
 	return manager
-}
-
-func mustEncodeAuthRequest(t *testing.T, manager *CookieSessionManager, payload authRequestPayload) string {
-	t.Helper()
-	value, err := manager.encode(payload)
-	if err != nil {
-		t.Fatalf("encode auth request failed: %v", err)
-	}
-	return value
 }

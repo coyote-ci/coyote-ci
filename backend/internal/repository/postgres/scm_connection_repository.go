@@ -30,6 +30,9 @@ const scmConnectionColumns = `c.id, c.provider, c.display_name, c.deployment_kin
 	gi.connection_id, gi.app_registration_id, gi.installation_id, gi.account_login, gi.account_type, gi.account_id, gi.created_at, gi.updated_at`
 
 func (r *SCMConnectionRepository) CreateGitHubAppRegistration(ctx context.Context, registration domain.GitHubAppRegistration) (domain.GitHubAppRegistration, error) {
+	if guardErr := rejectLocalRecoveryCredentialWrite(ctx, domain.AuditActor{}); guardErr != nil {
+		return domain.GitHubAppRegistration{}, guardErr
+	}
 	if !r.requireAudit {
 		return insertGitHubAppRegistration(ctx, r.db, registration)
 	}
@@ -117,6 +120,9 @@ func (r *SCMConnectionRepository) GetGitHubAppRegistrationByID(ctx context.Conte
 }
 
 func (r *SCMConnectionRepository) CreateGitHubAppInstallationConnection(ctx context.Context, detail domain.SCMConnectionDetail) (domain.SCMConnectionDetail, error) {
+	if guardErr := rejectLocalRecoveryCredentialWrite(ctx, domain.AuditActor{}); guardErr != nil {
+		return domain.SCMConnectionDetail{}, guardErr
+	}
 	detail = detail.Normalize()
 	if err := detail.Validate(); err != nil {
 		return domain.SCMConnectionDetail{}, err

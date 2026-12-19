@@ -24,6 +24,16 @@ func (repo *AuthProviderCatalogRepository) CreateVerification(ctx context.Contex
 		return domain.ErrApplicationConfigurationInvalid
 	}
 	_, err = auditTransaction(ctx, repo.db, func(tx *sql.Tx) (struct{}, error) {
+		if verification.Administrator.RecoveryGeneration > 0 {
+			if lockErr := lockHumanAdministratorSet(ctx, tx); lockErr != nil {
+				return struct{}{}, lockErr
+			}
+			if verifyErr := checkRecoveryVerification(ctx, tx, verification); verifyErr != nil {
+				return struct{}{}, verifyErr
+			}
+		} else if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); recovery || verification.Spec.RecoveryTarget != nil || verification.Spec.RecoveryGeneration != 0 {
+			return struct{}{}, domain.ErrApplicationConfigurationConflict
+		}
 		principal, lockErr := lockHumanPrincipal(ctx, tx, verification.Administrator.ID)
 		if errors.Is(lockErr, repository.ErrUserNotFound) || (lockErr == nil && !principal.isActiveAdministrator()) {
 			return struct{}{}, domain.ErrApplicationConfigurationConflict
@@ -78,6 +88,9 @@ func readAuthProviderVerification(ctx context.Context, db authProviderVerificati
 		json.Unmarshal(replacements, &verification.Replacements) != nil || json.Unmarshal(results, &verification.Results) != nil {
 		return domain.AuthProviderVerification{}, domain.ErrApplicationConfigurationPersistence
 	}
+	if verification.Spec.RecoveryGeneration != actor.RecoveryGeneration || (verification.Spec.RecoveryTarget != nil) != (actor.RecoveryGeneration > 0) {
+		return domain.AuthProviderVerification{}, domain.ErrApplicationConfigurationNotFound
+	}
 	copy(verification.EffectiveRevision[:], revision)
 	return verification, nil
 }
@@ -89,15 +102,33 @@ func (repo *AuthProviderCatalogRepository) CreateVerificationAttempt(ctx context
 		SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,LEAST(expires_at,clock_timestamp() + INTERVAL '10 minutes')
 		FROM auth_provider_verifications WHERE id=$9 AND administrator_id=$10 AND auth_generation=$11
 		AND effective_revision=$5 AND expires_at > clock_timestamp() AND operation->'Callbacks'->>$3=$4
+		AND COALESCE((operation->>'RecoveryGeneration')::bigint,0)=$12
 		ON CONFLICT (verification_id,candidate_registration_id) WHERE verification_id IS NOT NULL DO UPDATE SET
 		state_digest=EXCLUDED.state_digest,browser_digest=EXCLUDED.browser_digest,nonce=EXCLUDED.nonce,
 		pkce_verifier=EXCLUDED.pkce_verifier,candidate_endpoints=EXCLUDED.candidate_endpoints,expires_at=EXCLUDED.expires_at`,
 		key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:],
-		attempt.Secrets.Nonce, attempt.Secrets.Verifier, attempt.Endpoints[:], id, actor.ID, actor.Generation)
+		attempt.Secrets.Nonce, attempt.Secrets.Verifier, attempt.Endpoints[:], id, actor.ID, actor.Generation, actor.RecoveryGeneration)
 	if err != nil {
 		return safeApplicationConfigurationError(err)
 	}
 	return verificationWriteResult(result)
+}
+
+func (repo *AuthProviderCatalogRepository) CheckVerificationAttempt(ctx context.Context, id uuid.UUID, key domain.OIDCLoginCorrelation) error {
+	var found bool
+	err := repo.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM oidc_login_requests attempt JOIN auth_provider_verifications op ON op.id=attempt.verification_id
+		WHERE op.id=$1 AND attempt.state_digest=$2 AND attempt.browser_digest=$3
+		AND attempt.candidate_registration_id=$4 AND attempt.callback_uri=$5 AND attempt.revision=op.effective_revision
+		AND attempt.expires_at > clock_timestamp() AND op.expires_at > clock_timestamp())`,
+		id, key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI).Scan(&found)
+	if err != nil {
+		return safeApplicationConfigurationError(err)
+	}
+	if !found {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	return nil
 }
 
 func (repo *AuthProviderCatalogRepository) ClaimVerificationAttempt(ctx context.Context, id uuid.UUID, actor domain.AuthProviderAdministrator, key domain.OIDCLoginCorrelation) (domain.AuthProviderVerificationAttempt, error) {
@@ -107,9 +138,10 @@ func (repo *AuthProviderCatalogRepository) ClaimVerificationAttempt(ctx context.
 		WHERE attempt.verification_id=op.id AND op.id=$1 AND op.administrator_id=$2 AND op.auth_generation=$3
 		AND attempt.state_digest=$4 AND attempt.browser_digest=$5 AND attempt.candidate_registration_id=$6
 		AND attempt.callback_uri=$7 AND attempt.revision=$8 AND op.effective_revision=$8
+		AND COALESCE((op.operation->>'RecoveryGeneration')::bigint,0)=$9
 		AND attempt.expires_at > clock_timestamp() AND op.expires_at > clock_timestamp()
 		RETURNING attempt.nonce,attempt.pkce_verifier,attempt.candidate_endpoints,attempt.expires_at`, id, actor.ID, actor.Generation,
-		key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:]).Scan(&attempt.Secrets.Nonce, &attempt.Secrets.Verifier, &endpoints, &attempt.ExpiresAt)
+		key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:], actor.RecoveryGeneration).Scan(&attempt.Secrets.Nonce, &attempt.Secrets.Verifier, &endpoints, &attempt.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.AuthProviderVerificationAttempt{}, domain.ErrApplicationConfigurationConflict
 	}
@@ -131,8 +163,8 @@ func (repo *AuthProviderCatalogRepository) RecordVerificationResult(ctx context.
 			'failed',NOT $6::boolean,'endpoints',CASE WHEN $6 THEN $8::text ELSE '' END))
 		END
 		WHERE id=$1 AND administrator_id=$2 AND auth_generation=$3 AND expires_at > clock_timestamp()
-		AND operation->'Callbacks' ? $4 AND $7 > clock_timestamp()`,
-		id, actor.ID, actor.Generation, attempt.Correlation.RegistrationID, matched, success, attempt.ExpiresAt, hex.EncodeToString(attempt.Endpoints[:]))
+		AND operation->'Callbacks' ? $4 AND $7 > clock_timestamp() AND COALESCE((operation->>'RecoveryGeneration')::bigint,0)=$9`,
+		id, actor.ID, actor.Generation, attempt.Correlation.RegistrationID, matched, success, attempt.ExpiresAt, hex.EncodeToString(attempt.Endpoints[:]), actor.RecoveryGeneration)
 	if err != nil {
 		return safeApplicationConfigurationError(err)
 	}
@@ -147,6 +179,54 @@ func (repo *AuthProviderCatalogRepository) VerificationAdministratorBinding(ctx 
 		return "", "", domain.ErrApplicationConfigurationConflict
 	}
 	return issuer, subject, safeApplicationConfigurationError(err)
+}
+
+func (repo *AuthProviderCatalogRepository) VerificationTargetGeneration(ctx context.Context, target domain.AuthProviderRecoveryTarget) (int64, error) {
+	generation, _, err := readAuthProviderTarget(ctx, repo.db, target, false)
+	return generation, safeApplicationConfigurationError(err)
+}
+
+func readAuthProviderTarget(ctx context.Context, db authProviderVerificationQueryer, target domain.AuthProviderRecoveryTarget, lock bool) (int64, bool, error) {
+	query := `SELECT u.auth_generation, NOT u.oidc_unbound FROM users u JOIN principals p ON p.id=u.id
+		WHERE u.id=$1 AND p.kind='human' AND p.status='active' AND p.global_role='admin'
+		AND (u.oidc_unbound OR (u.oidc_issuer=$2 AND u.oidc_subject=$3))
+		AND NOT EXISTS (SELECT 1 FROM local_auth_recovery WHERE user_id=u.id)`
+	if lock {
+		query += ` FOR UPDATE OF p,u`
+	}
+	var generation int64
+	var bound bool
+	err := db.QueryRowContext(ctx, query, target.ID, target.Issuer, target.Subject).Scan(&generation, &bound)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, domain.ErrApplicationConfigurationConflict
+	}
+	return generation, bound, err
+}
+
+func checkRecoveryVerification(ctx context.Context, tx *sql.Tx, verification domain.AuthProviderVerification) error {
+	actor, target := verification.Administrator, verification.Spec.RecoveryTarget
+	identity, recovery := domain.LocalRecoveryIdentityFromContext(ctx)
+	if !recovery || actor.ID != identity.UserID || actor.Generation != identity.AuthGeneration ||
+		actor.RecoveryGeneration <= 0 || actor.RecoveryGeneration != identity.CredentialGeneration ||
+		verification.Spec.RecoveryGeneration != actor.RecoveryGeneration || target == nil || target.ID == actor.ID ||
+		target.Issuer == "" || target.Subject == "" || !verification.Spec.RequireAdminMatch || verification.Spec.Callbacks[target.RegistrationID] == "" {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	auditActor := domain.HumanAuditActor(actor.ID, domain.AuditOriginLocalRecovery, domain.AuditRequestID(ctx))
+	if err := checkLocalRecoveryUserMutation(ctx, tx, &auditActor, target.ID); err != nil {
+		if errors.Is(err, domain.ErrLocalRecoveryState) {
+			return domain.ErrApplicationConfigurationConflict
+		}
+		return err
+	}
+	generation, _, err := readAuthProviderTarget(ctx, tx, *target, true)
+	if err != nil {
+		return err
+	}
+	if generation != target.Generation {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	return nil
 }
 
 func (repo *AuthProviderCatalogRepository) ProviderRevisionHistory(ctx context.Context, groupID uuid.UUID, before int64) ([]domain.AuthProviderHistoricalRevision, error) {
@@ -205,8 +285,24 @@ func checkAuthProviderPublicationGuard(ctx context.Context, tx *sql.Tx, previous
 		groupID = uuid.Nil
 	}
 	revision, err := guard.Policy.Token(groupID, prepared.Snapshot.Revision, prepared.Snapshot.Ownership)
-	if err != nil || revision != guard.Revision || !guard.Policy.Application || prepared.Ownership.Owner != domain.ApplicationConfigurationApplication ||
+	recovery := !guard.Policy.Application
+	if recovery {
+		revision, err = guard.Policy.RecoveryToken(groupID, prepared.Snapshot.Revision, prepared.Snapshot.Ownership, prepared.Snapshot.Credentials)
+	}
+	if err != nil || revision != guard.Revision || prepared.Ownership.Owner != domain.ApplicationConfigurationApplication ||
 		prepared.Ownership.ActivationEpoch != guard.Policy.Epoch {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	actor, _ := domain.AuditActorFromContext(ctx)
+	_, recoverySession := domain.LocalRecoveryIdentityFromContext(ctx)
+	if recovery {
+		if guard.Verification == nil || actor.Origin != domain.AuditOriginLocalRecovery || actor.PrincipalID != guard.Administrator.ID {
+			return domain.ErrApplicationConfigurationConflict
+		}
+		if verifyErr := checkRecoveryVerification(ctx, tx, *guard.Verification); verifyErr != nil {
+			return verifyErr
+		}
+	} else if recoverySession || actor.Origin == domain.AuditOriginLocalRecovery || guard.Administrator.RecoveryGeneration != 0 {
 		return domain.ErrApplicationConfigurationConflict
 	}
 	principal, err := lockHumanPrincipal(ctx, tx, guard.Administrator.ID)
@@ -244,6 +340,13 @@ func checkAuthProviderPublicationGuard(ctx context.Context, tx *sql.Tx, previous
 	for slot := range verification.Replacements {
 		if prepared.Credentials[slot] == nil {
 			return domain.ErrApplicationConfigurationConflict
+		}
+	}
+	if recovery {
+		for _, provider := range prepared.Snapshot.Settings.Providers {
+			if verification.Spec.Callbacks[provider.ID] == "" || prepared.Credentials[domain.AuthProviderCredentialSlot(provider.ID)] == nil {
+				return domain.ErrApplicationConfigurationConflict
+			}
 		}
 	}
 	return consumeAuthProviderVerification(ctx, tx, verification)

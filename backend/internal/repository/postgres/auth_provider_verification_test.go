@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -54,11 +52,6 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
-	recoverySecret := filepath.Join(t.TempDir(), "recovery-secret")
-	if writeErr := os.WriteFile(recoverySecret, []byte("deployment-recovery-secret"), 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-	recovery := config.AuthProviderRecovery{Provider: verificationProvider(fixture.recoveryPin), Generation: fixture.policy.Generation, ClientSecret: recoverySecret}
 	outbound := auth.OIDCOutboundPolicy{}
 	if discover == nil {
 		discover = func(_ context.Context, values verificationCatalogValues) (map[string][32]byte, error) {
@@ -69,20 +62,18 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 			return endpoints, nil
 		}
 	}
-	catalog, err := service.NewAuthProviderCatalog(repo, policy, func() (*secret.CredentialCipher, error) { return ring, nil }, recovery,
+	catalog := service.NewLocalAuthProviderCatalog(repo, policy, func() (*secret.CredentialCipher, error) { return ring, nil },
 		func(values verificationCatalogValues) error {
 			_, _, validateErr := auth.CatalogOIDCProviders(values.Settings, values.Credentials, verificationOrigin, outbound)
 			return validateErr
-		}, func(ctx context.Context, values verificationCatalogValues) error {
-			_, discoverErr := discover(ctx, values)
-			return discoverErr
 		}, func(settings domain.AuthProviderCatalog) ([]domain.OIDCRegistrationPin, error) {
 			return auth.CatalogOIDCPins(settings, verificationOrigin, outbound)
 		})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fakeOAuth := service.AuthProviderVerificationOAuth{
+	return service.NewAuthProviderAdministration(catalog, repo, verificationOAuthFixture(discover), mode, verificationOrigin)
+}
+
+func verificationOAuthFixture(discover func(context.Context, verificationCatalogValues) (map[string][32]byte, error)) service.AuthProviderVerificationOAuth {
+	return service.AuthProviderVerificationOAuth{
 		Discover: discover,
 		Begin: func(_ context.Context, _ verificationCatalogValues, revision [32]byte, id uuid.UUID, providerID string) (domain.AuthProviderVerificationStart, error) {
 			state, browser := "coyote-verify."+id.String()+"."+oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
@@ -102,6 +93,9 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 			}
 			for _, provider := range values.Settings.Providers {
 				if provider.ID == providerID {
+					if issuer := response.Get("issuer"); issuer != "" {
+						return issuer, subject, nil
+					}
 					if provider.Kind == auth.ProviderKindGitHub {
 						return "urn:coyote:identity:github.com", subject, nil
 					}
@@ -111,7 +105,6 @@ func verificationAdminFixtureWithDiscovery(t *testing.T, fixture catalogDBFixtur
 			return "", "", errors.New("provider missing")
 		},
 	}
-	return service.NewAuthProviderAdministration(catalog, repo, fakeOAuth, mode, verificationOrigin)
 }
 
 func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
@@ -136,7 +129,7 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 		return apihttp.NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
 			&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture",
 			apihttp.WithAuthHandler(&handler.AuthHandler{}),
-			apihttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(administration, nil, verificationOrigin)),
+			apihttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(administration, verificationOrigin)),
 			apihttp.WithUserHandler(handler.NewUserHandler(users, auth.ModeOIDC).WithAdministration(nil, verificationOrigin)),
 			apihttp.WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeOIDC, Sessions: sessions}, users)))
 	}
@@ -167,10 +160,12 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 		}
 	}
 	var catalog api.ManagedAuthProviderCatalogEnvelope
-	decode(request(http.MethodGet, root, "", http.StatusOK), &catalog)
+	catalogResult := request(http.MethodGet, root, "", http.StatusOK)
+	decode(catalogResult, &catalog)
 	provider := verificationProvider(fixture.recoveryPin)
-	if !catalog.Data.CanWrite || !catalog.Data.ActivationOnly || catalog.Data.Revision != nil || catalog.Data.Recovery.ProviderID != provider.ID {
-		t.Fatalf("unexpected effective recovery catalog: %+v", catalog.Data)
+	if !catalog.Data.CanWrite || !catalog.Data.ActivationOnly || catalog.Data.Revision != nil || catalog.Data.DefaultID != "" ||
+		strings.Contains(catalogResult.Body.String(), `"recovery":`) {
+		t.Fatalf("unexpected empty application catalog: %+v", catalog.Data)
 	}
 	request(http.MethodGet, root+"/verifications/invalid-id", "", http.StatusBadRequest)
 	request(http.MethodPost, root+"/verifications/invalid-id/providers/"+provider.ID+"/authorize", "", http.StatusBadRequest)
@@ -234,7 +229,11 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
-		if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Referrer-Policy") != "no-referrer" {
+		referrerPolicy := "no-referrer"
+		if method == http.MethodGet && response.Code == http.StatusOK {
+			referrerPolicy = "strict-origin"
+		}
+		if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Referrer-Policy") != referrerPolicy {
 			t.Fatalf("missing callback security headers: %+v", response.Header())
 		}
 		return response
@@ -311,18 +310,6 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 	request(http.MethodGet, root+"/revisions", "", http.StatusServiceUnavailable)
 	request(http.MethodPatch, root, `{"kind":"reorder","expected_revision":2,"provider_ids":["`+provider.ID+`"]}`, http.StatusServiceUnavailable)
 
-	router = routerFor(verificationAdminFixtureForMode(t, fixture, fixture.repo, "recovery", "2"))
-	decode(request(http.MethodGet, root, "", http.StatusOK), &catalog)
-	if catalog.Data.CanWrite || catalog.Data.Mode != "recovery" || catalog.Data.DefaultID != provider.ID {
-		t.Fatalf("forced recovery did not expose a read-only catalog: %+v", catalog.Data)
-	}
-	decode(request(http.MethodGet, root+"/revisions", "", http.StatusOK), &history)
-	if len(history.Data) != 0 {
-		t.Fatalf("forced recovery exposed application history: %+v", history.Data)
-	}
-	request(http.MethodPatch, root, `{"kind":"reorder","expected_revision":2,"provider_ids":["`+provider.ID+`"]}`, http.StatusConflict)
-	request(http.MethodGet, path, "", http.StatusConflict)
-	request(http.MethodPost, path+"/providers/"+provider.ID+"/authorize", "", http.StatusConflict)
 }
 
 func verificationProvider(pin domain.OIDCRegistrationPin) domain.AuthProviderSettings {
@@ -699,13 +686,15 @@ func TestOIDCCandidateAdministratorRepromotionPostgres(t *testing.T) {
 	admin := verificationAdminFixture(t, fixture, fixture.repo, "1")
 	setRole := func(role domain.GlobalRole) domain.AuthProviderAdministrator {
 		t.Helper()
-		audit := domain.HumanAuditActor(fixture.recovery.ID, domain.AuditOriginOIDC, uuid.NewString())
-		user, updateErr := fixture.repo.users.Update(ctx, fixture.invited.ID,
-			repository.UserPatch{GlobalRole: &role, UpdatedAt: time.Now(), AuditActor: &audit, RequireActive: true})
+		var generation int64
+		updateErr := fixture.db.QueryRowContext(ctx, `WITH role_change AS (
+			UPDATE principals SET global_role=$2 WHERE id=$1 RETURNING id
+		) UPDATE users SET auth_generation=auth_generation+1 FROM role_change WHERE users.id=role_change.id
+		RETURNING auth_generation`, fixture.invited.ID, role).Scan(&generation)
 		if updateErr != nil {
 			t.Fatal(updateErr)
 		}
-		return domain.AuthProviderAdministrator{ID: user.ID, Generation: user.AuthGeneration}
+		return domain.AuthProviderAdministrator{ID: fixture.invited.ID, Generation: generation}
 	}
 	actor := setRole(domain.GlobalRoleAdmin)
 	provider := verificationProvider(fixture.pin)

@@ -1,0 +1,14 @@
+services:
+  server:
+    environment:
+      AUTH_MODE: oidc
+      BOOTSTRAP_ADMIN_EMAILS: !reset null
+      SESSION_SECRET: !reset null
+      COYOTE_APPLICATION_CONFIG_MODE: ${COYOTE_APPLICATION_CONFIG_MODE-deployment}
+      COYOTE_APPLICATION_CONFIG_EPOCH: ${COYOTE_APPLICATION_CONFIG_EPOCH-1}
+      COYOTE_LOCAL_AUTH_RECOVERY_FILE: /run/secrets/local_auth_recovery
+      SESSION_SECRET_FILE: /run/secrets/session
+    secrets: [local_auth_recovery, session]
+secrets:
+  local_auth_recovery: {file: '${SITE_DIR:?set absolute site directory}/secrets/local-auth-recovery.yaml'}
+  session: {file: '${SITE_DIR:?set absolute site directory}/secrets/session'}

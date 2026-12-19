@@ -2,8 +2,6 @@ package config
 
 import (
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -82,22 +80,9 @@ type Config struct {
 	GitHubStatusToken                      string
 	AuthMode                               string
 	BootstrapAdminEmails                   string
-	OIDCBootstrapRegistrationID            string
-	OIDCBootstrapTenant                    string
-	OIDCBootstrapSubject                   string
-	OIDCIssuerURL                          string
-	OIDCRegistrationID                     string
-	OIDCGoogleHostedDomain                 string
-	OIDCDirectoryTenantID                  string
-	OIDCClientID                           string
-	OIDCClientSecret                       string
-	OIDCClientSecretFile                   string
-	OIDCRedirectURL                        string
-	OIDCScopes                             string
 	SessionSecret                          string
 	SessionSecretFile                      string
 	SessionCookieName                      string
-	SessionCookieSecure                    bool
 	SessionCookieSameSite                  string
 	AuthPostLoginRedirectURL               string
 	AuthPostLogoutRedirectURL              string
@@ -165,12 +150,7 @@ func LoadServiceAccountCredentials(authMode string) (ServiceAccountCredentialCon
 }
 
 func Load() Config {
-	oidcRedirectURL := getEnv("OIDC_REDIRECT_URL", "")
 	publicURL := normalizePublicURL(getEnv("COYOTE_PUBLIC_URL", getEnv("APP_BASE_URL", "")))
-	cookieURL := oidcRedirectURL
-	if strings.TrimSpace(os.Getenv("OIDC_PROVIDERS")) != "" {
-		cookieURL = publicURL
-	}
 	return Config{
 		AppPort:           getEnv("APP_PORT", "8080"),
 		DatabaseURLValue:  getEnv("DATABASE_URL", ""),
@@ -242,22 +222,9 @@ func Load() Config {
 		GitHubStatusToken:                      getEnv("GITHUB_STATUS_TOKEN", ""),
 		AuthMode:                               getEnv("AUTH_MODE", "disabled"),
 		BootstrapAdminEmails:                   getEnv("BOOTSTRAP_ADMIN_EMAILS", ""),
-		OIDCBootstrapRegistrationID:            getEnv("OIDC_BOOTSTRAP_REGISTRATION_ID", ""),
-		OIDCBootstrapTenant:                    getEnv("OIDC_BOOTSTRAP_TENANT", ""),
-		OIDCBootstrapSubject:                   getEnv("OIDC_BOOTSTRAP_SUBJECT", ""),
-		OIDCIssuerURL:                          getEnv("OIDC_ISSUER_URL", ""),
-		OIDCRegistrationID:                     getEnv("OIDC_REGISTRATION_ID", ""),
-		OIDCGoogleHostedDomain:                 getEnv("OIDC_GOOGLE_HOSTED_DOMAIN", ""),
-		OIDCDirectoryTenantID:                  getEnv("OIDC_DIRECTORY_TENANT_ID", ""),
-		OIDCClientID:                           getEnv("OIDC_CLIENT_ID", ""),
-		OIDCClientSecret:                       getEnv("OIDC_CLIENT_SECRET", ""),
-		OIDCClientSecretFile:                   getEnv("OIDC_CLIENT_SECRET_FILE", ""),
-		OIDCRedirectURL:                        oidcRedirectURL,
-		OIDCScopes:                             getEnv("OIDC_SCOPES", "openid email profile"),
 		SessionSecret:                          getEnv("SESSION_SECRET", ""),
 		SessionSecretFile:                      getEnv("SESSION_SECRET_FILE", ""),
 		SessionCookieName:                      getEnv("SESSION_COOKIE_NAME", "coyote_session"),
-		SessionCookieSecure:                    getEnvBool("SESSION_COOKIE_SECURE", defaultSessionCookieSecure(cookieURL)),
 		SessionCookieSameSite:                  getEnv("SESSION_COOKIE_SAME_SITE", "lax"),
 		AuthPostLoginRedirectURL:               getEnv("AUTH_POST_LOGIN_REDIRECT_URL", ""),
 		AuthPostLogoutRedirectURL:              getEnv("AUTH_POST_LOGOUT_REDIRECT_URL", ""),
@@ -303,16 +270,37 @@ func (c Config) DatabaseURL() (string, error) {
 	), nil
 }
 
+var obsoleteNativeAuthenticationKeys = [...]string{
+	"COYOTE_AUTH_PROVIDER_RECOVERY_FILE", "OIDC_PROVIDERS", "OIDC_ISSUER_URL", "OIDC_REGISTRATION_ID",
+	"OIDC_GOOGLE_HOSTED_DOMAIN", "OIDC_DIRECTORY_TENANT_ID", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+	"OIDC_CLIENT_SECRET_FILE", "OIDC_REDIRECT_URL", "OIDC_SCOPES", "OIDC_BOOTSTRAP_REGISTRATION_ID",
+	"OIDC_BOOTSTRAP_TENANT", "OIDC_BOOTSTRAP_SUBJECT",
+}
+
+func ValidateServerAuthentication(value string) error {
+	mode := strings.ToLower(strings.TrimSpace(value))
+	switch mode {
+	case "oidc", "header", "disabled":
+	default:
+		return fmt.Errorf("AUTH_MODE must be oidc, header, or disabled")
+	}
+	for _, key := range obsoleteNativeAuthenticationKeys {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return fmt.Errorf("%s is no longer supported; remove it and configure native providers through the application catalog", key)
+		}
+	}
+	if mode == "oidc" && strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAILS")) != "" {
+		return fmt.Errorf("BOOTSTRAP_ADMIN_EMAILS is only supported in header mode; use local recovery to onboard native administrators")
+	}
+	return nil
+}
+
 func (c Config) UsesDatabaseURL() bool {
 	return strings.TrimSpace(c.DatabaseURLFile) != "" || strings.TrimSpace(c.DatabaseURLValue) != ""
 }
 
 func (c Config) WorkspaceHelperCapabilitySecretValue() (string, error) {
 	return secretValue(c.WorkspaceHelperCapabilitySecret, c.WorkspaceHelperCapabilitySecretFile, "COYOTE_WORKSPACE_HELPER_CAPABILITY_SECRET_FILE")
-}
-
-func (c Config) OIDCClientSecretValue() (string, error) {
-	return secretValue(c.OIDCClientSecret, c.OIDCClientSecretFile, "OIDC_CLIENT_SECRET_FILE")
 }
 
 func (c Config) SessionSecretValue() (string, error) {
@@ -402,18 +390,6 @@ func getEnvDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return parsed
-}
-
-func defaultSessionCookieSecure(browserURL string) bool {
-	parsed, parseErr := url.Parse(strings.TrimSpace(browserURL))
-	if parseErr != nil || parsed == nil {
-		return true
-	}
-	host := strings.ToLower(parsed.Hostname())
-	if parsed.Scheme == "http" && (host == "localhost" || net.ParseIP(host).IsLoopback()) {
-		return false
-	}
-	return true
 }
 
 func normalizePublicURL(value string) string {

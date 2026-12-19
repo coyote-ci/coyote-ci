@@ -43,8 +43,8 @@ func TestAuthProviderRouterAdministratorBoundary(t *testing.T) {
 		{name: "header identity", method: "GET", path: root, actor: admin, mode: auth.ModeHeader, status: 403},
 		{name: "human bearer", method: "GET", path: root, actor: admin, bearer: "coyote_pat_example", status: 401},
 		{name: "machine bearer", method: "GET", path: root, actor: admin, bearer: "coyote_sa_example", status: 401},
-		{name: "deployment read", method: "GET", path: root, actor: admin, status: 200, contains: `"mode":"deployment"`},
-		{name: "deployment read trailing slash", method: "GET", path: root + "/", actor: admin, status: 200, contains: `"can_write":false`},
+		{name: "unavailable catalog", method: "GET", path: root, actor: admin, status: 503, contains: `"code":"unavailable"`},
+		{name: "unavailable catalog trailing slash", method: "GET", path: root + "/", actor: admin, status: 503, contains: `"code":"unavailable"`},
 		{name: "missing origin", method: "PATCH", path: root, actor: admin, status: 403},
 		{name: "foreign origin", method: "POST", path: root + "/verifications", actor: admin, requestOrigin: "https://elsewhere.test", status: 403},
 		{name: "unknown publication field", method: "PATCH", path: root, actor: admin, requestOrigin: origin, body: `{"kind":"publish_verified","expected_revision":1,"client_secret":"input-only"}`, status: 400},
@@ -67,7 +67,7 @@ func TestAuthProviderRouterAdministratorBoundary(t *testing.T) {
 			router := NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
 				&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture",
 				WithAuthHandler(&handler.AuthHandler{}),
-				WithAuthProviderHandler(handler.NewAuthProviderHandler(administration, nil, origin)),
+				WithAuthProviderHandler(handler.NewAuthProviderHandler(administration, origin)),
 				WithUserHandler(handler.NewUserHandler(users, mode).WithAdministration(nil, origin)),
 				WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: mode, Sessions: sessions}, users)))
 			request := httptest.NewRequest(test.method, origin+test.path, strings.NewReader(test.body))

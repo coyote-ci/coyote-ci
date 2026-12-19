@@ -31,14 +31,17 @@ type catalogDBFixture struct {
 	policy            domain.AuthProviderRevisionPolicy
 }
 
+func (repo *AuthProviderCatalogRepository) publishForTest(ctx context.Context, prepared domain.PreparedApplicationConfiguration[domain.AuthProviderCatalog], pins []domain.OIDCRegistrationPin) (int64, error) {
+	return repo.publish(ctx, prepared, pins, nil)
+}
+
 func newCatalogDBFixture(t *testing.T) catalogDBFixture {
 	t.Helper()
-	db, ctx := principalTestDB(t)
-	otherDB, _ := humanAuthTestConnection(t, ctx)
+	db, otherDB, ctx := authCatalogTestDB(t, "00076")
 	fixture := catalogDBFixture{db: db, repo: NewAuthProviderCatalogRepository(db, NewUserRepository(db)),
 		replica: NewAuthProviderCatalogRepository(otherDB, NewUserRepository(otherDB)),
 		ctx:     domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: uuid.NewString()}),
-		policy:  domain.AuthProviderRevisionPolicy{Application: true, Epoch: 1, Generation: "initial"}}
+		policy:  domain.AuthProviderRevisionPolicy{Application: true, Epoch: 1}}
 	create := func(role domain.GlobalRole) domain.User {
 		t.Helper()
 		id := uuid.NewString()
@@ -60,14 +63,10 @@ func newCatalogDBFixture(t *testing.T) catalogDBFixture {
 		_, _ = db.Exec(`UPDATE application_config_groups SET active_revision=NULL WHERE group_key='auth_providers'`)
 		_, _ = db.Exec(`DELETE FROM application_config_revisions WHERE group_id IN (SELECT id FROM application_config_groups WHERE group_key='auth_providers')`)
 		_, _ = db.Exec(`DELETE FROM application_config_groups WHERE group_key='auth_providers'`)
-		_, _ = db.Exec(`DELETE FROM auth_provider_recovery WHERE user_id=$1`, fixture.recovery.ID)
 		_, _ = db.Exec(`DELETE FROM principals WHERE id IN ($1,$2)`, fixture.recovery.ID, fixture.invited.ID)
 		_, _ = db.Exec(`DELETE FROM oidc_registrations WHERE id IN ($1,$2)`, fixture.recoveryPin.RegistrationID, fixture.pin.RegistrationID)
 	})
 	if _, err := db.ExecContext(ctx, `UPDATE users SET oidc_issuer=$2, oidc_subject='recovery-subject' WHERE id=$1`, fixture.recovery.ID, fixture.recoveryPin.Issuer); err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.repo.DesignateRecovery(ctx, fixture.recovery.ID, fixture.recoveryPin); err != nil {
 		t.Fatal(err)
 	}
 	return fixture
@@ -91,7 +90,7 @@ func (fixture catalogDBFixture) prepare(t *testing.T, label string) domain.Prepa
 		}}}
 }
 
-func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
+func TestOIDCCatalogPublicationAndAdmissionPostgres(t *testing.T) {
 	fixture := newCatalogDBFixture(t)
 	ctx := fixture.ctx
 	prepared := fixture.prepare(t, "initial")
@@ -110,12 +109,12 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 			case "wrong pin":
 				candidatePins = []domain.OIDCRegistrationPin{fixture.recoveryPin}
 			}
-			if _, err := fixture.repo.Publish(ctx, candidate, candidatePins); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
+			if _, err := fixture.repo.publishForTest(ctx, candidate, candidatePins); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
 				t.Fatalf("expected invalid publication, got %v", err)
 			}
 		})
 	}
-	if _, err := fixture.repo.Publish(t.Context(), prepared, pins); !errors.Is(err, domain.ErrInvalidAuditEvent) {
+	if _, err := fixture.repo.publishForTest(t.Context(), prepared, pins); !errors.Is(err, domain.ErrInvalidAuditEvent) {
 		t.Fatalf("expected audit rejection, got %v", err)
 	}
 	var exists bool
@@ -128,7 +127,7 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 	if _, err := fixture.repo.Update(ctx, 0, prepared.InitialGroupID, prepared.Ownership, prepared.Snapshot.Settings, prepared.Credentials, time.Now()); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
 		t.Fatalf("unguarded write: %v", err)
 	}
-	if _, err := fixture.repo.Publish(ctx, prepared, pins); err != nil {
+	if _, err := fixture.repo.publishForTest(ctx, prepared, pins); err != nil {
 		t.Fatal(err)
 	}
 	more := fixture.prepare(t, "rotated")
@@ -138,7 +137,7 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 	for _, replica := range []*AuthProviderCatalogRepository{fixture.repo, fixture.replica} {
 		workers.Go(func() {
 			<-start
-			_, err := replica.Publish(ctx, more, pins)
+			_, err := replica.publishForTest(ctx, more, pins)
 			results <- err
 		})
 	}
@@ -161,11 +160,11 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 	}
 	restore := fixture.prepare(t, "forged historical contents")
 	restore.HistoricalRevision = 1
-	if _, err := fixture.repo.Publish(ctx, restore, pins); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
+	if _, err := fixture.repo.publishForTest(ctx, restore, pins); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
 		t.Fatalf("restore accepted unrelated settings: %v", err)
 	}
 	restore.Snapshot.Settings = prepared.Snapshot.Settings
-	if _, err := fixture.repo.Publish(ctx, restore, pins); err != nil {
+	if _, err := fixture.repo.publishForTest(ctx, restore, pins); err != nil {
 		t.Fatalf("matching restore failed: %v", err)
 	}
 	if _, err := fixture.db.ExecContext(ctx, `UPDATE principals SET global_role='admin' WHERE id=$1`, fixture.invited.ID); err != nil {
@@ -179,29 +178,8 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 	if approveErr := fixture.replica.SetCatalogApproval(ctx, fixture.policy, staleRevision, fixture.invited.ID, domain.OIDCApproval{}, actor, time.Now()); !errors.Is(approveErr, repository.ErrOIDCApprovalConflict) {
 		t.Fatalf("obsolete approval did not return an approval conflict: %v", approveErr)
 	}
-	if _, err := fixture.repo.users.SetHumanStatus(ctx, fixture.recovery.ID, domain.PrincipalStatusInactive, actor, time.Now()); !errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
-		t.Fatalf("protected admin disable: %v", err)
-	}
-	role := domain.GlobalRoleUser
-	if _, err := fixture.replica.users.Update(ctx, fixture.recovery.ID, repository.UserPatch{GlobalRole: &role, UpdatedAt: time.Now()}); !errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
-		t.Fatalf("protected admin demotion: %v", err)
-	}
-	for _, query := range []string{`DELETE FROM principals WHERE id=$1`, `UPDATE users SET oidc_issuer=NULL, oidc_subject=NULL WHERE id=$1`} {
-		if _, err := fixture.db.ExecContext(ctx, query, fixture.recovery.ID); err == nil {
-			t.Fatal("direct removal of recovery administrator succeeded")
-		}
-	}
-	if err := fixture.replica.DesignateRecovery(ctx, fixture.recovery.ID, fixture.recoveryPin); err != nil {
-		t.Fatalf("existing recovery designation was not idempotent: %v", err)
-	}
-	if err := fixture.replica.DesignateRecovery(ctx, fixture.invited.ID, fixture.pin); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
-		t.Fatalf("unbound administrator could replace the designation: %v", err)
-	}
 	if _, err := fixture.db.ExecContext(ctx, `UPDATE users SET oidc_issuer=$2, oidc_subject='retired-subject' WHERE id=$1`, fixture.invited.ID, fixture.pin.Issuer); err != nil {
 		t.Fatal(err)
-	}
-	if err := fixture.replica.DesignateRecovery(ctx, fixture.invited.ID, fixture.pin); !errors.Is(err, domain.ErrApplicationConfigurationInvalid) {
-		t.Fatalf("another bound administrator could replace the designation: %v", err)
 	}
 	retire := fixture.prepare(t, "recovery registration")
 	retire.Snapshot.Settings.Providers[0].ID = fixture.recoveryPin.RegistrationID
@@ -209,7 +187,7 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 	oldSlot := domain.AuthProviderCredentialSlot(fixture.pin.RegistrationID)
 	retire.Credentials[domain.AuthProviderCredentialSlot(fixture.recoveryPin.RegistrationID)] = retire.Credentials[oldSlot]
 	retire.Credentials[oldSlot] = nil
-	if _, err := fixture.repo.Publish(ctx, retire, []domain.OIDCRegistrationPin{fixture.recoveryPin}); err != nil {
+	if _, err := fixture.repo.publishForTest(ctx, retire, []domain.OIDCRegistrationPin{fixture.recoveryPin}); err != nil {
 		t.Fatal(err)
 	}
 	if err := fixture.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM oidc_registrations WHERE id=$1)
@@ -218,31 +196,15 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 		fixture.pin.RegistrationID, fixture.invited.ID, fixture.pin.Issuer, retire.Snapshot.GroupID, oldSlot).Scan(&exists); err != nil || !exists {
 		t.Fatalf("retirement did not preserve the old pin and binding while clearing its credential: %v / %v", exists, err)
 	}
-	policy := domain.AuthProviderRevisionPolicy{Epoch: 2, Generation: "recovery-2"}
+	policy := domain.AuthProviderRevisionPolicy{Epoch: 2}
 	revision, err := policy.Token(uuid.Nil, 0, domain.ApplicationConfigurationOwnership{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	evidence := domain.AuthProviderAdmission{Revision: revision, Issuer: fixture.recoveryPin.Issuer, Subject: "recovery-subject",
 		OIDC: domain.OIDCAdmission{OIDCAuthority: fixture.recoveryPin.OIDCAuthority, TenantVerified: true}}
-	if recovered, admitErr := fixture.repo.Admit(ctx, policy, evidence, time.Now()); admitErr != nil || recovered.ID != fixture.recovery.ID {
-		t.Fatalf("designated recovery administrator could not sign in: %v", admitErr)
-	}
-	for _, variant := range []struct {
-		name string
-		edit func(*domain.OIDCAdmission)
-	}{
-		{name: "another registration", edit: func(admission *domain.OIDCAdmission) { admission.RegistrationID = fixture.pin.RegistrationID }},
-		{name: "another tenant", edit: func(admission *domain.OIDCAdmission) { admission.Tenant = fixture.pin.Tenant }},
-		{name: "unverified tenant eligibility", edit: func(admission *domain.OIDCAdmission) { admission.TenantVerified = false }},
-	} {
-		t.Run(variant.name, func(t *testing.T) {
-			candidate := evidence
-			variant.edit(&candidate.OIDC)
-			if _, admitErr := fixture.repo.Admit(ctx, policy, candidate, time.Now()); !errors.Is(admitErr, repository.ErrInvalidHumanIdentity) {
-				t.Fatalf("recovery accepted ineligible evidence: %v", admitErr)
-			}
-		})
+	if _, admitErr := fixture.repo.Admit(ctx, policy, evidence, time.Now()); !errors.Is(admitErr, repository.ErrInvalidHumanIdentity) {
+		t.Fatalf("nonapplication mode admitted ordinary external identity: %v", admitErr)
 	}
 	if approveErr := fixture.repo.SetCatalogApproval(ctx, policy, revision, fixture.invited.ID, domain.OIDCApproval{}, actor, time.Now()); !errors.Is(approveErr, repository.ErrOIDCApprovalConflict) {
 		t.Fatalf("recovery allowed approval creation: %v", approveErr)
@@ -292,7 +254,7 @@ func TestOIDCStaleCallbackAcrossReplicasPostgres(t *testing.T) {
 			defer cancel()
 			prepared := fixture.prepare(t, "initial")
 			pins := []domain.OIDCRegistrationPin{fixture.pin}
-			current, err := fixture.repo.Publish(ctx, prepared, pins)
+			current, err := fixture.repo.publishForTest(ctx, prepared, pins)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -365,7 +327,7 @@ func TestOIDCStaleCallbackAcrossReplicasPostgres(t *testing.T) {
 				awaitCatalogDBLock(t, ctx, fixture.db, "ShareLock", true)
 				published := make(chan error, 1)
 				go func() {
-					_, publishErr := fixture.replica.Publish(ctx, update, pins)
+					_, publishErr := fixture.replica.publishForTest(ctx, update, pins)
 					published <- publishErr
 				}()
 				awaitCatalogDBLock(t, ctx, fixture.db, "ExclusiveLock", false)
@@ -376,7 +338,7 @@ func TestOIDCStaleCallbackAcrossReplicasPostgres(t *testing.T) {
 					t.Fatal(publishErr)
 				}
 			} else {
-				if _, publishErr := fixture.replica.Publish(ctx, update, pins); publishErr != nil {
+				if _, publishErr := fixture.replica.publishForTest(ctx, update, pins); publishErr != nil {
 					t.Fatal(publishErr)
 				}
 				close(release)

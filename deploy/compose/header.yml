@@ -5,7 +5,13 @@ services:
   server:
     environment:
       AUTH_MODE: header
+      BOOTSTRAP_ADMIN_EMAILS: ${BOOTSTRAP_ADMIN_EMAILS:-}
+      COYOTE_LOCAL_AUTH_RECOVERY_FILE: !reset null
+      SESSION_SECRET_FILE: !reset null
     secrets: !override [database_url, push_event]
+secrets:
+  local_auth_recovery: !reset null
+  session: !reset null
 networks:
   authenticated_ingress:
     external: true

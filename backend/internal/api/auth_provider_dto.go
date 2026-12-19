@@ -11,20 +11,14 @@ type ManagedAuthProvider struct {
 	CallbackURL string `json:"callback_url,omitempty"`
 }
 
-type AuthProviderRecoveryStatus struct {
-	Configured bool   `json:"configured"`
-	ProviderID string `json:"provider_id,omitempty"`
-}
-
 type ManagedAuthProviderCatalog struct {
-	Providers      []ManagedAuthProvider      `json:"providers"`
-	DefaultID      string                     `json:"default_provider_id,omitempty"`
-	Owner          string                     `json:"owner"`
-	Mode           string                     `json:"mode"`
-	Revision       *int64                     `json:"revision"`
-	CanWrite       bool                       `json:"can_write"`
-	ActivationOnly bool                       `json:"activation_only"`
-	Recovery       AuthProviderRecoveryStatus `json:"recovery"`
+	Providers      []ManagedAuthProvider `json:"providers"`
+	DefaultID      string                `json:"default_provider_id,omitempty"`
+	Owner          string                `json:"owner"`
+	Mode           string                `json:"mode"`
+	Revision       *int64                `json:"revision" extensions:"x-nullable"`
+	CanWrite       bool                  `json:"can_write"`
+	ActivationOnly bool                  `json:"activation_only"`
 }
 
 type ManagedAuthProviderCatalogEnvelope struct {
@@ -47,12 +41,20 @@ type AuthProviderCredentialInput struct {
 }
 
 type AuthProviderVerificationInput struct {
-	Kind               string                                 `json:"kind" enums:"activate_catalog,upsert_provider,restore_revision"`
+	Kind               string                                 `json:"kind" enums:"activate_catalog,upsert_provider,restore_revision,repair_catalog"`
 	ExpectedRevision   *int64                                 `json:"expected_revision"`
 	Providers          []domain.AuthProviderSettings          `json:"providers,omitempty"`
 	Provider           *domain.AuthProviderSettings           `json:"provider,omitempty"`
 	HistoricalRevision int64                                  `json:"historical_revision,omitempty"`
 	Credentials        map[string]AuthProviderCredentialInput `json:"credentials,omitempty"`
+	Target             *AuthProviderRecoveryTargetInput       `json:"target,omitempty"`
+}
+
+type AuthProviderRecoveryTargetInput struct {
+	UserID         string `json:"user_id" binding:"required" format:"uuid"`
+	RegistrationID string `json:"registration_id" binding:"required"`
+	Issuer         string `json:"issuer" binding:"required"`
+	Subject        string `json:"subject" binding:"required"`
 }
 
 type AuthProviderVerificationView struct {

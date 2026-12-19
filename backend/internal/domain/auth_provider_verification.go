@@ -7,8 +7,17 @@ import (
 )
 
 type AuthProviderAdministrator struct {
-	ID         string
-	Generation int64
+	ID                 string
+	Generation         int64
+	RecoveryGeneration int64
+}
+
+type AuthProviderRecoveryTarget struct {
+	ID             string
+	Generation     int64
+	RegistrationID string
+	Issuer         string
+	Subject        string
 }
 
 type AuthProviderVerificationSpec struct {
@@ -17,6 +26,8 @@ type AuthProviderVerificationSpec struct {
 	Activate           bool
 	RequireAdminMatch  bool
 	Callbacks          map[string]string
+	RecoveryGeneration int64                       `json:",omitempty"`
+	RecoveryTarget     *AuthProviderRecoveryTarget `json:",omitempty"`
 }
 
 type AuthProviderVerificationResult struct {
@@ -53,6 +64,10 @@ func (verification AuthProviderVerification) VerifiedAt(now time.Time) bool {
 			return false
 		}
 		adminMatched = adminMatched || result.AdminMatch
+	}
+	if target := verification.Spec.RecoveryTarget; target != nil {
+		_, required := verification.Spec.Callbacks[target.RegistrationID]
+		return required && verification.Spec.RequireAdminMatch && verification.Results[target.RegistrationID].AdminMatch
 	}
 	return adminMatched
 }

@@ -91,12 +91,10 @@ secrets:
   existingSecrets:
     databaseUrl: {name: "", key: ""}
     workspaceHelperCapability: {name: "", key: ""}
-    oidcClient: {name: "", key: ""}
     session: {name: "", key: ""}
   project: ""
   databaseUrl: ""
   workspaceHelperCapability: ""
-  oidcClient: ""
   session: ""
 
 storage:
@@ -121,25 +119,17 @@ storage:
 auth:
   mode: oidc
   bootstrapAdminEmails: ""
-  oidc:
-    bootstrapRegistrationID: ""
-    bootstrapTenant: ""
-    bootstrapSubject: ""
-    issuerURL: ""
-    registrationID: ""
-    googleHostedDomain: ""
-    directoryTenantID: ""
-    clientID: ""
-    redirectURL: ""
-    scopes: openid email profile
-    # Omitted kind means oidc. A github entry uses a named callback, client_id,
-    # and clientSecret (name/key), with no issuer, scopes, or Google settings.
-    providers: []
+  localRecoverySecret: {name: "", key: ""}
   publicURL: ""
   serviceAccountCredentials:
     enabled: false
     defaultLifetime: "2160h"
     maxLifetime: "2160h"
+
+applicationConfiguration:
+  mode: ""
+  epoch: ""
+  keyringSecret: {name: "", key: ""}
 
 server:
   directory:

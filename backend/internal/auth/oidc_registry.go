@@ -1,8 +1,6 @@
 package auth
 
 import (
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -21,9 +19,8 @@ const (
 
 type OIDCProviderConfig struct {
 	OIDCConfig
-	Kind     string
-	Label    string
-	Revision string
+	Kind  string
+	Label string
 }
 
 type OIDCProviderInfo struct {
@@ -61,7 +58,7 @@ func CatalogOIDCProviders(catalog domain.AuthProviderCatalog, credentials map[st
 			Scopes: entry.Scopes,
 		}})
 	}
-	registrations, err := ValidateOIDCProviders(configs, publicURL, false)
+	registrations, err := ValidateOIDCProviders(configs, publicURL)
 	if err != nil {
 		return nil, nil, domain.ErrApplicationConfigurationInvalid
 	}
@@ -84,16 +81,9 @@ func CatalogOIDCPins(catalog domain.AuthProviderCatalog, publicURL string, outbo
 	return pins, nil
 }
 
-func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legacy bool) ([]OIDCProviderRegistration, error) {
-	if len(configs) == 0 || (legacy && len(configs) != 1) {
+func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string) ([]OIDCProviderRegistration, error) {
+	if len(configs) == 0 {
 		return nil, errors.New("invalid OIDC provider configuration")
-	}
-	if publicURL == "" && legacy {
-		callback, err := oidcHTTPURL(configs[0].RedirectURL)
-		if err != nil {
-			return nil, err
-		}
-		publicURL = callback.Scheme + "://" + callback.Host
 	}
 	origin, err := oidcHTTPURL(publicURL)
 	if err != nil || (origin.Path != "" && origin.Path != "/") || origin.ForceQuery || origin.RawQuery != "" {
@@ -102,12 +92,12 @@ func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legac
 	ids, issuers, callbacks := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	providers := make([]OIDCProviderRegistration, 0, len(configs))
 	for index, cfg := range configs {
-		registration, registrationErr := providerRegistration(cfg, legacy)
+		registration, registrationErr := providerRegistration(cfg)
 		if registrationErr != nil {
 			return nil, fmt.Errorf("OIDC provider %d: %w", index+1, registrationErr)
 		}
 		label := strings.TrimSpace(cfg.Label)
-		if (!legacy && cfg.Registration.ID == "") || label == "" || len(label) > 128 || strings.ContainsFunc(label, unicode.IsControl) || strings.TrimSpace(cfg.ClientID) == "" {
+		if cfg.Registration.ID == "" || label == "" || len(label) > 128 || strings.ContainsFunc(label, unicode.IsControl) || strings.TrimSpace(cfg.ClientID) == "" {
 			return nil, fmt.Errorf("OIDC provider %d requires an ID, display label and client ID", index+1)
 		}
 		if len(cfg.Scopes) != 0 && !slices.Contains(cfg.Scopes, "openid") {
@@ -115,13 +105,6 @@ func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legac
 		}
 		path := "/auth/callback/" + registration.id
 		login := "/auth/login/" + registration.id
-		if legacy {
-			path, login = "/auth/callback", "/auth/login"
-		}
-		// Keep the original callback for an existing PR 8A registration when adding providers.
-		if !legacy && registration.Kind() == ProviderKindOIDC && cfg.RedirectURL == origin.Scheme+"://"+origin.Host+"/auth/callback" {
-			path = "/auth/callback"
-		}
 		if cfg.RedirectURL != origin.Scheme+"://"+origin.Host+path {
 			return nil, fmt.Errorf("OIDC provider %d callback must match the public origin and its registration route", index+1)
 		}
@@ -129,34 +112,18 @@ func ValidateOIDCProviders(configs []OIDCProviderConfig, publicURL string, legac
 			return nil, errors.New("duplicate OIDC registration ID, issuer or callback URI")
 		}
 		ids[registration.id], issuers[registration.issuer], callbacks[cfg.RedirectURL] = true, true, true
-		scopes := cfg.Scopes
-		var revisionKind string
-		if registration.Kind() == ProviderKindGitHub {
-			revisionKind = ProviderKindGitHub
-		} else if len(scopes) == 0 {
-			scopes = DefaultOIDCScopes()
-		}
-		revisionInput, marshalErr := json.Marshal(struct {
-			Pin                          domain.OIDCRegistrationPin
-			ClientID, CallbackURI, Epoch string
-			Scopes                       []string
-			Kind                         string `json:",omitempty"`
-		}{registration.Pin(), strings.TrimSpace(cfg.ClientID), cfg.RedirectURL, cfg.Revision, scopes, revisionKind})
-		if marshalErr != nil {
-			return nil, marshalErr
-		}
 		providers = append(providers, OIDCProviderRegistration{OIDCRegistration: registration,
-			Info: OIDCProviderInfo{ID: registration.id, Label: label, LoginURL: login}, CallbackURI: cfg.RedirectURL, Revision: sha256.Sum256(revisionInput)})
+			Info: OIDCProviderInfo{ID: registration.id, Label: label, LoginURL: login}, CallbackURI: cfg.RedirectURL})
 	}
 	return providers, nil
 }
 
-func providerRegistration(cfg OIDCProviderConfig, legacy bool) (OIDCRegistration, error) {
+func providerRegistration(cfg OIDCProviderConfig) (OIDCRegistration, error) {
 	switch cfg.Kind {
 	case "", ProviderKindOIDC:
 		return NewOIDCRegistration(cfg.Registration)
 	case ProviderKindGitHub:
-		if legacy || !domain.ValidOIDCRegistrationID(cfg.Registration.ID) || strings.TrimSpace(cfg.ClientSecret) == "" {
+		if !domain.ValidOIDCRegistrationID(cfg.Registration.ID) || strings.TrimSpace(cfg.ClientSecret) == "" {
 			return OIDCRegistration{}, errors.New("GitHub requires a named registration and client secret")
 		}
 		if cfg.Registration.IssuerURL != "" || cfg.Scopes != nil || cfg.Registration.GoogleHostedDomain != "" || cfg.Registration.DirectoryTenantID != "" {

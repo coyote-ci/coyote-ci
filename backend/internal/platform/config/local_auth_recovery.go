@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -37,6 +38,15 @@ type LocalAuthRecovery struct {
 	Username        string
 	PasswordHash    string
 	Generation      int64
+}
+
+func LoadMountedLocalAuthRecovery() (LocalAuthRecovery, error) {
+	return LoadLocalAuthRecovery(os.Getenv("COYOTE_LOCAL_AUTH_RECOVERY_FILE"))
+}
+
+func (descriptor LocalAuthRecovery) Fingerprint() [32]byte {
+	return sha256.Sum256(fmt.Appendf(nil, "coyote-local-auth-recovery-v1\x00%s\x00%s\x00%s\x00%d",
+		descriptor.AdministratorID, descriptor.Username, descriptor.PasswordHash, descriptor.Generation))
 }
 
 func LoadLocalAuthRecovery(path string) (LocalAuthRecovery, error) {

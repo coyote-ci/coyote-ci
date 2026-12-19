@@ -94,9 +94,12 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "auth-recovery" {
-		if commandErr := runAuthRecoveryCommand(os.Args[2:], func() ([]byte, error) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		commandErr := dispatchAuthRecoveryCommand(ctx, os.Args[2:], func() ([]byte, error) {
 			return promptAuthRecoveryPassword(os.Stdin, os.Stderr)
-		}); commandErr != nil {
+		})
+		stop()
+		if commandErr != nil {
 			log.Fatal(commandErr)
 		}
 		return
@@ -111,6 +114,9 @@ func main() {
 		return
 	}
 	cfg := config.Load()
+	if authConfigErr := config.ValidateServerAuthentication(cfg.AuthMode); authConfigErr != nil {
+		log.Fatal(authConfigErr)
+	}
 	machineCredentials, credentialConfigErr := config.LoadServiceAccountCredentials(cfg.AuthMode)
 	if credentialConfigErr != nil {
 		log.Fatalf("invalid service account credential configuration: %v", credentialConfigErr)
@@ -321,20 +327,27 @@ func main() {
 	authMode := auth.ParseMode(cfg.AuthMode)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var localRecovery *service.LocalAuthRecovery
+	var disableOrdinaryOIDC bool
+	var oidcLogin *auth.OIDCLoginFlow
+	var authProviderAdmin *service.AuthProviderAdministration
 	loginRequests := repositorypostgres.NewOIDCLoginRepository(db)
 	if authMode == auth.ModeOIDC {
-		if cleanupErr := cleanOIDCLoginRequests(ctx, loginRequests); cleanupErr != nil {
-			log.Fatal("could not verify OIDC login request storage; verify database schema 75 and availability")
+		nativeAuth, nativeErr := configureNativeAuthentication(ctx, cfg, db, userRepo, userService, loginRequests)
+		if nativeErr != nil {
+			log.Fatal(nativeErr)
 		}
+		localRecovery, disableOrdinaryOIDC = nativeAuth.recovery, nativeAuth.disableOrdinaryOIDC
+		oidcLogin, authProviderAdmin = nativeAuth.login, nativeAuth.providers
 	}
-	oidcLogin, catalogEnabled, authProviderAdmin, oidcErr := configureAuthProviderRuntimeWithAdministration(ctx, cfg, authMode, userRepo, userService, loginRequests,
-		repositorypostgres.NewAuthProviderCatalogRepository(db, userRepo))
-	if oidcErr != nil {
-		log.Fatal(oidcErr)
-	}
-	directoryReconciler, directoryStore, directoryErr := configureDirectory(ctx, oidcLogin, db)
-	if directoryErr != nil {
-		log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
+	var directoryReconciler *service.DirectoryReconciler
+	var directoryStore *repositorypostgres.DirectoryRepository
+	if !disableOrdinaryOIDC {
+		var directoryErr error
+		directoryReconciler, directoryStore, directoryErr = configureDirectory(ctx, oidcLogin, db)
+		if directoryErr != nil {
+			log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
+		}
 	}
 	var projectRoles auth.ProjectRoleLookup = projectMembershipService
 	directoryAdmin := service.NewDirectoryAdministration(projectMembershipService, nil, domain.DirectoryScope{}, nil, 0)
@@ -346,12 +359,8 @@ func main() {
 			directoryReconciler.Issuers, directoryReconciler.Stale)
 	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
-	var bootstrapRegistration auth.OIDCRegistration
-	if oidcLogin != nil {
-		bootstrapRegistration, _ = oidcLogin.Registration(cfg.OIDCBootstrapRegistrationID)
-	}
-	if !catalogEnabled {
-		if bootstrapErr := bootstrapAdminsAtStartup(ctx, userService, bootstrapAdmins, authMode, bootstrapRegistration, cfg); bootstrapErr != nil {
+	if authMode == auth.ModeHeader {
+		if bootstrapErr := userService.BootstrapAdmins(ctx, bootstrapAdmins); bootstrapErr != nil {
 			log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
 		}
 	}
@@ -361,6 +370,9 @@ func main() {
 	jobHandler.SetAuthorization(authMode, projectRoles)
 	projectHandler.SetAuthorization(authMode, projectRoles)
 	userHandler := handler.NewUserHandler(userService, authMode).WithAdministration(projectMembershipService, cfg.PublicURL).WithOIDCLogin(oidcLogin)
+	if localRecovery != nil {
+		userHandler.WithLocalRecoveryLogin()
+	}
 	serviceAccountRepo := repositorypostgres.NewServiceAccountRepository(db)
 	serviceAccountService := service.NewServiceAccountService(serviceAccountRepo)
 	credentialService := service.NewServiceAccountCredentialService(serviceAccountRepo, machineCredentials.Enabled, machineCredentials.DefaultLifetime, machineCredentials.MaxLifetime)
@@ -414,6 +426,8 @@ func main() {
 
 	var sessionManager *auth.CookieSessionManager
 	var authHandler *handler.AuthHandler
+	var localRecoveryHandler *handler.LocalAuthRecoveryHandler
+	var recoverySessions auth.LocalRecoverySessionAuthenticator
 	auditService, sessionSecret, auditErr := configureAuditReads(cfg, authMode, repositorypostgres.NewAuditEventRepository(db),
 		authorization.NewAuthorizer(false, projectMembershipService))
 	if auditErr != nil {
@@ -430,13 +444,21 @@ func main() {
 		createdSessionManager, sessionErr := auth.NewCookieSessionManager(auth.CookieSessionConfig{
 			Secret:     sessionSecret,
 			CookieName: cfg.SessionCookieName,
-			Secure:     catalogEnabled || cfg.SessionCookieSecure,
+			Secure:     true,
 			SameSite:   sameSite,
 		})
 		if sessionErr != nil {
 			log.Fatalf("failed to configure sessions: %v", sessionErr)
 		}
 		sessionManager = createdSessionManager
+		recoveryHandler, recoveryErr := handler.NewLocalAuthRecoveryHandler(localRecovery, sessionManager, cfg.PublicURL)
+		if recoveryErr != nil {
+			log.Fatal("native authentication requires a canonical HTTPS public origin")
+		}
+		if localRecovery != nil {
+			localRecoveryHandler = recoveryHandler
+			recoverySessions = localRecovery
+		}
 
 		authHandler = handler.NewDurableAuthHandler(oidcLogin, sessionManager, userService, handler.AuthHandlerConfig{
 			PostLoginRedirectURL:  cfg.AuthPostLoginRedirectURL,
@@ -445,9 +467,11 @@ func main() {
 	}
 
 	authMiddleware := auth.Middleware(auth.MiddlewareConfig{
-		Mode:      authMode,
-		Sessions:  sessionManager,
-		APITokens: apiTokenService,
+		Mode:                authMode,
+		Sessions:            sessionManager,
+		APITokens:           apiTokenService,
+		LocalRecovery:       recoverySessions,
+		DisableOIDCSessions: disableOrdinaryOIDC,
 	}, userService)
 	router := apphttp.NewRouter(
 		buildHandler,
@@ -459,12 +483,14 @@ func main() {
 		eventHandler,
 		cfg.PushEventSecret,
 		apphttp.WithAuthHandler(authHandler),
+		apphttp.WithLocalAuthRecoveryHandler(localRecoveryHandler),
+		apphttp.WithoutOrdinaryOIDC(disableOrdinaryOIDC),
 		apphttp.WithAuthMiddleware(authMiddleware),
 		apphttp.WithMachineCredentials(credentialService),
 		apphttp.WithSCMHandler(scmHandler),
 		apphttp.WithNotificationHandler(notificationHandler),
 		apphttp.WithUserHandler(userHandler),
-		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(authProviderAdmin, oidcLogin, cfg.PublicURL)),
+		apphttp.WithAuthProviderHandler(handler.NewAuthProviderHandler(authProviderAdmin, cfg.PublicURL)),
 		apphttp.WithAuditHandler(handler.NewAuditHandler(auditService, authMode)),
 		apphttp.WithDirectoryHandler(handler.NewDirectoryHandler(directoryAdmin, cfg.PublicURL)),
 		apphttp.WithServiceAccountHandler(serviceAccountHandler),
@@ -677,64 +703,6 @@ func newWorkspaceHelperHandlerWithVerifier(cfg config.Config, executionJobs repo
 	return handler.NewWorkspaceHelperHandler(capabilities), nil
 }
 
-func configureOIDCRuntime(ctx context.Context, cfg config.Config, mode auth.Mode, admission repository.OIDCAdmissionRepository, users *service.UserService, store auth.OIDCLoginStore) (*auth.OIDCLoginFlow, error) {
-	if mode != auth.ModeOIDC {
-		return nil, nil
-	}
-	configured, err := config.LoadOIDCProviders()
-	if err != nil {
-		return nil, err
-	}
-	legacy := len(configured) == 0
-	providers := make([]auth.OIDCProviderConfig, 0, max(1, len(configured)))
-	if legacy {
-		registration := auth.OIDCRegistrationConfig{ID: cfg.OIDCRegistrationID, IssuerURL: cfg.OIDCIssuerURL,
-			GoogleHostedDomain: cfg.OIDCGoogleHostedDomain, DirectoryTenantID: cfg.OIDCDirectoryTenantID}
-		secret, secretErr := cfg.OIDCClientSecretValue()
-		if secretErr != nil {
-			return nil, errors.New("failed to resolve OIDC client secret")
-		}
-		label := "OpenID Connect"
-		if strings.TrimSpace(cfg.OIDCIssuerURL) == "https://accounts.google.com" {
-			label = "Google"
-		}
-		providers = append(providers, auth.OIDCProviderConfig{Label: label, OIDCConfig: auth.OIDCConfig{
-			Registration: registration, ClientID: cfg.OIDCClientID, ClientSecret: secret,
-			RedirectURL: cfg.OIDCRedirectURL, Scopes: auth.ParseOIDCScopes(cfg.OIDCScopes),
-		}})
-	}
-	for index, provider := range configured {
-		secret, secretErr := provider.SecretValue()
-		if secretErr != nil {
-			return nil, fmt.Errorf("OIDC provider %d: %w", index+1, secretErr)
-		}
-		var scopes []string
-		if provider.Scopes != nil {
-			scopes = auth.ParseOIDCScopes(*provider.Scopes)
-		}
-		providers = append(providers, auth.OIDCProviderConfig{Kind: provider.Kind, Label: provider.Label, Revision: provider.Revision, OIDCConfig: auth.OIDCConfig{
-			Registration: auth.OIDCRegistrationConfig{ID: provider.ID, IssuerURL: provider.Issuer,
-				GoogleHostedDomain: provider.GoogleHostedDomain, DirectoryTenantID: provider.DirectoryTenantID},
-			ClientID: provider.ClientID, ClientSecret: secret, RedirectURL: provider.CallbackURI, Scopes: scopes,
-		}})
-	}
-	flow, err := auth.NewOIDCLoginFlow(ctx, providers, cfg.PublicURL, legacy, store)
-	if err != nil {
-		return nil, fmt.Errorf("failed to configure OIDC: %w", err)
-	}
-	for _, provider := range flow.Providers() {
-		registration, _ := flow.Registration(provider.ID)
-		if pinErr := admission.PinOIDCRegistration(ctx, registration.Pin()); pinErr != nil {
-			return nil, fmt.Errorf("could not pin OIDC registration %s; verify schema 71 and the configured authority: %w", provider.ID, pinErr)
-		}
-	}
-	users.WithOIDCAdmission(admission, func(approval domain.OIDCApproval) bool {
-		registration, found := flow.Registration(approval.RegistrationID)
-		return found && registration.ValidateApproval(approval)
-	})
-	return flow, nil
-}
-
 func cleanOIDCLoginRequests(ctx context.Context, store *repositorypostgres.OIDCLoginRepository) error {
 	cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -754,25 +722,6 @@ func runOIDCLoginCleanup(ctx context.Context, store *repositorypostgres.OIDCLogi
 			}
 		}
 	}
-}
-
-func bootstrapAdminsAtStartup(ctx context.Context, users *service.UserService, emails map[string]struct{}, mode auth.Mode, registration auth.OIDCRegistration, cfg config.Config) error {
-	if mode != auth.ModeOIDC {
-		return users.BootstrapAdmins(ctx, emails)
-	}
-	if len(emails) == 0 {
-		return nil
-	}
-	if registration.Kind() != auth.ProviderKindOIDC {
-		return service.ErrInvalidOIDCApproval
-	}
-	pin := registration.Pin()
-	approval := domain.OIDCApproval{OIDCAuthority: domain.OIDCAuthority{
-		RegistrationID: cfg.OIDCBootstrapRegistrationID, Tenant: cfg.OIDCBootstrapTenant}, Method: domain.OIDCVerifiedEmail}
-	if cfg.OIDCBootstrapSubject != "" {
-		approval.Method, approval.Issuer, approval.Subject = domain.OIDCExactSubject, pin.Issuer, cfg.OIDCBootstrapSubject
-	}
-	return users.BootstrapOIDCAdmins(ctx, emails, approval)
 }
 
 type scmStatusBuildStore interface {

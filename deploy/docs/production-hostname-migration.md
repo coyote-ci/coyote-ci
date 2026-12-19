@@ -1,5 +1,7 @@
 # Production hostname migration
 
+Historical record for the approved 0.0.44 hostname change. Do not run these commands against schema 76 or later. Current native deployments require a coordinated canonical origin, qualified callbacks and catalog verification; see the [native authentication runbook](native-authentication.md) and [provider registration](../../backend/docs/oidc-provider-registration.md).
+
 Serve both `coyote-ci.bryanchoate.com` and `ci.coyote-ci.com` on `136.82.20.177` before making the new host canonical. Keep the Coyote 0.0.44 images, migration image, schema, and resource names unchanged. This runbook is for an approved production change window, not CI. Certificate provisioning, DNS, and identity-provider changes are owned outside this runbook. Confirm the identity owner has registered the new exact `/auth/callback` URL and retained the old one before phase two.
 
 ## Capture the baseline privately

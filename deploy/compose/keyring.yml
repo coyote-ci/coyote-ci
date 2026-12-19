@@ -1,0 +1,7 @@
+services:
+  server:
+    environment:
+      COYOTE_APPLICATION_CONFIG_KEYRING_FILE: /run/secrets/application_keyring
+    secrets: [application_keyring]
+secrets:
+  application_keyring: {file: '${SITE_DIR:?set absolute site directory}/secrets/application-keyring.yaml'}

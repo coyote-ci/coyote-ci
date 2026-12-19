@@ -23,10 +23,15 @@ func githubTestResponse(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
 }
 
+func githubTestProvider(secret, callback string, authority domain.OIDCAuthority) *githubOAuthProvider {
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return newGitHubOAuthProvider("client", secret, callback, authority, client)
+}
+
 func TestGitHubOAuthProof(t *testing.T) {
 	const callback = "https://ci.example/auth/callback/github"
 	authority := domain.OIDCAuthority{RegistrationID: "github", Tenant: githubIdentityNamespace}
-	provider := newGitHubOAuthProvider("client", "test-secret", callback, authority)
+	provider := githubTestProvider("test-secret", callback, authority)
 	verifier := oauth2.GenerateVerifier()
 	authorization, err := url.Parse(provider.AuthorizationURL("state", "unused", verifier))
 	if err != nil {
@@ -92,7 +97,7 @@ func TestGitHubOAuthRejectsUnsafeUpstream(t *testing.T) {
 		{name: "missing ID", token: validToken, user: `{"type":"User"}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			provider := newGitHubOAuthProvider("client", "private-secret", "https://ci.example/auth/callback/github", domain.OIDCAuthority{})
+			provider := githubTestProvider("private-secret", "https://ci.example/auth/callback/github", domain.OIDCAuthority{})
 			provider.client.Transport = githubTestTransport(func(request *http.Request) (*http.Response, error) {
 				status, body := test.tokenStatus, test.token
 				switch request.URL.String() {
@@ -120,7 +125,7 @@ func TestGitHubOAuthRejectsUnsafeUpstream(t *testing.T) {
 	}
 	for _, id := range []string{`"1"`, `null`, `0`, `-1`, `01`, `1.0`, `1e0`, `9223372036854775808`} {
 		t.Run(id, func(t *testing.T) {
-			provider := newGitHubOAuthProvider("client", "secret", "https://ci.example/auth/callback/github", domain.OIDCAuthority{})
+			provider := githubTestProvider("secret", "https://ci.example/auth/callback/github", domain.OIDCAuthority{})
 			provider.client.Transport = githubTestTransport(func(request *http.Request) (*http.Response, error) {
 				if request.URL.String() == githubTokenURL {
 					return githubTestResponse(http.StatusOK, validToken), nil
@@ -132,7 +137,7 @@ func TestGitHubOAuthRejectsUnsafeUpstream(t *testing.T) {
 			}
 		})
 	}
-	provider := newGitHubOAuthProvider("client", "secret", "https://ci.example/auth/callback/github", domain.OIDCAuthority{})
+	provider := githubTestProvider("secret", "https://ci.example/auth/callback/github", domain.OIDCAuthority{})
 	provider.client.Timeout = 10 * time.Millisecond
 	provider.client.Transport = githubTestTransport(func(request *http.Request) (*http.Response, error) {
 		<-request.Context().Done()
@@ -152,7 +157,7 @@ func TestGitHubOAuthDurableDispatch(t *testing.T) {
 	github := oidcTestConfig("github", "", "/github")
 	github.Kind = ProviderKindGitHub
 	generic := oidcTestConfig("custom", issuer, "/custom")
-	google := oidcTestConfig("google", googleOIDCIssuer, "")
+	google := oidcTestConfig("google", googleOIDCIssuer, "/google")
 	transport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = transport })
 	http.DefaultTransport = githubTestTransport(func(request *http.Request) (*http.Response, error) {
@@ -161,11 +166,12 @@ func TestGitHubOAuthDurableDispatch(t *testing.T) {
 		}
 		return transport.RoundTrip(request)
 	})
-	flow, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{google, generic, github}, "https://ci.example", false, store)
-	if err != nil {
-		t.Fatal(err)
+	flow := newTestCatalogFlow(t, []OIDCProviderConfig{google, generic, github}, 1, store)
+	adapter, buildErr := flow.providers[2].adapter(t.Context(), nil)
+	if buildErr != nil {
+		t.Fatal(buildErr)
 	}
-	provider, found := flow.providers[2].authenticator.(*githubOAuthProvider)
+	provider, found := adapter.(*githubOAuthProvider)
 	if !found {
 		t.Fatal("named registration did not construct the GitHub adapter")
 	}
@@ -235,11 +241,7 @@ func TestGitHubOAuthDurableDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	github.Revision = "new epoch"
-	updated, err := NewOIDCLoginFlow(t.Context(), []OIDCProviderConfig{google, generic, github}, "https://ci.example", false, store)
-	if err != nil {
-		t.Fatal(err)
-	}
+	updated := newTestCatalogFlow(t, []OIDCProviderConfig{google, generic, github}, 2, store)
 	if _, staleErr := updated.Complete(t.Context(), path, attempt.BrowserBinding, callback); !errors.Is(staleErr, ErrOIDCInvalidCallback) {
 		t.Fatalf("stale GitHub revision returned %v", staleErr)
 	}

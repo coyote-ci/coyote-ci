@@ -19,9 +19,9 @@ var ErrUserNotPreauthorized = errors.New("user is not preauthorized")
 
 type UserService struct {
 	admission       repository.OIDCAdmissionRepository
-	validApproval   func(domain.OIDCApproval) bool
 	catalogApproval func(context.Context, string, domain.OIDCApproval, domain.AuditActor, time.Time) error
 	catalogAdmit    func(context.Context, domain.AuthProviderAdmission, time.Time) (domain.User, error)
+	recoveryPins    func(context.Context) ([]domain.OIDCRegistrationPin, error)
 	users           repository.UserRepository
 	now             func() time.Time
 }
@@ -126,7 +126,7 @@ func (s *UserService) ResolveOIDCUser(ctx context.Context, issuer, subject, emai
 
 func (s *UserService) AdmitOIDCUser(ctx context.Context, evidence domain.AuthProviderAdmission) (domain.User, error) {
 	if s.catalogAdmit == nil {
-		return s.ResolveOIDCUser(ctx, evidence.Issuer, evidence.Subject, evidence.Email, evidence.DisplayName, evidence.OIDC)
+		return domain.User{}, repository.ErrInvalidHumanIdentity
 	}
 	evidence.Email = NormalizeEmail(evidence.Email)
 	evidence.DisplayName = normalizeStringPtr(evidence.DisplayName)

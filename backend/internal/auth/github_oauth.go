@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"golang.org/x/oauth2"
@@ -32,13 +31,11 @@ type githubOAuthProvider struct {
 
 var _ loginProvider = (*githubOAuthProvider)(nil)
 
-func newGitHubOAuthProvider(clientID, secret, callback string, authority domain.OIDCAuthority) *githubOAuthProvider {
+func newGitHubOAuthProvider(clientID, secret, callback string, authority domain.OIDCAuthority, client *http.Client) *githubOAuthProvider {
 	return &githubOAuthProvider{
 		config: oauth2.Config{ClientID: strings.TrimSpace(clientID), ClientSecret: strings.TrimSpace(secret), RedirectURL: callback,
 			Endpoint: oauth2.Endpoint{AuthURL: githubAuthorizationURL}},
-		client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
+		client:    client,
 		admission: domain.OIDCAdmission{OIDCAuthority: authority, TenantVerified: true},
 	}
 }

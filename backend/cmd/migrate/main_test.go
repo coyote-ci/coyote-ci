@@ -815,6 +815,71 @@ func TestPostgresAuthProviderVerificationMigration75(t *testing.T) {
 	}
 }
 
+func TestPostgresLocalAuthRecoveryMigration76(t *testing.T) {
+	for _, name := range []string{"fresh", "populated_upgrade"} {
+		t.Run(name, func(t *testing.T) {
+			db := migrationDatabase(t)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			execSQL := func(query string, args ...any) {
+				t.Helper()
+				if _, execErr := db.ExecContext(ctx, query, args...); execErr != nil {
+					t.Fatal(execErr)
+				}
+			}
+			assertSQL := func(query string, args ...any) {
+				t.Helper()
+				var ok bool
+				if readErr := db.QueryRowContext(ctx, query, args...).Scan(&ok); readErr != nil || !ok {
+					t.Fatalf("migration invariant %s: result=%v err=%v", query, ok, readErr)
+				}
+			}
+			const admin = "00000000-0000-4000-8000-000000000074"
+			const verification = "00000000-0000-4000-8000-000000000075"
+			if _, upErr := provider.UpTo(ctx, 75); upErr != nil {
+				t.Fatal(upErr)
+			}
+			if name == "populated_upgrade" {
+				seedLegacyHumanAuthentication(t, ctx, db, admin, "external-admin@example.test", service.APITokenPrefix+"migration-76")
+				execSQL(`UPDATE users SET oidc_issuer='https://issuer.example', oidc_subject='external', auth_generation=4 WHERE id=$1`, admin)
+				execSQL(`INSERT INTO oidc_registrations (id,audit_id,issuer,tenant,hosted_domain,directory_tenant)
+					VALUES ('external',gen_random_uuid(),'https://issuer.example','https://issuer.example','','')`)
+				execSQL(`INSERT INTO auth_provider_recovery (user_id,registration_id,registration_issuer,binding_issuer,binding_subject)
+					VALUES ($1,'external','https://issuer.example','https://issuer.example','external')`, admin)
+				execSQL(`INSERT INTO audit_events (id,request_id,target_principal_id,target_kind,target_id,actor_origin,audience,operation,outcome,metadata,occurred_at)
+					VALUES (gen_random_uuid(),gen_random_uuid(),$1,'principal',$1,'system','system','human_user.recovery_designate','success','{}',now())`, admin)
+				execSQL(`INSERT INTO auth_provider_verifications (id,administrator_id,auth_generation,expected_revision,effective_revision,operation,replacements)
+					VALUES ($1,$2,4,0,decode(repeat('00',32),'hex'),'{}','{}')`, verification, admin)
+				execSQL(`INSERT INTO oidc_login_requests (state_digest,browser_digest,callback_uri,revision,nonce,pkce_verifier,expires_at,registration_id,verification_id,candidate_registration_id,candidate_endpoints)
+					VALUES (decode(repeat('01',32),'hex'),decode(repeat('02',32),'hex'),'https://coyote.example/auth/callback/external',
+					decode(repeat('03',32),'hex'),'nonce','verifier',now()+interval '5 minutes','external',NULL,NULL,NULL),
+					(decode(repeat('04',32),'hex'),decode(repeat('02',32),'hex'),'https://coyote.example/auth/callback/external',
+					decode(repeat('03',32),'hex'),'nonce','verifier',now()+interval '5 minutes',NULL,$1,'external',decode(repeat('05',32),'hex'))`, verification)
+			}
+			if _, upErr := provider.UpTo(ctx, 76); upErr != nil {
+				t.Fatal(upErr)
+			}
+			assertSQL(`SELECT to_regclass('auth_provider_recovery') IS NULL
+				AND NOT EXISTS (SELECT FROM pg_constraint WHERE conname IN ('principals_recovery_state_key','users_recovery_binding_key','oidc_registrations_recovery_issuer_key'))
+				AND NOT EXISTS (SELECT FROM pg_indexes WHERE schemaname='public' AND indexname IN ('principals_recovery_state_key','users_recovery_binding_key','oidc_registrations_recovery_issuer_key'))
+				AND NOT EXISTS (SELECT FROM local_auth_recovery)
+				AND NOT EXISTS (SELECT FROM auth_provider_verifications)
+				AND NOT EXISTS (SELECT FROM oidc_login_requests WHERE verification_id IS NOT NULL)`)
+			if name == "populated_upgrade" {
+				assertSQL(`SELECT EXISTS (SELECT FROM users WHERE id=$1 AND oidc_issuer='https://issuer.example' AND oidc_subject='external' AND auth_generation=5)
+					AND EXISTS (SELECT FROM principals WHERE id=$1 AND kind='human' AND status='active' AND global_role='admin')
+					AND EXISTS (SELECT FROM oidc_registrations WHERE id='external' AND tenant='https://issuer.example')
+					AND EXISTS (SELECT FROM audit_events WHERE target_principal_id=$1 AND actor_origin='system' AND operation='human_user.recovery_designate')
+					AND EXISTS (SELECT FROM oidc_login_requests WHERE registration_id='external' AND pkce_verifier='verifier' AND expires_at <= now())`, admin)
+			}
+		})
+	}
+}
+
 func TestPostgresOIDCLoginPreservationMigration72(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

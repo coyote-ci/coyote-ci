@@ -75,6 +75,55 @@ describe("Layout", () => {
   const mockedGetAuthConfig = vi.mocked(getAuthConfig);
   const mockedGetMe = vi.mocked(getMe);
 
+  it("opens the configured local recovery sign-in without treating it as an OAuth provider", async () => {
+    mockedGetAuthConfig.mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: "/auth/recovery/login",
+    });
+    mockedGetMe.mockRejectedValue(new APIError(401, "authentication required"));
+    const { navigate } = renderLayout("/projects");
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("/auth/recovery/login");
+    expect(
+      screen.queryByText("Choose a sign-in provider"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("routes local recovery sessions away from unrelated pages without mounting them", async () => {
+    mockedGetAuthConfig.mockResolvedValue({
+      auth_mode: "oidc",
+      login_url: null,
+    });
+    mockedGetMe.mockResolvedValue({
+      auth_mode: "oidc",
+      auth_method: "local_recovery",
+      email_verified: null,
+      user: {
+        id: "recovery",
+        email: "recovery@example.test",
+        global_role: "admin",
+        status: "active",
+      },
+    });
+
+    renderLayout("/artifacts");
+
+    expect(await screen.findByText("Destination")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Session" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.getByRole("link", { name: "Users" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Authentication Providers" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Logout" })).toBeInTheDocument();
+    expect(screen.queryByText("Artifacts page")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "My API Tokens" }),
+    ).not.toBeInTheDocument();
+  });
+
   beforeEach(() => {
     installMockLocalStorage();
     window.localStorage.clear();

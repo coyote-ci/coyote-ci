@@ -5,12 +5,16 @@ import {
   getMe,
   getMyEmailNotificationTarget,
 } from "../api";
-import { useAuth } from "../auth-context";
+import { isLocalRecoverySession, useAuth } from "../auth-context";
+import type { MeResponse } from "../types/identity";
 
 function providerLabel(
-  authMethod: "header" | "oidc" | "api_token" | undefined,
+  authMethod: MeResponse["auth_method"],
   authMode: "disabled" | "header" | "oidc" | null,
 ): string {
+  if (authMethod === "local_recovery") {
+    return "Local recovery session";
+  }
   if (authMethod === "oidc") {
     return "OIDC";
   }
@@ -33,7 +37,9 @@ function providerLabel(
 }
 
 export function ProfilePage() {
-  const { currentUser, authMode } = useAuth();
+  const auth = useAuth();
+  const { currentUser, authMode } = auth;
+  const recovery = isLocalRecoverySession(auth);
 
   const { data: me } = useQuery({
     queryKey: ["me", "auth-provider"],
@@ -47,6 +53,7 @@ export function ProfilePage() {
   } = useQuery({
     queryKey: ["me", "notification-target", "email"],
     queryFn: getMyEmailNotificationTarget,
+    enabled: !recovery,
   });
 
   if (!currentUser) {
@@ -56,17 +63,21 @@ export function ProfilePage() {
   const effectiveDisplayName =
     currentUser.display_name?.trim() ||
     "Not provided by authentication provider";
-  const effectiveProvider = providerLabel(me?.auth_method, authMode);
+  const effectiveProvider = providerLabel(
+    auth.authMethod ?? me?.auth_method,
+    authMode,
+  );
   const emailVerified = me?.email_verified;
 
   return (
     <>
       <div className="page-header-row">
         <div>
-          <h2>Profile</h2>
+          <h2>{recovery ? "Recovery session" : "Profile"}</h2>
           <p className="subtle-text">
-            Identity details come from the configured authentication provider
-            and are read-only in Coyote CI for now.
+            {recovery
+              ? "Local recovery grants limited administrative access."
+              : "Identity details come from the configured authentication provider and are read-only in Coyote CI for now."}
           </p>
         </div>
       </div>
@@ -109,48 +120,50 @@ export function ProfilePage() {
         )}
       </section>
 
-      <section className="settings-panel" style={{ marginTop: 16 }}>
-        <h3>My notifications</h3>
-        <p className="subtle-text">
-          Manage your personal notification target and commit notifications from
-          your dedicated notification settings page.
-        </p>
-        {myTargetError && (
-          <p className="error-text">
-            {formatAPIErrorMessage(
-              myTargetError,
-              "Unable to load your personal notification target.",
-              "Failed to load personal notification target",
-            )}
+      {!recovery && (
+        <section className="settings-panel" style={{ marginTop: 16 }}>
+          <h3>My notifications</h3>
+          <p className="subtle-text">
+            Manage your personal notification target and commit notifications
+            from your dedicated notification settings page.
           </p>
-        )}
-        {myTargetLoading && <p>Loading notification summary...</p>}
-        {!myTargetLoading && (
-          <>
-            <dl className="profile-details-list" style={{ marginTop: 10 }}>
-              <div>
-                <dt>Personal target</dt>
-                <dd>{myTarget ? "Configured" : "Not configured"}</dd>
-              </div>
-              <div>
-                <dt>Delivery</dt>
-                <dd>
-                  {!myTarget
-                    ? "Create a target to enable personal delivery"
-                    : myTarget.enabled
-                      ? "Active"
-                      : "Paused"}
-                </dd>
-              </div>
-            </dl>
-            <p className="subtle-text" style={{ marginTop: 10 }}>
-              <Link to="/settings/my-notifications">
-                Manage my notifications
-              </Link>
+          {myTargetError && (
+            <p className="error-text">
+              {formatAPIErrorMessage(
+                myTargetError,
+                "Unable to load your personal notification target.",
+                "Failed to load personal notification target",
+              )}
             </p>
-          </>
-        )}
-      </section>
+          )}
+          {myTargetLoading && <p>Loading notification summary...</p>}
+          {!myTargetLoading && (
+            <>
+              <dl className="profile-details-list" style={{ marginTop: 10 }}>
+                <div>
+                  <dt>Personal target</dt>
+                  <dd>{myTarget ? "Configured" : "Not configured"}</dd>
+                </div>
+                <div>
+                  <dt>Delivery</dt>
+                  <dd>
+                    {!myTarget
+                      ? "Create a target to enable personal delivery"
+                      : myTarget.enabled
+                        ? "Active"
+                        : "Paused"}
+                  </dd>
+                </div>
+              </dl>
+              <p className="subtle-text" style={{ marginTop: 10 }}>
+                <Link to="/settings/my-notifications">
+                  Manage my notifications
+                </Link>
+              </p>
+            </>
+          )}
+        </section>
+      )}
     </>
   );
 }

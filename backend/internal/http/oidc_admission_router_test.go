@@ -26,19 +26,9 @@ func (browserOIDCLoginStore) Create(context.Context, domain.OIDCLoginCorrelation
 
 func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 	const origin = "https://ci.example.test"
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		issuer := "http://" + req.Host + strings.TrimSuffix(req.URL.Path, "/.well-known/openid-configuration")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
-			"token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys"})
-	}))
-	t.Cleanup(provider.Close)
-	configFor := func(id string) auth.OIDCProviderConfig {
-		return auth.OIDCProviderConfig{Label: "Label " + id, OIDCConfig: auth.OIDCConfig{
-			Registration: auth.OIDCRegistrationConfig{ID: id, IssuerURL: provider.URL + "/" + id},
-			ClientID:     "private-client-id", ClientSecret: "private-client-secret", RedirectURL: origin + "/auth/callback/" + id,
-		}}
-	}
+	outbound := auth.OIDCOutboundPolicy{}
+	retiring := domain.AuthProviderSettings{ID: "github", Label: "GitHub", Kind: auth.ProviderKindGitHub, ClientID: "private-client-id"}
+	remaining := domain.AuthProviderSettings{ID: "remaining", Label: "Label remaining", Kind: auth.ProviderKindOIDC, Issuer: "https://id.example.test", ClientID: "private-client-id"}
 	profiles := memory.NewUserRepository()
 	users := service.NewUserService(profiles)
 	sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "test fixture"})
@@ -49,16 +39,15 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 	if createErr != nil {
 		t.Fatal(createErr)
 	}
-	retiring, remaining := configFor("retiring"), configFor("remaining")
-	registration, registrationErr := auth.NewOIDCRegistration(retiring.Registration)
+	pins, registrationErr := auth.CatalogOIDCPins(domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{retiring}}, origin, outbound)
 	if registrationErr != nil {
 		t.Fatal(registrationErr)
 	}
-	pin := registration.Pin()
+	pin := pins[0]
 	if pinErr := profiles.PinOIDCRegistration(t.Context(), pin); pinErr != nil {
 		t.Fatal(pinErr)
 	}
-	approval := domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCExactSubject, Issuer: pin.Issuer, Subject: "subject"}
+	approval := domain.OIDCApproval{OIDCAuthority: pin.OIDCAuthority, Method: domain.OIDCExactSubject, Issuer: pin.Issuer, Subject: "123"}
 	if approveErr := profiles.SetOIDCApproval(t.Context(), admin.ID, &approval, domain.AuditActor{}, time.Now()); approveErr != nil {
 		t.Fatal(approveErr)
 	}
@@ -69,12 +58,19 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 	if sessionErr := sessions.CreateSession(session, admin.ID, admin.AuthGeneration); sessionErr != nil {
 		t.Fatal(sessionErr)
 	}
-	newRouter := func(configs ...auth.OIDCProviderConfig) http.Handler {
+	newRouter := func(providers ...domain.AuthProviderSettings) http.Handler {
 		t.Helper()
-		flow, flowErr := auth.NewOIDCLoginFlow(t.Context(), configs, origin, false, browserOIDCLoginStore{})
+		credentials := make(map[string][]byte, len(providers))
+		for _, provider := range providers {
+			credentials[domain.AuthProviderCredentialSlot(provider.ID)] = []byte("private-client-secret")
+		}
+		configs, registrations, flowErr := auth.CatalogOIDCProviders(domain.AuthProviderCatalog{Providers: providers}, credentials, origin, outbound)
 		if flowErr != nil {
 			t.Fatal(flowErr)
 		}
+		flow := auth.NewDynamicOIDCLoginFlow(origin, func(context.Context) (*auth.OIDCLoginFlow, error) {
+			return auth.NewCatalogOIDCLoginFlow(configs, registrations, [32]byte{byte(len(providers))}, browserOIDCLoginStore{}, outbound), nil
+		})
 		return NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
 			&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture",
 			WithUserHandler(handler.NewUserHandler(users, auth.ModeOIDC).WithAdministration(nil, origin).WithOIDCLogin(flow)),
@@ -90,9 +86,7 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 		router.ServeHTTP(response, request)
 		return response
 	}
-	github := configFor("github")
-	github.Kind, github.Registration.IssuerURL = auth.ProviderKindGitHub, ""
-	before, after := newRouter(retiring, remaining, github), newRouter(remaining, github)
+	before, after := newRouter(retiring, remaining), newRouter(remaining)
 	start := func(path string) (*http.Cookie, string) {
 		t.Helper()
 		response := get(before, path)
@@ -109,14 +103,14 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 		return cookie, state
 	}
 	first, firstState := start("/auth/login")
-	second, _ := start("/auth/login/remaining")
+	second, _ := start("/auth/login/github")
 	if first.Name == second.Name || first.Value == second.Value {
 		t.Fatal("parallel attempts share browser bindings")
 	}
-	if response := get(after, "/auth/login/retiring"); response.Code != http.StatusNotFound {
+	if response := get(after, "/auth/login/github"); response.Code != http.StatusNotFound {
 		t.Fatal("retired registration still starts login")
 	}
-	if response := get(after, "/auth/callback/retiring?state="+firstState+"&code=old", first); response.Code != http.StatusNotFound {
+	if response := get(after, "/auth/callback/github?state="+firstState+"&code=old", first); response.Code != http.StatusNotFound {
 		t.Fatal("retired registration still accepts callbacks")
 	}
 	config := get(after, "/api/auth/config")
@@ -128,7 +122,6 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 	if decodeErr := json.Unmarshal(config.Body.Bytes(), &public); decodeErr != nil || config.Code != http.StatusOK ||
 		!reflect.DeepEqual(public.Data.Providers, []map[string]string{
 			{"id": "remaining", "label": "Label remaining", "login_url": "/auth/login/remaining"},
-			{"id": "github", "label": "Label github", "login_url": "/auth/login/github"},
 		}) {
 		t.Fatalf("unexpected public provider response: %s (%v)", config.Body, decodeErr)
 	}
@@ -137,9 +130,9 @@ func TestOIDCSelectionCookiesAndSessionAfterProviderRetirement(t *testing.T) {
 		t.Fatal("onboarding registration details are public")
 	}
 	adminResponse := get(after, onboarding, session.Result().Cookies()[0])
-	if adminResponse.Code != http.StatusOK || !strings.Contains(adminResponse.Body.String(), `"id":"github","kind":"github"`) ||
+	if adminResponse.Code != http.StatusOK || strings.Contains(adminResponse.Body.String(), `"id":"github"`) ||
 		!strings.Contains(adminResponse.Body.String(), `"id":"remaining","kind":"oidc"`) || !strings.Contains(adminResponse.Body.String(), `"approval_methods":["exact_subject"]`) ||
-		strings.Contains(adminResponse.Body.String(), "private-client") || strings.Contains(adminResponse.Body.String(), "retiring") {
+		strings.Contains(adminResponse.Body.String(), "private-client") {
 		t.Fatalf("retired provider invalidated the local admin session or unsafe response: %d %s", adminResponse.Code, adminResponse.Body)
 	}
 }
@@ -149,7 +142,7 @@ func TestOIDCApprovalRESTAdministratorBoundaries(t *testing.T) {
 	repo := memory.NewUserRepository()
 	registrations, err := auth.ValidateOIDCProviders([]auth.OIDCProviderConfig{{Kind: auth.ProviderKindGitHub, Label: "GitHub", OIDCConfig: auth.OIDCConfig{
 		Registration: auth.OIDCRegistrationConfig{ID: "github"}, ClientID: "private-client", ClientSecret: "private-secret", RedirectURL: origin + "/auth/callback/github",
-	}}}, origin, false)
+	}}}, origin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +150,13 @@ func TestOIDCApprovalRESTAdministratorBoundaries(t *testing.T) {
 	if pinErr := repo.PinOIDCRegistration(t.Context(), registration.Pin()); pinErr != nil {
 		t.Fatal(pinErr)
 	}
-	users := service.NewUserService(repo).WithOIDCAdmission(repo, registration.ValidateApproval)
+	users := service.NewUserService(repo)
+	users.WithCatalogOIDCAdmission(repo, func(ctx context.Context, id string, approval domain.OIDCApproval, actor domain.AuditActor, now time.Time) error {
+		if !registration.ValidateApproval(approval) {
+			return service.ErrInvalidOIDCApproval
+		}
+		return repo.SetOIDCApproval(ctx, id, &approval, actor, now)
+	}, nil)
 	create := func(email string, role domain.GlobalRole) domain.User {
 		t.Helper()
 		user, createErr := users.CreateUser(t.Context(), service.CreateUserInput{Email: email, GlobalRole: string(role)})

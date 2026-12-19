@@ -46,7 +46,7 @@ func (repo *ApplicationConfigurationRepository[Settings]) GetEffective(ctx conte
 func (repo *ApplicationConfigurationRepository[Settings]) getMetadata(ctx context.Context, tx *sql.Tx) (domain.ApplicationConfigurationSnapshot[Settings], error) {
 	var result domain.ApplicationConfigurationSnapshot[Settings]
 	err := tx.QueryRowContext(ctx, `SELECT config.id, revision.revision, revision.owner, COALESCE(revision.activation_epoch, 0)
-		FROM application_config_groups config JOIN application_config_revisions revision
+		FROM application_config_groups config LEFT JOIN application_config_revisions revision
 		ON (revision.group_id, revision.revision) = (config.id, config.active_revision) WHERE config.group_key = $1`, repo.groupKey).
 		Scan(&result.GroupID, &result.Revision, &result.Ownership.Owner, &result.Ownership.ActivationEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -112,7 +112,7 @@ func (repo *ApplicationConfigurationRepository[Settings]) get(ctx context.Contex
 		COALESCE(revision.activation_epoch, 0), CASE WHEN $2 THEN revision.settings END, credential.slot, credential.logical_version,
 		credential.storage_generation, credential.format_version, credential.key_id, credential.nonce, credential.ciphertext
 		FROM application_config_groups config
-		JOIN application_config_revisions revision ON (revision.group_id, revision.revision) = (config.id, config.active_revision)
+		LEFT JOIN application_config_revisions revision ON (revision.group_id, revision.revision) = (config.id, config.active_revision)
 		LEFT JOIN application_config_credentials credential ON credential.group_id = config.id
 		WHERE config.group_key = $1`, repo.groupKey, includeSettings)
 	if err != nil {
@@ -190,7 +190,8 @@ func (repo *ApplicationConfigurationRepository[Settings]) Restore(ctx context.Co
 
 func (repo *ApplicationConfigurationRepository[Settings]) mutate(ctx context.Context, expected int64, initialGroupID uuid.UUID, ownership domain.ApplicationConfigurationOwnership,
 	settings string, restore int64, credentials map[string]*domain.EncryptedApplicationCredential, now time.Time) (int64, error) {
-	if repo.groupKey == domain.AuthProviderCatalogKey {
+	actor, _ := domain.AuditActorFromContext(ctx)
+	if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); repo.groupKey == domain.AuthProviderCatalogKey || recovery || actor.Origin == domain.AuditOriginLocalRecovery {
 		return 0, domain.ErrApplicationConfigurationInvalid
 	}
 	return repo.guardedMutation(ctx, expected, initialGroupID, ownership, settings, restore, credentials, now, nil, nil)

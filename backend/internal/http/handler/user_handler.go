@@ -20,11 +20,12 @@ import (
 )
 
 type UserHandler struct {
-	users        *service.UserService
-	memberships  *service.ProjectMembershipService
-	authMode     auth.Mode
-	publicOrigin string
-	oidcLogin    *auth.OIDCLoginFlow
+	localRecoveryLogin bool
+	users              *service.UserService
+	memberships        *service.ProjectMembershipService
+	authMode           auth.Mode
+	publicOrigin       string
+	oidcLogin          *auth.OIDCLoginFlow
 }
 
 func NewUserHandler(users *service.UserService, authMode auth.Mode) *UserHandler {
@@ -37,6 +38,10 @@ func (h *UserHandler) WithAdministration(memberships *service.ProjectMembershipS
 	return h
 }
 
+func (h *UserHandler) WithLocalRecoveryLogin() {
+	h.localRecoveryLogin = true
+}
+
 func (h *UserHandler) WithOIDCLogin(flow *auth.OIDCLoginFlow) *UserHandler {
 	h.oidcLogin = flow
 	return h
@@ -44,7 +49,7 @@ func (h *UserHandler) WithOIDCLogin(flow *auth.OIDCLoginFlow) *UserHandler {
 
 // ListUsers godoc
 // @Summary List users
-// @Description Lists Coyote users.
+// @Description Lists Coyote users. Local recovery sessions may inspect human profiles but not project memberships or persistent credentials.
 // @Tags users
 // @Produce json
 // @Param status query string false "Human principal status" Enums(active, inactive)
@@ -83,7 +88,7 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 
 // CreateUser godoc
 // @Summary Create user
-// @Description Creates a user without storing credentials.
+// @Description Creates a user without storing credentials. Local recovery may only create a separate human global administrator and requires an exact same-origin browser request.
 // @Tags users
 // @Accept json
 // @Produce json
@@ -147,7 +152,7 @@ func (h *UserHandler) GetUser(w http.ResponseWriter, r *http.Request) {
 
 // UpdateUser godoc
 // @Summary Update user
-// @Description Updates display name and global role. The provisioning email cannot be changed.
+// @Description Updates display name and global role. The provisioning email cannot be changed. Local recovery can repair a separate human administrator or promote a human to global administrator, with exact same-origin evidence. The local recovery principal cannot be changed through this operation.
 // @Tags users
 // @Accept json
 // @Produce json
@@ -186,7 +191,7 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Disable a human user
-// @Description Disables access and revokes personal credentials without deleting the user. Requires an authenticated human administrator and a same-origin browser request.
+// @Description Disables access and revokes personal credentials without deleting the user. Requires an authenticated human administrator and a same-origin browser request. Local recovery is limited to eligible separate human global administrators.
 // @Tags users
 // @Produce json
 // @Param id path string true "User ID"
@@ -198,7 +203,7 @@ func (h *UserHandler) DisableUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Reactivate a human user
-// @Description Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request.
+// @Description Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request. Local recovery is limited to eligible separate human global administrators.
 // @Tags users
 // @Produce json
 // @Param id path string true "User ID"
@@ -267,8 +272,12 @@ func (h *UserHandler) requireHumanAdministrator(w http.ResponseWriter, r *http.R
 		return false
 	}
 	method, _ := auth.CurrentAuthMethod(r.Context())
-	if !principal.IsGlobalAdmin() || (method != auth.MethodOIDC && method != auth.MethodHeader) {
+	if !principal.IsGlobalAdmin() || (method != auth.MethodOIDC && method != auth.MethodHeader && method != auth.MethodLocalRecovery) {
 		writeErrorJSON(w, http.StatusForbidden, "forbidden", "active human administrator required")
+		return false
+	}
+	if method == auth.MethodLocalRecovery && r.Method != http.MethodGet && !exactRecoveryOrigin(r, h.publicOrigin) {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin recovery request required")
 		return false
 	}
 	return true
@@ -276,7 +285,7 @@ func (h *UserHandler) requireHumanAdministrator(w http.ResponseWriter, r *http.R
 
 // GetMe godoc
 // @Summary Get current user
-// @Description Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic.
+// @Description Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic. Local recovery sessions report auth_method local_recovery, distinct from native oidc sessions. Recovery credential metadata is not returned.
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.MeEnvelope
@@ -303,6 +312,12 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	response := api.AuthConfigResponse{AuthMode: string(h.authMode)}
+	if h.localRecoveryLogin {
+		url := localRecoveryLoginPath
+		response.LoginURL = &url
+		writeDataJSON(w, http.StatusOK, response)
+		return
+	}
 	if h.authMode == auth.ModeOIDC {
 		url := "/auth/login"
 		response.LoginURL = &url
@@ -360,6 +375,8 @@ func interactiveAuditOrigin(method auth.Method) domain.AuditOrigin {
 	switch method {
 	case auth.MethodOIDC:
 		return domain.AuditOriginOIDC
+	case auth.MethodLocalRecovery:
+		return domain.AuditOriginLocalRecovery
 	case auth.MethodHeader:
 		return domain.AuditOriginTrustedHeader
 	}
@@ -367,6 +384,10 @@ func interactiveAuditOrigin(method auth.Method) domain.AuditOrigin {
 }
 
 func (h *UserHandler) writeUserError(w http.ResponseWriter, err error) {
+	if errors.Is(err, domain.ErrLocalRecoveryState) {
+		writeErrorJSON(w, http.StatusForbidden, "forbidden", "recovery session is not permitted on this operation")
+		return
+	}
 	if errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
 		writeErrorJSON(w, http.StatusConflict, "conflict", "The designated recovery administrator cannot be demoted or disabled.")
 		return

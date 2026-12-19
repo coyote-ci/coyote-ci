@@ -20,11 +20,12 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 			writeErrorJSON(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 			return
 		}
-		if h.authMode != auth.ModeOIDC || hasBearerIdentity(r.Context()) || !principal.IsNativeOIDCSession() || !principal.IsGlobalAdmin() {
+		_, recovery := domain.LocalRecoveryIdentityFromContext(r.Context())
+		if h.authMode != auth.ModeOIDC || hasBearerIdentity(r.Context()) || (!principal.IsNativeOIDCSession() && !recovery) || !principal.IsGlobalAdmin() {
 			writeErrorJSON(w, http.StatusForbidden, "forbidden", "an OIDC administrator session is required")
 			return
 		}
-		if r.Method != http.MethodGet && !sameOrigin(r, h.publicOrigin) {
+		if r.Method != http.MethodGet && ((!recovery && !sameOrigin(r, h.publicOrigin)) || (recovery && !exactRecoveryOrigin(r, h.publicOrigin))) {
 			writeErrorJSON(w, http.StatusForbidden, "forbidden", "same-origin request required")
 			return
 		}
@@ -32,8 +33,12 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 	})
 }
 
+func exactRecoveryOrigin(r *http.Request, origin string) bool {
+	return origin == "https://"+r.Host && len(r.Header.Values("Origin")) == 1 && sameOrigin(r, origin)
+}
+
 // @Summary List active sign-in registrations for onboarding
-// @Description Requires an active native browser-session global administrator. Returns provider kind, authority and first-binding methods, not OAuth credentials.
+// @Description Requires an active native OIDC or local recovery global administrator session. Returns provider kind, authority and first-binding methods, not OAuth credentials. Recovery returns existing durable registration pins and exact_subject only.
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.OIDCOnboardingRegistrationsEnvelope
@@ -41,6 +46,26 @@ func (h *UserHandler) RequireOIDCApprovalAdministrator(next http.Handler) http.H
 // @Router /admin/oidc/registrations [get]
 func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, r *http.Request) {
 	registrations := make([]api.OIDCOnboardingRegistration, 0)
+	if _, recovery := domain.LocalRecoveryIdentityFromContext(r.Context()); recovery {
+		pins, err := h.users.RecoveryOIDCRegistrationPins(r.Context())
+		if err != nil {
+			writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "authentication registrations unavailable")
+			return
+		}
+		for _, pin := range pins {
+			kind := "oidc"
+			switch pin.Issuer {
+			case "https://accounts.google.com":
+				kind = "google"
+			case "urn:coyote:identity:github.com":
+				kind = "github"
+			}
+			registrations = append(registrations, api.OIDCOnboardingRegistration{ID: pin.RegistrationID, Kind: kind, Label: pin.RegistrationID,
+				Issuer: pin.Issuer, Tenant: pin.Tenant, ApprovalMethods: []string{string(domain.OIDCExactSubject)}})
+		}
+		writeDataJSON(w, http.StatusOK, registrations)
+		return
+	}
 	if h.oidcLogin != nil {
 		snapshot, err := h.oidcLogin.Snapshot(r.Context())
 		if err != nil {
@@ -62,7 +87,7 @@ func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, r *http.Reque
 }
 
 // @Summary Inspect a human's pending OIDC first-binding approval
-// @Description Requires an active native OIDC global administrator. Returns a null approval if none is pending.
+// @Description Requires an active native OIDC or local recovery global administrator session. Returns a null approval if none is pending.
 // @Tags users
 // @Produce json
 // @Param id path string true "Human user ID"
@@ -84,7 +109,7 @@ func (h *UserHandler) GetOIDCApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Authorize a human's first OIDC binding
-// @Description Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.
+// @Description Requires an active native OIDC or local recovery global administrator session and same-origin evidence. In recovery, approve only a separate active human global administrator with exact_subject against an existing durable pin. Revoke a conflicting pending approval before replacing it.
 // @Description GitHub supports exact_subject only, with the fixed urn:coyote:identity:github.com issuer and tenant and a canonical positive decimal int64 subject.
 // @Tags users
 // @Accept json
@@ -104,7 +129,7 @@ func (h *UserHandler) SetOIDCApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Revoke a pending OIDC first-binding approval
-// @Description Requires an active native OIDC global administrator and same-origin evidence. Does not remove existing bindings.
+// @Description Requires an active native OIDC or local recovery global administrator session and same-origin evidence. In recovery, revoke only exact_subject approvals for separate human global administrators against existing durable pins. Does not remove existing bindings.
 // @Tags users
 // @Produce json
 // @Param id path string true "Human user ID"

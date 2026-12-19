@@ -1935,6 +1935,30 @@ fieldset legend {
   gap: 8px;
 }
 
+.provider-repair-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 10px 14px;
+  min-width: 0;
+}
+
+.provider-repair-fields > label {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.provider-repair-fields > label > :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+
+.provider-repair-fields > p {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
 .empty-state {
   margin-top: 12px;
 }

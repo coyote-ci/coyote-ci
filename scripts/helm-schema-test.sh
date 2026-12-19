@@ -77,91 +77,46 @@ images:
 EOF
 expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-image.yaml"
 
-cat >"$temp_dir/incomplete-oidc.yaml" <<'EOF'
-auth:
-  oidc:
-    issuerURL: ""
-EOF
-expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/incomplete-oidc.yaml"
-
-cat >"$temp_dir/oidc-providers.yaml" <<'EOF'
-auth:
-  publicURL: https://ci.example.invalid
-  oidc:
-    issuerURL: ""
-    clientID: ""
-    redirectURL: ""
-    providers:
-      - id: google
-        label: Google
-        issuer: https://accounts.google.com
-        client_id: google-client
-        callback_uri: https://ci.example.invalid/auth/callback
-        clientSecret: {name: oidc-login, key: google-secret}
-      - id: custom
-        kind: oidc
-        label: Engineering SSO
-        issuer: https://id.example.invalid/realm
-        client_id: custom-client
-        callback_uri: https://ci.example.invalid/auth/callback/custom
-        clientSecret: {name: oidc-login, key: custom-secret}
-      - id: github
-        kind: github
-        label: GitHub
-        client_id: github-client
-        callback_uri: https://ci.example.invalid/auth/callback/github
-        clientSecret: {name: oidc-login, key: github-secret}
-EOF
-helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" >"$temp_dir/oidc-provider-render.yaml"
-ruby -ryaml -rjson - "$temp_dir/oidc-provider-render.yaml" >"$temp_dir/providers.json" <<'RUBY'
-documents = YAML.load_stream(File.read(ARGV.fetch(0))).compact
-matches = documents.flat_map do |doc|
-  Array(doc.dig("spec", "template", "spec", "containers")).flat_map do |container|
-    Array(container["env"]).select { |env| env.fetch("name").match?(/^OIDC_PROVIDER/) }.map { |env| [container["name"], env] }
-  end
-end
-abort "OIDC provider configuration must appear only in the server" unless matches.map(&:first) == %w[server server server server]
-env = matches.map(&:last).to_h { |entry| [entry.fetch("name"), entry] }
-providers = JSON.parse(env.fetch("OIDC_PROVIDERS").fetch("value"))
-abort "OIDC providers rendered incorrectly" unless providers.map { |provider| provider.fetch("id") } == %w[google custom github]
-abort "provider kinds changed" unless providers.map { |provider| provider["kind"] } == [nil, "oidc", "github"]
-providers.zip(%w[google-secret custom-secret github-secret]).each do |provider, key|
-  abort "expected only a Kubernetes Secret reference" unless !provider.key?("clientSecret") && env.fetch(provider.fetch("client_secret_env")).dig("valueFrom", "secretKeyRef") == {"name" => "oidc-login", "key" => key}
-end
-abort "unused legacy OIDC secret rendered" if File.read(ARGV.fetch(0)).include?("oidc-client-secret")
-puts env.fetch("OIDC_PROVIDERS").fetch("value")
-RUBY
-COYOTE_TEST_HELM_OIDC_PROVIDERS="$(<"$temp_dir/providers.json")" go -C "$repo_root/backend" test -count=1 ./internal/platform/config -run '^TestLoadHelmOIDCProviders$'
-
-directory_args=(--set server.directory.enabled=true --set-string server.directory.googleServiceAccount=directory@project.iam.gserviceaccount.com,server.directory.googleDelegatedAdmin=admin@example.invalid)
-if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" "${directory_args[@]}" --set-string server.directory.registrationID=github >"$temp_dir/github-directory-output" 2>&1; then
-  echo "expected GitHub directory registration selection to fail" >&2
-  exit 1
-fi
-grep -q 'server.directory.registrationID must select an OIDC provider' "$temp_dir/github-directory-output"
-if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" --set server.directory.enabled=false --set-string server.directory.registrationID=github >"$temp_dir/github-directory-output" 2>&1; then
-  echo "expected GitHub directory registration selection to fail when directory reconciliation is disabled" >&2
-  exit 1
-fi
-grep -q 'server.directory.registrationID must select an OIDC provider' "$temp_dir/github-directory-output"
-helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/oidc-providers.yaml" "${directory_args[@]}" --set-string server.directory.registrationID=google >/dev/null
-
-for setting in 'issuer: https://github.com' 'scopes: ""' 'google_hosted_domain: example.invalid' 'directory_tenant_id: C123' 'client_secret_file: /run/secret'; do
-  awk -v setting="$setting" '{ print; if ($0 ~ /kind: github/) print "        " setting }' "$temp_dir/oidc-providers.yaml" >"$temp_dir/invalid-github.yaml"
-  expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-github.yaml"
+auth_render() {
+  helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" "$@"
+}
+non_native='auth.localRecoverySecret.name=,auth.localRecoverySecret.key=,secrets.session=,secrets.existingSecrets.session.name=,secrets.existingSecrets.session.key=,applicationConfiguration.mode=,applicationConfiguration.epoch=,auth.publicURL='
+keyring='applicationConfiguration.keyringSecret.name=coyote-keyring,applicationConfiguration.keyringSecret.key=keyring.yaml'
+for scenario in application deployment recovery recovery-no-keyring header disabled; do
+  case "$scenario" in
+    application|recovery) mode=$scenario; args=(--set-string "applicationConfiguration.mode=$scenario,applicationConfiguration.epoch=2,$keyring"); native=1; encrypted=1 ;;
+    deployment|recovery-no-keyring) mode=${scenario%-no-keyring}; args=(--set-string "applicationConfiguration.mode=$mode"); native=1; encrypted=0 ;;
+    header|disabled) mode=; args=(--set-string "auth.mode=$scenario,$non_native"); native=0; encrypted=0 ;;
+  esac
+  [[ $scenario != header ]] || args+=(--set-string 'auth.bootstrapAdminEmails=operator@example.invalid')
+  auth_render "${args[@]}" >"$temp_dir/auth-render.yaml"
+  auth_mode=$scenario
+  [[ $native == 0 ]] || auth_mode=oidc
+  grep -Fxq "  AUTH_MODE: \"$auth_mode\"" "$temp_dir/auth-render.yaml"
+  grep -Fxq "  COYOTE_APPLICATION_CONFIG_MODE: \"$mode\"" "$temp_dir/auth-render.yaml"
+  if grep -Eq 'OIDC_(CLIENT_SECRET|PROVIDERS|ISSUER_URL)|SESSION_COOKIE_SECURE|password_hash:' "$temp_dir/auth-render.yaml"; then
+    echo "unexpected retired input or inline recovery credential in $scenario" >&2; exit 1
+  fi
+  awk -v native="$native" -v encrypted="$encrypted" '
+    /^---/ {server=0}
+    /^  name: coyote-server$/ {server=1}
+    /COYOTE_LOCAL_AUTH_RECOVERY_FILE|COYOTE_APPLICATION_CONFIG_KEYRING_FILE|application-auth-files|path: (recovery|keyring).yaml/ {if (!server) exit 2}
+    /name: COYOTE_LOCAL_AUTH_RECOVERY_FILE, value: .*recovery.yaml/ {recovery++}
+    /name: COYOTE_APPLICATION_CONFIG_KEYRING_FILE, value: .*keyring.yaml/ {keyring++}
+    /name: SESSION_SECRET_FILE/ {session++}
+    /application-auth-files, mountPath: .*readOnly: true/ {mount++}
+    /path: recovery.yaml/ {recoveryProjection++}
+    /path: keyring.yaml/ {keyringProjection++}
+    END {if (recovery!=native || session!=native || keyring!=encrypted || mount!=native || recoveryProjection!=native || keyringProjection!=encrypted) exit 1}
+  ' "$temp_dir/auth-render.yaml"
 done
-for replacement in 's|kind: github|kind: unknown|' 's|/auth/callback/github$|/auth/callback/unrelated|' '/client_id: github-client/d' '/key: github-secret/d' 's|id: github|id: ""|'; do
-  sed "$replacement" "$temp_dir/oidc-providers.yaml" >"$temp_dir/invalid-github.yaml"
-  expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-github.yaml"
+for invalid in 'auth.oidc.issuerURL=https://issuer.example.invalid' 'secrets.oidcClient=retired' \
+  'auth.mode=header' 'auth.bootstrapAdminEmails=operator@example.invalid' 'auth.publicURL=http://ci.example.invalid' \
+  'auth.localRecoverySecret.key=' 'applicationConfiguration.mode=application' 'applicationConfiguration.mode=recovery,applicationConfiguration.epoch='; do
+  if auth_render --set-string "$invalid" >"$temp_dir/invalid-auth.log" 2>&1; then
+    echo "unexpected successful template with $invalid" >&2; exit 1
+  fi
 done
-sed -e 's|/auth/callback$|/auth/callback/google|' -e 's|/auth/callback/github$|/auth/callback|' "$temp_dir/oidc-providers.yaml" >"$temp_dir/invalid-github.yaml"
-expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "$control_values" "$temp_dir/invalid-github.yaml"
-sed 's|/auth/callback/custom$|/auth/callback|' "$temp_dir/oidc-providers.yaml" >"$temp_dir/duplicate-callback.yaml"
-if helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/duplicate-callback.yaml" >"$temp_dir/duplicate-callback-output" 2>&1; then
-  echo "expected duplicate OIDC callback validation failure" >&2
-  exit 1
-fi
-grep -q 'duplicate OIDC registration ID, issuer or callback URI' "$temp_dir/duplicate-callback-output"
 
 helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" >"$temp_dir/credential-defaults.yaml"
 helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" \
@@ -230,6 +185,7 @@ expect_template_failure coyote-ci "$repo_root/deploy/helm/coyote-ci" coyote-ci "
 cat >"$temp_dir/disabled-auth-mcp.yaml" <<'EOF'
 auth:
   mode: disabled
+  localRecoverySecret: {name: "", key: ""}
 mcp:
   enabled: true
 images:
@@ -450,7 +406,7 @@ config = resource(control, "ConfigMap", "coyote-control-plane").fetch("data")
   abort "#{key} is not persistent" unless config.fetch(key).start_with?(mount["mountPath"] + "/")
 end
 references = pod.fetch("volumes").find { |entry| entry["name"] == "control-plane-secrets" }.dig("projected", "sources")
-abort "server must project four selected keys" unless references.length == 4 && references.all? { |entry| entry.dig("secret", "items").length == 1 }
+abort "server must project three shared keys" unless references.length == 3 && references.all? { |entry| entry.dig("secret", "items").length == 1 }
 database = references.find { |entry| entry.dig("secret", "name") == "coyote-database" }
 abort "database Secret selection incorrect" unless database.dig("secret", "items") == [{"key" => "url", "path" => "database-url"}]
 
@@ -487,7 +443,7 @@ abort "incorrect execution profile catalog" unless configured_catalog.map { |val
   [{"large" => profile.merge("project_ids" => ["00000000-0000-0000-0000-000000000000"])}, "not"]
 ].each { |invalid, message| render(root, overrides: {"execution" => {"profiles" => invalid}}, failure: message) }
 
-%w[databaseUrl workspaceHelperCapability oidcClient session].each do |key|
+%w[databaseUrl workspaceHelperCapability session].each do |key|
   %w[name key].each do |field|
     render(root, overrides: {"secrets" => {"existingSecrets" => {key => {field => ""}}}}, failure: "requires name and key")
   end

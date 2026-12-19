@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,9 +14,120 @@ import (
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
+	"github.com/google/uuid"
 )
 
 const testAuthRecoveryPassword = "a local recovery passphrase"
+
+func TestAuthRecoveryNativeStartupAndCommandsPostgres(t *testing.T) {
+	db, replica, dsn := applicationTestDatabases(t)
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "descriptor.yaml")
+	t.Setenv("DATABASE_URL", dsn)
+	t.Setenv("DATABASE_URL_FILE", "")
+	t.Setenv("COYOTE_LOCAL_AUTH_RECOVERY_FILE", path)
+	t.Setenv("COYOTE_APPLICATION_CONFIG_MODE", "recovery")
+	t.Setenv("COYOTE_APPLICATION_CONFIG_EPOCH", "1")
+	principal := uuid.New()
+	hash, err := auth.HashRecoveryPassword([]byte(testAuthRecoveryPassword))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := func(generation int, username string) {
+		t.Helper()
+		data := fmt.Appendf(nil, "administrator_id: %s\nusername: %s\npassword_hash: '%s'\ngeneration: %d\n", principal, username, hash, generation)
+		if writeErr := os.WriteFile(path, data, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	start := func() (nativeAuthentication, error) {
+		users := postgres.NewUserRepository(replica)
+		return configureNativeAuthentication(ctx, config.Config{PublicURL: "https://ci.example"}, replica, users,
+			service.NewUserService(users), postgres.NewOIDCLoginRepository(replica))
+	}
+	requireStartupError := func(message string) {
+		t.Helper()
+		if configured, startErr := start(); startErr == nil || !strings.Contains(startErr.Error(), message) || configured.login != nil || configured.recovery != nil {
+			t.Fatalf("startup did not fail closed for %q: %v", message, startErr)
+		}
+	}
+	t.Setenv("COYOTE_APPLICATION_CONFIG_MODE", "invalid")
+	requireStartupError("invalid application configuration deployment policy")
+	t.Setenv("COYOTE_APPLICATION_CONFIG_MODE", "recovery")
+	requireStartupError("invalid local authentication recovery descriptor")
+	mount(1, "recovery")
+	requireStartupError("not initialized or does not match")
+	if applyErr := dispatchAuthRecoveryCommand(ctx, []string{"apply-generation"}, nil); !errors.Is(applyErr, domain.ErrLocalRecoveryNotInitialized) {
+		t.Fatalf("apply before initialization: %v", applyErr)
+	}
+	t.Setenv("DATABASE_URL_FILE", filepath.Join(t.TempDir(), "missing-db-url"))
+	if initErr := dispatchAuthRecoveryCommand(ctx, []string{"initialize"}, nil); !errors.Is(initErr, errAuthRecoveryDatabase) {
+		t.Fatalf("unavailable database configuration: %v", initErr)
+	}
+	t.Setenv("DATABASE_URL_FILE", "")
+	if initErr := dispatchAuthRecoveryCommand(ctx, []string{"initialize"}, nil); initErr != nil {
+		t.Fatal(initErr)
+	}
+	configured, err := start()
+	if err != nil || configured.recovery == nil || !configured.disableOrdinaryOIDC || configured.providers == nil || configured.login == nil {
+		t.Fatalf("startup did not enable only local recovery: %v", err)
+	}
+	if providers := configured.login.Providers(); len(providers) != 0 {
+		t.Fatalf("recovery startup exposed ordinary providers: %+v", providers)
+	}
+	identity, err := configured.recovery.Login(ctx, "recovery", []byte(testAuthRecoveryPassword), uuid.NewString())
+	if err != nil || identity.CredentialGeneration != 1 {
+		t.Fatalf("first generation login: %v", err)
+	}
+	mount(2, "rotated")
+	requireStartupError("not initialized or does not match")
+	if applyErr := dispatchAuthRecoveryCommand(ctx, []string{"apply-generation"}, nil); applyErr != nil {
+		t.Fatal(applyErr)
+	}
+	if _, staleErr := configured.recovery.Login(ctx, "recovery", []byte(testAuthRecoveryPassword), uuid.NewString()); !errors.Is(staleErr, service.ErrLocalRecoveryAuthentication) {
+		t.Fatalf("running replica accepted old credentials: %v", staleErr)
+	}
+	configured, err = start()
+	if err != nil || configured.recovery == nil {
+		t.Fatalf("new descriptor did not start recovery: %v", err)
+	}
+	identity, err = configured.recovery.Login(ctx, "rotated", []byte(testAuthRecoveryPassword), uuid.NewString())
+	if err != nil || identity.CredentialGeneration != 2 {
+		t.Fatalf("new generation login: %v", err)
+	}
+	actor := domain.AuthProviderAdministrator{ID: identity.UserID, Generation: identity.AuthGeneration, RecoveryGeneration: identity.CredentialGeneration}
+	targetID := uuid.NewString()
+	now := time.Now()
+	if _, createErr := postgres.NewUserRepository(db).Create(ctx, domain.User{ID: targetID, Email: "operator@example.test",
+		GlobalRole: domain.GlobalRoleAdmin, CreatedAt: now, UpdatedAt: now}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	keyring := filepath.Join(t.TempDir(), "keyring.json")
+	if writeErr := os.WriteFile(keyring, []byte(`{"version":1,"write_key_id":"new","keys":{"new":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}`), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	t.Setenv("COYOTE_APPLICATION_CONFIG_KEYRING_FILE", keyring)
+	request := service.AuthProviderVerificationRequest{Kind: "repair_catalog",
+		Providers:      []domain.AuthProviderSettings{{ID: "github", Label: "GitHub.com", Kind: "github", ClientID: "synthetic"}},
+		Replacements:   map[string][]byte{"github": []byte("replacement")},
+		RecoveryTarget: &domain.AuthProviderRecoveryTarget{ID: targetID, RegistrationID: "github", Issuer: "urn:coyote:identity:github.com", Subject: "42"}}
+	if candidate, createErr := configured.providers.Create(domain.WithLocalRecoveryIdentity(ctx, identity), actor, request); createErr != nil || candidate.State != "pending" {
+		t.Fatalf("production wiring did not stage a valid candidate: %v", createErr)
+	}
+	t.Setenv("COYOTE_APPLICATION_CONFIG_MODE", "application")
+	configured, err = start()
+	if err != nil || configured.recovery != nil || configured.disableOrdinaryOIDC || configured.login == nil {
+		t.Fatalf("application policy did not disable local recovery: %v", err)
+	}
+	if _, renameErr := db.ExecContext(ctx, `ALTER TABLE oidc_login_requests RENAME TO inaccessible_oidc_login_requests`); renameErr != nil {
+		t.Fatal(renameErr)
+	}
+	requireStartupError("could not verify OIDC login request storage")
+}
 
 func TestAuthRecoveryCommandWritesProtectedHash(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "recovery.phc")
@@ -229,22 +341,32 @@ func TestAuthRecoveryServerDispatch(t *testing.T) {
 		return
 	}
 	output := filepath.Join(t.TempDir(), "recovery.phc")
+	const retiredValue = "synthetic-retired-config-value"
 	for _, tc := range []struct {
 		name string
 		args []string
 		want string
+		env  []string
 	}{
-		{"offline usage", []string{"auth-recovery", "initialize"}, errAuthRecoveryUsage.Error()},
-		{"offline terminal required", []string{"auth-recovery", "hash", "--output", output}, errAuthRecoveryTerminal.Error()},
-		{"ordinary startup", nil, "invalid execution profile catalog"},
+		{name: "offline usage", args: []string{"auth-recovery", "initialize", "bad-option"}, want: errAuthRecoveryUsage.Error()},
+		{name: "offline terminal required", args: []string{"auth-recovery", "hash", "--output", output}, want: errAuthRecoveryTerminal.Error()},
+		{name: "initialize requires descriptor", args: []string{"auth-recovery", "initialize"}, want: "invalid local authentication recovery descriptor"},
+		{name: "upgrade requires descriptor", args: []string{"auth-recovery", "initialize", "--upgrade"}, want: "invalid local authentication recovery descriptor"},
+		{name: "generation requires descriptor", args: []string{"auth-recovery", "apply-generation"}, want: "invalid local authentication recovery descriptor"},
+		{name: "ordinary startup", want: "invalid execution profile catalog"},
+		{name: "unknown auth mode", want: "AUTH_MODE must be", env: []string{"AUTH_MODE=" + retiredValue}},
+		{name: "retired auth configuration", want: "OIDC_CLIENT_SECRET is no longer supported", env: []string{"AUTH_MODE=oidc", "OIDC_CLIENT_SECRET=" + retiredValue}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			childArgs := append([]string{"-test.run=^TestAuthRecoveryServerDispatch$", "--", "auth-recovery-test-child"}, tc.args...)
 			child := exec.CommandContext(ctx, os.Args[0], childArgs...)
-			child.Env = append(os.Environ(), "COYOTE_EXECUTION_PROFILES_JSON={")
+			child.Env = append([]string{"AUTH_MODE=disabled", "COYOTE_EXECUTION_PROFILES_JSON={", "COYOTE_LOCAL_AUTH_RECOVERY_FILE="}, tc.env...)
 			output, err := child.CombinedOutput()
+			if strings.Contains(string(output), retiredValue) {
+				t.Fatal("startup exposed the retired configuration value")
+			}
 			if err == nil || !strings.Contains(string(output), tc.want) {
 				t.Fatalf("unexpected dispatch result: error=%v, output=%s", err, output)
 			}

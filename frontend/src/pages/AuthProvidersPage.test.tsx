@@ -57,7 +57,6 @@ const catalog: ManagedAuthProviderCatalog = {
   revision: 25,
   can_write: true,
   activation_only: false,
-  recovery: { configured: true, provider_id: "recovery" },
 };
 const verification: AuthProviderVerification = {
   id: operationID,
@@ -86,6 +85,18 @@ const administrator: AuthContextValue = {
   logout: vi.fn(),
   refreshCurrentUser: vi.fn(),
 };
+const recoverySession: AuthContextValue = {
+  ...administrator,
+  authMethod: "local_recovery",
+};
+const externalUser = {
+  id: "external-admin",
+  email: "external@example.test",
+  status: "active",
+  global_role: "admin",
+};
+const githubIssuer = "urn:coyote:identity:github.com";
+const usersPath = "/api/users?status=active";
 
 function data(value: unknown, status = 200) {
   return Response.json({ data: value }, { status });
@@ -132,7 +143,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function mount(entry = path) {
+function mount(entry = path, initialAuth = administrator) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -149,10 +160,11 @@ function mount(entry = path) {
       </QueryClientProvider>
     );
   }
-  const view = render(tree(administrator));
+  const view = render(tree(initialAuth));
   return {
     client,
     router,
+    unmount: view.unmount,
     identity: (auth: AuthContextValue) => view.rerender(tree(auth)),
   };
 }
@@ -291,7 +303,6 @@ describe("authentication provider management", () => {
       mount();
       await loaded();
       expect(screen.getByText("This catalog is read-only.")).toBeVisible();
-      expect(screen.getByText("Configured (recovery)")).toBeVisible();
       expect(screen.getAllByText("Not reported")).toHaveLength(2);
       expect(screen.queryByText(google.callback_url!)).not.toBeInTheDocument();
       expect(
@@ -741,6 +752,7 @@ describe("authentication provider management", () => {
       view.client
         .getQueryCache()
         .getAll()
+        .filter((query) => query.state.status === "success")
         .map((query) => query.queryKey[1]),
     ).toEqual(["new-admin", "new-admin"]);
     view.identity({ ...administrator, isGlobalAdmin: false });
@@ -748,5 +760,412 @@ describe("authentication provider management", () => {
       "active native OIDC global administrator",
     );
     expect(view.client.getQueryCache().getAll()).toEqual([]);
+  });
+});
+
+describe("provider catalog repair in a local recovery session", () => {
+  beforeEach(() => {
+    effective = { ...catalog, mode: "recovery" };
+    proof = {
+      ...verification,
+      state: "pending",
+      providers: { github: "pending", company: "pending" },
+      admin_match_required: true,
+      admin_match_satisfied: false,
+      publication_eligible: false,
+    };
+    endpoint = (url) =>
+      url === usersPath
+        ? data({
+            users: [
+              externalUser,
+              administrator.currentUser,
+              {
+                ...externalUser,
+                id: "inactive",
+                email: "inactive@example.test",
+                status: "inactive",
+              },
+              {
+                ...externalUser,
+                id: "non-admin",
+                email: "user@example.test",
+                global_role: "user",
+              },
+            ],
+          })
+        : undefined;
+  });
+
+  async function openRepair() {
+    await loaded();
+    click("Repair provider catalog");
+    await screen.findByRole("option", { name: externalUser.email });
+  }
+
+  function target(subject = "9007199254740993", issuer = githubIssuer) {
+    fill("External administrator", externalUser.id);
+    fill("Target registration", "github");
+    fill("Exact administrator issuer", issuer);
+    fill("Exact administrator subject", subject);
+  }
+
+  it("replaces a complete ordered catalog and resumes proof in the same tab without resupplying secrets", async () => {
+    const view = mount(path, recoverySession);
+    expect(
+      await screen.findByText(/coordinated operator rollout/),
+    ).toHaveTextContent(/first ordinary sign-in/);
+    expect(fetch.mock.calls.some(([url]) => url === usersPath)).toBe(false);
+    await openRepair();
+    expect(
+      screen.queryByRole("option", { name: administrator.currentUser?.email }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "inactive@example.test" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "user@example.test" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Replace client secret")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Retire github" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Add provider" }),
+    ).not.toBeInTheDocument();
+    const googleRow = () =>
+      within(screen.getByRole("group", { name: "Edit google" }));
+    const githubRow = () =>
+      within(screen.getByRole("group", { name: "Edit github" }));
+    fill("Client secret", "first-secret", googleRow());
+    click("Stage candidate");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Enter a valid client secret for github.",
+    );
+    expect(googleRow().getByLabelText("Client secret")).toHaveValue("");
+    expect(bodies("POST")).toEqual([]);
+
+    click("Move provider 2 up");
+    click("Move provider 1 down");
+    click("Move provider 2 up");
+    click("Remove provider 2");
+    click("Add another provider");
+    const newRow = within(
+      screen.getByRole("group", { name: "Provider registration" }),
+    );
+    fill("Provider type", "oidc", newRow);
+    registration("company", "Company SSO", newRow);
+    fill("Issuer", "https://company.example.test", newRow);
+    fill("Client secret", "github-replacement", githubRow());
+    target("github-handle");
+    click("Stage candidate");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "canonical numeric GitHub account ID",
+    );
+    expect(newRow.getByLabelText("Client secret")).toHaveValue("");
+    fill("Exact administrator subject", "9007199254740993");
+    fill("Client secret", "company-replacement", newRow);
+    fill("Client secret", "github-replacement", githubRow());
+    click("Stage candidate");
+
+    expect(
+      await screen.findByText(
+        /must prove the exact intended external administrator/,
+      ),
+    ).toBeVisible();
+    expect(bodies("POST")).toEqual([
+      {
+        kind: "repair_catalog",
+        expected_revision: 25,
+        providers: [
+          {
+            id: "github",
+            kind: "github",
+            label: "GitHub",
+            client_id: "github-client",
+          },
+          {
+            id: "company",
+            kind: "oidc",
+            label: "Company SSO",
+            client_id: "company-client",
+            issuer: "https://company.example.test",
+          },
+        ],
+        credentials: {
+          github: { action: "replace", client_secret: "github-replacement" },
+          company: { action: "replace", client_secret: "company-replacement" },
+        },
+        target: {
+          user_id: externalUser.id,
+          registration_id: "github",
+          issuer: githubIssuer,
+          subject: "9007199254740993",
+        },
+      },
+    ]);
+    expect(view.client.getMutationCache().getAll()).toEqual([]);
+    const privateState = JSON.stringify([
+      view.client.getQueriesData({}),
+      window.localStorage,
+      window.sessionStorage,
+    ]);
+    expect(privateState).not.toMatch(/github-replacement|company-replacement/);
+    expect(view.router.state.location).toMatchObject({
+      pathname: path,
+      hash: "",
+      search: "",
+    });
+    expect(button("Publish candidate")).toBeDisabled();
+    const assign = vi.fn();
+    vi.stubGlobal("location", { assign });
+    click("Verify github");
+    await waitFor(() =>
+      expect(assign).toHaveBeenCalledExactlyOnceWith(
+        "https://issuer.example.test/oauth?state=opaque",
+      ),
+    );
+    expect(fetch.mock.calls).toContainEqual([
+      `${verificationPath}/providers/github/authorize`,
+      expect.objectContaining({ method: "POST", credentials: "include" }),
+    ]);
+    view.unmount();
+
+    proof = {
+      ...proof,
+      state: "verified",
+      providers: { github: "verified", company: "verified" },
+      admin_match_satisfied: true,
+      publication_eligible: true,
+    };
+    const resumed = mount(
+      `${path}#verification=${operationID}`,
+      recoverySession,
+    );
+    expect(
+      await screen.findByText(
+        "The intended external administrator identity matched.",
+      ),
+    ).toBeVisible();
+    expect(resumed.router.state.location.hash).toBe("");
+    expect(screen.queryByLabelText("Client secret")).not.toBeInTheDocument();
+    expect(bodies("POST")).toHaveLength(1);
+    expect(bodies("PATCH")).toEqual([]);
+
+    confirm.mockReturnValueOnce(false);
+    click("Publish candidate");
+    expect(bodies("PATCH")).toEqual([]);
+    proof = { ...proof, publication_eligible: false };
+    click("Publish candidate");
+    expect(
+      await screen.findByText("Not eligible for publication."),
+    ).toBeVisible();
+    expect(bodies("PATCH")).toEqual([]);
+    proof = { ...proof, publication_eligible: true };
+    click("Refresh verification");
+    await screen.findByText("Eligible for publication.");
+    click("Publish candidate");
+    expect(
+      await screen.findByText(/published. Ordinary OAuth remains disabled/),
+    ).toBeVisible();
+    expect(bodies("PATCH")).toEqual([
+      {
+        kind: "publish_verified",
+        expected_revision: 25,
+        verification_id: operationID,
+      },
+    ]);
+  });
+
+  it.each(["unavailable", "malformed"] as const)(
+    "blocks repair when the catalog is %s rather than assuming an empty catalog",
+    async (state) => {
+      endpoint = (url) =>
+        url === root
+          ? state === "unavailable"
+            ? failure(503, "unavailable")
+            : data({ ...effective, revision: undefined })
+          : undefined;
+      mount(path, recoverySession);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "catalog is unavailable",
+      );
+      expect(
+        screen.queryByText("No provider registrations."),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Repair provider catalog" }),
+      ).not.toBeInTheDocument();
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([root]);
+    },
+  );
+
+  it("configures and publishes the initial verified catalog in deployment mode", async () => {
+    effective = {
+      ...effective,
+      providers: [],
+      owner: "deployment",
+      mode: "deployment",
+      can_write: true,
+      revision: null,
+    };
+    proof = {
+      ...proof,
+      expected_revision: 0,
+      providers: { github: "pending" },
+    };
+    const readUsers = endpoint;
+    endpoint = (url, options) => {
+      if (url === root && options.method === "PATCH") {
+        effective = {
+          ...effective,
+          owner: "application",
+          revision: 1,
+          providers: [github],
+          default_provider_id: github.id,
+        };
+        return data(effective);
+      }
+      return readUsers(url, options);
+    };
+    mount(path, recoverySession);
+    await openRepair();
+    fill("Provider type", "github");
+    registration("github", "GitHub.com");
+    target("42", "https://github.com");
+    click("Stage candidate");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Enter the exact issuer",
+    );
+    expect(bodies("POST")).toEqual([]);
+    fill("Client secret", "synthetic-secret");
+    fill("Exact administrator issuer", githubIssuer);
+    click("Stage candidate");
+    expect(
+      await screen.findByRole("heading", { name: "Candidate verification" }),
+    ).toBeVisible();
+    expect(bodies("POST")).toEqual([
+      {
+        kind: "repair_catalog",
+        expected_revision: 0,
+        providers: [
+          {
+            id: "github",
+            kind: "github",
+            label: "GitHub.com",
+            client_id: "github-client",
+          },
+        ],
+        credentials: {
+          github: { action: "replace", client_secret: "synthetic-secret" },
+        },
+        target: {
+          user_id: externalUser.id,
+          registration_id: "github",
+          issuer: githubIssuer,
+          subject: "42",
+        },
+      },
+    ]);
+    expect(button("Publish candidate")).toBeDisabled();
+
+    proof = {
+      ...proof,
+      state: "verified",
+      providers: { github: "verified" },
+      admin_match_satisfied: true,
+      publication_eligible: true,
+    };
+    click("Refresh verification");
+    await screen.findByText("Eligible for publication.");
+    expect(bodies("PATCH")).toEqual([]);
+
+    click("Publish candidate");
+    expect(
+      await screen.findByText(/published. Ordinary OAuth remains disabled/),
+    ).toBeVisible();
+    expect(await screen.findByText("1")).toBeVisible();
+    expect(screen.getByText("deployment")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Edit github" }),
+    ).not.toBeInTheDocument();
+    expect(bodies("PATCH")).toEqual([
+      {
+        kind: "publish_verified",
+        expected_revision: 0,
+        verification_id: operationID,
+      },
+    ]);
+  });
+
+  it.each([
+    ["server reports read-only", recoverySession, false],
+    ["session is native OIDC", administrator, true],
+  ] as const)(
+    "blocks deployment catalog writes when the %s",
+    async (_, auth, canWrite) => {
+      effective = { ...effective, mode: "deployment", can_write: canWrite };
+      mount(path, auth);
+      await loaded();
+      expect(screen.getByText("This catalog is read-only.")).toBeVisible();
+      expect(
+        screen.queryByRole("button", {
+          name: /Repair provider catalog|Edit github/,
+        }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("ignores pending repair state after a provenance change and requires a new revision after a conflict", async () => {
+    const readUsers = endpoint;
+    let finishStage: (response: Response) => void = () => undefined;
+    endpoint = (url, options) =>
+      url === `${root}/verifications`
+        ? new Promise((resolve) => {
+            finishStage = resolve;
+          })
+        : readUsers(url, options);
+    const view = mount(path, recoverySession);
+    await openRepair();
+    target();
+    screen
+      .getAllByLabelText("Client secret")
+      .forEach((input) =>
+        fireEvent.change(input, { target: { value: "synthetic-secret" } }),
+      );
+    click("Stage candidate");
+    view.identity(administrator);
+    await act(() => finishStage(data(proof, 201)));
+    expect(
+      screen.queryByRole("heading", { name: "Candidate verification" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Client secret")).not.toBeInTheDocument();
+    expect(
+      view.client.getQueriesData({
+        queryKey: ["auth-provider-admin", "admin", "local_recovery"],
+      }),
+    ).toEqual([]);
+
+    endpoint = (url, options) => {
+      if (url === `${root}/verifications`) {
+        effective = { ...effective, revision: 26 };
+        return failure(409, "auth_provider_conflict");
+      }
+      return readUsers(url, options);
+    };
+    view.identity(recoverySession);
+    await openRepair();
+    target();
+    screen
+      .getAllByLabelText("Client secret")
+      .forEach((input) =>
+        fireEvent.change(input, { target: { value: "synthetic-secret" } }),
+      );
+    click("Stage candidate");
+    expect(await screen.findByText("26")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("retry explicitly");
+    expect(screen.queryByText(/synthetic-secret/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Client secret")).not.toBeInTheDocument();
+    expect(bodies("PATCH")).toEqual([]);
   });
 });

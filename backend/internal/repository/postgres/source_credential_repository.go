@@ -24,6 +24,9 @@ func NewAuditedSourceCredentialRepository(db *sql.DB) *SourceCredentialRepositor
 }
 
 func (r *SourceCredentialRepository) Create(ctx context.Context, credential domain.SourceCredential) (domain.SourceCredential, error) {
+	if guardErr := rejectLocalRecoveryCredentialWrite(ctx, domain.AuditActor{}); guardErr != nil {
+		return domain.SourceCredential{}, guardErr
+	}
 	if !r.requireAudit {
 		return insertSourceCredential(ctx, r.db, credential)
 	}
@@ -104,6 +107,9 @@ func (r *SourceCredentialRepository) GetByID(ctx context.Context, id string) (do
 }
 
 func (r *SourceCredentialRepository) Update(ctx context.Context, credential domain.SourceCredential) (domain.SourceCredential, error) {
+	if guardErr := rejectLocalRecoveryCredentialWrite(ctx, domain.AuditActor{}); guardErr != nil {
+		return domain.SourceCredential{}, guardErr
+	}
 	if !r.requireAudit {
 		return updateSourceCredential(ctx, r.db, credential)
 	}

@@ -353,6 +353,8 @@ func TestAPITokenRepository_Create(t *testing.T) {
 			if tc.expectErr != nil && tc.queryErr == nil {
 				mock.ExpectRollback()
 			} else {
+				mock.ExpectQuery("SELECT EXISTS .*local_auth_recovery").WithArgs(token.UserID).
+					WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 				expect := mock.ExpectQuery("INSERT INTO api_tokens").
 					WithArgs(token.ID, token.UserID, token.Name, `["build:read","build:logs"]`, token.TokenHash, token.TokenPrefix, token.ExpiresAt, token.LastUsedAt, token.RevokedAt, token.CreatedAt, token.UpdatedAt)
 				if tc.queryErr != nil {

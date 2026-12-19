@@ -62,7 +62,7 @@ func newRESTOperationPolicies() operationPolicies {
 	}}
 	for method, patterns := range map[string][]string{
 		nethttp.MethodGet: {
-			"/health", "/healthz", "/auth/login", "/auth/callback", "/api/health", "/api/healthz",
+			"/health", "/healthz", "/auth/login", "/api/health", "/api/healthz",
 			"/auth/login/{registrationID}", "/auth/callback/{registrationID}",
 			"/api/auth/config", "/api/public/projects", "/api/public/projects/{slug}",
 			"/api/public/projects/{slug}/builds", "/api/public/projects/{slug}/builds/{buildID}",
@@ -160,6 +160,10 @@ func (router *operationRouter) patOperationKey(r *nethttp.Request) operationKey 
 func (router *operationRouter) logAccess(next nethttp.Handler) nethttp.Handler {
 	ordinary := middleware.Logger(next)
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if r.URL.Path == "/auth/recovery" || strings.HasPrefix(r.URL.Path, "/auth/recovery/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if !humanBearerAttempt(r) && r.URL.Path != "/auth/callback" && !strings.HasPrefix(r.URL.Path, "/auth/callback/") {
 			ordinary.ServeHTTP(w, r)
 			return
@@ -242,7 +246,17 @@ func (router *operationRouter) authorizePATDispatch(next nethttp.Handler) nethtt
 }
 
 func (router *operationRouter) authenticateInteractive(next nethttp.Handler) nethttp.Handler {
-	protected := router.authMiddleware(next)
+	protected := router.authMiddleware(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if method, _ := auth.CurrentAuthMethod(r.Context()); method == auth.MethodLocalRecovery {
+			w.Header().Set("Cache-Control", "no-store")
+			key := operationKey{r.Method, strings.TrimSuffix(router.Find(chi.NewRouteContext(), r.Method, r.URL.Path), "/")}
+			if _, allowed := localRecoveryOperations[key]; !allowed || r.URL.RawPath != "" || path.Clean(r.URL.Path) != strings.TrimSuffix(r.URL.Path, "/") {
+				writePATPolicyError(w, nethttp.StatusForbidden, "forbidden", "recovery session is not permitted on this operation")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	}))
 	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
 		if authorized, _ := r.Context().Value(authorizedPATDispatchKey{}).(bool); authorized {
 			next.ServeHTTP(w, r)
@@ -250,6 +264,27 @@ func (router *operationRouter) authenticateInteractive(next nethttp.Handler) net
 		}
 		protected.ServeHTTP(w, r)
 	})
+}
+
+var localRecoveryOperations = map[operationKey]struct{}{
+	{nethttp.MethodGet, "/api/me"}:                                                                         {},
+	{nethttp.MethodGet, "/api/users"}:                                                                      {},
+	{nethttp.MethodPost, "/api/users"}:                                                                     {},
+	{nethttp.MethodGet, "/api/users/{id}"}:                                                                 {},
+	{nethttp.MethodPatch, "/api/users/{id}"}:                                                               {},
+	{nethttp.MethodPost, "/api/users/{id}/disable"}:                                                        {},
+	{nethttp.MethodPost, "/api/users/{id}/reactivate"}:                                                     {},
+	{nethttp.MethodGet, "/api/admin/oidc/registrations"}:                                                   {},
+	{nethttp.MethodGet, "/api/users/{id}/oidc-approval"}:                                                   {},
+	{nethttp.MethodPut, "/api/users/{id}/oidc-approval"}:                                                   {},
+	{nethttp.MethodDelete, "/api/users/{id}/oidc-approval"}:                                                {},
+	{nethttp.MethodGet, "/api/admin/auth/providers"}:                                                       {},
+	{nethttp.MethodPatch, "/api/admin/auth/providers"}:                                                     {},
+	{nethttp.MethodGet, "/api/admin/auth/providers/revisions"}:                                             {},
+	{nethttp.MethodPost, "/api/admin/auth/providers/verifications"}:                                        {},
+	{nethttp.MethodGet, "/api/admin/auth/providers/verifications/{id}"}:                                    {},
+	{nethttp.MethodPost, "/api/admin/auth/providers/verifications/{id}/providers/{provider_id}/authorize"}: {},
+	{nethttp.MethodPost, "/auth/callback/{registrationID}"}:                                                {},
 }
 
 func writePATPolicyError(w nethttp.ResponseWriter, status int, code, message string) {

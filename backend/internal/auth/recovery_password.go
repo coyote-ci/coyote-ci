@@ -21,7 +21,9 @@ func HashRecoveryPassword(password []byte) (string, error) {
 		return "", errRecoveryPasswordLength
 	}
 	var salt [config.RecoveryPasswordSaltBytes]byte
-	_, _ = rand.Read(salt[:])
+	if _, err := rand.Read(salt[:]); err != nil {
+		return "", err
+	}
 	digest := deriveRecoveryDigest(password, salt[:])
 	return config.FormatRecoveryPasswordHash(salt, [config.RecoveryPasswordDigestBytes]byte(digest)), nil
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -45,6 +46,67 @@ type oidcLoginProvider struct {
 	build         func(context.Context) (loginProvider, error)
 }
 
+const maxCachedOIDCAdapters = 32
+
+type oidcAdapterKey struct {
+	registrationID string
+	revision       [32]byte
+}
+
+type oidcAdapterBuild struct {
+	done    chan struct{}
+	adapter loginProvider
+	err     error
+}
+
+type oidcAdapterCache struct {
+	mu      sync.Mutex
+	entries map[oidcAdapterKey]*oidcAdapterBuild
+}
+
+func (cache *oidcAdapterCache) get(ctx context.Context, provider oidcLoginProvider) (loginProvider, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := oidcAdapterKey{registrationID: provider.Info.ID, revision: provider.Revision}
+	cache.mu.Lock()
+	entry := cache.entries[key]
+	if entry == nil {
+		entry = &oidcAdapterBuild{done: make(chan struct{})}
+		cache.entries[key] = entry
+		go cache.build(key, entry, provider.build)
+	}
+	cache.mu.Unlock()
+	select {
+	case <-entry.done:
+		return entry.adapter, entry.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (cache *oidcAdapterCache) build(key oidcAdapterKey, entry *oidcAdapterBuild, build func(context.Context) (loginProvider, error)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	entry.adapter, entry.err = build(ctx)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if entry.err != nil {
+		delete(cache.entries, key)
+	} else if len(cache.entries) > maxCachedOIDCAdapters {
+		for oldKey, oldEntry := range cache.entries {
+			select {
+			case <-oldEntry.done:
+				delete(cache.entries, oldKey)
+			default:
+				continue
+			}
+			break
+		}
+	}
+	close(entry.done)
+}
+
 type OIDCLoginFlow struct {
 	store         OIDCLoginStore
 	providers     []oidcLoginProvider
@@ -54,6 +116,7 @@ type OIDCLoginFlow struct {
 	legacy        bool
 	resolve       func(context.Context) (*OIDCLoginFlow, error)
 	revision      [32]byte
+	adapters      *oidcAdapterCache
 }
 
 type OIDCLoginStart struct {
@@ -95,7 +158,8 @@ func NewOIDCLoginFlow(ctx context.Context, configs []OIDCProviderConfig, publicU
 }
 
 func NewDynamicOIDCLoginFlow(publicURL string, resolve func(context.Context) (*OIDCLoginFlow, error)) *OIDCLoginFlow {
-	return &OIDCLoginFlow{resolve: resolve, secureCookies: strings.HasPrefix(publicURL, "https://")}
+	return &OIDCLoginFlow{resolve: resolve, secureCookies: strings.HasPrefix(publicURL, "https://"),
+		adapters: &oidcAdapterCache{entries: make(map[oidcAdapterKey]*oidcAdapterBuild)}}
 }
 
 func NewCatalogOIDCLoginFlow(configs []OIDCProviderConfig, registrations []OIDCProviderRegistration, revision [32]byte, store OIDCLoginStore, outbound OIDCOutboundPolicy) *OIDCLoginFlow {
@@ -136,18 +200,21 @@ func (f *OIDCLoginFlow) Snapshot(ctx context.Context) (*OIDCLoginFlow, error) {
 
 func (f *OIDCLoginFlow) ValidateDiscovery(ctx context.Context) error {
 	for _, provider := range f.providers {
-		if _, err := provider.adapter(ctx); err != nil {
+		if _, err := provider.adapter(ctx, nil); err != nil {
 			return domain.ErrApplicationConfigurationInvalid
 		}
 	}
 	return nil
 }
 
-func (p oidcLoginProvider) adapter(ctx context.Context) (loginProvider, error) {
-	if p.build != nil {
+func (p oidcLoginProvider) adapter(ctx context.Context, cache *oidcAdapterCache) (loginProvider, error) {
+	if p.build == nil {
+		return p.authenticator, nil
+	}
+	if cache == nil {
 		return p.build(ctx)
 	}
-	return p.authenticator, nil
+	return cache.get(ctx, p)
 }
 
 func (f *OIDCLoginFlow) Providers() []OIDCProviderInfo {
@@ -177,19 +244,20 @@ func (f *OIDCLoginFlow) LegacyRegistration() (OIDCRegistration, bool) {
 func (f *OIDCLoginFlow) SecureCookies() bool { return f.secureCookies }
 
 func (f *OIDCLoginFlow) Begin(ctx context.Context, loginPath string) (OIDCLoginStart, error) {
-	if f.resolve != nil {
-		snapshot, err := f.Snapshot(ctx)
-		if err != nil {
-			return OIDCLoginStart{}, err
-		}
-		return snapshot.Begin(ctx, loginPath)
+	snapshot, err := f.Snapshot(ctx)
+	if err != nil {
+		return OIDCLoginStart{}, err
 	}
+	return snapshot.begin(ctx, loginPath, f.adapters)
+}
+
+func (f *OIDCLoginFlow) begin(ctx context.Context, loginPath string, cache *oidcAdapterCache) (OIDCLoginStart, error) {
 	index, ok := f.loginPaths[loginPath]
 	if !ok {
 		return OIDCLoginStart{}, ErrOIDCProviderUnavailable
 	}
 	provider := f.providers[index]
-	adapter, err := provider.adapter(ctx)
+	adapter, err := provider.adapter(ctx, cache)
 	if err != nil {
 		return OIDCLoginStart{}, ErrOIDCLoginFailed
 	}
@@ -210,14 +278,14 @@ func (f *OIDCLoginFlow) CompleteWithRevision(ctx context.Context, callbackPath, 
 	if err != nil {
 		return OIDCIdentity{}, [32]byte{}, err
 	}
-	identity, err := snapshot.complete(ctx, callbackPath, browser, response)
+	identity, err := snapshot.complete(ctx, callbackPath, browser, response, f.adapters)
 	if err != nil {
 		return OIDCIdentity{}, [32]byte{}, err
 	}
 	return identity, snapshot.providers[snapshot.callbackPaths[callbackPath]].Revision, nil
 }
 
-func (f *OIDCLoginFlow) complete(ctx context.Context, callbackPath, browser string, response url.Values) (ExternalIdentityEvidence, error) {
+func (f *OIDCLoginFlow) complete(ctx context.Context, callbackPath, browser string, response url.Values, cache *oidcAdapterCache) (ExternalIdentityEvidence, error) {
 	index, configured := f.callbackPaths[callbackPath]
 	if !configured {
 		return OIDCIdentity{}, ErrOIDCProviderUnavailable
@@ -234,7 +302,7 @@ func (f *OIDCLoginFlow) complete(ctx context.Context, callbackPath, browser stri
 	if !consumed {
 		return OIDCIdentity{}, ErrOIDCInvalidCallback
 	}
-	adapter, adapterErr := provider.adapter(ctx)
+	adapter, adapterErr := provider.adapter(ctx, cache)
 	if adapterErr != nil {
 		return OIDCIdentity{}, ErrOIDCLoginFailed
 	}

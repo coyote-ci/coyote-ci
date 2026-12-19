@@ -331,9 +331,10 @@ func main() {
 	var projectRoles auth.ProjectRoleLookup = projectMembershipService
 	directoryAdmin := service.NewDirectoryAdministration(projectMembershipService, nil, domain.DirectoryScope{}, nil, 0)
 	if directoryReconciler != nil {
-		projectRoles = directoryProjectRoles{ProjectMembershipService: projectMembershipService, store: directoryStore,
-			scope: directoryReconciler.Provider.Scope(), issuers: directoryReconciler.Issuers, login: oidcLogin}
-		directoryAdmin = service.NewDirectoryAdministration(projectMembershipService, directoryStore, directoryReconciler.Provider.Scope(),
+		effectiveDirectory := effectiveDirectoryStore{DirectoryRepository: directoryStore, login: oidcLogin}
+		projectRoles = directoryProjectRoles{ProjectMembershipService: projectMembershipService, store: effectiveDirectory,
+			scope: directoryReconciler.Provider.Scope(), issuers: directoryReconciler.Issuers}
+		directoryAdmin = service.NewDirectoryAdministration(projectMembershipService, effectiveDirectory, directoryReconciler.Provider.Scope(),
 			directoryReconciler.Issuers, directoryReconciler.Stale)
 	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)

@@ -367,6 +367,10 @@ func interactiveAuditOrigin(method auth.Method) domain.AuditOrigin {
 }
 
 func (h *UserHandler) writeUserError(w http.ResponseWriter, err error) {
+	if errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
+		writeErrorJSON(w, http.StatusConflict, "conflict", "The designated recovery administrator cannot be demoted or disabled.")
+		return
+	}
 	if errors.Is(err, repository.ErrLastActiveHumanAdministrator) {
 		writeErrorJSON(w, http.StatusConflict, "conflict", "Promote another active human administrator before removing this one.")
 		return

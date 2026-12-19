@@ -12,9 +12,34 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
+
+func TestUserHandler_AdministratorProtectionConflict(t *testing.T) {
+	handler := &UserHandler{}
+	for _, test := range []struct {
+		name    string
+		err     error
+		message string
+	}{
+		{"designated recovery administrator", repository.ErrRecoveryAdministratorProtected, "The designated recovery administrator cannot be demoted or disabled."},
+		{"last active administrator", repository.ErrLastActiveHumanAdministrator, "Promote another active human administrator before removing this one."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			handler.writeUserError(response, test.err)
+			var payload api.ErrorResponse
+			if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if response.Code != http.StatusConflict || payload.Error.Code != "conflict" || payload.Error.Message != test.message {
+				t.Fatalf("expected conflict %q, got status %d and %+v", test.message, response.Code, payload.Error)
+			}
+		})
+	}
+}
 
 func TestUserHandler_GetMeUsesCurrentUser(t *testing.T) {
 	handler := NewUserHandler(service.NewUserService(memory.NewUserRepository()), auth.ModeOIDC)

@@ -352,7 +352,7 @@ func lockHumanAdministratorSet(ctx context.Context, tx *sql.Tx) error {
 func recoveryPrincipalMutationError(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.ConstraintName == "auth_provider_recovery_principal_fkey" {
-		return repository.ErrLastActiveHumanAdministrator
+		return repository.ErrRecoveryAdministratorProtected
 	}
 	return err
 }

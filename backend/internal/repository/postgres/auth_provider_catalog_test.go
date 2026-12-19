@@ -179,11 +179,11 @@ func TestOIDCCatalogPublicationAndRecoveryPostgres(t *testing.T) {
 	if approveErr := fixture.replica.SetCatalogApproval(ctx, fixture.policy, staleRevision, fixture.invited.ID, domain.OIDCApproval{}, actor, time.Now()); !errors.Is(approveErr, repository.ErrOIDCApprovalConflict) {
 		t.Fatalf("obsolete approval did not return an approval conflict: %v", approveErr)
 	}
-	if _, err := fixture.repo.users.SetHumanStatus(ctx, fixture.recovery.ID, domain.PrincipalStatusInactive, actor, time.Now()); !errors.Is(err, repository.ErrLastActiveHumanAdministrator) {
+	if _, err := fixture.repo.users.SetHumanStatus(ctx, fixture.recovery.ID, domain.PrincipalStatusInactive, actor, time.Now()); !errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
 		t.Fatalf("protected admin disable: %v", err)
 	}
 	role := domain.GlobalRoleUser
-	if _, err := fixture.replica.users.Update(ctx, fixture.recovery.ID, repository.UserPatch{GlobalRole: &role, UpdatedAt: time.Now()}); !errors.Is(err, repository.ErrLastActiveHumanAdministrator) {
+	if _, err := fixture.replica.users.Update(ctx, fixture.recovery.ID, repository.UserPatch{GlobalRole: &role, UpdatedAt: time.Now()}); !errors.Is(err, repository.ErrRecoveryAdministratorProtected) {
 		t.Fatalf("protected admin demotion: %v", err)
 	}
 	for _, query := range []string{`DELETE FROM principals WHERE id=$1`, `UPDATE users SET oidc_issuer=NULL, oidc_subject=NULL WHERE id=$1`} {
@@ -400,12 +400,30 @@ func TestOIDCStaleCallbackAcrossReplicasPostgres(t *testing.T) {
 	}
 }
 
+func TestAuthProviderCatalogLockIndependentOfAuditDenialsPostgres(t *testing.T) {
+	fixture := newCatalogDBFixture(t)
+	ctx, cancel := context.WithTimeout(fixture.ctx, 10*time.Second)
+	defer cancel()
+	catalogTx, err := fixture.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = catalogTx.Rollback() }()
+	if lockErr := lockAuthProviderCatalog(ctx, catalogTx, false); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	var denialLockAcquired bool
+	if lockErr := fixture.db.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(1129273684, 2)`).Scan(&denialLockAcquired); lockErr != nil || !denialLockAcquired {
+		t.Fatalf("denial audit lock must be available during a catalog transaction: acquired=%v err=%v", denialLockAcquired, lockErr)
+	}
+}
+
 func awaitCatalogDBLock(t *testing.T, ctx context.Context, db *sql.DB, mode string, granted bool) {
 	t.Helper()
 	for ctx.Err() == nil {
 		var found bool
-		if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=$1 AND objid=2 AND mode=$2 AND granted=$3)`,
-			humanAdministratorLockClass, mode, granted).Scan(&found); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=$1 AND objid=$2 AND mode=$3 AND granted=$4)`,
+			authProviderCatalogLockClass, authProviderCatalogLockObject, mode, granted).Scan(&found); err != nil {
 			t.Fatal(err)
 		}
 		if found {

@@ -51,10 +51,14 @@ func (repo *DirectoryRepository) PinScope(ctx context.Context, scope domain.Dire
 }
 
 func (repo *DirectoryRepository) PinnedGoogleRegistration(ctx context.Context, id string) (domain.OIDCRegistrationPin, error) {
-	pin := domain.OIDCRegistrationPin{OIDCAuthority: domain.OIDCAuthority{RegistrationID: id}}
-	err := repo.db.QueryRowContext(ctx, `SELECT issuer, tenant, hosted_domain, directory_tenant FROM oidc_registrations
-		WHERE id=$1 AND issuer='https://accounts.google.com' AND directory_tenant<>''`, id).
-		Scan(&pin.Issuer, &pin.Tenant, &pin.HostedDomain, &pin.DirectoryTenant)
+	var pin domain.OIDCRegistrationPin
+	err := repo.db.QueryRowContext(ctx, `SELECT pin.id, pin.issuer, pin.tenant, pin.hosted_domain, pin.directory_tenant
+		FROM oidc_registrations pin
+		WHERE pin.issuer='https://accounts.google.com' AND pin.directory_tenant<>''
+		AND (pin.id=$1 OR ($1='' AND EXISTS (
+			SELECT FROM directory_registrations WHERE provider='google_workspace'
+			HAVING count(*)=1 AND min(registration_id)=pin.id AND min(tenant_id)=pin.directory_tenant
+		)))`, id).Scan(&pin.RegistrationID, &pin.Issuer, &pin.Tenant, &pin.HostedDomain, &pin.DirectoryTenant)
 	return pin, err
 }
 

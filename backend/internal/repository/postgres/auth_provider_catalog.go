@@ -13,6 +13,11 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	authProviderCatalogLockClass  = 0x434f5954
+	authProviderCatalogLockObject = 3
+)
+
 type AuthProviderCatalogRepository struct {
 	*ApplicationConfigurationRepository[domain.AuthProviderCatalog]
 	users *UserRepository
@@ -27,11 +32,11 @@ func NewAuthProviderCatalogRepository(db *sql.DB, users *UserRepository) *AuthPr
 
 // Catalog lock precedes the configuration group, human-admin set, principal, and profile locks.
 func lockAuthProviderCatalog(ctx context.Context, tx *sql.Tx, shared bool) error {
-	query := `SELECT pg_advisory_xact_lock($1::int, 2)`
+	query := `SELECT pg_advisory_xact_lock($1::int, $2::int)`
 	if shared {
-		query = `SELECT pg_advisory_xact_lock_shared($1::int, 2)`
+		query = `SELECT pg_advisory_xact_lock_shared($1::int, $2::int)`
 	}
-	_, err := tx.ExecContext(ctx, query, humanAdministratorLockClass)
+	_, err := tx.ExecContext(ctx, query, authProviderCatalogLockClass, authProviderCatalogLockObject)
 	return err
 }
 

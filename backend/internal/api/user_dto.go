@@ -43,7 +43,7 @@ type UserListResponse struct {
 
 type MeResponse struct {
 	AuthMode      string       `json:"auth_mode"`
-	AuthMethod    string       `json:"auth_method,omitempty"`
+	AuthMethod    string       `json:"auth_method,omitempty" enums:"header,oidc,api_token,local_recovery"`
 	EmailVerified *bool        `json:"email_verified" extensions:"x-nullable"`
 	User          UserResponse `json:"user"`
 }

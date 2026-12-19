@@ -18,7 +18,7 @@ export interface UserListResponse {
 
 export interface MeResponse {
   auth_mode: "disabled" | "header" | "oidc";
-  auth_method?: "header" | "oidc" | "api_token";
+  auth_method?: "header" | "oidc" | "api_token" | "local_recovery";
   email_verified: boolean | null;
   user: Omit<User, "status"> & { status?: HumanStatus };
 }

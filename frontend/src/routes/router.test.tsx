@@ -448,13 +448,13 @@ describe("authentication provider settings route", () => {
       revision: null,
       can_write: false,
       activation_only: false,
-      recovery: { configured: false },
     });
     vi.mocked(getAuthProviderHistory).mockResolvedValue([]);
   });
 
   it.each([
     ["oidc", "oidc", "admin", "active", true],
+    ["oidc", "local_recovery", "admin", "active", true],
     ["oidc", "oidc", "admin", "inactive", false],
     ["oidc", "oidc", "user", "active", false],
     ["oidc", "api_token", "admin", "active", false],
@@ -496,6 +496,55 @@ describe("authentication provider settings route", () => {
         expect(getAuthProviderCatalog).not.toHaveBeenCalled();
         expect(getAuthProviderHistory).not.toHaveBeenCalled();
         expect(getAuthProviderVerification).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([
+    "/dashboard",
+    "/settings/my-api-tokens",
+    "/settings/credentials",
+    "/settings/directory-groups",
+    "/settings/source-control",
+  ])(
+    "does not mount unrelated recovery destination %s or request its data",
+    async (destination) => {
+      vi.mocked(getMe).mockResolvedValue({
+        auth_mode: "oidc",
+        auth_method: "local_recovery",
+        email_verified: null,
+        user: {
+          id: "local",
+          email: "local@example.test",
+          global_role: "admin",
+          status: "active",
+        },
+      });
+      const unexpectedRequest = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValue(new Error("Unexpected private request"));
+      try {
+        const router = renderRouter([destination]);
+        expect(
+          await screen.findByRole("heading", { name: "Recovery session" }),
+        ).toBeVisible();
+        expect(router.state.location.pathname).toBe("/settings/profile");
+        expect(screen.getByText("Local recovery session")).toBeVisible();
+        expect(
+          screen.queryByRole("heading", { name: "My notifications" }),
+        ).not.toBeInTheDocument();
+        expect(screen.getByRole("link", { name: "Users" })).toBeVisible();
+        expect(
+          screen.getByRole("link", { name: "Authentication Providers" }),
+        ).toBeVisible();
+        expect(listProjects).not.toHaveBeenCalled();
+        expect(listBuilds).not.toHaveBeenCalled();
+        expect(listDirectoryMappings).not.toHaveBeenCalled();
+        expect(getMyEmailNotificationTarget).not.toHaveBeenCalled();
+        expect(getAuthProviderCatalog).not.toHaveBeenCalled();
+        expect(unexpectedRequest).not.toHaveBeenCalled();
+      } finally {
+        unexpectedRequest.mockRestore();
       }
     },
   );

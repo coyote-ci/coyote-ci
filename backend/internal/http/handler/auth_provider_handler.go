@@ -31,7 +31,7 @@ func NewAuthProviderHandler(admin *service.AuthProviderAdministration, login *au
 }
 
 // @Summary Read effective authentication provider configuration
-// @Description Requires an active native browser-session global administrator. Returns nonsecret settings and ownership and recovery status.
+// @Description Requires an active native OIDC or local recovery global administrator session. Returns nonsecret catalog metadata, policy mode, write capability, and revision (null if unpublished). Unavailable or invalid metadata returns 503, not an empty catalog.
 // @Tags auth
 // @Produce json
 // @Success 200 {object} api.ManagedAuthProviderCatalogEnvelope
@@ -51,7 +51,6 @@ func (handler *AuthProviderHandler) Get(w http.ResponseWriter, r *http.Request) 
 			result.Revision = &catalog.Revision
 		}
 		result.CanWrite, result.ActivationOnly = catalog.CanWrite, catalog.ActivationOnly
-		result.Recovery = api.AuthProviderRecoveryStatus{Configured: catalog.RecoveryProvider != "", ProviderID: catalog.RecoveryProvider}
 	} else if handler.login != nil {
 		for _, provider := range handler.login.Providers() {
 			registration, exists := handler.login.Registration(provider.ID)
@@ -78,7 +77,7 @@ func (handler *AuthProviderHandler) viewProviders(settings []domain.AuthProvider
 }
 
 // @Summary Read recent nonsecret authentication catalog history
-// @Description Requires an active native browser-session global administrator. Returns at most 20 historical application revisions, newest first.
+// @Description Requires an active native OIDC or local recovery global administrator session. Returns at most 20 nonsecret historical application revisions, newest first.
 // @Tags auth
 // @Produce json
 // @Param before query int false "Exclusive revision cursor"
@@ -110,7 +109,8 @@ func (handler *AuthProviderHandler) History(w http.ResponseWriter, r *http.Reque
 }
 
 // @Summary Prepare an authentication provider verification
-// @Description Requires a native global administrator session and a same-origin request. Credentials are write-only. Does not publish the catalog.
+// @Description Requires an active native OIDC or local recovery global administrator session and same-origin evidence. Credentials are write-only. Staging does not publish.
+// @Description Local recovery only accepts repair_catalog: a complete ordered catalog and replacement credential for every provider, plus the exact external administrator target. The target must be a separate active human global administrator and name a candidate registration and its exact issuer and subject. GitHub uses issuer urn:coyote:identity:github.com and a canonical positive decimal int64 account ID, not a username or email. Use the current server revision, or 0 if unpublished.
 // @Tags auth
 // @Accept json
 // @Produce json
@@ -180,7 +180,7 @@ func candidateCredentialTarget(input api.AuthProviderVerificationInput, id strin
 }
 
 // @Summary Start OAuth verification for a candidate provider
-// @Description Requires the initiating native administrator session and same-origin evidence. Sets a temporary browser binding, not a Coyote session.
+// @Description Requires the initiating native OIDC or local recovery administrator session and same-origin evidence. Sets a temporary browser binding, not a Coyote session. Continue in the same tab; the callback resumes using the opaque verification ID.
 // @Tags auth
 // @Produce json
 // @Param id path string true "Verification ID"
@@ -210,7 +210,7 @@ func (handler *AuthProviderHandler) Authorize(w http.ResponseWriter, r *http.Req
 }
 
 // @Summary Read authentication provider verification status
-// @Description Only the initiating active native administrator can read this temporary operation. No tested identity or credentials are returned.
+// @Description Only the initiating active native OIDC or local recovery administrator can read this temporary operation. Returns provider proof states, whether administrator matching is required and satisfied, and current publication eligibility; no tested identity or credentials are returned.
 // @Tags auth
 // @Produce json
 // @Param id path string true "Verification ID"
@@ -236,7 +236,8 @@ func (handler *AuthProviderHandler) Status(w http.ResponseWriter, r *http.Reques
 }
 
 // @Summary Publish a verified candidate, reorder, or retire an authentication provider
-// @Description Requires a native global administrator session, a same-origin request, and the expected catalog revision. The first provider is the default.
+// @Description Requires an active native OIDC or local recovery global administrator session, same-origin evidence, and the expected catalog revision. The first provider is the default.
+// @Description Local recovery only accepts publish_verified. Publication explicitly rechecks the revision, provider proofs, and exact external administrator eligibility. It does not enable ordinary OAuth or switch policy mode. The selected administrator completes binding at first ordinary sign-in after a coordinated operator rollout.
 // @Tags auth
 // @Accept json
 // @Produce json

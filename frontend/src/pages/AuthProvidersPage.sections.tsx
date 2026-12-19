@@ -1,4 +1,6 @@
 import { useState, type FormEvent } from "react";
+import type { UseQueryResult } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import type {
   AuthProviderCandidate,
   AuthProviderCredential,
@@ -8,6 +10,8 @@ import type {
   ManagedAuthProviderCatalog,
   ManagedAuthProviderRevision,
 } from "../types/authProvider";
+import type { User } from "../types/identity";
+import { githubIssuer, validGitHubUserID } from "../utils/externalIdentity";
 import { formatTime } from "../utils/time";
 
 const googleIssuer = "https://accounts.google.com";
@@ -18,7 +22,8 @@ export type ProviderEditor =
       kind: "activate_catalog" | "upsert_provider";
       existing?: ManagedAuthProvider;
     }
-  | { kind: "restore_revision"; historical: ManagedAuthProviderRevision };
+  | { kind: "restore_revision"; historical: ManagedAuthProviderRevision }
+  | { kind: "repair_catalog" };
 
 function providerType(provider?: AuthProviderSettings): ProviderType {
   if (provider?.kind === "github") return "github";
@@ -33,6 +38,7 @@ function displayKind(provider: AuthProviderSettings) {
 
 export function CatalogSection({
   catalog,
+  repairAvailable,
   editable,
   disabled,
   onEdit,
@@ -42,6 +48,7 @@ export function CatalogSection({
   order,
 }: {
   catalog: ManagedAuthProviderCatalog;
+  repairAvailable: boolean;
   editable: boolean;
   disabled: boolean;
   order: string[] | null;
@@ -71,22 +78,11 @@ export function CatalogSection({
             <dt className="subtle-text">Catalog revision</dt>
             <dd>{catalog.revision ?? "Not published"}</dd>
           </div>
-          <div>
-            <dt className="subtle-text">Deployment recovery</dt>
-            <dd>
-              {catalog.recovery.configured
-                ? `Configured${catalog.recovery.provider_id ? ` (${catalog.recovery.provider_id})` : ""}`
-                : "Not configured"}
-            </dd>
-          </div>
         </dl>
-        <p className="subtle-text">
-          Recovery status describes configuration only, not upstream credential
-          or account health.
-        </p>
-        {(!catalog.can_write || catalog.mode !== "application") && (
-          <p>This catalog is read-only.</p>
-        )}
+        {!repairAvailable &&
+          (!catalog.can_write || catalog.mode !== "application") && (
+            <p>This catalog is read-only.</p>
+          )}
       </section>
       <section className="settings-panel" aria-label="Provider catalog">
         <h2>Provider catalog</h2>
@@ -253,14 +249,18 @@ function SettingsFields({
   index,
   existing,
   callbackOrigin,
+  replaceRequired = false,
+  onIDChange,
 }: {
   index: number;
   existing?: ManagedAuthProvider;
   callbackOrigin?: string;
+  replaceRequired?: boolean;
+  onIDChange?: (id: string) => void;
 }) {
   const [type, setType] = useState(providerType(existing));
   const [id, setID] = useState(existing?.id ?? "");
-  const [replace, setReplace] = useState(!existing);
+  const [replace, setReplace] = useState(!existing || replaceRequired);
   const field = (name: string) => `${index}-${name}`;
   const callback =
     existing?.callback_url ??
@@ -268,7 +268,13 @@ function SettingsFields({
       ? `${callbackOrigin}/auth/callback/${id}`
       : undefined);
   return (
-    <fieldset className="job-form-fieldset">
+    <fieldset
+      className={
+        replaceRequired
+          ? "job-form-fieldset provider-repair-fields"
+          : "job-form-fieldset"
+      }
+    >
       <legend>
         {existing ? `Edit ${existing.id}` : "Provider registration"}
       </legend>
@@ -291,7 +297,10 @@ function SettingsFields({
           name={field("id")}
           value={id}
           readOnly={Boolean(existing)}
-          onChange={(event) => setID(event.target.value)}
+          onChange={(event) => {
+            setID(event.target.value);
+            onIDChange?.(event.target.value);
+          }}
         />
       </label>
       <label>
@@ -343,7 +352,7 @@ function SettingsFields({
           </label>
         </>
       )}
-      {existing && (
+      {existing && !replaceRequired && (
         <label>
           <input
             type="checkbox"
@@ -527,22 +536,46 @@ export function CandidateForm({
   editor,
   catalog,
   disabled,
+  externalAdministrators,
   onDismiss,
   onStage,
 }: {
   editor: ProviderEditor;
   catalog: ManagedAuthProviderCatalog;
   disabled: boolean;
+  externalAdministrators?: UseQueryResult<User[]>;
   onDismiss: () => void;
   onStage: (input: AuthProviderCandidate) => void;
 }) {
-  const [rows, setRows] = useState([0]);
-  const [nextRow, setNextRow] = useState(1);
+  const repair = editor.kind === "repair_catalog";
+  const prefill = repair ? catalog.providers : [];
+  const [rows, setRows] = useState(() =>
+    prefill.length ? prefill.map((_, index) => index) : [0],
+  );
+  const [nextRow, setNextRow] = useState(() => Math.max(1, prefill.length));
+  const [registrationIDs, setRegistrationIDs] = useState<
+    Record<number, string>
+  >({});
   const [validation, setValidation] = useState("");
   const callback = catalog.providers.find(
     (provider) => provider.callback_url,
   )?.callback_url;
-  const callbackOrigin = callback ? new URL(callback).origin : undefined;
+  const callbackOrigin = callback
+    ? new URL(callback).origin
+    : repair
+      ? window.location.origin
+      : undefined;
+  const multiProvider = repair || editor.kind === "activate_catalog";
+  const admins = externalAdministrators?.isSuccess
+    ? externalAdministrators.data
+    : [];
+
+  function moveRow(index: number, offset: number) {
+    const next = [...rows];
+    const [row] = next.splice(index, 1);
+    next.splice(index + offset, 0, row);
+    setRows(next);
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -557,6 +590,7 @@ export function CandidateForm({
       Object.create(null);
     function credential(field: string, id: string) {
       if (!form.has(field)) {
+        if (repair) throw new Error(`Enter a valid client secret for ${id}.`);
         credentials[id] = { action: "keep" };
         return;
       }
@@ -579,7 +613,7 @@ export function CandidateForm({
         });
       } else {
         const providers = rows.map((row) =>
-          readSettings(form, row, editor.existing),
+          readSettings(form, row, repair ? prefill[row] : editor.existing),
         );
         if (
           new Set(providers.map((provider) => provider.id)).size !==
@@ -589,7 +623,44 @@ export function CandidateForm({
         providers.forEach((provider, index) =>
           credential(`${rows[index]}-secret`, provider.id),
         );
-        if (editor.kind === "activate_catalog")
+        if (repair) {
+          const userID = String(form.get("target-user") ?? "");
+          const registrationID = String(form.get("target-registration") ?? "");
+          const issuer = String(form.get("target-issuer") ?? "");
+          const subject = String(form.get("target-subject") ?? "");
+          const provider = providers.find(({ id }) => id === registrationID);
+          if (!admins.some(({ id }) => id === userID) || !provider)
+            throw new Error(
+              "Select a separate active administrator and a candidate registration.",
+            );
+          const pinnedIssuer =
+            provider.kind === "github" ? githubIssuer : provider.issuer;
+          if (
+            issuer !== pinnedIssuer &&
+            !(pinnedIssuer === googleIssuer && issuer === "accounts.google.com")
+          )
+            throw new Error(
+              "Enter the exact issuer for the selected registration.",
+            );
+          if (provider.kind === "github" && !validGitHubUserID(subject))
+            throw new Error(
+              "Enter a canonical numeric GitHub account ID, not a username or email address.",
+            );
+          if (!subject.trim() || !/^[\x20-\x7e]{1,255}$/.test(subject))
+            throw new Error("Enter the exact external identity subject.");
+          onStage({
+            kind: editor.kind,
+            expected_revision,
+            providers,
+            credentials,
+            target: {
+              user_id: userID,
+              registration_id: registrationID,
+              issuer,
+              subject,
+            },
+          });
+        } else if (editor.kind === "activate_catalog")
           onStage({
             kind: editor.kind,
             expected_revision,
@@ -616,11 +687,13 @@ export function CandidateForm({
   const title =
     editor.kind === "restore_revision"
       ? `Preview restore of revision ${editor.historical.revision}`
-      : editor.kind === "activate_catalog"
-        ? "Activate application catalog"
-        : editor.existing
-          ? `Edit ${editor.existing.id}`
-          : "Add provider";
+      : repair
+        ? "Replace provider catalog"
+        : editor.kind === "activate_catalog"
+          ? "Activate application catalog"
+          : editor.existing
+            ? `Edit ${editor.existing.id}`
+            : "Add provider";
   return (
     <section className="settings-panel" aria-label={title}>
       <h2>{title}</h2>
@@ -631,16 +704,45 @@ export function CandidateForm({
           ) : (
             rows.map((row, index) => (
               <div key={row}>
-                {editor.kind === "activate_catalog" && (
+                {multiProvider && (
                   <p>
                     {index === 0 ? "Default provider" : `Provider ${index + 1}`}
                   </p>
                 )}
                 <SettingsFields
                   index={row}
-                  existing={editor.existing}
+                  existing={repair ? prefill[row] : editor.existing}
                   callbackOrigin={callbackOrigin}
+                  replaceRequired={repair}
+                  onIDChange={
+                    repair
+                      ? (id) =>
+                          setRegistrationIDs({ ...registrationIDs, [row]: id })
+                      : undefined
+                  }
                 />
+                {repair && rows.length > 1 && (
+                  <div className="job-form-actions">
+                    <button
+                      type="button"
+                      className="table-action-button"
+                      aria-label={`Move provider ${index + 1} up`}
+                      disabled={index === 0}
+                      onClick={() => moveRow(index, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="table-action-button"
+                      aria-label={`Move provider ${index + 1} down`}
+                      disabled={index === rows.length - 1}
+                      onClick={() => moveRow(index, 1)}
+                    >
+                      ↓
+                    </button>
+                  </div>
+                )}
                 {rows.length > 1 && (
                   <button
                     type="button"
@@ -655,7 +757,7 @@ export function CandidateForm({
               </div>
             ))
           )}
-          {editor.kind === "activate_catalog" && rows.length < 16 && (
+          {multiProvider && rows.length < 16 && (
             <button
               type="button"
               className="table-action-button"
@@ -668,6 +770,75 @@ export function CandidateForm({
             </button>
           )}
         </fieldset>
+        {repair && (
+          <fieldset
+            className="job-form-fieldset provider-repair-fields"
+            disabled={disabled}
+          >
+            <legend>Expected external administrator</legend>
+            <p>
+              Select a separate active human with the direct global
+              administrator role. <Link to="/settings/users">Manage users</Link>
+              .
+            </p>
+            {externalAdministrators?.isPending && (
+              <p role="status">Loading eligible administrators...</p>
+            )}
+            {externalAdministrators?.isError && (
+              <p role="alert">
+                Unable to load eligible administrators.{" "}
+                <button
+                  type="button"
+                  onClick={() => void externalAdministrators.refetch()}
+                >
+                  Retry administrators
+                </button>
+              </p>
+            )}
+            {externalAdministrators?.isSuccess && admins.length === 0 && (
+              <p>No separate active administrator is available.</p>
+            )}
+            <label>
+              External administrator{" "}
+              <select name="target-user" defaultValue="">
+                <option value="">Select an administrator</option>
+                {admins.map((user) => (
+                  <option key={user.id} value={user.id}>
+                    {user.email}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Target registration{" "}
+              <select name="target-registration" defaultValue="">
+                <option value="">Select a registration</option>
+                {rows.map((row) => {
+                  const id = (
+                    registrationIDs[row] ??
+                    prefill[row]?.id ??
+                    ""
+                  ).trim();
+                  return validID.test(id) ? (
+                    <option key={row} value={id}>
+                      {id}
+                    </option>
+                  ) : null;
+                })}
+              </select>
+            </label>
+            <label>
+              Exact administrator issuer <input name="target-issuer" />
+            </label>
+            <label>
+              Exact administrator subject <input name="target-subject" />
+            </label>
+            <p>
+              For GitHub, use issuer <code>{githubIssuer}</code> and the
+              canonical numeric account ID, not a username or email address.
+            </p>
+          </fieldset>
+        )}
         {validation && (
           <p role="alert" className="error-text">
             {validation}
@@ -677,7 +848,7 @@ export function CandidateForm({
           <button
             type="submit"
             className="table-action-button"
-            disabled={disabled}
+            disabled={disabled || (repair && admins.length === 0)}
           >
             Stage candidate
           </button>
@@ -697,6 +868,7 @@ export function CandidateForm({
 
 export function VerificationSection({
   candidate,
+  recovery = false,
   disabled,
   onAuthorize,
   onRefresh,
@@ -704,6 +876,7 @@ export function VerificationSection({
   onDismiss,
 }: {
   candidate: AuthProviderVerification;
+  recovery?: boolean;
   disabled: boolean;
   onAuthorize: (id: string) => void;
   onRefresh: () => void;
@@ -746,8 +919,12 @@ export function VerificationSection({
       {candidate.admin_match_required && (
         <p>
           {candidate.admin_match_satisfied
-            ? "Administrator identity matched."
-            : "A successful test must also match your existing administrator identity."}
+            ? recovery
+              ? "The intended external administrator identity matched."
+              : "Administrator identity matched."
+            : recovery
+              ? "The selected registration must prove the exact intended external administrator identity."
+              : "A successful test must also match your existing administrator identity."}
         </p>
       )}
       <p>

@@ -58,6 +58,27 @@ export function canAdministerNativeOIDC(auth: AuthContextValue): boolean {
 
 export const canManageDirectoryGroups = canAdministerNativeOIDC;
 
+export function isLocalRecoverySession(auth: AuthContextValue): boolean {
+  return (
+    auth.authStatus === "authenticated" && auth.authMethod === "local_recovery"
+  );
+}
+
+export function canAdministerLocalRecovery(auth: AuthContextValue): boolean {
+  return (
+    isLocalRecoverySession(auth) &&
+    auth.authMode === "oidc" &&
+    auth.isGlobalAdmin &&
+    auth.currentUser?.status === "active"
+  );
+}
+
+export function canManageAuthenticationProviders(
+  auth: AuthContextValue,
+): boolean {
+  return canAdministerNativeOIDC(auth) || canAdministerLocalRecovery(auth);
+}
+
 export function canManageServiceAccounts(auth: AuthContextValue): boolean {
   return (
     auth.authStatus === "authenticated" &&

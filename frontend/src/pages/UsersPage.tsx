@@ -9,8 +9,10 @@ import {
   updateUser,
 } from "../api";
 import {
+  canAdministerLocalRecovery,
   canAdministerNativeOIDC,
   captureAuthCacheSession,
+  isLocalRecoverySession,
   useAuth,
 } from "../auth-context";
 import type { GlobalRole, HumanStatus, User } from "../types/identity";
@@ -25,11 +27,21 @@ export function UsersPage() {
   const auth = useAuth();
   if (
     auth.authStatus !== "authenticated" ||
-    (auth.authMode !== "disabled" && !auth.isGlobalAdmin)
+    (isLocalRecoverySession(auth)
+      ? !canAdministerLocalRecovery(auth)
+      : auth.authMode !== "disabled" && !auth.isGlobalAdmin)
   ) {
     return <p role="alert">Global administrator access is required.</p>;
   }
-  return <UsersAdministration key={auth.currentUser?.id ?? auth.authMode} />;
+  return (
+    <UsersAdministration
+      key={JSON.stringify([
+        auth.currentUser?.id,
+        auth.authMode,
+        auth.authMethod,
+      ])}
+    />
+  );
 }
 
 function UsersAdministration() {
@@ -49,12 +61,20 @@ function UsersAdministration() {
     auth.currentUser !== null &&
     ((auth.authMode === "oidc" && auth.authMethod === "oidc") ||
       (auth.authMode === "header" && auth.authMethod === "header"));
-  const approvalsAvailable = canAdministerNativeOIDC(auth);
+  const recovery = canAdministerLocalRecovery(auth);
+  const approvalsAvailable = recovery || canAdministerNativeOIDC(auth);
+  const usersKey = recovery
+    ? ["users", "local_recovery", auth.currentUser?.id]
+    : ["users"];
 
   async function refreshUserData(user: User) {
+    if (recovery) {
+      await queryClient.invalidateQueries({ queryKey: usersKey });
+      return;
+    }
     queryClient.setQueryData(["user", user.id], user);
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["users"] }),
+      queryClient.invalidateQueries({ queryKey: usersKey }),
       queryClient.invalidateQueries({ queryKey: ["projectMembers"] }),
       queryClient.invalidateQueries({ queryKey: ["userMemberships", user.id] }),
     ]);
@@ -65,8 +85,9 @@ function UsersAdministration() {
     isLoading,
     error,
   } = useQuery({
-    queryKey: ["users", status],
+    queryKey: [...usersKey, status],
     queryFn: () => listUsers(status === "all" ? undefined : status),
+    gcTime: recovery ? 0 : undefined,
   });
   const approvalUser =
     approvalsAvailable && users?.find(({ id }) => id === approvalUserID);
@@ -155,7 +176,7 @@ function UsersAdministration() {
     createMutation.mutate({
       email: trimmedEmail,
       display_name: displayName.trim() || undefined,
-      global_role: globalRole,
+      global_role: recovery ? "admin" : globalRole,
     });
   };
 
@@ -165,7 +186,9 @@ function UsersAdministration() {
         <div>
           <h2>Users</h2>
           <p className="subtle-text">
-            Human identities and their access to Coyote CI.
+            {recovery
+              ? "Create or repair a separate human administrator for external sign-in."
+              : "Human identities and their access to Coyote CI."}
           </p>
         </div>
       </div>
@@ -194,11 +217,11 @@ function UsersAdministration() {
           <label htmlFor="user-global-role">Global Role</label>
           <select
             id="user-global-role"
-            value={globalRole}
+            value={recovery ? "admin" : globalRole}
             onChange={(event) =>
               setGlobalRole(event.target.value as GlobalRole)
             }
-            disabled={createMutation.isPending}
+            disabled={recovery || createMutation.isPending}
           >
             <option value="user">user</option>
             <option value="admin">admin</option>
@@ -327,7 +350,7 @@ function UsersAdministration() {
           </div>
         </section>
       )}
-      {selectedID && (
+      {!recovery && selectedID && (
         <UserMemberships
           key={selectedID}
           userID={selectedID}
@@ -339,6 +362,7 @@ function UsersAdministration() {
           key={approvalUser.id}
           user={approvalUser}
           administratorID={auth.currentUser?.id}
+          recovery={recovery}
           onClose={() => setApprovalUserID(undefined)}
         />
       )}
@@ -356,44 +380,52 @@ function UsersAdministration() {
               </tr>
             </thead>
             <tbody>
-              {users.map((user) => (
-                <UserRow
-                  key={user.id}
-                  user={user}
-                  onSave={(input, onSaved) =>
-                    updateMutation.mutate(
-                      { user, input },
-                      { onSuccess: onSaved },
-                    )
-                  }
-                  onLifecycle={
-                    lifecycleAvailable &&
-                    (user.status === "active" || user.status === "inactive")
-                      ? () => {
-                          lifecycleMutation.reset();
-                          setConfirmation({
-                            user,
-                            action:
-                              user.status === "active"
-                                ? "disable"
-                                : "reactivate",
-                          });
-                        }
-                      : undefined
-                  }
-                  onInspect={
-                    lifecycleAvailable
-                      ? () => setSelectedID(user.id)
-                      : undefined
-                  }
-                  onApproval={
-                    approvalsAvailable
-                      ? () => setApprovalUserID(user.id)
-                      : undefined
-                  }
-                  disabled={updateMutation.isPending || Boolean(confirmation)}
-                />
-              ))}
+              {users.map((user) => {
+                const localPrincipal =
+                  recovery && user.id === auth.currentUser?.id;
+                const recoveryAdmin =
+                  recovery && !localPrincipal && user.global_role === "admin";
+                return (
+                  <UserRow
+                    key={user.id}
+                    user={user}
+                    recovery={recovery}
+                    readOnly={localPrincipal}
+                    onSave={(input, onSaved) =>
+                      updateMutation.mutate(
+                        { user, input },
+                        { onSuccess: onSaved },
+                      )
+                    }
+                    onLifecycle={
+                      (lifecycleAvailable || recoveryAdmin) &&
+                      (user.status === "active" || user.status === "inactive")
+                        ? () => {
+                            lifecycleMutation.reset();
+                            setConfirmation({
+                              user,
+                              action:
+                                user.status === "active"
+                                  ? "disable"
+                                  : "reactivate",
+                            });
+                          }
+                        : undefined
+                    }
+                    onInspect={
+                      lifecycleAvailable
+                        ? () => setSelectedID(user.id)
+                        : undefined
+                    }
+                    onApproval={
+                      approvalsAvailable && (!recovery || recoveryAdmin)
+                        ? () => setApprovalUserID(user.id)
+                        : undefined
+                    }
+                    disabled={updateMutation.isPending || Boolean(confirmation)}
+                  />
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -404,6 +436,8 @@ function UsersAdministration() {
 
 function UserRow({
   user,
+  recovery,
+  readOnly,
   onApproval,
   onSave,
   onLifecycle,
@@ -411,6 +445,8 @@ function UserRow({
   disabled,
 }: {
   user: User;
+  recovery: boolean;
+  readOnly: boolean;
   onSave: (
     input: Parameters<typeof updateUser>[1],
     onSaved: () => void,
@@ -437,6 +473,11 @@ function UserRow({
   if (roleEdit && !roleChangedOnServer && roleEdit.value !== user.global_role) {
     patch.global_role = roleEdit.value;
   }
+  const canSave =
+    !readOnly &&
+    (!recovery ||
+      user.global_role === "admin" ||
+      patch.global_role === "admin");
 
   return (
     <tr>
@@ -446,7 +487,7 @@ function UserRow({
           aria-label={`Display name for ${user.email}`}
           value={displayName ?? user.display_name ?? ""}
           onChange={(event) => setDisplayName(event.target.value)}
-          disabled={disabled}
+          disabled={disabled || readOnly}
         />
       </td>
       <td>
@@ -461,9 +502,13 @@ function UserRow({
               original: user.global_role,
             })
           }
-          disabled={disabled}
+          disabled={
+            disabled || readOnly || (recovery && user.global_role === "admin")
+          }
         >
-          <option value="user">user</option>
+          <option value="user" disabled={recovery}>
+            user
+          </option>
           <option value="admin">admin</option>
         </select>
         {roleChangedOnServer && (
@@ -482,19 +527,21 @@ function UserRow({
       <td>{user.updated_at ? formatTime(user.updated_at) : "—"}</td>
       <td>
         <div className="table-actions">
-          <button
-            type="button"
-            className="table-action-button"
-            onClick={() =>
-              onSave(patch, () => {
-                setDisplayName(undefined);
-                setRoleEdit(undefined);
-              })
-            }
-            disabled={disabled || Object.keys(patch).length === 0}
-          >
-            Save
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              className="table-action-button"
+              onClick={() =>
+                onSave(patch, () => {
+                  setDisplayName(undefined);
+                  setRoleEdit(undefined);
+                })
+              }
+              disabled={disabled || !canSave || Object.keys(patch).length === 0}
+            >
+              Save
+            </button>
+          )}
           {onInspect && (
             <button
               type="button"

@@ -49,7 +49,7 @@ func (h *UserHandler) WithOIDCLogin(flow *auth.OIDCLoginFlow) *UserHandler {
 
 // ListUsers godoc
 // @Summary List users
-// @Description Lists Coyote users.
+// @Description Lists Coyote users. Local recovery sessions may inspect human profiles but not project memberships or persistent credentials.
 // @Tags users
 // @Produce json
 // @Param status query string false "Human principal status" Enums(active, inactive)
@@ -88,7 +88,7 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 
 // CreateUser godoc
 // @Summary Create user
-// @Description Creates a user without storing credentials.
+// @Description Creates a user without storing credentials. Local recovery may only create a separate human global administrator and requires an exact same-origin browser request.
 // @Tags users
 // @Accept json
 // @Produce json
@@ -152,7 +152,7 @@ func (h *UserHandler) GetUser(w http.ResponseWriter, r *http.Request) {
 
 // UpdateUser godoc
 // @Summary Update user
-// @Description Updates display name and global role. The provisioning email cannot be changed.
+// @Description Updates display name and global role. The provisioning email cannot be changed. Local recovery can repair a separate human administrator or promote a human to global administrator, with exact same-origin evidence. The local recovery principal cannot be changed through this operation.
 // @Tags users
 // @Accept json
 // @Produce json
@@ -191,7 +191,7 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Disable a human user
-// @Description Disables access and revokes personal credentials without deleting the user. Requires an authenticated human administrator and a same-origin browser request.
+// @Description Disables access and revokes personal credentials without deleting the user. Requires an authenticated human administrator and a same-origin browser request. Local recovery is limited to eligible separate human global administrators.
 // @Tags users
 // @Produce json
 // @Param id path string true "User ID"
@@ -203,7 +203,7 @@ func (h *UserHandler) DisableUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Reactivate a human user
-// @Description Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request.
+// @Description Restores access without restoring revoked credentials or previous sessions. Requires an authenticated human administrator and a same-origin browser request. Local recovery is limited to eligible separate human global administrators.
 // @Tags users
 // @Produce json
 // @Param id path string true "User ID"
@@ -285,7 +285,7 @@ func (h *UserHandler) requireHumanAdministrator(w http.ResponseWriter, r *http.R
 
 // GetMe godoc
 // @Summary Get current user
-// @Description Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic.
+// @Description Returns the resolved request identity, or a synthetic disabled-mode user. Valid personal API tokens need no resource scope for this diagnostic. Local recovery sessions report auth_method local_recovery, distinct from native oidc sessions. Recovery credential metadata is not returned.
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.MeEnvelope

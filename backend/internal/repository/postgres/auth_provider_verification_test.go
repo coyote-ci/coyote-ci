@@ -173,9 +173,11 @@ func TestOIDCCandidateAdministrativeWorkflowPostgres(t *testing.T) {
 		}
 	}
 	var catalog api.ManagedAuthProviderCatalogEnvelope
-	decode(request(http.MethodGet, root, "", http.StatusOK), &catalog)
+	catalogResult := request(http.MethodGet, root, "", http.StatusOK)
+	decode(catalogResult, &catalog)
 	provider := verificationProvider(fixture.recoveryPin)
-	if !catalog.Data.CanWrite || !catalog.Data.ActivationOnly || catalog.Data.Revision != nil || catalog.Data.Recovery.ProviderID != provider.ID {
+	if !catalog.Data.CanWrite || !catalog.Data.ActivationOnly || catalog.Data.Revision != nil || catalog.Data.DefaultID != provider.ID ||
+		strings.Contains(catalogResult.Body.String(), `"recovery":`) {
 		t.Fatalf("unexpected effective recovery catalog: %+v", catalog.Data)
 	}
 	request(http.MethodGet, root+"/verifications/invalid-id", "", http.StatusBadRequest)

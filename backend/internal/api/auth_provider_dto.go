@@ -11,20 +11,14 @@ type ManagedAuthProvider struct {
 	CallbackURL string `json:"callback_url,omitempty"`
 }
 
-type AuthProviderRecoveryStatus struct {
-	Configured bool   `json:"configured"`
-	ProviderID string `json:"provider_id,omitempty"`
-}
-
 type ManagedAuthProviderCatalog struct {
-	Providers      []ManagedAuthProvider      `json:"providers"`
-	DefaultID      string                     `json:"default_provider_id,omitempty"`
-	Owner          string                     `json:"owner"`
-	Mode           string                     `json:"mode"`
-	Revision       *int64                     `json:"revision"`
-	CanWrite       bool                       `json:"can_write"`
-	ActivationOnly bool                       `json:"activation_only"`
-	Recovery       AuthProviderRecoveryStatus `json:"recovery"`
+	Providers      []ManagedAuthProvider `json:"providers"`
+	DefaultID      string                `json:"default_provider_id,omitempty"`
+	Owner          string                `json:"owner"`
+	Mode           string                `json:"mode"`
+	Revision       *int64                `json:"revision" extensions:"x-nullable"`
+	CanWrite       bool                  `json:"can_write"`
+	ActivationOnly bool                  `json:"activation_only"`
 }
 
 type ManagedAuthProviderCatalogEnvelope struct {
@@ -57,10 +51,10 @@ type AuthProviderVerificationInput struct {
 }
 
 type AuthProviderRecoveryTargetInput struct {
-	UserID         string `json:"user_id"`
-	RegistrationID string `json:"registration_id"`
-	Issuer         string `json:"issuer"`
-	Subject        string `json:"subject"`
+	UserID         string `json:"user_id" binding:"required" format:"uuid"`
+	RegistrationID string `json:"registration_id" binding:"required"`
+	Issuer         string `json:"issuer" binding:"required"`
+	Subject        string `json:"subject" binding:"required"`
 }
 
 type AuthProviderVerificationView struct {

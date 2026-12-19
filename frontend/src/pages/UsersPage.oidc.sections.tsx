@@ -10,21 +10,12 @@ import {
 } from "../api";
 import { captureAuthCacheSession } from "../auth-context";
 import type { User } from "../types/identity";
+import { maxGitHubUserID, validGitHubUserID } from "../utils/externalIdentity";
 
 const methods = {
   exact_subject: "Exact issuer and subject",
   verified_email: "Verified email",
 } as const;
-
-const maxGitHubUserID = "9223372036854775807";
-
-function validGitHubUserID(subject: string) {
-  return (
-    /^[1-9][0-9]*$/.test(subject) &&
-    (subject.length < maxGitHubUserID.length ||
-      (subject.length === maxGitHubUserID.length && subject <= maxGitHubUserID))
-  );
-}
 
 function authorizationError(error: unknown) {
   return (
@@ -35,10 +26,12 @@ function authorizationError(error: unknown) {
 export function UserOIDCApproval({
   user,
   administratorID,
+  recovery = false,
   onClose,
 }: {
   user: User;
   administratorID?: string;
+  recovery?: boolean;
   onClose: () => void;
 }) {
   const client = useQueryClient();
@@ -100,9 +93,21 @@ export function UserOIDCApproval({
   const pendingGitHub = available.some(
     ({ id, kind }) => id === pending?.registration_id && kind === "github",
   );
+  const canRevoke =
+    !recovery ||
+    (pending?.method === "exact_subject" &&
+      available.some(
+        ({ id, tenant, issuer: pinnedIssuer, approval_methods: supported }) =>
+          id === pending.registration_id &&
+          tenant === pending.tenant &&
+          supported.includes("exact_subject") &&
+          (pinnedIssuer === pending.issuer ||
+            (pinnedIssuer === "https://accounts.google.com" &&
+              pending.issuer === "accounts.google.com")),
+      ));
   const enabledMethods = (Object.keys(methods) as ApprovalMethod[]).filter(
     (method) =>
-      (!isGitHub || method === "exact_subject") &&
+      ((!isGitHub && !recovery) || method === "exact_subject") &&
       registration?.approval_methods.includes(method),
   );
   const method = enabledMethods.includes(selectedMethod)
@@ -110,8 +115,8 @@ export function UserOIDCApproval({
     : enabledMethods[0];
   const exactSubjectRequired = method === "exact_subject";
   const issuer =
-    (isGitHub
-      ? registration.issuer
+    (isGitHub || recovery
+      ? registration?.issuer
       : (issuerOverride ?? registration?.issuer)) ?? "";
   const invalidGitHubID = isGitHub && !validGitHubUserID(subject);
   const showGitHubIDError = subject !== "" && invalidGitHubID;
@@ -151,7 +156,11 @@ export function UserOIDCApproval({
         </button>
       </div>
       {accessDenied ? (
-        <p role="alert">An active native administrator session is required.</p>
+        <p role="alert">
+          {recovery
+            ? "An active recovery administrator session is required."
+            : "An active native administrator session is required."}
+        </p>
       ) : (
         <>
           <p>
@@ -223,7 +232,11 @@ export function UserOIDCApproval({
                     available.
                   </p>
                 )}
-              {confirmRevoke ? (
+              {!canRevoke ? (
+                <p>
+                  This approval cannot be revoked from a local recovery session.
+                </p>
+              ) : confirmRevoke ? (
                 <div className="table-actions">
                   <button
                     type="button"
@@ -293,7 +306,7 @@ export function UserOIDCApproval({
                       {registration &&
                         (method ? (
                           <>
-                            {isGitHub ? (
+                            {isGitHub || recovery ? (
                               <p>Approval method: Exact subject</p>
                             ) : (
                               <>
@@ -328,6 +341,7 @@ export function UserOIDCApproval({
                                       id="oidc-issuer"
                                       required
                                       value={issuer}
+                                      readOnly={recovery}
                                       onChange={(event) => {
                                         setIssuerOverride(event.target.value);
                                         setVerified(false);

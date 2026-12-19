@@ -12,6 +12,7 @@ import {
 const authConfigKey = ["auth-config"] as const;
 const currentUserKey = ["me", "auth-provider"] as const;
 const oidcLoginPath = /^\/auth\/login(?:\/[a-z0-9][a-z0-9._-]*)?$/;
+const localRecoveryLoginPath = "/auth/recovery/login";
 
 export function AuthProvider({
   children,
@@ -71,7 +72,8 @@ export function AuthProvider({
       nextAuthMode === "oidc" &&
       authConfig?.providers === undefined &&
       configuredLogin &&
-      oidcLoginPath.test(configuredLogin)
+      (oidcLoginPath.test(configuredLogin) ||
+        configuredLogin === localRecoveryLoginPath)
         ? configuredLogin
         : null;
     const nextError =

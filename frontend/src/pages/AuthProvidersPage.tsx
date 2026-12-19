@@ -18,10 +18,12 @@ import {
   getAuthProviderCatalog,
   getAuthProviderHistory,
   getAuthProviderVerification,
+  listUsers,
   stageAuthProviderCandidate,
 } from "../api";
 import {
-  canAdministerNativeOIDC,
+  canAdministerLocalRecovery,
+  canManageAuthenticationProviders,
   captureAuthCacheSession,
   useAuth,
 } from "../auth-context";
@@ -30,6 +32,7 @@ import type {
   AuthProviderCandidate,
   AuthProviderCommand,
   AuthProviderVerification,
+  ManagedAuthProviderCatalog,
 } from "../types/authProvider";
 import { formatTime } from "../utils/time";
 import {
@@ -41,10 +44,39 @@ import {
 
 const denied =
   "An active native OIDC global administrator session is required.";
+const recoveryDenied =
+  "An active local recovery administrator session is required.";
 const conflict =
   "The catalog or verification changed. Review the reloaded catalog and retry explicitly.";
 const returnID =
   /^#verification=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+
+function catalogMetadata(
+  snapshot: ManagedAuthProviderCatalog | undefined,
+  recovery: boolean,
+) {
+  if (!snapshot || !recovery) return snapshot;
+  if (
+    !Array.isArray(snapshot.providers) ||
+    typeof snapshot.can_write !== "boolean" ||
+    (snapshot.revision !== null &&
+      (!Number.isSafeInteger(snapshot.revision) || snapshot.revision <= 0))
+  )
+    return undefined;
+  return snapshot;
+}
+
+function canWriteCatalog(
+  catalog: ManagedAuthProviderCatalog | undefined,
+  recovery: boolean,
+) {
+  return (
+    catalog?.can_write === true &&
+    (recovery
+      ? catalog.mode === "deployment" || catalog.mode === "recovery"
+      : catalog.mode === "application")
+  );
+}
 
 function isDenied(error: unknown) {
   return (
@@ -69,7 +101,8 @@ function operationError(error: unknown) {
 
 export function AuthProvidersPage() {
   const auth = useAuth();
-  const identity = canAdministerNativeOIDC(auth)
+  const recovery = canAdministerLocalRecovery(auth);
+  const identity = canManageAuthenticationProviders(auth)
     ? auth.currentUser?.id
     : undefined;
   const { pathname, search, hash } = useLocation();
@@ -86,8 +119,9 @@ export function AuthProvidersPage() {
       <PageHeader title="Authentication Providers" />
       {identity ? (
         <ProviderAccess
-          key={identity}
+          key={JSON.stringify([identity, auth.authMethod])}
           identity={identity}
+          recovery={recovery}
           callbackID={hash.match(returnID)?.[1]}
         />
       ) : (
@@ -101,9 +135,11 @@ export function AuthProvidersPage() {
 
 function ProviderAccess({
   identity,
+  recovery,
   callbackID,
 }: {
   identity: string;
+  recovery: boolean;
   callbackID?: string;
 }) {
   const [accessError, setAccessError] = useState("");
@@ -114,6 +150,7 @@ function ProviderAccess({
   ) : (
     <ProviderWorkspace
       identity={identity}
+      recovery={recovery}
       callbackID={callbackID}
       onAccessDenied={setAccessError}
     />
@@ -122,16 +159,22 @@ function ProviderAccess({
 
 function ProviderWorkspace({
   identity,
+  recovery,
   callbackID,
   onAccessDenied,
 }: {
   identity: string;
+  recovery: boolean;
   callbackID?: string;
   onAccessDenied: (message: string) => void;
 }) {
   const client = useQueryClient();
   const { refreshCurrentUser } = useAuth();
-  const [scope] = useState(() => ["auth-provider-admin", identity] as const);
+  const [scope] = useState(() =>
+    recovery
+      ? (["auth-provider-admin", identity, "local_recovery"] as const)
+      : (["auth-provider-admin", identity] as const),
+  );
   const catalogKey = [...scope, "catalog"] as const;
   const [sessionCurrent] = useState(() => captureAuthCacheSession(client));
   const mounted = useRef(false);
@@ -180,7 +223,9 @@ function ProviderWorkspace({
     onAccessDenied(
       wrongOrigin
         ? "Open Coyote through its configured browser origin and try again."
-        : denied,
+        : recovery
+          ? recoveryDenied
+          : denied,
     );
     if (!wrongOrigin) void refreshCurrentUser();
     return true;
@@ -207,7 +252,10 @@ function ProviderWorkspace({
     retry: false,
     gcTime: 0,
   });
-  const catalog = catalogQuery.isSuccess ? catalogQuery.data : undefined;
+  const catalog = catalogMetadata(
+    catalogQuery.isSuccess ? catalogQuery.data : undefined,
+    recovery,
+  );
   const revision = catalog?.revision ?? 0;
   if (catalog && observedRevision !== catalog.revision) {
     setObservedRevision(catalog.revision);
@@ -217,15 +265,18 @@ function ProviderWorkspace({
       setResumeID(undefined);
     }
   }
-  const canWrite = Boolean(
-    catalog?.can_write && catalog.mode === "application",
-  );
+  const canWrite = canWriteCatalog(catalog, recovery);
   const editable =
-    canWrite && !catalog?.activation_only && catalog?.owner === "application";
+    !recovery &&
+    canWrite &&
+    !catalog?.activation_only &&
+    catalog?.owner === "application";
   const draftAllowed =
-    draft?.editor.kind === "activate_catalog"
-      ? canWrite && catalog?.activation_only
-      : editable;
+    draft?.editor.kind === "repair_catalog"
+      ? recovery && canWrite
+      : draft?.editor.kind === "activate_catalog"
+        ? canWrite && catalog?.activation_only
+        : editable;
   const editor =
     draftAllowed && draft?.revision === revision ? draft.editor : undefined;
   const order =
@@ -235,6 +286,21 @@ function ProviderWorkspace({
     queryFn: ({ signal }) =>
       read(signal, () => getAuthProviderHistory(before, signal)),
     enabled: Boolean(catalog),
+    retry: false,
+    gcTime: 0,
+  });
+  const externalAdministrators = useQuery({
+    queryKey: [...scope, "external-administrators"],
+    queryFn: ({ signal }) =>
+      read(signal, async () =>
+        (await listUsers("active")).filter(
+          (user) =>
+            user.id !== identity &&
+            user.status === "active" &&
+            user.global_role === "admin",
+        ),
+      ),
+    enabled: editor?.kind === "repair_catalog",
     retry: false,
     gcTime: 0,
   });
@@ -291,11 +357,12 @@ function ProviderWorkspace({
 
   function isCatalogCurrent(expectedRevision = revision) {
     const latest = client.getQueryState<typeof catalog>(catalogKey);
+    const metadata = catalogMetadata(latest?.data, recovery);
     return (
       isCurrent() &&
       latest?.status === "success" &&
-      latest.data !== undefined &&
-      (latest.data.revision ?? 0) === expectedRevision
+      canWriteCatalog(metadata, recovery) &&
+      (metadata?.revision ?? 0) === expectedRevision
     );
   }
 
@@ -367,7 +434,9 @@ function ProviderWorkspace({
           expected_revision: candidate.expected_revision,
           verification_id: candidate.id,
         },
-        "Authentication provider catalog published.",
+        recovery
+          ? "Authentication provider catalog published. Ordinary OAuth remains disabled."
+          : "Authentication provider catalog published.",
       );
     });
   }
@@ -454,6 +523,7 @@ function ProviderWorkspace({
       {notice && <p role="status">{notice}</p>}
       <CatalogSection
         catalog={catalog}
+        repairAvailable={recovery && canWrite}
         editable={editable}
         disabled={disabled || Boolean(editor)}
         order={order}
@@ -482,11 +552,44 @@ function ProviderWorkspace({
             );
         }}
       />
+      {recovery && (
+        <section
+          className="settings-panel"
+          aria-label="Recovery catalog repair"
+        >
+          <h2>Recovery catalog repair</h2>
+          <p>
+            Supply replacement credentials for every retained provider. Recovery
+            cannot reuse existing credentials.
+          </p>
+          <p>
+            Publication does not enable ordinary OAuth. Returning to application
+            mode requires a coordinated operator rollout. The selected external
+            administrator completes binding through their first ordinary
+            sign-in.
+          </p>
+          {canWrite && (
+            <button
+              type="button"
+              className="table-action-button"
+              disabled={disabled || Boolean(editor)}
+              onClick={() => edit({ kind: "repair_catalog" })}
+            >
+              Repair provider catalog
+            </button>
+          )}
+        </section>
+      )}
       {editor && (
         <CandidateForm
           editor={editor}
           catalog={catalog}
           disabled={disabled}
+          externalAdministrators={
+            editor.kind === "repair_catalog"
+              ? externalAdministrators
+              : undefined
+          }
           onStage={stage}
           onDismiss={() => {
             setDraft(undefined);
@@ -497,6 +600,7 @@ function ProviderWorkspace({
       {candidate && canWrite && candidate.expected_revision === revision && (
         <VerificationSection
           candidate={candidate}
+          recovery={recovery}
           disabled={disabled}
           onAuthorize={authorize}
           onRefresh={() =>

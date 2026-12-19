@@ -38,7 +38,7 @@ func exactRecoveryOrigin(r *http.Request, origin string) bool {
 }
 
 // @Summary List active sign-in registrations for onboarding
-// @Description Requires an active native browser-session global administrator. Returns provider kind, authority and first-binding methods, not OAuth credentials.
+// @Description Requires an active native OIDC or local recovery global administrator session. Returns provider kind, authority and first-binding methods, not OAuth credentials. Recovery returns existing durable registration pins and exact_subject only.
 // @Tags users
 // @Produce json
 // @Success 200 {object} api.OIDCOnboardingRegistrationsEnvelope
@@ -87,7 +87,7 @@ func (h *UserHandler) ListOIDCRegistrations(w http.ResponseWriter, r *http.Reque
 }
 
 // @Summary Inspect a human's pending OIDC first-binding approval
-// @Description Requires an active native OIDC global administrator. Returns a null approval if none is pending.
+// @Description Requires an active native OIDC or local recovery global administrator session. Returns a null approval if none is pending.
 // @Tags users
 // @Produce json
 // @Param id path string true "Human user ID"
@@ -109,7 +109,7 @@ func (h *UserHandler) GetOIDCApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Authorize a human's first OIDC binding
-// @Description Requires an active native OIDC global administrator and same-origin evidence. Revoke a conflicting pending approval before replacing it.
+// @Description Requires an active native OIDC or local recovery global administrator session and same-origin evidence. In recovery, approve only a separate active human global administrator with exact_subject against an existing durable pin. Revoke a conflicting pending approval before replacing it.
 // @Description GitHub supports exact_subject only, with the fixed urn:coyote:identity:github.com issuer and tenant and a canonical positive decimal int64 subject.
 // @Tags users
 // @Accept json
@@ -129,7 +129,7 @@ func (h *UserHandler) SetOIDCApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 // @Summary Revoke a pending OIDC first-binding approval
-// @Description Requires an active native OIDC global administrator and same-origin evidence. Does not remove existing bindings.
+// @Description Requires an active native OIDC or local recovery global administrator session and same-origin evidence. In recovery, revoke only exact_subject approvals for separate human global administrators against existing durable pins. Does not remove existing bindings.
 // @Tags users
 // @Produce json
 // @Param id path string true "Human user ID"

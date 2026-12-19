@@ -94,6 +94,10 @@ const DirectoryGroupsPage = lazyPage(
   () => import("../pages/DirectoryGroupsPage"),
   "DirectoryGroupsPage",
 );
+const AuthProvidersPage = lazyPage(
+  () => import("../pages/AuthProvidersPage"),
+  "AuthProvidersPage",
+);
 const CredentialsPage = lazyPage(
   () => import("../pages/CredentialsPage"),
   "CredentialsPage",
@@ -143,6 +147,10 @@ export const appRoutes: RouteObject[] = [
       { path: "/settings/users", element: <UsersPage /> },
       { path: "/settings/audit-log", element: <SystemAuditLogPage /> },
       { path: "/settings/directory-groups", element: <DirectoryGroupsPage /> },
+      {
+        path: "/settings/authentication-providers",
+        element: <AuthProvidersPage />,
+      },
       { path: "/settings/service-accounts", element: <ServiceAccountsPage /> },
       {
         path: "/settings/service-accounts/:id",

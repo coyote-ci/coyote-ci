@@ -114,6 +114,14 @@ export {
   updateDirectoryMapping,
 } from "./directoryClient";
 export {
+  authorizeAuthProvider,
+  changeAuthProviderCatalog,
+  getAuthProviderCatalog,
+  getAuthProviderHistory,
+  getAuthProviderVerification,
+  stageAuthProviderCandidate,
+} from "./authProviderClient";
+export {
   buildGitHubAppWebhookURL,
   createGitHubApp,
   createGitHubConnection,

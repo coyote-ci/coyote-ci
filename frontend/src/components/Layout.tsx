@@ -2,6 +2,7 @@ import { Suspense, useState } from "react";
 import { Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { AppShell, type AppShellNavigationSection } from "./AppShell";
 import {
+  canAdministerNativeOIDC,
   canManageDirectoryGroups,
   canManageServiceAccounts,
   canReadSystemAudit,
@@ -111,6 +112,11 @@ export function Layout() {
       to: "/settings/directory-groups",
       label: "Directory Groups",
       visible: canManageDirectoryGroups(auth),
+    },
+    {
+      to: "/settings/authentication-providers",
+      label: "Authentication Providers",
+      visible: canAdministerNativeOIDC(auth),
     },
   ];
 

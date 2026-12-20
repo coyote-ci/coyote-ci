@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Deploy a published Coyote product version, or publish a completed build and deploy it.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/coyote-deploy.sh"
 
 usage() {
   cat <<'USAGE'
@@ -97,19 +98,6 @@ if [[ -n "$SITE_VALUES" ]]; then
     fail '--values requires a readable, nonempty regular file'
 fi
 
-check_diagnostics_destination() (
-  CDPATH='' cd -P -- "$DIAGNOSTICS_PARENT" || return 1
-  [[ "$PWD" == "$DIAGNOSTICS_PARENT" && -O . && -w . &&
-    "$(find . -prune ! -perm -020 ! -perm -002 -print)" == . &&
-    ! -e "$DIAGNOSTICS_NAME" && ! -L "$DIAGNOSTICS_NAME" ]] || return 1
-  if (($#)); then
-    mkdir -m 700 -- "$DIAGNOSTICS_NAME" || return 1
-    umask 077
-    set -o noclobber
-    cat > "$DIAGNOSTICS_NAME/$1"
-  fi
-)
-
 retain_helm_diagnostics() {
   [[ -n "$DIAGNOSTICS_DIR" ]] || return 0
   if check_diagnostics_destination "$1" 2>/dev/null < "$WORK_DIR/$1"; then
@@ -120,13 +108,7 @@ retain_helm_diagnostics() {
 }
 
 if [[ -n "$DIAGNOSTICS_DIR" ]]; then
-  [[ "$DIAGNOSTICS_DIR" != */ && ! "$DIAGNOSTICS_DIR" =~ [[:cntrl:]] ]] ||
-    fail '--diagnostics-dir requires a new directory path without a trailing slash or control characters'
-  DIAGNOSTICS_NAME="${DIAGNOSTICS_DIR##*/}"
-  if ! DIAGNOSTICS_PARENT="$(CDPATH='' cd -P -- "$(dirname -- "$DIAGNOSTICS_DIR")" 2>/dev/null && pwd -P)" ||
-    [[ "$DIAGNOSTICS_PARENT" =~ [[:cntrl:]] ]] || ! check_diagnostics_destination 2>/dev/null; then
-    fail '--diagnostics-dir requires a new path in an operator-owned parent not writable by group or others'
-  fi
+  prepare_diagnostics_destination "$DIAGNOSTICS_DIR"
 fi
 
 COYOTE_CLI="${COYOTE_CLI:-./backend/tmp/coyote}"
@@ -180,36 +162,14 @@ if [[ -n "$BUILD" ]]; then
   [[ -n "$VERSION" ]] || fail 'publisher succeeded but its output did not contain a version; inspect the output and use --version'
 fi
 
-[[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || fail "unexpected release version: $VERSION"
+validate_release_version "$VERSION" || fail "unexpected release version: $VERSION"
 log "Preparing $COYOTE_HELM_RELEASE release $VERSION on $COYOTE_KUBE_CONTEXT / $COYOTE_NAMESPACE"
 
 # Check that the release is installed before taking a snapshot of live values.
 helm status "$COYOTE_HELM_RELEASE" --namespace "$COYOTE_NAMESPACE" --kube-context "$COYOTE_KUBE_CONTEXT" >/dev/null 2>&1 || \
   fail 'existing Helm release not accessible'
 
-log 'Fetching immutable product release manifest'
-RELEASE_SNAPSHOT="$WORK_DIR/release-store"
-mkdir -p "$RELEASE_SNAPSHOT/releases"
-MANIFEST="$RELEASE_SNAPSHOT/releases/$VERSION.json"
-"$COYOTE_CLI" --server "$COYOTE_SERVER" release fetch \
-  --version "$VERSION" \
-  --release-source "$COYOTE_RELEASE_STORE" \
-  --output "$MANIFEST"
-[[ -s "$MANIFEST" ]] || fail 'release fetch did not write its manifest'
-
-log 'Resolving immutable product release image references from the fetched manifest'
-"$COYOTE_CLI" --server "$COYOTE_SERVER" release resolve \
-  --release "$VERSION" \
-  --release-source "$RELEASE_SNAPSHOT" \
-  --output "$WORK_DIR/resolved.yaml"
-[[ -s "$WORK_DIR/resolved.yaml" ]] || fail 'release resolve did not write its overlay'
-
-CHART_REF="$(jq -er --arg version "$VERSION" '
-  select(.schema_version == 3 and .release == $version and .helm.name == "coyote-ci")
-  | select(.helm.repository | strings | test("^oci://[^[:space:]@?#]+/coyote-ci$"))
-  | select(.helm.digest | strings | test("^sha256:[a-f0-9]{64}$"))
-  | .helm.repository + "@" + .helm.digest
-' "$MANIFEST")" || fail 'release manifest does not contain a valid digest-pinned coyote-ci Helm descriptor'
+resolve_release_snapshot "$VERSION" "$COYOTE_RELEASE_STORE" "$COYOTE_SERVER"
 
 if [[ -z "$SITE_VALUES" ]]; then
   log 'Saving existing Helm values (including computed defaults)'

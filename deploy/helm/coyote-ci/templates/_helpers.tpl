@@ -159,3 +159,33 @@ annotations:
 {{- define "coyote-ci.claimName" -}}
 {{- default "coyote-data" .Values.storage.filesystem.existingClaim -}}
 {{- end -}}
+
+{{- define "coyote-ci.databaseProxy" -}}
+{{- $proxy := .root.Values.cloudSql.proxy -}}
+- name: cloud-sql-proxy
+  image: {{ .root.Values.images.cloudSqlProxy }}
+  restartPolicy: Always
+  args:
+    - --health-check
+    {{- if .operator }}
+    - --http-address=127.0.0.1
+    {{- end }}
+    - {{ printf "--address=%s" $proxy.address | quote }}
+    - {{ printf "--port=%v" $proxy.port | quote }}
+    - {{ .root.Values.cloudSql.connectionName | quote }}
+  startupProbe:
+    exec:
+      command: ["/cloud-sql-proxy", "wait", "--max=60s"]
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 24
+  securityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities: {drop: ["ALL"]}
+    seccompProfile: {type: RuntimeDefault}
+    {{- if .operator }}
+    readOnlyRootFilesystem: true
+    {{- end }}
+  resources: {{- toYaml $proxy.resources | nindent 4 }}
+{{- end -}}

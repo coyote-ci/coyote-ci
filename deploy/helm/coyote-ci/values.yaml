@@ -26,6 +26,9 @@ release:
 compatibility:
   schema_target: ""
 
+operator:
+  databaseCASecret: {name: "", key: ""}
+
 serviceAccounts:
   server:
     name: coyote-server

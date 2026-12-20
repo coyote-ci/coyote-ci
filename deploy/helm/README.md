@@ -490,6 +490,50 @@ can preview an already-published release with a complete replacement site file:
 ./scripts/deploy-coyote.sh --version 0.0.86 --values /protected/site-values.yaml --dry-run
 ```
 
+### Run a headless administrative operation
+
+Use the published `coyote` CLI, Bash, Helm, `kubectl`, `jq` and OpenSSL. Distribute `scripts/operate-coyote.sh` together with `scripts/lib/coyote-deploy.sh`, preserving their relative paths. Running from an application checkout is not required. Authenticate to the release store, OCI registry and cluster beforehand; the wrapper does not log in to GKE or use a Coyote API or token.
+
+```sh
+bash scripts/operate-coyote.sh --version "$VERSION" --release-source "$RELEASE_STORE" \
+  --values /protected/site-values.yaml --kube-context "$CONTEXT" --namespace "$NS" \
+  --operation initialize --upgrade --diagnostics-dir /protected/operator-failure
+```
+
+Accepts `initialize`, `initialize --upgrade`, or `apply-generation` via `--operation` and the optional `--upgrade`. Use the same approved site values that deployed this installation; leave `images.server` and `images.cloudSqlProxy` out of that file. Keep credentials in their existing Secrets, not in values. A direct PostgreSQL connection needing a private trust root may reference `operator.databaseCASecret: {name: postgres-ca, key: ca.crt}`. The CA is mounted at `/operator/db-ca/ca.crt` and exposed as `PGSSLROOTCERT`; confirm the DSN uses the intended TLS settings and does not override the CA path.
+
+Renderer v1 is a product chart contract, not a Helm hook. It requires schema target 76, the exact V3 release overlay, client-side `helm template` with API capability `operator-render.coyote-ci.com/v1`, and the reserved typed `operatorInvocation` inputs from the wrapper. Only `templates/operator-pod.yaml` is submitted (as a standalone Pod); ordinary Helm renders do not create it. The chart and server are selected by their release digests, and the proxy uses the packaged chart's default pin. A new product release must package the renderer and migration evidence marker together; earlier charts do not acquire this capability retroactively.
+
+Check Goose status against the intended database after deploying the matched release. The wrapper requires a matching installation version and manifest digest, no active migration hook Job, and a retained successful hook Job with the same digest, target, migrator image, database volume reference, proxy settings and migration service account. These checks do **not** prove the current DB schema, that Secret versions or CSI contents are unchanged, full site configuration equivalence, or that concurrent maintenance will not change the target. Do not delete the migration evidence before running the operator. Coordinate operator invocations, Secret changes and Helm maintenance externally; stop incompatible DB consumers before invoking a pre-upgrade hook.
+
+The operator mounts only the database file, the local recovery descriptor and optional database CA. Use the existing migration KSA and DB-only CSI class on GKE. Verify the KSA/GSA binding and site IAM before live use: Cloud SQL Client where needed and access to the single database Secret Manager secret, not production application credential bundles. The caller needs namespace Pod create/get/delete, optional Pod logs, the release marker read and migration Job list. Pod creation is privileged; the script is not an admission policy. No IAM or RBAC is installed by the runner.
+
+The wrapper creates one named Pod and reports its context, namespace, name and observed UID. It waits for the named command's terminal status, then attempts UID-preconditioned graceful deletion. Only the native proxy may restart; it binds to loopback and terminates with the Pod. Results are `0` success, `1` command failure, `2` not started, `3` unknown, and `4` confirmed success with cleanup unconfirmed. Create ambiguity, lost status, timeout and `INT`/`TERM` never cause a replacement Pod. Cancellation does not establish database rollback. The optional new diagnostics directory is `0700`; its `0600` file contains bounded, allowlisted status and recognized command messages, not manifests, values, raw logs or Secret data.
+
+#### Reconcile an orphaned invocation
+
+A killed client can leave a Pod, including a Pod still waiting to schedule. Use the recorded context, namespace and name; inspect only status, labels and UID. If submission was ambiguous and no UID was recorded, confirm the expected operator label, manifest digest, operation and run identity before adopting the observed UID. Do not delete an object whose identity you cannot establish.
+
+```sh
+kubectl --context "$CONTEXT" -n "$NS" --request-timeout=8s get pod "$POD" -o json |
+  jq '{uid:.metadata.uid, labels:.metadata.labels, annotations:(.metadata.annotations |
+       with_entries(select(.key | startswith("coyote-ci/")))), phase:.status.phase,
+       operator:[.status.containerStatuses[]? | select(.name == "operator") |
+       {restartCount, exitCode:.state.terminated.exitCode, reason:.state.terminated.reason}]}'
+```
+
+After saving appropriate evidence and verifying the UID, cancel or remove that exact Pod:
+
+```sh
+jq -n --arg uid "$POD_UID" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' |
+  kubectl --context "$CONTEXT" -n "$NS" --request-timeout=8s delete \
+    --raw "/api/v1/namespaces/$NS/pods/$POD" -f - >/dev/null
+```
+
+Confirm the UID is gone and reconcile the durable accepted recovery generation and audit evidence through an authorized process before rerunning. The recovery commands accept an exact repeat of the already accepted descriptor; a different descriptor at the same generation is not a repeat. There is no general at-most-once guarantee.
+
+### Replacement values and maintenance
+
 `--values FILE` skips fetching live Helm values. The wrapper snapshots the file
 privately and uses it for both the server-side dry run and the upgrade. Values
 apply in this order: target chart defaults, replacement site file, immutable

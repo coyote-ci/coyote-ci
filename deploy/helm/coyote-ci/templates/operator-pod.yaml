@@ -1,0 +1,59 @@
+{{- if .Capabilities.APIVersions.Has "operator-render.coyote-ci.com/v1" -}}
+{{- $invoke := required "operator invocation is required" .Values.operatorInvocation -}}
+{{- $operations := dict "initialize" (list "initialize") "initialize-upgrade" (list "initialize" "--upgrade") "apply-generation" (list "apply-generation") -}}
+{{- $operation := required "unsupported operator operation" (index $operations $invoke.operation) -}}
+{{- $site := fromYaml $invoke.siteValues -}}
+{{- if or (hasKey $site "Error") (hasKey $site "operatorInvocation") -}}
+{{- fail "invalid site values or reserved operator invocation" -}}
+{{- end -}}
+{{- $siteImages := get $site "images" | default dict -}}
+{{- if or (hasKey $siteImages "server") (hasKey $siteImages "cloudSqlProxy") -}}
+{{- fail "operator server and proxy images must come from the release and chart, not site values" -}}
+{{- end -}}
+{{- $pin := "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" -}}
+{{- if or (ne .Values.compatibility.schema_target "76") (empty .Values.release.version) (empty .Values.release.manifestDigest) (not (regexMatch $pin .Values.images.server)) -}}
+{{- fail "operator renderer v1 requires the schema 76 immutable release contract" -}}
+{{- end -}}
+{{- $recovery := .Values.auth.localRecoverySecret -}}
+{{- include "coyote-ci.requireSecret" (dict "name" "auth.localRecoverySecret" "reference" $recovery) -}}
+{{- $dbMount := dict "name" "database-url" "mountPath" "/var/run/secrets/coyote" "readOnly" true -}}
+{{- $recoveryMount := dict "name" "recovery" "mountPath" "/operator/recovery" "readOnly" true -}}
+{{- $recoveryFile := dict "key" $recovery.key "path" "recovery.yaml" -}}
+{{- $dbVolume := include "coyote-ci.secretVolume" (dict "root" . "name" "database-url" "providerClass" "coyote-migrate-secrets" "databaseOnly" true) | fromYamlArray -}}
+{{- $volumes := append $dbVolume (dict "name" "recovery" "secret" (dict "secretName" $recovery.name "items" (list $recoveryFile))) -}}
+{{- $mounts := list $dbMount $recoveryMount -}}
+{{- $env := list (dict "name" "DATABASE_URL_FILE" "value" "/var/run/secrets/coyote/database-url") (dict "name" "COYOTE_LOCAL_AUTH_RECOVERY_FILE" "value" "/operator/recovery/recovery.yaml") -}}
+{{- $ca := .Values.operator.databaseCASecret -}}
+{{- if or $ca.name $ca.key -}}
+{{- include "coyote-ci.requireSecret" (dict "name" "operator.databaseCASecret" "reference" $ca) -}}
+{{- $volumes = append $volumes (dict "name" "database-ca" "secret" (dict "secretName" $ca.name "items" (list (dict "key" $ca.key "path" "ca.crt")))) -}}
+{{- $mounts = append $mounts (dict "name" "database-ca" "mountPath" "/operator/db-ca" "readOnly" true) -}}
+{{- $env = append $env (dict "name" "PGSSLROOTCERT" "value" "/operator/db-ca/ca.crt") -}}
+{{- end -}}
+{{- $security := dict "runAsNonRoot" true "runAsUser" 10001 "runAsGroup" 10001 "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) "seccompProfile" (dict "type" "RuntimeDefault") -}}
+{{- $resources := dict "requests" (dict "cpu" "100m" "memory" "64Mi") "limits" (dict "cpu" "500m" "memory" "128Mi") -}}
+{{- $container := dict "name" "operator" "image" .Values.images.server "imagePullPolicy" "IfNotPresent" "command" (list "/app/server") "args" (prepend $operation "auth-recovery") "env" $env "volumeMounts" $mounts "securityContext" $security "resources" $resources -}}
+{{- $spec := dict "restartPolicy" "Never" "activeDeadlineSeconds" 300 "terminationGracePeriodSeconds" 10 "enableServiceLinks" false "serviceAccountName" .Values.serviceAccounts.migrate.name "containers" (list $container) "volumes" $volumes -}}
+{{- if not (and .Values.gke.enabled .Values.gke.workloadIdentity.enabled) -}}
+{{- $_ := set $spec "automountServiceAccountToken" false -}}
+{{- end -}}
+{{- if .Values.cloudSql.enabled -}}
+{{- if or (ne .Values.cloudSql.proxy.address "127.0.0.1") (not (regexMatch $pin .Values.images.cloudSqlProxy)) -}}
+{{- fail "operator requires a digest-pinned loopback Cloud SQL proxy" -}}
+{{- end -}}
+{{- $port := toString .Values.cloudSql.proxy.port -}}
+{{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $port)) (gt (int $port) 65535) (not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._:-]*:[a-zA-Z0-9-]+:[a-zA-Z0-9-]+$" .Values.cloudSql.connectionName)) -}}
+{{- fail "operator requires a valid Cloud SQL connection name and proxy port" -}}
+{{- end -}}
+{{- range $bound := list "limits" "requests" -}}
+{{- range $resource := list "cpu" "memory" -}}
+{{- $_ := required "operator proxy requires bounded CPU and memory" (dig $bound $resource "" $.Values.cloudSql.proxy.resources) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $spec "initContainers" (include "coyote-ci.databaseProxy" (dict "root" . "operator" true) | fromYamlArray) -}}
+{{- end -}}
+{{- $labels := dict "app.kubernetes.io/name" "coyote-operator" "coyote-ci/operator-renderer" "v1" -}}
+{{- $annotations := dict "coyote-ci/manifest-digest" .Values.release.manifestDigest "coyote-ci/release-version" .Values.release.version "coyote-ci/operator-operation" $invoke.operation -}}
+{{- $metadata := dict "name" $invoke.name "namespace" (include "coyote-ci.namespace" .) "labels" $labels "annotations" $annotations -}}
+{{- dict "apiVersion" "v1" "kind" "Pod" "metadata" $metadata "spec" $spec | toJson -}}
+{{- end -}}

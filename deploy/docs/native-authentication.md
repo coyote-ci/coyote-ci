@@ -62,43 +62,19 @@ Use `auth.localRecoverySecret: {name: coyote-local-recovery, key: recovery.yaml}
 
 Set the pinned release's `compatibility.schema_target` and initially install or upgrade with `server.replicas=0` and `frontend.replicas=0`, keeping any external server autoscaler disabled. For a cutover, stop incompatible workers/MCP too, and leave their desired replicas at zero until the migration is verified. The existing migration hook must complete; there is no recovery initialization hook.
 
-The following one-off Pod assumes a PostgreSQL connection reachable from the control-plane namespace and a Secret named `coyote-database` with a `url` key. Adapt that Secret reference and mount the same approved private CA if required. For Cloud SQL private connectivity, supply the DB-only projection and the approved proxy/Workload Identity setup used by the migration workload; a localhost DSN will not work in an operator Pod without its own proxy. Do not mount signing, keyring, or worker secrets here. Set `RECOVERY_OPERATION` to `initialize` or `apply-generation`; set `RECOVERY_FLAG=--upgrade` only for existing-installation initialization (otherwise leave it empty).
+Use the [Kubernetes operator runner](../helm/README.md#run-a-headless-administrative-operation) with the exact installed release and the approved site values. It supports portable PostgreSQL and the chart's GKE database path. Run one of the following, not all three. Use `--upgrade` only to initialize an existing installation with human history.
 
 ```sh
-if [ -n "${RECOVERY_FLAG:-}" ]; then
-  set -- "$RECOVERY_OPERATION" "$RECOVERY_FLAG"
-else
-  set -- "$RECOVERY_OPERATION"
-fi
-OPERATOR_ARGS=$(jq -cn --args '$ARGS.positional' -- auth-recovery "$@")
-OPERATOR_POD="coyote-auth-operator-$(date +%s)"
-kubectl -n "$NS" create -f - <<EOF
-apiVersion: v1
-kind: Pod
-metadata: {name: $OPERATOR_POD}
-spec:
-  automountServiceAccountToken: false
-  restartPolicy: Never
-  containers:
-    - name: operator
-      image: $SERVER_IMAGE
-      command: ["/app/server"]
-      args: $OPERATOR_ARGS
-      env:
-        - {name: DATABASE_URL_FILE, value: /operator/database-url}
-        - {name: COYOTE_LOCAL_AUTH_RECOVERY_FILE, value: /operator/recovery.yaml}
-      volumeMounts: [{name: files, mountPath: /operator, readOnly: true}]
-  volumes:
-    - name: files
-      projected:
-        sources:
-          - secret: {name: coyote-database, items: [{key: url, path: database-url}]}
-          - secret: {name: coyote-local-recovery, items: [{key: recovery.yaml, path: recovery.yaml}]}
-EOF
-kubectl -n "$NS" wait "pod/$OPERATOR_POD" --for=jsonpath='{.status.phase}'=Succeeded --timeout=120s
+recovery_operator() {
+  bash scripts/operate-coyote.sh --version "$VERSION" --release-source "$RELEASE_STORE" \
+    --values "$SITE_VALUES" --kube-context "$CONTEXT" --namespace "$NS" "$@"
+}
+recovery_operator --operation initialize
+recovery_operator --operation initialize --upgrade
+recovery_operator --operation apply-generation
 ```
 
-If the wait fails, check the Pod's exit status, sanitized logs and events; keep the listener stopped. Delete the completed Pod after recording the outcome. Apply the intended replica counts only after initialization, leaving management ingress restricted until acceptance.
+Keep the listener stopped unless initialization is confirmed, and reconcile unknown outcomes before rerunning. Apply the intended replica counts only after initialization, leaving management ingress restricted until acceptance. Releases without renderer v1 (including `0.0.86`) cannot use this runner; use the documented procedure for the pinned release or deploy a compatible successor. Never mix a newer chart with an earlier release manifest to bypass this check.
 
 ### Single-host Compose
 

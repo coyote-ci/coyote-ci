@@ -10,6 +10,9 @@ metadata:
     helm.sh/hook: pre-install,pre-upgrade
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation
+    {{- if .Values.release.manifestDigest }}
+    coyote-ci/manifest-digest: {{ .Values.release.manifestDigest | quote }}
+    {{- end }}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: {{ .Values.migration.activeDeadlineSeconds }}
@@ -47,22 +50,7 @@ spec:
               readOnly: true
       {{- if .Values.cloudSql.enabled }}
       initContainers:
-        - name: cloud-sql-proxy
-          image: {{ .Values.images.cloudSqlProxy }}
-          restartPolicy: Always
-          args: ["--health-check", {{ printf "--address=%s" .Values.cloudSql.proxy.address | quote }}, {{ printf "--port=%v" .Values.cloudSql.proxy.port | quote }}, {{ .Values.cloudSql.connectionName | quote }}]
-          startupProbe:
-            exec:
-              command: ["/cloud-sql-proxy", "wait", "--max=60s"]
-            periodSeconds: 5
-            timeoutSeconds: 5
-            failureThreshold: 24
-          securityContext:
-            runAsNonRoot: true
-            allowPrivilegeEscalation: false
-            capabilities: {drop: ["ALL"]}
-            seccompProfile: {type: RuntimeDefault}
-          resources: {{- toYaml .Values.cloudSql.proxy.resources | nindent 12 }}
-          {{- end }}
+        {{- include "coyote-ci.databaseProxy" (dict "root" .) | nindent 8 }}
+      {{- end }}
       volumes:
         {{- include "coyote-ci.secretVolume" (dict "root" . "name" "database-url" "providerClass" "coyote-migrate-secrets" "databaseOnly" true) | nindent 8 }}

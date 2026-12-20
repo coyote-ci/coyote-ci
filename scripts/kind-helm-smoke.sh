@@ -52,7 +52,7 @@ cleanup() {
   echo "Smoke evidence: $work_dir (contains disposable test credentials; delete when finished)"
 }
 trap cleanup EXIT
-for command in docker kind kubectl helm jq openssl tar shasum; do
+for command in docker kind kubectl helm jq openssl tar shasum go; do
   command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
 done
 kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 120s
@@ -95,13 +95,13 @@ control_secret_uid="$(kubectl -n "$namespace" get secret coyote-database -o json
 worker_secret_uid="$(kubectl -n portable-execution get secret coyote-database -o jsonpath='{.metadata.uid}')"
 kubectl -n "$namespace" create secret generic coyote-runtime --from-file=helper="$work_dir/helper" --from-file=session="$work_dir/session" --from-file=header="$work_dir/header"
 write_recovery_descriptor() {
-  local generation="$1" salt digest
+  local generation="$1" target_namespace="${2:-$namespace}" salt digest
   salt="$(openssl rand -base64 16 | tr -d '=\n')"
   digest="$(openssl rand -base64 32 | tr -d '=\n')"
   printf "administrator_id: '00000000-0000-4000-8000-000000000076'\nusername: 'recovery'\npassword_hash: '\$argon2id\$v=19\$m=65536,t=3,p=4\$%s\$%s'\ngeneration: %s\n" \
     "$salt" "$digest" "$generation" >"$work_dir/recovery.yaml"
-  kubectl -n "$namespace" create secret generic coyote-local-recovery --from-file=recovery.yaml="$work_dir/recovery.yaml" \
-    --dry-run=client -o yaml | kubectl -n "$namespace" apply --server-side -f -
+  kubectl -n "$target_namespace" create secret generic coyote-local-recovery --from-file=recovery.yaml="$work_dir/recovery.yaml" \
+    --dry-run=client -o yaml | kubectl -n "$target_namespace" apply --server-side -f -
 }
 write_recovery_descriptor 1
 cat "$repo_root/backend/Dockerfile" >"$work_dir/Dockerfile.smoke"
@@ -136,32 +136,46 @@ jq -n --arg server "$server_image" --arg frontend "$frontend_image" --arg migrat
   '{images: {server: $server, worker: $server, frontend: $frontend, migrate: $migrate}, release: {version: "1.0.0"}, compatibility: {schema_target: $target, upgrade_from: ">=1.0.0 <2.0.0"}}' >"$work_dir/images.json"
 control_args=(portable "$repo_root/deploy/helm/coyote-ci" --namespace "$namespace" --values "$repo_root/deploy/helm/examples/generic-values.yaml" --values "$work_dir/images.json")
 
-run_recovery_operator() {
-  local operation="$1"
-  kubectl -n "$namespace" apply -f - <<EOF
-apiVersion: v1
-kind: Pod
-metadata: {name: recovery-$operation}
-spec:
-  automountServiceAccountToken: false
-  restartPolicy: Never
-  containers:
-    - name: operator
-      image: $server_image
-      imagePullPolicy: IfNotPresent
-      command: ["/app/server", "auth-recovery", "$operation"]
-      env:
-        - {name: DATABASE_URL_FILE, value: /operator/database-url}
-        - {name: COYOTE_LOCAL_AUTH_RECOVERY_FILE, value: /operator/recovery.yaml}
-      volumeMounts: [{name: files, mountPath: /operator, readOnly: true}]
-  volumes:
-    - name: files
-      projected:
-        sources:
-          - secret: {name: coyote-database, items: [{key: url, path: database-url}]}
-          - secret: {name: coyote-local-recovery, items: [{key: recovery.yaml, path: recovery.yaml}]}
+operator_version=1.0.0
+operator_chart="$work_dir/coyote-ci-$operator_version.tgz"
+helm package "$repo_root/deploy/helm/coyote-ci" --version "$operator_version" --destination "$work_dir" >/dev/null
+operator_chart_digest="$(shasum -a 256 < "$operator_chart")"
+operator_chart_digest="sha256:${operator_chart_digest%% *}"
+mkdir -p "$work_dir/operator-bin" "$work_dir/operator-releases/releases"
+(cd "$repo_root/backend" && go build -o "$work_dir/operator-bin/coyote" ./cmd/coyote)
+jq -n --arg version "$operator_version" --arg digest "$operator_chart_digest" --arg schema "$schema_target" \
+  --arg server "$server_image" --arg frontend "$frontend_image" --arg migrate "$migrate_image" '
+  {commit:("a" * 40),created_at:"2026-01-01T00:00:00Z"} as $source
+  | {schema_version:3,release:$version,assembly:{build_id:"kind",source:$source},
+     components:({server:$server,frontend:$frontend,migrate:$migrate,worker:$server,mcp:$server}
+       | map_values({version:$version,image:.,build:{id:"kind",source:$source}})),
+     helm:{name:"coyote-ci",repository:"oci://fixture.invalid/charts/coyote-ci",version:$version,digest:$digest},
+     cli_artifacts:{"linux-amd64":{url:"https://fixture.invalid/coyote.tar.gz",filename:"coyote.tar.gz",size:1,sha256:("a" * 64),build_id:"kind"}},
+     compatibility:{schema_target:$schema,maintenance:"active"}}
+' > "$work_dir/operator-releases/releases/$operator_version.json"
+"$work_dir/operator-bin/coyote" release resolve --release "$operator_version" --release-source "$work_dir/operator-releases" --output "$work_dir/operator-overlay.yaml"
+sed '/^images:$/,/^secrets:$/ { /^secrets:$/!d; }' "$repo_root/deploy/helm/examples/generic-values.yaml" > "$work_dir/operator-site.yaml"
+cat > "$work_dir/operator-bin/helm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1 $2 $3" == "template coyote-operator oci://fixture.invalid/charts/coyote-ci@$FIXTURE_CHART_DIGEST" ]]
+archive_digest="$(shasum -a 256 < "$FIXTURE_CHART")"
+[[ "sha256:${archive_digest%% *}" == "$FIXTURE_CHART_DIGEST" ]]
+shift 3
+exec "$REAL_HELM" template coyote-operator "$FIXTURE_CHART" "$@"
 EOF
-  wait_for_fixture "recovery-$operation" 120s
+chmod +x "$work_dir/operator-bin/helm"
+real_helm="$(command -v helm)"
+
+run_recovery_operator() {
+  local expected="$1" target_namespace="$2" values="$3" result=0
+  shift 3
+  PATH="$work_dir/operator-bin:$PATH" REAL_HELM="$real_helm" FIXTURE_CHART="$operator_chart" FIXTURE_CHART_DIGEST="$operator_chart_digest" \
+    COYOTE_CLI="$work_dir/operator-bin/coyote" COYOTE_SERVER=http://127.0.0.1:1 COYOTE_TOKEN= \
+    bash "$repo_root/scripts/operate-coyote.sh" --version "$operator_version" --release-source "$work_dir/operator-releases" \
+      --values "$values" --kube-context "kind-$cluster" --namespace "$target_namespace" "$@" || result=$?
+  [[ "$result" == "$expected" ]] || { printf 'Expected operator result %s, got %s\n' "$expected" "$result" >&2; return 1; }
+  [[ -z "$(kubectl -n "$target_namespace" get pods -l app.kubernetes.io/name=coyote-operator -o name)" ]]
 }
 
 printf 'portable Helm artifact persistence\n' >"$work_dir/expected"
@@ -229,10 +243,8 @@ EOF
   echo "Schema 67 hook refused online-only approval and left schema 66 untouched"
 fi
 
-initial_args=("${control_args[@]}")
-initial_args+=(--set-string release.version= --set-string compatibility.upgrade_from=)
-initial_args+=(--set migration.maintenanceAcknowledged=true --set server.replicas=0,frontend.replicas=0,mcp.replicas=0,worker.replicas=0)
-kubectl -n "$namespace" apply -f - <<'EOF'
+create_storage_consumer() {
+  kubectl -n "$1" apply -f - <<'EOF'
 apiVersion: v1
 kind: Pod
 metadata: {name: storage-bind-fixture}
@@ -248,6 +260,11 @@ spec:
     - name: data
       persistentVolumeClaim: {claimName: coyote-data}
 EOF
+    }
+
+    initial_args=(portable "$operator_chart" --namespace "$namespace" --values "$work_dir/operator-site.yaml" --values "$work_dir/operator-overlay.yaml")
+    initial_args+=(--set migration.maintenanceAcknowledged=true --set server.replicas=0,frontend.replicas=0,mcp.replicas=0,worker.replicas=0)
+    create_storage_consumer "$namespace"
 helm upgrade --install "${initial_args[@]}" --wait --timeout 15m
 kubectl -n "$namespace" delete pod storage-bind-fixture --ignore-not-found
 initial_revision="$(helm history portable -n "$namespace" -o json | jq -r 'last.revision')"
@@ -258,11 +275,101 @@ jq -e -s '.[0].status.completionTime <= .[1].metadata.creationTimestamp' "$work_
 ledger_count="$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT count(*) FROM goose_db_version')"
 kubectl -n "$namespace" get deployments -o json | jq -e '.items | length == 2 and all(.[]; .spec.replicas == 0)' >/dev/null
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker -o jsonpath='{.spec.replicas}')" == 0 ]]
-kubectl -n "$namespace" get configmap coyote-control-plane -o json | jq -e '(.metadata.annotations["coyote-ci/release-version"] // "") == ""' >/dev/null
+kubectl -n "$namespace" get configmap coyote-control-plane -o json | jq -e --arg version "$operator_version" '.metadata.annotations["coyote-ci/release-version"] == $version' >/dev/null
 [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == "$schema_target" ]]
-run_recovery_operator initialize
+run_recovery_operator 0 "$namespace" "$work_dir/operator-site.yaml" --operation initialize
+run_recovery_operator 0 "$namespace" "$work_dir/operator-site.yaml" --operation initialize
 write_recovery_descriptor 2
-run_recovery_operator apply-generation
+run_recovery_operator 0 "$namespace" "$work_dir/operator-site.yaml" --operation apply-generation
+run_recovery_operator 0 "$namespace" "$work_dir/operator-site.yaml" --operation apply-generation
+cp "$work_dir/recovery.yaml" "$work_dir/accepted-recovery.yaml"
+write_recovery_descriptor 2
+run_recovery_operator 1 "$namespace" "$work_dir/operator-site.yaml" --operation apply-generation
+kubectl -n "$namespace" create secret generic coyote-local-recovery --from-file=recovery.yaml="$work_dir/accepted-recovery.yaml" \
+  --dry-run=client -o yaml | kubectl -n "$namespace" apply --server-side -f -
+printf 'invalid fixture\n' > "$work_dir/invalid-recovery.yaml"
+kubectl -n "$namespace" create secret generic invalid-recovery --from-file=recovery.yaml="$work_dir/invalid-recovery.yaml"
+sed 's/name: coyote-local-recovery/name: invalid-recovery/' "$work_dir/operator-site.yaml" > "$work_dir/operator-invalid-site.yaml"
+run_recovery_operator 1 "$namespace" "$work_dir/operator-invalid-site.yaml" --operation apply-generation
+run_recovery_operator 2 "$namespace" "$work_dir/operator-site.yaml" --operation apply-generation --upgrade
+printf 'Portable operator: fresh, exact repeats, generation, conflict, startup failure and cleanup passed\n'
+
+upgrade_namespace=portable-operator-upgrade
+kubectl create namespace "$upgrade_namespace"
+kubectl -n "$namespace" exec postgres -- createdb -U coyote upgrade_auth
+sed 's@/coyote?@/upgrade_auth?@' "$work_dir/url" > "$work_dir/upgrade-url"
+kubectl -n "$upgrade_namespace" create secret generic coyote-database --from-file=url="$work_dir/upgrade-url"
+kubectl -n "$upgrade_namespace" create secret generic coyote-runtime --from-file=helper="$work_dir/helper" --from-file=session="$work_dir/session"
+write_recovery_descriptor 1 "$upgrade_namespace"
+kubectl -n "$upgrade_namespace" create -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: schema-75-fixture}
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: seed
+      image: $migrate_image
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-ec"]
+      args:
+        - mkdir /tmp/schema75; cp /migrations/*.sql /tmp/schema75/;
+          rm /tmp/schema75/00076_*.sql;
+          exec /usr/local/bin/migrate -dir /tmp/schema75 -target 75 -connect-wait 30s up
+      env:
+        - name: DATABASE_URL
+          valueFrom: {secretKeyRef: {name: coyote-database, key: url}}
+EOF
+kubectl -n "$upgrade_namespace" wait --for=jsonpath='{.status.phase}'=Succeeded pod/schema-75-fixture --timeout=120s
+kubectl -n "$namespace" exec -i postgres -- psql -U coyote -d upgrade_auth -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+INSERT INTO principals (id,kind,global_role,status,created_at,updated_at)
+VALUES ('00000000-0000-4000-8000-000000000075','human','admin','active',now(),now());
+INSERT INTO users (id,email,display_name,created_at,updated_at)
+VALUES ('00000000-0000-4000-8000-000000000075','existing@example.invalid','Existing admin',now(),now());
+COMMIT;
+SQL
+create_storage_consumer "$upgrade_namespace"
+helm upgrade --install upgrade-fixture "$operator_chart" --namespace "$upgrade_namespace" \
+  --values "$work_dir/operator-site.yaml" --values "$work_dir/operator-overlay.yaml" \
+  --set migration.maintenanceAcknowledged=true --set server.replicas=0,frontend.replicas=0,worker.enabled=false --wait --timeout 5m
+kubectl -n "$upgrade_namespace" delete pod storage-bind-fixture --ignore-not-found
+run_recovery_operator 1 "$upgrade_namespace" "$work_dir/operator-site.yaml" --operation initialize
+run_recovery_operator 0 "$upgrade_namespace" "$work_dir/operator-site.yaml" --operation initialize --upgrade
+run_recovery_operator 0 "$upgrade_namespace" "$work_dir/operator-site.yaml" --operation initialize --upgrade
+[[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d upgrade_auth -Atc "SELECT count(*) FROM principals WHERE kind='human'")" == 2 ]]
+printf 'Portable operator: existing-installation initialize --upgrade and exact repeat passed\n'
+
+kubectl -n "$namespace" create -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: operator-native-sidecar-fixture}
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 60
+  terminationGracePeriodSeconds: 10
+  automountServiceAccountToken: false
+  initContainers:
+    - name: sidecar
+      image: $migrate_image
+      restartPolicy: Always
+      command: ["/bin/sh", "-ec", "touch /ready/started; exec sleep 30"]
+      startupProbe: {exec: {command: ["test", "-f", "/ready/started"]}, periodSeconds: 1}
+      volumeMounts: [{name: ready, mountPath: /ready}]
+  containers:
+    - name: main
+      image: $migrate_image
+      command: ["test", "-f", "/ready/started"]
+      volumeMounts: [{name: ready, mountPath: /ready, readOnly: true}]
+  volumes: [{name: ready, emptyDir: {}}]
+EOF
+wait_for_fixture operator-native-sidecar-fixture 60s
+kubectl -n "$namespace" get pod operator-native-sidecar-fixture -o json | jq -e '
+  .status.containerStatuses[0].state.terminated.exitCode == 0 and (.status.initContainerStatuses[0].state.terminated != null)
+' >/dev/null
+kubectl -n "$namespace" delete pod operator-native-sidecar-fixture
+printf 'Portable operator: native sidecar startup and termination passed\n'
 if [[ "$schema_target" == 67 || "$schema_target" == 68 ]]; then
   jq -e 'any(.status.conditions[]; .type == "Complete" and .status == "True") and
     any(.spec.template.spec.containers[].env[]; .name == "MIGRATION_MAINTENANCE_ACKNOWLEDGED" and .value == "true")' \

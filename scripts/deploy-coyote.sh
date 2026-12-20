@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Deploy a published Coyote product version, or publish a completed build and deploy it.
 set -Eeuo pipefail
+# shellcheck source=scripts/lib/coyote-deploy.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib/coyote-deploy.sh"
 
 usage() {
@@ -32,6 +33,10 @@ Options:
   --acknowledge-maintenance
                        Acknowledge that work is stopped, builds drained, backups
                        taken, and database consumers quiesced out of band.
+  --kube-context CONTEXT --namespace NAMESPACE --helm-release RELEASE
+  --release-source STORE
+                       Explicit target (all four required). Published versions
+                       and complete values only; preauthenticate the registry.
   -h, --help           Show this help.
 
 Migration approvals default to false on every invocation. Choose at most one
@@ -66,6 +71,8 @@ DRY_RUN=false
 FORCE_CONFLICTS=false
 ONLINE_UPGRADE_APPROVED=false
 MAINTENANCE_ACKNOWLEDGED=false
+explicit_context='' explicit_namespace='' explicit_release='' explicit_source=''
+expected_manifest='' expected_values='' maintenance_state='' maintenance_intent='' replica_policy=''
 while (($#)); do
   case "$1" in
     --version|--build)
@@ -83,6 +90,22 @@ while (($#)); do
       DIAGNOSTICS_DIR="$2"
       shift 2 ;;
     --dry-run) DRY_RUN=true; shift ;;
+    --kube-context|--namespace|--helm-release|--release-source|--expected-manifest|--expected-values|--maintenance-state|--maintenance-intent|--replica-policy)
+      (($# >= 2)) && [[ -n "$2" && "$2" != -* ]] || fail "missing value for $1"
+      case "$1" in
+        --kube-context) destination=explicit_context ;;
+        --namespace) destination=explicit_namespace ;;
+        --helm-release) destination=explicit_release ;;
+        --release-source) destination=explicit_source ;;
+        --expected-manifest) destination=expected_manifest ;;
+        --expected-values) destination=expected_values ;;
+        --maintenance-state) destination=maintenance_state ;;
+        --maintenance-intent) destination=maintenance_intent ;;
+        --replica-policy) destination=replica_policy ;;
+      esac
+      [[ -z "${!destination}" ]] || fail "specify $1 only once"
+      printf -v "$destination" '%s' "$2"
+      shift 2 ;;
     --force-conflicts) FORCE_CONFLICTS=true; shift ;;
     --approve-online-upgrade) ONLINE_UPGRADE_APPROVED=true; shift ;;
     --acknowledge-maintenance) MAINTENANCE_ACKNOWLEDGED=true; shift ;;
@@ -107,10 +130,29 @@ retain_helm_diagnostics() {
   fi
 }
 
+explicit=false
+if [[ -n "$explicit_context$explicit_namespace$explicit_release$explicit_source" ]]; then
+  [[ -n "$explicit_context" && -n "$explicit_namespace" && -n "$explicit_release" && -n "$explicit_source" &&
+    -n "$VERSION" && -n "$SITE_VALUES" && -z "$BUILD" && "$FORCE_CONFLICTS" == false ]] ||
+    fail 'explicit deployment requires all target fields, a published version and replacement values, without force-conflicts'
+  explicit=true
+fi
+if [[ -n "$expected_manifest$expected_values$maintenance_state$maintenance_intent$replica_policy" ]]; then
+  [[ "$explicit" == true && "$expected_manifest" =~ ^sha256:[a-f0-9]{64}$ && "$expected_values" =~ ^sha256:[a-f0-9]{64}$ &&
+    "$ONLINE_UPGRADE_APPROVED" == false && "$replica_policy" =~ ^(stopped|held|approved)$ ]] || fail 'invalid maintenance deployment inputs'
+  if [[ "$DRY_RUN" == false ]]; then
+    [[ -n "$maintenance_state" && "$maintenance_intent" =~ ^[a-f0-9]{32}$ ]] || fail 'maintenance handoff required'
+  fi
+  if [[ "$MAINTENANCE_ACKNOWLEDGED" == true && "$replica_policy" != stopped ]]; then
+    fail 'maintenance acknowledgement requires stopped workload configuration'
+  fi
+fi
+
 if [[ -n "$DIAGNOSTICS_DIR" ]]; then
   prepare_diagnostics_destination "$DIAGNOSTICS_DIR"
 fi
 
+COYOTE_CLI_ORIGINAL="${COYOTE_CLI:-}"
 COYOTE_CLI="${COYOTE_CLI:-./backend/tmp/coyote}"
 COYOTE_SERVER="${COYOTE_SERVER:-https://ci.coyote-ci.com}"
 COYOTE_RELEASE_STORE="${COYOTE_RELEASE_STORE:-gs://bryanchoate-coyote-ci-releases}"
@@ -119,7 +161,14 @@ COYOTE_HELM_RELEASE="${COYOTE_HELM_RELEASE:-coyote-ci}"
 COYOTE_NAMESPACE="${COYOTE_NAMESPACE:-coyote-ci}"
 COYOTE_KUBE_CONTEXT="${COYOTE_KUBE_CONTEXT:-gke_bryanchoate_us-central1_coyote-ci-autopilot}"
 
-[[ -x "$COYOTE_CLI" ]] || fail "CLI executable not found: $COYOTE_CLI (run from repo root or set COYOTE_CLI)"
+if [[ "$explicit" == true ]]; then
+  COYOTE_CLI="${COYOTE_CLI_ORIGINAL:-coyote}"
+  COYOTE_RELEASE_STORE="$explicit_source"
+  COYOTE_HELM_RELEASE="$explicit_release"
+  COYOTE_NAMESPACE="$explicit_namespace"
+  COYOTE_KUBE_CONTEXT="$explicit_context"
+fi
+command -v "$COYOTE_CLI" >/dev/null || fail "CLI executable not found: $COYOTE_CLI"
 for exe in helm kubectl jq; do command -v "$exe" >/dev/null || fail "$exe not found in PATH"; done
 if [[ -n "$BUILD" && "$COYOTE_CHART_REPO" != oci://*/coyote-ci ]]; then
   fail 'COYOTE_CHART_REPO must be an oci:// URL ending in /coyote-ci'
@@ -137,11 +186,12 @@ fi
 
 [[ "$COYOTE_KUBE_CONTEXT" == "$(kubectl config current-context)" ]] || log "Using explicitly configured context: $COYOTE_KUBE_CONTEXT (current default differs)"
 
-# We keep getting logged out, for some reason.
-gcloud auth print-access-token | helm registry login \
-  -u oauth2accesstoken \
-  --password-stdin \
-  us-central1-docker.pkg.dev
+if [[ "$explicit" == false ]]; then
+  gcloud auth print-access-token | helm registry login \
+    -u oauth2accesstoken \
+    --password-stdin \
+    us-central1-docker.pkg.dev
+fi
 
 if [[ -n "$BUILD" ]]; then
   log "Publishing completed build $BUILD"
@@ -169,7 +219,11 @@ log "Preparing $COYOTE_HELM_RELEASE release $VERSION on $COYOTE_KUBE_CONTEXT / $
 helm status "$COYOTE_HELM_RELEASE" --namespace "$COYOTE_NAMESPACE" --kube-context "$COYOTE_KUBE_CONTEXT" >/dev/null 2>&1 || \
   fail 'existing Helm release not accessible'
 
-resolve_release_snapshot "$VERSION" "$COYOTE_RELEASE_STORE" "$COYOTE_SERVER"
+if [[ "$explicit" == true ]]; then
+  resolve_release_snapshot "$VERSION" "$COYOTE_RELEASE_STORE"
+else
+  resolve_release_snapshot "$VERSION" "$COYOTE_RELEASE_STORE" "$COYOTE_SERVER"
+fi
 
 if [[ -z "$SITE_VALUES" ]]; then
   log 'Saving existing Helm values (including computed defaults)'
@@ -201,6 +255,22 @@ if [[ "$FORCE_CONFLICTS" == true ]]; then
   HELM_ARGS+=(--force-conflicts)
 fi
 
+verify_snapshots() {
+  [[ "$(coyote_sha256 "$MANIFEST")" == "$expected_manifest" &&
+    "$(coyote_sha256 "$VALUES_FILE")" == "$expected_values" &&
+    "$(coyote_sha256 "$WORK_DIR/resolved.yaml")" == "$resolved_digest" ]] || fail 'maintenance deployment snapshot changed or did not match approval'
+}
+if [[ -n "$replica_policy" ]]; then
+  resolved_digest="$(coyote_sha256 "$WORK_DIR/resolved.yaml")"
+  verify_snapshots
+  if [[ "$replica_policy" != approved ]]; then
+    for role in server frontend mcp worker; do
+      HELM_ARGS+=(--set "$role.replicasManagedExternally=false")
+      if [[ "$replica_policy" == stopped ]]; then HELM_ARGS+=(--set "$role.replicas=0"); fi
+    done
+  fi
+fi
+
 log 'Running Helm server-side dry run'
 if ! helm upgrade "${HELM_ARGS[@]}" --dry-run=server --hide-secret > "$WORK_DIR/dry-run.txt" 2>&1; then
   retain_helm_diagnostics dry-run.txt
@@ -218,6 +288,14 @@ if [[ "$DRY_RUN" == true ]]; then
 fi
 
 log "Upgrading $COYOTE_HELM_RELEASE to $VERSION"
+if [[ -n "$replica_policy" ]]; then
+  verify_snapshots
+  bash "$(dirname -- "${BASH_SOURCE[0]}")/maintain-coyote.sh" __handoff \
+    "$maintenance_state" "$maintenance_intent" "$explicit_context" "$explicit_namespace" "$explicit_release" \
+    "$VERSION" "$explicit_source" "$expected_manifest" "$expected_values" "$replica_policy" "$MAINTENANCE_ACKNOWLEDGED" ||
+    fail 'maintenance handoff blocked; no Helm upgrade was performed'
+  verify_snapshots
+fi
 if ! helm upgrade "${HELM_ARGS[@]}" --wait --timeout 15m > "$WORK_DIR/upgrade.txt" 2>&1; then
   retain_helm_diagnostics upgrade.txt
   fail 'Helm upgrade failed; inspect release status and migration state in a protected session'

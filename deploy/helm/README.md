@@ -483,6 +483,41 @@ before starting application replicas. The maintained GKE overlay starts in
 deployment mode; supply the correct epoch and verified catalog when moving to
 application mode.
 
+For an existing GKE installation, the [deployment wrapper](../../scripts/deploy-coyote.sh)
+can preview an already-published release with a complete replacement site file:
+
+```sh
+./scripts/deploy-coyote.sh --version 0.0.86 --values /protected/site-values.yaml --dry-run
+```
+
+`--values FILE` skips fetching live Helm values. The wrapper snapshots the file
+privately and uses it for both the server-side dry run and the upgrade. Values
+apply in this order: target chart defaults, replacement site file, immutable
+release overlay, and invocation-specific migration approvals (both default to
+false). Keep credentials out of values files; use Secret references. Without
+`--values`, the wrapper continues to use the current computed Helm values.
+`--version` reads the release store and does not require the Coyote API or a
+Coyote token. `--build` publishes and requires both, even with `--dry-run`.
+
+To inspect an underlying Helm dry-run or upgrade failure, pass
+`--diagnostics-dir /protected/new-directory`. The path must not exist, and its
+parent must already exist, be owned by the operator, and not be writable by
+group or others. Only on failure, the wrapper creates the directory (`0700`),
+saves the failed command's output (`0600`), and reports the file path without
+printing its contents. **Diagnostics may contain sensitive material**, even
+when Helm hides Kubernetes Secrets. Inspect them in a protected session and
+dispose of them according to your credential handling policy. The wrapper still
+removes the temporary values and release workspace on exit; successful runs
+and runs without the option do not retain diagnostic files.
+
+For a breaking cutover, use separate complete site files for the zero-replica
+maintenance stage, post-initialization startup, and the coordinated policy
+switch. Each stage can use the same release version and manifest digest. The
+migration hook runs on each upgrade; an already-current database passes without
+pending-migration approval. Quiesce existing workloads before the maintenance
+upgrade, acknowledge maintenance explicitly, and follow the native runbook
+before starting servers or changing policy mode.
+
 Use the maintained environment values and the resolved immutable image overlay:
 
 ```sh

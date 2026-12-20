@@ -30,6 +30,8 @@ Download the exact file a build produced. Give it an immutable package version, 
 
 Start with [choosing and verifying a deployment](docs/deployment.md). Use packaged Docker Compose to evaluate Coyote locally or run an authenticated installation on a dedicated host. Choose Helm if you operate Kubernetes and want independently scalable execution. Neither topology is automatically highly available, and Kubernetes is not required.
 
+For a Helm upgrade that requires downtime and stopped database consumers, follow the [coordinated maintenance runbook](deploy/docs/coordinated-maintenance.md).
+
 <a id="try-coyote-on-one-host"></a>
 
 ## Quickstart: Docker Compose on one host

@@ -1,5 +1,14 @@
+# shellcheck shell=bash disable=SC2034,SC2119,SC2120
 validate_release_version() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
+}
+
+coyote_sha256() {
+  local digest
+  digest="$(openssl dgst -sha256 -r < "$1")" || return
+  digest="${digest%% *}"
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf 'sha256:%s\n' "$digest"
 }
 
 resolve_release_snapshot() {

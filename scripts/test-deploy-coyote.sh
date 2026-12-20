@@ -62,7 +62,7 @@ cat >"$temp_dir/bin/helm" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$1" in
-  registry) read -r token && [[ "$token" == fixture-token ]]; exit $? ;;
+  registry) [[ "${TEST_NO_REGISTRY:-false}" == false ]] && read -r token && [[ "$token" == fixture-token ]]; exit $? ;;
   status) exit 0 ;;
   get)
     [[ "$*" == *' --all --output yaml' ]]
@@ -354,4 +354,12 @@ for preview in true false; do
   ! grep -q 'fixture-sensitive-' "$temp_dir/output" || exit 1
 done
 
-echo 'Deploy replacement values, migration approval, chart identity, and diagnostics tests passed'
+printf '%s\n' "$site_fixture" > "$site_values"
+: > "$CLI_LOG"
+: > "$HELM_LOG"
+TEST_NO_REGISTRY=true TEST_SITE_VALUES="$site_values" bash "$repo_root/scripts/deploy-coyote.sh" \
+  --kube-context explicit-context --namespace explicit-ns --helm-release explicit-release \
+  --release-source "$COYOTE_RELEASE_STORE" --version 0.0.16 --values "$site_values" --dry-run > "$temp_dir/output" 2>&1
+grep -q 'upgrade explicit-release .*--namespace explicit-ns --kube-context explicit-context' "$HELM_LOG"
+if grep -Eq -- '--server|publish' "$CLI_LOG"; then exit 1; fi
+echo 'Deploy replacement values, migration approval, explicit target, chart identity, and diagnostics tests passed'

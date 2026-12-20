@@ -108,6 +108,8 @@ The one-off container publishes no ports and does not mount the keyring, browser
 
 ## Upgrade a pre-cutover installation
 
+For an existing Helm installation, use the [coordinated maintenance cutover](coordinated-maintenance.md#example-schema-76-authentication-cutover) to keep incompatible consumers stopped through migration and record the explicit recovery and startup handoffs. The [separate two-replica exercise](coordinated-maintenance.md#separate-credential-generation-acceptance) verifies stale-descriptor fencing; restarting all replicas on the new descriptor alone does not establish that property.
+
 1. Inventory the deployed server, chart/Compose, PostgreSQL schema and migration history, current provider registrations and the intended external administrator's exact binding. Take a PostgreSQL backup and a coordinated backup of durable blobs, configuration and mounted secrets; rehearse restoration to a disposable target.
 2. Quiesce ingress, drain builds, and stop incompatible replicas and database writers. With the matched migration image, inspect status and validate the planned schema 76 migration and maintenance approval. Apply it and confirm the target and successful completion before starting new workloads. The previous server **must not** operate against schema 76.
 3. Allocate a new, dedicated UUID. Prepare and mount its descriptor and explicitly run `initialize --upgrade`. This does not adopt, convert, or rebind an existing user. Existing external identities and historical attribution are retained.

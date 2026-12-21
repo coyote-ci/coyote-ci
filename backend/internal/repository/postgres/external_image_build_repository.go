@@ -21,7 +21,12 @@ const externalImageBuildColumns = `execution_job_id, provider, submission_state,
 
 func (r *ExternalImageBuildRepository) CreateIntent(ctx context.Context, build domain.ExternalImageBuild) (domain.ExternalImageBuild, error) {
 	now := time.Now().UTC()
-	const query = `INSERT INTO external_image_builds (` + externalImageBuildColumns + `) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) ON CONFLICT (execution_job_id) DO NOTHING RETURNING ` + externalImageBuildColumns
+	const query = `INSERT INTO external_image_builds (` + externalImageBuildColumns + `)
+		SELECT id,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::timestamptz,$14,$15,$16,$17,$18,$19::timestamptz,$20::timestamptz
+		FROM build_jobs
+		WHERE id = $1 AND status = 'running' AND claim_token IS NOT NULL AND claim_expires_at > clock_timestamp()
+		FOR UPDATE
+		ON CONFLICT (execution_job_id) DO NOTHING RETURNING ` + externalImageBuildColumns
 	created, err := scanExternalImageBuild(r.db.QueryRowContext(ctx, query, build.ExecutionJobID, build.Provider, domain.ExternalImageBuildSubmissionIntent, nil, nil, nil, nil, nil, "[]", build.TargetImageReference, nullableString(build.PublishedImageReference), nullableString(build.PublishedImageDigestReference), nil, nil, nil, nil, nil, nil, now, now))
 	if err == nil {
 		return created, nil

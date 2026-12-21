@@ -980,6 +980,105 @@ func TestBuildRepository_CompleteStepIfRunning(t *testing.T) {
 	}
 }
 
+func TestBuildRepository_ExecutionJobTerminalizationParity(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		status       domain.ExecutionJobStatus
+		laterSuccess bool
+		wantSuccess  bool
+	}{
+		{"failed", domain.ExecutionJobStatusFailed, false, false},
+		{"canceled", domain.ExecutionJobStatusCanceled, false, false},
+		{"failed history", domain.ExecutionJobStatusFailed, true, true},
+		{"unresolved history", domain.ExecutionJobStatusRunning, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			builds := NewBuildRepository()
+			jobs := NewExecutionJobRepository()
+			jobs.SetBuildRepository(builds)
+			build, createErr := builds.CreateQueuedBuild(t.Context(), domain.Build{ID: "build"}, []domain.BuildStep{{ID: "step", Status: domain.BuildStepStatusSuccess}})
+			if createErr != nil {
+				t.Fatal(createErr)
+			}
+			if _, startErr := builds.UpdateStatus(t.Context(), build.ID, domain.BuildStatusRunning, nil); startErr != nil {
+				t.Fatal(startErr)
+			}
+			attempts := []domain.ExecutionJob{{ID: "first", BuildID: build.ID, StepID: "step", Status: test.status, AttemptNumber: 1}}
+			if test.laterSuccess {
+				attempts = append(attempts, domain.ExecutionJob{ID: "second", BuildID: build.ID, StepID: "step", Status: domain.ExecutionJobStatusSuccess, AttemptNumber: 2})
+			}
+			if _, admitErr := jobs.CreateJobsForBuild(t.Context(), attempts); admitErr != nil {
+				t.Fatal(admitErr)
+			}
+			completed, completeErr := builds.UpdateStatus(t.Context(), build.ID, domain.BuildStatusSuccess, nil)
+			if test.wantSuccess {
+				if completeErr != nil || completed.Status != domain.BuildStatusSuccess {
+					t.Fatalf("valid success: %s, %v", completed.Status, completeErr)
+				}
+			} else if !errors.Is(completeErr, repository.ErrInvalidBuildStatusTransition) {
+				t.Fatalf("inconsistent success should conflict: %v", completeErr)
+			}
+			first, getErr := jobs.GetJobByID(t.Context(), "first")
+			if getErr != nil || first.Status != test.status {
+				t.Fatalf("attempt history changed: %s, %v", first.Status, getErr)
+			}
+		})
+	}
+	for _, previouslyStarted := range []bool{false, true} {
+		name := "unrun"
+		if previouslyStarted {
+			name = "previously started"
+		}
+		t.Run(name, func(t *testing.T) {
+			builds := NewBuildRepository()
+			jobs := NewExecutionJobRepository()
+			jobs.SetBuildRepository(builds)
+			build, createErr := builds.CreateQueuedBuild(t.Context(), domain.Build{ID: "build"}, []domain.BuildStep{
+				{ID: "step-0", StepIndex: 0, Status: domain.BuildStepStatusPending},
+				{ID: "step-1", StepIndex: 1, Status: domain.BuildStepStatusPending},
+			})
+			if createErr != nil {
+				t.Fatal(createErr)
+			}
+			if _, startErr := builds.UpdateStatus(t.Context(), build.ID, domain.BuildStatusRunning, nil); startErr != nil {
+				t.Fatal(startErr)
+			}
+			now := time.Now().UTC()
+			claim := repository.StepClaim{WorkerID: "worker", ClaimToken: "token", ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)}
+			first := domain.ExecutionJob{ID: "first", BuildID: build.ID, StepID: "step-0", Status: domain.ExecutionJobStatusRunning, ClaimToken: &claim.ClaimToken, ClaimExpiresAt: &claim.LeaseExpiresAt}
+			second := domain.ExecutionJob{ID: "second", BuildID: build.ID, StepID: "step-1", Status: domain.ExecutionJobStatusQueued, StepIndex: 1}
+			if previouslyStarted {
+				second.StartedAt = &now
+			}
+			if _, admitErr := jobs.CreateJobsForBuild(t.Context(), []domain.ExecutionJob{first, second}); admitErr != nil {
+				t.Fatal(admitErr)
+			}
+			if _, ok, claimErr := builds.ClaimPendingStep(t.Context(), build.ID, 0, claim); claimErr != nil || !ok {
+				t.Fatalf("claim=%t err=%v", ok, claimErr)
+			}
+			_, _, outcome, completeErr := jobs.CompleteFailedStepAndJob(t.Context(), repository.CompleteFailedStepAndJobRequest{
+				JobID: first.ID, ClaimToken: claim.ClaimToken, FinishedAt: now, ErrorMessage: "failed", FailureKind: domain.ExecutionFailureKindExecution,
+				StepRequest: repository.CompleteStepRequest{BuildID: build.ID, ClaimToken: claim.ClaimToken, RequireClaim: true, Update: repository.StepUpdate{Status: domain.BuildStepStatusFailed, FinishedAt: &now}},
+			})
+			if completeErr != nil || outcome != repository.StepCompletionCompleted {
+				t.Fatalf("completion=%s err=%v", outcome, completeErr)
+			}
+			parent, parentErr := builds.GetByID(t.Context(), build.ID)
+			stored, jobErr := jobs.GetJobByID(t.Context(), second.ID)
+			if parentErr != nil || jobErr != nil {
+				t.Fatalf("reload parent=%v job=%v", parentErr, jobErr)
+			}
+			if previouslyStarted {
+				if parent.Status != domain.BuildStatusRunning || stored.Status != domain.ExecutionJobStatusQueued || stored.FinishedAt != nil || stored.StartedAt == nil || !stored.StartedAt.Equal(now) {
+					t.Fatalf("ambiguous job changed: parent=%s job=%+v", parent.Status, stored)
+				}
+			} else if parent.Status != domain.BuildStatusFailed || stored.Status != domain.ExecutionJobStatusCanceled || stored.FinishedAt == nil || stored.StartedAt != nil || stored.FailureKind != nil {
+				t.Fatalf("unexpected retirement: parent=%s job=%+v", parent.Status, stored)
+			}
+		})
+	}
+}
+
 func TestBuildRepository_CompleteStep(t *testing.T) {
 	repo := NewBuildRepository()
 	_, err := repo.Create(context.Background(), domain.Build{

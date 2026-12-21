@@ -233,6 +233,7 @@ func TestBuildRepository_CompleteStep_FinalSuccess(t *testing.T) {
 		sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).
 			AddRow(2, 2, 0, 0, 0),
 	)
+	mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -276,6 +277,7 @@ func TestBuildRepository_CompleteStep_FailedStep(t *testing.T) {
 			AddRow(2, 0, 1, 1, 0),
 	)
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	expectUnrunRetirement(mock)
 	mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -321,7 +323,8 @@ func TestBuildRepository_CompleteStep_FailedStepNilErrorMessage_UsesTypedBuildUp
 			AddRow(2, 0, 1, 1, 0),
 	)
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-	mock.ExpectExec("error_message = COALESCE\\(\\$2::text, error_message\\)").WithArgs("build-1", "build cannot make further progress toward success").WillReturnResult(sqlmock.NewResult(0, 1))
+	expectUnrunRetirement(mock)
+	mock.ExpectExec("error_message = COALESCE\\(\\$2::text, error_message,").WithArgs("build-1", nil).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
 	result, err := repo.CompleteStep(context.Background(), repository.CompleteStepRequest{

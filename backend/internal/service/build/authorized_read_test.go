@@ -91,6 +91,9 @@ func TestAuthorizedReaderBuildFailuresAndStepLogs(t *testing.T) {
 	if _, stepErr := buildRepo.UpdateStepByIndex(ctx, build.ID, 1, repository.StepUpdate{Status: domain.BuildStepStatusSuccess, StartedAt: &now, FinishedAt: &now}); stepErr != nil {
 		t.Fatalf("mark successful step: %v", stepErr)
 	}
+	if _, startErr := buildRepo.UpdateStatus(ctx, build.ID, domain.BuildStatusRunning, nil); startErr != nil {
+		t.Fatalf("start build: %v", startErr)
+	}
 	if _, statusErr := buildRepo.UpdateStatus(ctx, build.ID, domain.BuildStatusFailed, authorizedReadStringPointer("build failed")); statusErr != nil {
 		t.Fatalf("mark build failed: %v", statusErr)
 	}

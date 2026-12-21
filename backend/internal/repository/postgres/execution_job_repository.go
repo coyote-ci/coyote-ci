@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -78,6 +79,24 @@ func (r *ExecutionJobRepository) CreateJobsForBuild(ctx context.Context, jobs []
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	parents := make([]string, 0, len(jobs))
+	seen := make(map[string]bool, len(jobs))
+	for _, job := range jobs {
+		if !seen[job.BuildID] {
+			parents = append(parents, job.BuildID)
+			seen[job.BuildID] = true
+		}
+	}
+	sort.Strings(parents)
+	for _, buildID := range parents {
+		status, lockErr := lockBuildStatusTx(ctx, tx, buildID)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		if domain.IsTerminalBuildStatus(status) {
+			return nil, repository.ErrInvalidBuildStatusTransition
+		}
+	}
 	created, err := insertExecutionJobs(ctx, tx, jobs)
 	if err != nil {
 		return nil, err

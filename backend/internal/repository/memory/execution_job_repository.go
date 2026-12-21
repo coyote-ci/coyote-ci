@@ -12,12 +12,13 @@ import (
 )
 
 type ExecutionJobRepository struct {
-	bindings    map[string]repository.WorkloadBinding
-	mu          sync.RWMutex
-	jobsByID    map[string]domain.ExecutionJob
-	jobsByStep  map[string][]string
-	jobsByBuild map[string][]string
-	builds      repository.BuildRepository
+	bindings            map[string]repository.WorkloadBinding
+	mu                  sync.RWMutex
+	jobsByID            map[string]domain.ExecutionJob
+	jobsByStep          map[string][]string
+	jobsByBuild         map[string][]string
+	builds              repository.BuildRepository
+	externalImageBuilds *ExternalImageBuildRepository
 }
 
 type buildClaimOrder struct {
@@ -27,12 +28,18 @@ type buildClaimOrder struct {
 }
 
 func NewExecutionJobRepository() *ExecutionJobRepository {
-	return &ExecutionJobRepository{
+	jobs := &ExecutionJobRepository{
 		bindings:    map[string]repository.WorkloadBinding{},
 		jobsByID:    map[string]domain.ExecutionJob{},
 		jobsByStep:  map[string][]string{},
 		jobsByBuild: map[string][]string{},
 	}
+	jobs.externalImageBuilds = newExternalImageBuildRepository(jobs)
+	return jobs
+}
+
+func (r *ExecutionJobRepository) ExternalImageBuilds() *ExternalImageBuildRepository {
+	return r.externalImageBuilds
 }
 
 func (r *ExecutionJobRepository) SetBuildRepository(builds repository.BuildRepository) {
@@ -42,6 +49,9 @@ func (r *ExecutionJobRepository) SetBuildRepository(builds repository.BuildRepos
 		builds = queued.BuildRepository
 	}
 	r.builds = builds
+	if concrete, ok := builds.(*BuildRepository); ok && concrete != nil {
+		concrete.executionJobs.Store(r)
+	}
 }
 
 func (r *ExecutionJobRepository) VerifyWorkload(_ context.Context, jobID string, identity repository.WorkloadBinding, launchDigest string) (string, error) {
@@ -69,6 +79,19 @@ func (r *ExecutionJobRepository) BindWorkload(_ context.Context, jobID string, i
 func (r *ExecutionJobRepository) CreateJobsForBuild(_ context.Context, jobs []domain.ExecutionJob) ([]domain.ExecutionJob, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if builds, ok := r.builds.(*BuildRepository); ok && builds != nil {
+		builds.mu.RLock()
+		defer builds.mu.RUnlock()
+		for _, job := range jobs {
+			build, exists := builds.builds[job.BuildID]
+			if !exists {
+				return nil, repository.ErrBuildNotFound
+			}
+			if domain.IsTerminalBuildStatus(build.Status) {
+				return nil, repository.ErrInvalidBuildStatusTransition
+			}
+		}
+	}
 	return r.insertJobsLocked(jobs), nil
 }
 
@@ -431,7 +454,7 @@ func (r *ExecutionJobRepository) CompleteSuccessfulStepAndJob(_ context.Context,
 	builds.mu.Lock()
 	defer builds.mu.Unlock()
 
-	stepResult, stepErr := builds.completeStepLocked(request.StepRequest)
+	stepResult, stepErr := builds.completeStepLocked(request.StepRequest, r, job.ID)
 	if stepErr != nil || stepResult.Outcome != repository.StepCompletionCompleted {
 		return stepResult, domain.ExecutionJob{}, stepResult.Outcome, stepErr
 	}
@@ -461,7 +484,7 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(_ context.Context, req
 	builds.mu.Lock()
 	defer builds.mu.Unlock()
 
-	stepResult, stepErr := builds.completeStepLocked(request.StepRequest)
+	stepResult, stepErr := builds.completeStepLocked(request.StepRequest, r, job.ID)
 	if stepErr != nil || stepResult.Outcome != repository.StepCompletionCompleted {
 		return stepResult, domain.ExecutionJob{}, stepResult.Outcome, stepErr
 	}
@@ -519,7 +542,10 @@ func (r *ExecutionJobRepository) completeJobLocked(jobID string, claimToken stri
 func (r *ExecutionJobRepository) CancelJobsForBuild(_ context.Context, buildID string, reason string, canceledAt time.Time) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.cancelJobsForBuildLocked(buildID, reason, canceledAt), nil
+}
 
+func (r *ExecutionJobRepository) cancelJobsForBuildLocked(buildID string, reason string, canceledAt time.Time) int {
 	updated := 0
 	for _, id := range r.jobsByBuild[buildID] {
 		job, ok := r.jobsByID[id]
@@ -547,7 +573,7 @@ func (r *ExecutionJobRepository) CancelJobsForBuild(_ context.Context, buildID s
 		updated++
 	}
 
-	return updated, nil
+	return updated
 }
 
 func cloneExecutionJob(job domain.ExecutionJob) domain.ExecutionJob {

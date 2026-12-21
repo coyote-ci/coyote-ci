@@ -220,6 +220,11 @@ func TestBuildCompletionConcurrentSiblings_Postgres(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("%s/%s-%s", modes.name, statuses[0], statuses[1]), func(t *testing.T) {
 				fixture := newBuildCompletionFixture(t, 2)
+				for index, atomic := range modes.atomic {
+					if !atomic {
+						fixture.exec(t, `DELETE FROM build_jobs WHERE id = $1`, fixture.jobs[index])
+					}
+				}
 				gate, blocker := fixture.lockBuild(t)
 				results := make(chan buildCompletionCall, 2)
 				for index := range statuses {
@@ -271,6 +276,9 @@ func TestBuildCompletionCancellationRace_Postgres(t *testing.T) {
 				for _, siblings := range []int{1, 2} {
 					t.Run(fmt.Sprintf("atomic=%t/%s/cancel-first=%t/steps=%d", atomic, status, cancelFirst, siblings), func(t *testing.T) {
 						fixture := newBuildCompletionFixture(t, siblings)
+						if !atomic {
+							fixture.exec(t, `DELETE FROM build_jobs WHERE id = $1`, fixture.jobs[0])
+						}
 						gate, blocker := fixture.lockBuild(t)
 						completed := make(chan buildCompletionCall, 1)
 						canceled := make(chan error, 1)
@@ -313,6 +321,9 @@ func TestBuildCompletionCancellationRace_Postgres(t *testing.T) {
 							t.Fatalf("completion=%s err=%v cancellation=%v", result.outcome, result.err, cancelErr)
 						}
 						fixture.assertStates(t, wantBuild, wantSteps)
+						if !atomic {
+							return
+						}
 						job, getErr := NewExecutionJobRepository(fixture.db).GetJobByID(fixture.ctx, fixture.jobs[0])
 						if getErr != nil {
 							t.Fatal(getErr)
@@ -376,6 +387,9 @@ func TestBuildCompletionConcurrentDuplicate_Postgres(t *testing.T) {
 		for _, status := range []domain.BuildStepStatus{domain.BuildStepStatusSuccess, domain.BuildStepStatusFailed} {
 			t.Run(fmt.Sprintf("atomic=%t/%s", atomic, status), func(t *testing.T) {
 				fixture := newBuildCompletionFixture(t, 1)
+				if !atomic {
+					fixture.exec(t, `DELETE FROM build_jobs WHERE build_id = $1`, fixture.buildID)
+				}
 				gate, blocker := fixture.lockBuild(t)
 				results := make(chan buildCompletionCall, 2)
 				for range 2 {
@@ -438,8 +452,13 @@ func TestBuildCompletionPreservesDAGProgress_Postgres(t *testing.T) {
 				if blocked {
 					dependencies = `["node-0", "node-1"]`
 				}
-				fixture.exec(t, `UPDATE build_steps SET status = 'pending', depends_on_node_ids = $2::jsonb WHERE build_id = $1 AND step_index = 2`, fixture.buildID, dependencies)
-				fixture.exec(t, `UPDATE build_jobs SET status = 'queued', depends_on_node_ids = $2::jsonb WHERE id = $1`, fixture.jobs[2], dependencies)
+				fixture.exec(t, `UPDATE build_steps SET status = 'pending', depends_on_node_ids = $2::jsonb,
+					claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL, started_at = NULL WHERE build_id = $1 AND step_index = 2`, fixture.buildID, dependencies)
+				fixture.exec(t, `UPDATE build_jobs SET status = 'queued', depends_on_node_ids = $2::jsonb,
+					claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL, started_at = NULL WHERE id = $1`, fixture.jobs[2], dependencies)
+				if !atomic {
+					fixture.exec(t, `DELETE FROM build_jobs WHERE build_id = $1`, fixture.buildID)
+				}
 				first := fixture.complete(0, domain.BuildStepStatusFailed, atomic, fixture.tokens[0])
 				if first.err != nil || first.outcome != repository.StepCompletionCompleted {
 					t.Fatalf("first completion: %+v", first)
@@ -450,12 +469,407 @@ func TestBuildCompletionPreservesDAGProgress_Postgres(t *testing.T) {
 					t.Fatalf("sibling completion: %+v", second)
 				}
 				wantBuild := domain.BuildStatusRunning
+				wantStep := domain.BuildStepStatusPending
 				if blocked {
 					wantBuild = domain.BuildStatusFailed
+					if atomic {
+						wantStep = domain.BuildStepStatusCanceled
+					}
 				}
-				fixture.assertStates(t, wantBuild, []domain.BuildStepStatus{domain.BuildStepStatusFailed, domain.BuildStepStatusSuccess, domain.BuildStepStatusPending})
+				fixture.assertStates(t, wantBuild, []domain.BuildStepStatus{domain.BuildStepStatusFailed, domain.BuildStepStatusSuccess, wantStep})
+				if atomic && blocked {
+					job, getErr := NewExecutionJobRepository(fixture.db).GetJobByID(fixture.ctx, fixture.jobs[2])
+					if getErr != nil || job.Status != domain.ExecutionJobStatusCanceled || job.FinishedAt == nil || job.StartedAt != nil || job.FailureKind != nil || job.ErrorMessage == nil {
+						t.Fatalf("blocked job was not retired as unrun: status=%s, err=%v", job.Status, getErr)
+					}
+				}
 			})
 		}
+	}
+}
+
+func TestBuildCompletionSerializesSplitAdmission_Postgres(t *testing.T) {
+	for _, admitFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("admit-first=%t", admitFirst), func(t *testing.T) {
+			fixture := newBuildCompletionFixture(t, 1)
+			fixture.makeUnrun(t, 0, `[]`)
+			fixture.exec(t, `UPDATE builds SET status = 'preparing' WHERE id = $1`, fixture.buildID)
+			jobs := NewExecutionJobRepository(fixture.db)
+			builds := NewBuildRepository(fixture.db)
+			job, getErr := jobs.GetJobByID(fixture.ctx, fixture.jobs[0])
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			job.ID, job.AttemptNumber = uuid.NewString(), 2
+			gate, blocker := fixture.lockBuild(t)
+			admission, terminal := make(chan error, 1), make(chan error, 1)
+			admit := func() {
+				go func() {
+					_, createErr := jobs.CreateJobsForBuild(fixture.ctx, []domain.ExecutionJob{job})
+					admission <- createErr
+				}()
+			}
+			fail := func() {
+				go func() {
+					_, updateErr := builds.UpdateStatus(fixture.ctx, fixture.buildID, domain.BuildStatusFailed, nil)
+					terminal <- updateErr
+				}()
+			}
+			if admitFirst {
+				admit()
+				fixture.waitBuildWaiters(t, blocker, 1)
+				fail()
+			} else {
+				fail()
+				fixture.waitBuildWaiters(t, blocker, 1)
+				admit()
+			}
+			fixture.waitBuildWaiters(t, blocker, 2)
+			if commitErr := gate.Commit(); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			if terminalErr := <-terminal; terminalErr != nil {
+				t.Fatal(terminalErr)
+			}
+			admitErr := <-admission
+			if (admitFirst && admitErr != nil) || (!admitFirst && !errors.Is(admitErr, repository.ErrInvalidBuildStatusTransition)) {
+				t.Fatalf("admit-first=%t, admission error=%v", admitFirst, admitErr)
+			}
+			fixture.assertStates(t, domain.BuildStatusFailed, []domain.BuildStepStatus{domain.BuildStepStatusCanceled})
+			stored, lookupErr := jobs.GetJobsByBuildID(fixture.ctx, fixture.buildID)
+			wantCount := 1
+			if admitFirst {
+				wantCount = 2
+			}
+			if lookupErr != nil || len(stored) != wantCount {
+				t.Fatalf("jobs=%d want %d, err=%v", len(stored), wantCount, lookupErr)
+			}
+			for _, retired := range stored {
+				if retired.Status != domain.ExecutionJobStatusCanceled || retired.StartedAt != nil || retired.FinishedAt == nil || retired.FailureKind != nil {
+					t.Fatalf("unexpected retired job: %+v", retired)
+				}
+			}
+			before := fixture.snapshot(t)
+			if _, queueErr := builds.QueueBuild(fixture.ctx, fixture.buildID, nil); !errors.Is(queueErr, repository.ErrInvalidBuildStatusTransition) || fixture.snapshot(t) != before {
+				t.Fatalf("terminal build was not protected from requeue: %v", queueErr)
+			}
+		})
+	}
+}
+
+func TestBuildCompletionRetirementRollbackPreservesHistory_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 3)
+	fixture.makeUnrun(t, 2, `[]`)
+	fixture.exec(t, `UPDATE build_steps SET node_id = NULL WHERE build_id = $1`, fixture.buildID)
+	fixture.exec(t, `UPDATE build_jobs SET node_id = 'node-002' WHERE id = $1`, fixture.jobs[2])
+	first := fixture.complete(0, domain.BuildStepStatusSuccess, true, fixture.tokens[0])
+	if first.err != nil || first.outcome != repository.StepCompletionCompleted {
+		t.Fatalf("initial success: %+v", first)
+	}
+	fixture.exec(t, `UPDATE build_jobs SET output_refs_json = '[{"Name":"retained","URI":"artifact://retained"}]' WHERE id = $1`, fixture.jobs[0])
+	fixture.exec(t, `INSERT INTO build_step_logs (build_id, step_id, step_index, step_name, stream, chunk_text)
+		SELECT build_id, id, step_index, name, 'stdout', 'retained' FROM build_steps WHERE build_id = $1 AND step_index = 0`, fixture.buildID)
+	packageID := uuid.NewString()
+	fixture.exec(t, `INSERT INTO artifact_packages (id, project_id, scope_build_id, logical_path)
+		SELECT $2, project_id, id, 'retained' FROM builds WHERE id = $1`, fixture.buildID, packageID)
+	fixture.exec(t, `INSERT INTO build_artifacts (id, build_id, step_id, logical_path, storage_key, size_bytes, package_id)
+		SELECT $2, build_id, id, 'retained', 'retained', 8, $3 FROM build_steps WHERE build_id = $1 AND step_index = 0`, fixture.buildID, uuid.NewString(), packageID)
+	history := func() string {
+		var snapshot string
+		if lookupErr := fixture.db.QueryRowContext(fixture.ctx, `SELECT jsonb_build_array(
+			(SELECT to_jsonb(job) FROM build_jobs job WHERE id = $2),
+			(SELECT to_jsonb(step) FROM build_steps step WHERE build_id = $1 AND step_index = 0),
+			(SELECT jsonb_agg(log) FROM build_step_logs log WHERE build_id = $1),
+			(SELECT jsonb_agg(artifact) FROM build_artifacts artifact WHERE build_id = $1))`, fixture.buildID, fixture.jobs[0]).Scan(&snapshot); lookupErr != nil {
+			t.Fatal(lookupErr)
+		}
+		return snapshot
+	}
+	before, retained := fixture.snapshot(t), history()
+	allowCommit := fixture.injectCommitFailure(t)
+	failed := fixture.complete(1, domain.BuildStepStatusFailed, true, fixture.tokens[1])
+	if failed.err == nil || !strings.Contains(failed.err.Error(), "injected completion commit failure") || fixture.snapshot(t) != before || history() != retained {
+		t.Fatalf("retirement did not roll back cleanly: %+v", failed)
+	}
+	allowCommit()
+	completed := fixture.complete(1, domain.BuildStepStatusFailed, true, fixture.tokens[1])
+	if completed.err != nil || completed.outcome != repository.StepCompletionCompleted || history() != retained {
+		t.Fatalf("retirement did not preserve existing history: %+v", completed)
+	}
+	fixture.assertStates(t, domain.BuildStatusFailed, []domain.BuildStepStatus{domain.BuildStepStatusSuccess, domain.BuildStepStatusFailed, domain.BuildStepStatusCanceled})
+	after := fixture.snapshot(t)
+	duplicate := fixture.complete(1, domain.BuildStepStatusFailed, true, fixture.tokens[1])
+	if duplicate.err != nil || duplicate.outcome != repository.StepCompletionDuplicateTerminal || fixture.snapshot(t) != after || history() != retained {
+		t.Fatalf("duplicate changed stored results: %+v", duplicate)
+	}
+}
+
+func TestBuildCompletionAndSchedulerClaimSerialize_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 2)
+	fixture.makeUnrun(t, 1, `[]`)
+	gate, blocker := fixture.lockBuild(t)
+	completed := make(chan buildCompletionCall, 1)
+	go func() { completed <- fixture.complete(0, domain.BuildStepStatusFailed, true, fixture.tokens[0]) }()
+	fixture.waitBuildWaiters(t, blocker, 1)
+	jobs := NewExecutionJobRepository(fixture.db)
+	now := time.Now().UTC()
+	claim := repository.StepClaim{WorkerID: "worker", ClaimToken: uuid.NewString(), ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)}
+	if _, claimed, claimErr := jobs.ClaimNextRunnableJob(fixture.ctx, claim); claimErr != nil || claimed {
+		t.Fatalf("scheduler should skip the locked parent: claimed=%t err=%v", claimed, claimErr)
+	}
+	if commitErr := gate.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if result := <-completed; result.err != nil || result.outcome != repository.StepCompletionCompleted {
+		t.Fatalf("failing completion: %+v", result)
+	}
+	fixture.assertStates(t, domain.BuildStatusRunning, []domain.BuildStepStatus{domain.BuildStepStatusFailed, domain.BuildStepStatusPending})
+	job, claimed, claimErr := jobs.ClaimNextRunnableJob(fixture.ctx, claim)
+	if claimErr != nil || !claimed || job.ID != fixture.jobs[1] {
+		t.Fatalf("independent job should remain claimable: job=%s claimed=%t err=%v", job.ID, claimed, claimErr)
+	}
+}
+
+func TestBuildCompletionRetiresDescendantAfterBothSiblingOrders_Postgres(t *testing.T) {
+	for _, order := range [][2]int{{0, 1}, {1, 0}} {
+		t.Run(fmt.Sprint(order), func(t *testing.T) {
+			fixture := newBuildCompletionFixture(t, 3)
+			fixture.makeUnrun(t, 2, `["node-0","node-1"]`)
+			statuses := []domain.BuildStepStatus{domain.BuildStepStatusFailed, domain.BuildStepStatusSuccess}
+			for _, index := range order {
+				result := fixture.complete(index, statuses[index], true, fixture.tokens[index])
+				if result.err != nil || result.outcome != repository.StepCompletionCompleted {
+					t.Fatalf("complete step %d: %+v", index, result)
+				}
+			}
+			fixture.assertStates(t, domain.BuildStatusFailed, append(statuses, domain.BuildStepStatusCanceled))
+		})
+	}
+}
+
+func TestBuildCompletionReevaluatesAfterExpiredAttemptIsReclaimed_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 3)
+	fixture.makeUnrun(t, 2, `["node-0"]`)
+	fixture.exec(t, `UPDATE build_jobs SET claim_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, fixture.jobs[1])
+	fixture.exec(t, `UPDATE build_steps SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE build_id = $1 AND step_index = 1`, fixture.buildID)
+	first := fixture.complete(0, domain.BuildStepStatusFailed, true, fixture.tokens[0])
+	if first.err != nil || first.outcome != repository.StepCompletionCompleted {
+		t.Fatalf("first failure: %+v", first)
+	}
+	fixture.assertStates(t, domain.BuildStatusRunning, []domain.BuildStepStatus{domain.BuildStepStatusFailed, domain.BuildStepStatusRunning, domain.BuildStepStatusPending})
+	before := fixture.snapshot(t)
+	stale := fixture.complete(1, domain.BuildStepStatusFailed, true, fixture.tokens[1])
+	if stale.err != nil || stale.outcome != repository.StepCompletionStaleClaim || fixture.snapshot(t) != before {
+		t.Fatalf("expired report should not change persisted state: %+v", stale)
+	}
+	now := time.Now().UTC()
+	claim := repository.StepClaim{WorkerID: "replacement-worker", ClaimToken: uuid.NewString(), ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)}
+	job, claimed, claimErr := NewExecutionJobRepository(fixture.db).ClaimNextRunnableJob(fixture.ctx, claim)
+	if claimErr != nil || !claimed || job.ID != fixture.jobs[1] {
+		t.Fatalf("reclaimed job=%s claimed=%t err=%v", job.ID, claimed, claimErr)
+	}
+	_, mirrored, mirrorErr := NewBuildRepository(fixture.db).ReclaimExpiredStep(fixture.ctx, fixture.buildID, 1, now, claim)
+	if mirrorErr != nil || !mirrored {
+		t.Fatalf("mirrored=%t err=%v", mirrored, mirrorErr)
+	}
+	last := fixture.complete(1, domain.BuildStepStatusSuccess, true, claim.ClaimToken)
+	if last.err != nil || last.outcome != repository.StepCompletionCompleted {
+		t.Fatalf("resolved completion: %+v", last)
+	}
+	fixture.assertStates(t, domain.BuildStatusFailed, []domain.BuildStepStatus{domain.BuildStepStatusFailed, domain.BuildStepStatusSuccess, domain.BuildStepStatusCanceled})
+}
+
+func TestBuildCompletionPreservesAmbiguousExecutionEvidence_Postgres(t *testing.T) {
+	for name, evidence := range map[string]string{
+		"binding": `INSERT INTO execution_workload_bindings (execution_job_id, namespace, job_uid, pod_uid) VALUES ($1,'proof','job','pod')`,
+		"timing":  `INSERT INTO execution_job_timings (execution_job_id, timing_json, updated_at) VALUES ($1,'{}',NOW())`,
+		"intent":  `INSERT INTO external_image_builds (execution_job_id, provider, submission_state, target_image_reference, created_at, updated_at) VALUES ($1,'cloud_build','intent','example/image',NOW(),NOW())`,
+		"claim":   `UPDATE build_jobs SET claim_token = 'old-claim', claim_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`,
+		"start":   `UPDATE build_jobs SET started_at = NOW() WHERE id = $1`,
+		"output":  `UPDATE build_steps SET stdout = 'retained' WHERE id = (SELECT step_id FROM build_jobs WHERE id = $1)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newBuildCompletionFixture(t, 2)
+			fixture.makeUnrun(t, 1, `["node-0"]`)
+			fixture.exec(t, evidence, fixture.jobs[1])
+			result := fixture.complete(0, domain.BuildStepStatusFailed, true, fixture.tokens[0])
+			if result.err != nil || result.outcome != repository.StepCompletionCompleted {
+				t.Fatalf("record failure: %+v", result)
+			}
+			fixture.assertStates(t, domain.BuildStatusRunning, []domain.BuildStepStatus{domain.BuildStepStatusFailed, domain.BuildStepStatusPending})
+			before := fixture.snapshot(t)
+			builds := NewBuildRepository(fixture.db)
+			if _, failErr := builds.UpdateStatus(fixture.ctx, fixture.buildID, domain.BuildStatusFailed, nil); !errors.Is(failErr, repository.ErrInvalidBuildStatusTransition) || fixture.snapshot(t) != before {
+				t.Fatalf("direct failure did not preserve ambiguous state: %v", failErr)
+			}
+			job, getErr := NewExecutionJobRepository(fixture.db).GetJobByID(fixture.ctx, fixture.jobs[1])
+			if getErr != nil || job.Status != domain.ExecutionJobStatusQueued || job.FinishedAt != nil {
+				t.Fatalf("ambiguous job was retired: %+v, err=%v", job, getErr)
+			}
+		})
+	}
+}
+
+func TestExecutionEvidenceWritersRecheckTerminalJob_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 1)
+	jobs := NewExecutionJobRepository(fixture.db)
+	gate, blocker := fixture.lockBuild(t)
+	if _, lockErr := gate.ExecContext(fixture.ctx, `SELECT id FROM build_jobs WHERE id = $1 FOR UPDATE`, fixture.jobs[0]); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	binding, timing := make(chan error, 1), make(chan repository.StepCompletionOutcome, 1)
+	go func() {
+		_, bindErr := jobs.BindWorkload(fixture.ctx, fixture.jobs[0], repository.WorkloadBinding{Namespace: "proof", JobUID: "job", PodUID: "pod"}, domain.ExecutionJobClaimDigest(fixture.tokens[0]))
+		binding <- bindErr
+	}()
+	go func() {
+		_, outcome, timingErr := jobs.UpdateJobTiming(fixture.ctx, fixture.jobs[0], fixture.tokens[0], domain.ExecutionTiming{})
+		if timingErr != nil {
+			outcome = repository.StepCompletionInvalidTransition
+		}
+		timing <- outcome
+	}()
+	fixture.waitBuildWaiters(t, blocker, 2)
+	if _, updateErr := gate.ExecContext(fixture.ctx, `UPDATE build_jobs SET status = 'canceled', claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL, finished_at = NOW() WHERE id = $1`, fixture.jobs[0]); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if commitErr := gate.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if bindErr, outcome := <-binding, <-timing; !errors.Is(bindErr, repository.ErrWorkloadDenied) || outcome != repository.StepCompletionDuplicateTerminal {
+		t.Fatalf("binding=%v timing=%s", bindErr, outcome)
+	}
+	var evidence bool
+	if checkErr := fixture.db.QueryRowContext(fixture.ctx, `SELECT EXISTS (SELECT 1 FROM execution_workload_bindings WHERE execution_job_id = $1)
+		OR EXISTS (SELECT 1 FROM execution_job_timings WHERE execution_job_id = $1)`, fixture.jobs[0]).Scan(&evidence); checkErr != nil || evidence {
+		t.Fatalf("unexpected execution evidence=%t, err=%v", evidence, checkErr)
+	}
+}
+
+func TestBuildCompletionRetirementRechecksConcurrentStepClaim_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 1)
+	fixture.makeUnrun(t, 0, `[]`)
+	fixture.exec(t, `UPDATE builds SET status = 'preparing' WHERE id = $1`, fixture.buildID)
+	claimTx, beginErr := fixture.db.BeginTx(fixture.ctx, nil)
+	if beginErr != nil {
+		t.Fatal(beginErr)
+	}
+	defer func() { _ = claimTx.Rollback() }()
+	var blocker int
+	if claimErr := claimTx.QueryRowContext(fixture.ctx, `UPDATE build_steps SET status = 'running', claim_token = 'step-claim',
+		claimed_at = NOW(), lease_expires_at = NOW() + INTERVAL '1 hour', started_at = NOW()
+		WHERE build_id = $1 AND step_index = 0 AND status = 'pending' RETURNING pg_backend_pid()`, fixture.buildID).Scan(&blocker); claimErr != nil {
+		t.Fatal(claimErr)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, statusErr := NewBuildRepository(fixture.db).UpdateStatus(fixture.ctx, fixture.buildID, domain.BuildStatusFailed, nil)
+		result <- statusErr
+	}()
+	fixture.waitBuildWaiters(t, blocker, 1)
+	if commitErr := claimTx.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if statusErr := <-result; !errors.Is(statusErr, repository.ErrInvalidBuildStatusTransition) {
+		t.Fatalf("expected conflicting step claim to prevent retirement, got %v", statusErr)
+	}
+	fixture.assertStates(t, domain.BuildStatusPreparing, []domain.BuildStepStatus{domain.BuildStepStatusRunning})
+	job, getErr := NewExecutionJobRepository(fixture.db).GetJobByID(fixture.ctx, fixture.jobs[0])
+	if getErr != nil || job.Status != domain.ExecutionJobStatusQueued || job.FinishedAt != nil {
+		t.Fatalf("claimed step's job was modified: %+v, err=%v", job, getErr)
+	}
+}
+
+func TestBuildCompletionRequiresSuccessfulLatestAttempts_Postgres(t *testing.T) {
+	for _, test := range []struct {
+		name, first, latest string
+		wantSuccess         bool
+	}{
+		{"failed", "failed", "", false},
+		{"canceled", "canceled", "", false},
+		{"failed history", "failed", "success", true},
+		{"canceled latest", "success", "canceled", false},
+		{"unresolved history", "running", "success", false},
+	} {
+		for _, direct := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/direct=%t", test.name, direct), func(t *testing.T) {
+				fixture := newBuildCompletionFixture(t, 2)
+				fixture.exec(t, `UPDATE build_steps SET status = 'success', claim_token = NULL, lease_expires_at = NULL, finished_at = NOW()
+					WHERE build_id = $1 AND step_index = 0`, fixture.buildID)
+				if test.first != "running" {
+					fixture.exec(t, `UPDATE build_jobs SET status = $2, finished_at = NOW(), claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL WHERE id = $1`, fixture.jobs[0], test.first)
+				}
+				if test.latest != "" {
+					fixture.exec(t, `INSERT INTO build_jobs
+						(id, build_id, step_id, step_index, node_id, name, image, working_dir, command_json, source_commit_sha, resolved_spec_json, status, attempt_number, created_at, finished_at)
+						SELECT $2, build_id, step_id, step_index, node_id, name, image, working_dir, command_json, source_commit_sha, resolved_spec_json, $3, 2, NOW(), NOW()
+						FROM build_jobs WHERE id = $1`, fixture.jobs[0], uuid.NewString(), test.latest)
+				}
+				if direct {
+					fixture.exec(t, `UPDATE build_steps SET status = 'success', claim_token = NULL, lease_expires_at = NULL, finished_at = NOW()
+						WHERE build_id = $1 AND step_index = 1`, fixture.buildID)
+					fixture.exec(t, `UPDATE build_jobs SET status = 'success', finished_at = NOW(), claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL WHERE id = $1`, fixture.jobs[1])
+					_, updateErr := NewBuildRepository(fixture.db).UpdateStatus(fixture.ctx, fixture.buildID, domain.BuildStatusSuccess, nil)
+					if (test.wantSuccess && updateErr != nil) || (!test.wantSuccess && !errors.Is(updateErr, repository.ErrInvalidBuildStatusTransition)) {
+						t.Fatalf("direct success=%t, err=%v", test.wantSuccess, updateErr)
+					}
+				} else {
+					result := fixture.complete(1, domain.BuildStepStatusSuccess, true, fixture.tokens[1])
+					if result.err != nil || result.outcome != repository.StepCompletionCompleted || result.step.BuildBecameSuccessful != test.wantSuccess {
+						t.Fatalf("completion=%+v, want parent success=%t", result, test.wantSuccess)
+					}
+				}
+				wantBuild := domain.BuildStatusRunning
+				if test.wantSuccess {
+					wantBuild = domain.BuildStatusSuccess
+				}
+				fixture.assertStates(t, wantBuild, []domain.BuildStepStatus{domain.BuildStepStatusSuccess, domain.BuildStepStatusSuccess})
+				job, getErr := NewExecutionJobRepository(fixture.db).GetJobByID(fixture.ctx, fixture.jobs[0])
+				if getErr != nil || string(job.Status) != test.first {
+					t.Fatalf("historical job status=%s, want %s, err=%v", job.Status, test.first, getErr)
+				}
+			})
+		}
+	}
+}
+
+func TestExternalImageIntentSerializesWithJobTerminalization_Postgres(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			fixture := newBuildCompletionFixture(t, 1)
+			records := NewExternalImageBuildRepository(fixture.db)
+			intent := domain.ExternalImageBuild{ExecutionJobID: fixture.jobs[0], Provider: domain.ImageBuildProviderCloudBuild, TargetImageReference: "example/image"}
+			if existing {
+				if _, createErr := records.CreateIntent(fixture.ctx, intent); createErr != nil {
+					t.Fatal(createErr)
+				}
+			}
+			tx, blocker := fixture.lockBuild(t)
+			if _, lockErr := tx.ExecContext(fixture.ctx, `SELECT id FROM build_jobs WHERE id = $1 FOR UPDATE`, intent.ExecutionJobID); lockErr != nil {
+				t.Fatal(lockErr)
+			}
+			result := make(chan error, 1)
+			go func() {
+				_, createErr := records.CreateIntent(fixture.ctx, intent)
+				result <- createErr
+			}()
+			fixture.waitBuildWaiters(t, blocker, 1)
+			if _, updateErr := tx.ExecContext(fixture.ctx, `UPDATE build_jobs SET status = 'canceled', finished_at = NOW(), claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL WHERE id = $1`, intent.ExecutionJobID); updateErr != nil {
+				t.Fatal(updateErr)
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			createErr := <-result
+			stored, getErr := records.GetByExecutionJobID(fixture.ctx, intent.ExecutionJobID)
+			if existing {
+				if createErr != nil || getErr != nil || stored.TargetImageReference != intent.TargetImageReference {
+					t.Fatalf("existing intent not recovered: %+v, create=%v, get=%v", stored, createErr, getErr)
+				}
+			} else if !errors.Is(createErr, repository.ErrExternalImageBuildNotFound) || !errors.Is(getErr, repository.ErrExternalImageBuildNotFound) {
+				t.Fatalf("unexpected intent after terminalization: create=%v, get=%v", createErr, getErr)
+			}
+		})
 	}
 }
 
@@ -500,6 +914,9 @@ func TestBuildCompletionCommitRollback_Postgres(t *testing.T) {
 		for _, status := range []domain.BuildStepStatus{domain.BuildStepStatusSuccess, domain.BuildStepStatusFailed, domain.BuildStepStatusCanceled} {
 			t.Run(fmt.Sprintf("atomic=%t/%s", atomic, status), func(t *testing.T) {
 				fixture := newBuildCompletionFixture(t, 1)
+				if !atomic {
+					fixture.exec(t, `DELETE FROM build_jobs WHERE build_id = $1`, fixture.buildID)
+				}
 				allowCommit := fixture.injectCommitFailure(t)
 				before := fixture.snapshot(t)
 				var mutationErr error
@@ -630,6 +1047,14 @@ func (fixture *buildCompletionFixture) exec(t *testing.T, query string, args ...
 	}
 }
 
+func (fixture *buildCompletionFixture) makeUnrun(t *testing.T, index int, dependencies string) {
+	t.Helper()
+	fixture.exec(t, `UPDATE build_steps SET status = 'pending', depends_on_node_ids = $3::jsonb,
+		claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL, started_at = NULL WHERE build_id = $1 AND step_index = $2`, fixture.buildID, index, dependencies)
+	fixture.exec(t, `UPDATE build_jobs SET status = 'queued', depends_on_node_ids = $2::jsonb,
+		claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL, started_at = NULL WHERE id = $1`, fixture.jobs[index], dependencies)
+}
+
 func (fixture *buildCompletionFixture) complete(index int, status domain.BuildStepStatus, atomic bool, token string) buildCompletionCall {
 	now := time.Now().UTC()
 	exitCode := 0
@@ -682,7 +1107,7 @@ func (fixture *buildCompletionFixture) waitBuildWaiters(t *testing.T, blocker, w
 			JOIN waiters ON waiters.pid = ANY(pg_blocking_pids(activity.pid))
 			WHERE activity.datname = current_database()
 		) SELECT COUNT(*) FROM waiters JOIN pg_stat_activity USING (pid)
-		WHERE pid <> $1 AND wait_event_type = 'Lock' AND query ~ '^[[:space:]]*SELECT'`, blocker).Scan(&count)
+			WHERE pid <> $1 AND wait_event_type = 'Lock'`, blocker).Scan(&count)
 		if queryErr != nil {
 			t.Fatalf("waiting for %d build-lock waiters: %v", want, queryErr)
 		}

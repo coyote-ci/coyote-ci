@@ -96,6 +96,7 @@ func TestExecutionJobRepository_CreateAndLookup(t *testing.T) {
 	timeout := 30
 
 	mock.ExpectBegin()
+	expectBuildStatusLock(mock, "queued")
 	mock.ExpectQuery("INSERT INTO build_jobs").WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
 			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "queued", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, timeout, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, nil, nil, nil, now, nil, nil, nil, nil, nil, `[]`, nil),
@@ -541,6 +542,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_CommitsStepAndJobFailur
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", finishedAt, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode, diagnosticJSON).WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", "", diagnosticJSON))
 	mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\)::int AS total_count").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).AddRow(2, 0, 1, 1, 0))
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	expectUnrunRetirement(mock)
 	mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -682,6 +684,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_DuplicateTerminalAndCom
 		mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", now.Add(2*time.Minute), "step failed", domain.ExecutionFailureKindExecution, &exitCode, "null").WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", ""))
 		mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\)::int AS total_count").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).AddRow(1, 0, 1, 0, 0))
 		mock.ExpectQuery("SELECT EXISTS").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		expectUnrunRetirement(mock)
 		mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
 
@@ -913,8 +916,17 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_StepConflictDoesNot
 }
 
 func expectBuildCompletionLock(mock sqlmock.Sqlmock) {
-	mock.ExpectQuery(`SELECT id FROM builds WHERE id = \$1 FOR NO KEY UPDATE`).
-		WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("build-1"))
+	expectBuildStatusLock(mock, "running")
+	mock.ExpectExec(`SELECT id FROM build_jobs .* ORDER BY id FOR UPDATE`).WithArgs("build-1").WillReturnResult(sqlmock.NewResult(0, 0))
+}
+
+func expectBuildStatusLock(mock sqlmock.Sqlmock, status string) {
+	mock.ExpectQuery(`SELECT status FROM builds WHERE id = \$1 FOR NO KEY UPDATE`).
+		WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow(status))
+}
+
+func expectUnrunRetirement(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery("WITH unresolved AS").WithArgs("build-1", blockedExecutionReason).WillReturnRows(sqlmock.NewRows([]string{"all_unrun"}).AddRow(true))
 }
 
 func atomicCompletionRequest(claimToken string, finishedAt time.Time, exitCode int) repository.CompleteSuccessfulStepAndJobRequest {

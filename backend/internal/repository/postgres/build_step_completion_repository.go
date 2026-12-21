@@ -12,6 +12,8 @@ import (
 
 var errGuardedBuildUpdateNoop = errors.New("guarded build update no-op")
 
+const blockedExecutionReason = "execution did not run because the build could not make further progress"
+
 func (r *BuildRepository) CompleteStep(ctx context.Context, request repository.CompleteStepRequest) (repository.CompleteStepResult, error) {
 	completionReq := repository.DecideStepCompletion(domain.BuildStepStatusRunning, request.Update.Status, request.RequireClaim, true)
 	if !completionReq.AllowUpdate {
@@ -70,11 +72,23 @@ func (r *BuildRepository) CompleteStep(ctx context.Context, request repository.C
 // READ COMMITTED gives subsequent progress queries a fresh snapshot after waiting.
 // NO KEY UPDATE also permits foreign-key key-share checks on the parent build.
 func lockBuildForCompletionTx(ctx context.Context, tx *sql.Tx, buildID string) error {
-	var lockedID string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM builds WHERE id = $1 FOR NO KEY UPDATE`, buildID).Scan(&lockedID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.ErrBuildNotFound
+	if _, err := lockBuildStatusTx(ctx, tx, buildID); err != nil {
+		return err
 	}
+	return lockUnresolvedJobsTx(ctx, tx, buildID)
+}
+
+func lockBuildStatusTx(ctx context.Context, tx *sql.Tx, buildID string) (domain.BuildStatus, error) {
+	var status domain.BuildStatus
+	err := tx.QueryRowContext(ctx, `SELECT status FROM builds WHERE id = $1 FOR NO KEY UPDATE`, buildID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", repository.ErrBuildNotFound
+	}
+	return status, err
+}
+
+func lockUnresolvedJobsTx(ctx context.Context, tx *sql.Tx, buildID string) error {
+	_, err := tx.ExecContext(ctx, `SELECT id FROM build_jobs WHERE build_id = $1 AND status NOT IN ('success', 'failed', 'canceled') ORDER BY id FOR UPDATE`, buildID)
 	return err
 }
 
@@ -194,8 +208,9 @@ func advanceBuildAfterStepCompletionTx(ctx context.Context, tx *sql.Tx, buildID 
 	}
 
 	if stats.totalCount > 0 && stats.successCount == stats.totalCount {
-		if !domain.CanTransitionBuild(domain.BuildStatusRunning, domain.BuildStatusSuccess) {
-			return false, nil
+		blocked, checkErr := hasExecutionSuccessBlockersTx(ctx, tx, buildID)
+		if checkErr != nil || blocked {
+			return false, checkErr
 		}
 		updateErr := updateBuildSuccessTx(ctx, tx, buildID, stepIndex+1)
 		return updateErr == nil, updateErr
@@ -214,18 +229,70 @@ func advanceBuildAfterStepCompletionTx(ctx context.Context, tx *sql.Tx, buildID 
 	}
 
 	if stats.failedCount > 0 || stats.pendingCount > 0 {
-		if !domain.CanTransitionBuild(domain.BuildStatusRunning, domain.BuildStatusFailed) {
-			return false, nil
+		retired, retireErr := retireUnrunExecutionJobsTx(ctx, tx, buildID, blockedExecutionReason)
+		if retireErr != nil || !retired {
+			return false, retireErr
 		}
-		message := errorMessage
-		if message == nil {
-			defaultMessage := "build cannot make further progress toward success"
-			message = &defaultMessage
-		}
-		return false, updateBuildFailedTx(ctx, tx, buildID, message)
+		return false, updateBuildFailedTx(ctx, tx, buildID, errorMessage)
 	}
 
 	return false, nil
+}
+
+func hasExecutionSuccessBlockersTx(ctx context.Context, tx *sql.Tx, buildID string) (bool, error) {
+	var blocked bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM build_jobs job WHERE job.build_id = $1 AND (
+			job.status NOT IN ('success', 'failed', 'canceled')
+			OR (job.status <> 'success' AND NOT EXISTS (
+				SELECT 1 FROM build_jobs newer
+				WHERE newer.build_id = job.build_id AND newer.step_id = job.step_id
+				  AND newer.attempt_number > job.attempt_number
+			))
+		)
+	)`, buildID).Scan(&blocked)
+	return blocked, err
+}
+
+func retireUnrunExecutionJobsTx(ctx context.Context, tx *sql.Tx, buildID, reason string) (bool, error) {
+	const query = `
+		WITH unresolved AS (
+			SELECT * FROM build_jobs WHERE build_id = $1 AND status NOT IN ('success', 'failed', 'canceled')
+		), eligible AS (
+			SELECT job.id FROM unresolved job
+			JOIN build_steps step ON step.id = job.step_id AND step.build_id = job.build_id
+			WHERE job.status = 'queued' AND step.status = 'pending'
+			  AND job.step_index = step.step_index
+			  AND (COALESCE(job.node_id, '') = COALESCE(step.node_id, '')
+			       OR (COALESCE(step.node_id, '') = '' AND job.node_id =
+			           'node-' || LPAD(step.step_index::text, GREATEST(3, LENGTH(step.step_index::text)), '0')))
+			  AND COALESCE(job.depends_on_node_ids, '[]'::jsonb) = COALESCE(step.depends_on_node_ids, '[]'::jsonb)
+			  AND job.claim_token IS NULL AND job.claimed_by IS NULL AND job.claim_expires_at IS NULL
+			  AND job.started_at IS NULL AND job.finished_at IS NULL AND job.exit_code IS NULL
+			  AND job.failure_kind IS NULL AND job.error_message IS NULL AND job.diagnostic_json IS NULL
+			  AND job.output_refs_json = '[]'::jsonb
+			  AND step.worker_id IS NULL AND step.claim_token IS NULL AND step.claimed_at IS NULL AND step.lease_expires_at IS NULL
+			  AND step.started_at IS NULL AND step.finished_at IS NULL AND step.exit_code IS NULL AND step.error_message IS NULL
+			  AND step.stdout IS NULL AND step.stderr IS NULL
+			  AND NOT EXISTS (SELECT 1 FROM execution_workload_bindings WHERE execution_job_id = job.id)
+			  AND NOT EXISTS (SELECT 1 FROM execution_job_timings WHERE execution_job_id = job.id)
+			  AND NOT EXISTS (SELECT 1 FROM external_image_builds WHERE execution_job_id = job.id)
+			ORDER BY step.id
+			FOR UPDATE OF step
+		), ready AS (
+			SELECT (SELECT count(*) FROM unresolved) = (SELECT count(*) FROM eligible) AS all_unrun
+		), retired AS (
+			UPDATE build_jobs SET status = 'canceled', finished_at = NOW(), error_message = $2
+			WHERE id IN (SELECT id FROM eligible) AND (SELECT all_unrun FROM ready)
+			RETURNING step_id
+		), retired_steps AS (
+			UPDATE build_steps SET status = 'canceled', finished_at = NOW(), error_message = $2
+			WHERE id IN (SELECT step_id FROM retired) AND status = 'pending'
+		)
+		SELECT all_unrun FROM ready`
+	var retired bool
+	err := tx.QueryRowContext(ctx, query, buildID, reason).Scan(&retired)
+	return retired, err
 }
 
 type buildStepProgressStats struct {
@@ -301,7 +368,10 @@ func updateBuildFailedTx(ctx context.Context, tx *sql.Tx, buildID string, errorM
 		UPDATE builds
 		SET status = 'failed',
 			finished_at = COALESCE(finished_at, NOW()),
-			error_message = COALESCE($2::text, error_message)
+			error_message = COALESCE($2::text, error_message, (
+				SELECT error_message FROM build_steps WHERE build_id = $1 AND status = 'failed' AND error_message IS NOT NULL
+				ORDER BY step_index LIMIT 1
+			), 'build cannot make further progress toward success')
 		WHERE id = $1
 		  AND status = 'running'
 	`

@@ -25,7 +25,7 @@ func TestExternalImageBuildRepositoryCreateIntentAndGet(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	now := time.Date(2026, time.September, 13, 12, 0, 0, 0, time.UTC)
 	row := externalImageBuildRow(now)
-	mock.ExpectQuery(regexp.QuoteMeta("INSERT INTO external_image_builds")).WithArgs("execution-1", domain.ImageBuildProviderCloudBuild, domain.ExternalImageBuildSubmissionIntent, nil, nil, nil, nil, nil, "[]", "coyote-ci/backend", nil, nil, nil, nil, nil, nil, nil, nil, sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows(externalImageBuildMockColumns).AddRow(row...))
+	mock.ExpectQuery(`INSERT INTO external_image_builds .* FROM build_jobs WHERE id = \$1 AND status = 'running' AND claim_token IS NOT NULL AND claim_expires_at > clock_timestamp\(\) FOR UPDATE`).WithArgs("execution-1", domain.ImageBuildProviderCloudBuild, domain.ExternalImageBuildSubmissionIntent, nil, nil, nil, nil, nil, "[]", "coyote-ci/backend", nil, nil, nil, nil, nil, nil, nil, nil, sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows(externalImageBuildMockColumns).AddRow(row...))
 	repo := NewExternalImageBuildRepository(db)
 	created, createErr := repo.CreateIntent(context.Background(), domain.ExternalImageBuild{ExecutionJobID: "execution-1", Provider: domain.ImageBuildProviderCloudBuild, TargetImageReference: "coyote-ci/backend"})
 	if createErr != nil || created.SubmissionState != domain.ExternalImageBuildSubmissionIntent || created.Source.Bucket != "sources" {

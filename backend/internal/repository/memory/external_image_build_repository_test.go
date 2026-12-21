@@ -49,3 +49,31 @@ func TestExternalImageBuildRepositoryRejectsUnknownReadsAndUpdates(t *testing.T)
 		t.Fatalf("update error=%v", updateErr)
 	}
 }
+
+func TestExternalImageBuildRepository_JobBackedIntentRequiresLiveClaim(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	activeUntil := now.Add(time.Minute)
+	jobs := NewExecutionJobRepository()
+	intents := jobs.ExternalImageBuilds()
+	intents.now = func() time.Time { return now }
+	if _, createErr := jobs.CreateJobsForBuild(ctx, []domain.ExecutionJob{
+		{ID: "queued", Status: domain.ExecutionJobStatusQueued},
+		{ID: "canceled", Status: domain.ExecutionJobStatusCanceled, ClaimToken: stringPtr("claim"), ClaimExpiresAt: &activeUntil},
+		{ID: "unclaimed", Status: domain.ExecutionJobStatusRunning, ClaimExpiresAt: &activeUntil},
+		{ID: "no-expiry", Status: domain.ExecutionJobStatusRunning, ClaimToken: stringPtr("claim")},
+		{ID: "expired", Status: domain.ExecutionJobStatusRunning, ClaimToken: stringPtr("claim"), ClaimExpiresAt: &now},
+	}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	for _, jobID := range []string{"missing", "queued", "canceled", "unclaimed", "no-expiry", "expired"} {
+		t.Run(jobID, func(t *testing.T) {
+			if _, intentErr := intents.CreateIntent(ctx, domain.ExternalImageBuild{ExecutionJobID: jobID}); !errors.Is(intentErr, repository.ErrExternalImageBuildNotFound) {
+				t.Fatalf("create intent error=%v", intentErr)
+			}
+			if _, getErr := intents.GetByExecutionJobID(ctx, jobID); !errors.Is(getErr, repository.ErrExternalImageBuildNotFound) {
+				t.Fatalf("read intent error=%v", getErr)
+			}
+		})
+	}
+}

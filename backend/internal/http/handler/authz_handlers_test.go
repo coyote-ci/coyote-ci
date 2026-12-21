@@ -14,6 +14,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	artifactsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/artifact"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
@@ -624,9 +625,6 @@ func TestBuildHandler_RetryJobAuthorizesSourceBuildBeforeMutation(t *testing.T) 
 	if _, startErr := fixture.buildService.StartBuild(ctx, sourceBuild.ID); startErr != nil {
 		t.Fatalf("start source build failed: %v", startErr)
 	}
-	if _, failErr := fixture.buildService.FailBuild(ctx, sourceBuild.ID); failErr != nil {
-		t.Fatalf("fail source build failed: %v", failErr)
-	}
 	sourceSteps, err := fixture.buildService.GetBuildSteps(ctx, sourceBuild.ID)
 	if err != nil {
 		t.Fatalf("load source steps failed: %v", err)
@@ -638,14 +636,14 @@ func TestBuildHandler_RetryJobAuthorizesSourceBuildBeforeMutation(t *testing.T) 
 	execRepo := repositorymemory.NewExecutionJobRepository()
 	fixture.buildService.SetExecutionJobRepository(execRepo)
 	timeout := 120
-	failedJob := domain.ExecutionJob{
+	job := domain.ExecutionJob{
 		ID:               "job-retry-cross-project",
 		BuildID:          sourceBuild.ID,
 		StepID:           sourceSteps[0].ID,
 		Name:             sourceSteps[0].Name,
 		StepIndex:        sourceSteps[0].StepIndex,
 		AttemptNumber:    1,
-		Status:           domain.ExecutionJobStatusFailed,
+		Status:           domain.ExecutionJobStatusQueued,
 		Image:            "golang:1.24",
 		WorkingDir:       ".",
 		Command:          []string{"sh", "-c", "go test ./..."},
@@ -655,8 +653,22 @@ func TestBuildHandler_RetryJobAuthorizesSourceBuildBeforeMutation(t *testing.T) 
 		ResolvedSpecJSON: `{"version":1}`,
 		CreatedAt:        fixture.now,
 	}
-	if _, createJobsErr := execRepo.CreateJobsForBuild(ctx, []domain.ExecutionJob{failedJob}); createJobsErr != nil {
-		t.Fatalf("seed failed execution job failed: %v", createJobsErr)
+	if _, createJobsErr := execRepo.CreateJobsForBuild(ctx, []domain.ExecutionJob{job}); createJobsErr != nil {
+		t.Fatalf("seed execution job failed: %v", createJobsErr)
+	}
+	startedAt := time.Now().UTC()
+	claim := repository.StepClaim{WorkerID: "test-worker", ClaimToken: "test-claim", ClaimedAt: startedAt, LeaseExpiresAt: startedAt.Add(time.Minute)}
+	if _, claimed, claimErr := fixture.buildService.ClaimJobByStepID(ctx, job.StepID, claim); claimErr != nil || !claimed {
+		t.Fatalf("claim execution job: claimed=%v, err=%v", claimed, claimErr)
+	}
+	if _, claimed, claimErr := fixture.buildService.ClaimPendingStep(ctx, job.BuildID, job.StepIndex, claim); claimErr != nil || !claimed {
+		t.Fatalf("claim build step: claimed=%v, err=%v", claimed, claimErr)
+	}
+	completed, completeErr := fixture.buildService.HandleStepResult(ctx, runner.RunStepRequest{
+		BuildID: job.BuildID, JobID: job.ID, StepName: job.Name, StepIndex: job.StepIndex, ClaimToken: claim.ClaimToken,
+	}, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: 1, StartedAt: startedAt, FinishedAt: startedAt})
+	if completeErr != nil || completed.CompletionOutcome != repository.StepCompletionCompleted {
+		t.Fatalf("fail execution job: outcome=%q, err=%v", completed.CompletionOutcome, completeErr)
 	}
 
 	beforeBuilds, err := fixture.buildService.ListBuilds(ctx)
@@ -667,7 +679,7 @@ func TestBuildHandler_RetryJobAuthorizesSourceBuildBeforeMutation(t *testing.T) 
 	h.SetJobService(fixture.jobService)
 	h.SetAuthorization(auth.ModeHeader, fixture.membershipService)
 
-	retryReq := addURLParam(httptest.NewRequest(http.MethodPost, "/builds/jobs/"+failedJob.ID+"/retry", nil), "jobID", failedJob.ID)
+	retryReq := addURLParam(httptest.NewRequest(http.MethodPost, "/builds/jobs/"+job.ID+"/retry", nil), "jobID", job.ID)
 	retryReq = retryReq.WithContext(withTestUser(retryReq.Context(), fixture.viewer))
 	retryRes := httptest.NewRecorder()
 	h.RetryJob(retryRes, retryReq)

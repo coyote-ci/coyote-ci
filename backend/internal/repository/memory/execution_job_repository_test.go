@@ -358,6 +358,75 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob(t *testing.T) {
 	}
 }
 
+func TestBuildCompletionPreservesExternalImageIntent_Memory(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	claimExpiresAt := now.Add(time.Hour)
+	claimToken := "claim-active"
+	builds := NewBuildRepository()
+	jobs := NewExecutionJobRepository()
+	jobs.SetBuildRepository(builds)
+	intents := jobs.ExternalImageBuilds()
+	intents.now = func() time.Time { return now }
+	steps := []domain.BuildStep{
+		{ID: "parent-step", NodeID: "parent", Status: domain.BuildStepStatusRunning, ClaimToken: &claimToken},
+		{ID: "child-step", NodeID: "child", StepIndex: 1, Status: domain.BuildStepStatusPending, DependsOnNodes: []string{"parent"}},
+	}
+	if _, createBuildErr := builds.CreateQueuedBuild(ctx, domain.Build{ID: "build"}, steps); createBuildErr != nil {
+		t.Fatal(createBuildErr)
+	}
+	if _, startErr := builds.UpdateStatus(ctx, "build", domain.BuildStatusRunning, nil); startErr != nil {
+		t.Fatal(startErr)
+	}
+	queuedChild := domain.ExecutionJob{ID: "child-job", BuildID: "build", StepID: "child-step", NodeID: "child", StepIndex: 1,
+		Status: domain.ExecutionJobStatusQueued, DependsOnNodeIDs: []string{"parent"}}
+	runningChild := queuedChild
+	runningChild.Status, runningChild.ClaimToken, runningChild.ClaimExpiresAt = domain.ExecutionJobStatusRunning, &claimToken, &claimExpiresAt
+	if _, createJobsErr := jobs.CreateJobsForBuild(ctx, []domain.ExecutionJob{
+		{ID: "parent-job", BuildID: "build", StepID: "parent-step", NodeID: "parent", Status: domain.ExecutionJobStatusRunning, ClaimToken: &claimToken, ClaimExpiresAt: &claimExpiresAt},
+		runningChild,
+	}); createJobsErr != nil {
+		t.Fatal(createJobsErr)
+	}
+	intent := domain.ExternalImageBuild{ExecutionJobID: queuedChild.ID, Provider: domain.ImageBuildProviderCloudBuild, TargetImageReference: "example/image"}
+	created, createIntentErr := intents.CreateIntent(ctx, intent)
+	if createIntentErr != nil {
+		t.Fatal(createIntentErr)
+	}
+	jobs.mu.Lock()
+	jobs.jobsByID[queuedChild.ID] = queuedChild
+	jobs.mu.Unlock()
+
+	result, parent, outcome, completeErr := jobs.CompleteFailedStepAndJob(ctx, repository.CompleteFailedStepAndJobRequest{
+		JobID: "parent-job", ClaimToken: claimToken, FinishedAt: now,
+		StepRequest: repository.CompleteStepRequest{BuildID: "build", ClaimToken: claimToken, RequireClaim: true,
+			Update: repository.StepUpdate{Status: domain.BuildStepStatusFailed, FinishedAt: &now}},
+	})
+	if completeErr != nil || outcome != repository.StepCompletionCompleted || result.Step.Status != domain.BuildStepStatusFailed || parent.Status != domain.ExecutionJobStatusFailed {
+		t.Fatalf("complete failed step: result=%+v job=%+v outcome=%s err=%v", result, parent, outcome, completeErr)
+	}
+	if _, failErr := builds.UpdateStatus(ctx, "build", domain.BuildStatusFailed, nil); !errors.Is(failErr, repository.ErrInvalidBuildStatusTransition) {
+		t.Fatalf("direct failure must preserve provider evidence: %v", failErr)
+	}
+	build, getBuildErr := builds.GetByID(ctx, "build")
+	if getBuildErr != nil || build.Status != domain.BuildStatusRunning || build.FinishedAt != nil {
+		t.Fatalf("build=%+v err=%v", build, getBuildErr)
+	}
+	child, getJobErr := jobs.GetJobByID(ctx, queuedChild.ID)
+	if getJobErr != nil || child.Status != domain.ExecutionJobStatusQueued || child.FinishedAt != nil {
+		t.Fatalf("descendant job=%+v err=%v", child, getJobErr)
+	}
+	storedSteps, getStepsErr := builds.GetStepsByBuildID(ctx, "build")
+	if getStepsErr != nil || len(storedSteps) != 2 || storedSteps[1].Status != domain.BuildStepStatusPending || storedSteps[1].FinishedAt != nil {
+		t.Fatalf("descendant step not preserved: steps=%+v err=%v", storedSteps, getStepsErr)
+	}
+	stored, getIntentErr := intents.CreateIntent(ctx, domain.ExternalImageBuild{ExecutionJobID: intent.ExecutionJobID, TargetImageReference: "other/image"})
+	if getIntentErr != nil || stored.SubmissionState != domain.ExternalImageBuildSubmissionIntent ||
+		stored.Provider != created.Provider || stored.TargetImageReference != created.TargetImageReference || !stored.UpdatedAt.Equal(created.UpdatedAt) {
+		t.Fatalf("intent changed: stored=%+v created=%+v err=%v", stored, created, getIntentErr)
+	}
+}
+
 func TestExecutionJobRepository_SiblingCompletionsPreserveDerivedBuildStateInEitherOrder(t *testing.T) {
 	for _, completionOrder := range [][]int{{0, 1}, {1, 0}} {
 		t.Run(fmt.Sprintf("completion order %d then %d", completionOrder[0], completionOrder[1]), func(t *testing.T) {

@@ -12,12 +12,13 @@ import (
 )
 
 type ExecutionJobRepository struct {
-	bindings    map[string]repository.WorkloadBinding
-	mu          sync.RWMutex
-	jobsByID    map[string]domain.ExecutionJob
-	jobsByStep  map[string][]string
-	jobsByBuild map[string][]string
-	builds      repository.BuildRepository
+	bindings            map[string]repository.WorkloadBinding
+	mu                  sync.RWMutex
+	jobsByID            map[string]domain.ExecutionJob
+	jobsByStep          map[string][]string
+	jobsByBuild         map[string][]string
+	builds              repository.BuildRepository
+	externalImageBuilds *ExternalImageBuildRepository
 }
 
 type buildClaimOrder struct {
@@ -27,12 +28,18 @@ type buildClaimOrder struct {
 }
 
 func NewExecutionJobRepository() *ExecutionJobRepository {
-	return &ExecutionJobRepository{
+	jobs := &ExecutionJobRepository{
 		bindings:    map[string]repository.WorkloadBinding{},
 		jobsByID:    map[string]domain.ExecutionJob{},
 		jobsByStep:  map[string][]string{},
 		jobsByBuild: map[string][]string{},
 	}
+	jobs.externalImageBuilds = newExternalImageBuildRepository(jobs)
+	return jobs
+}
+
+func (r *ExecutionJobRepository) ExternalImageBuilds() *ExternalImageBuildRepository {
+	return r.externalImageBuilds
 }
 
 func (r *ExecutionJobRepository) SetBuildRepository(builds repository.BuildRepository) {

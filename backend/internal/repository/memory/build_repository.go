@@ -1127,6 +1127,9 @@ func (r *ExecutionJobRepository) retireUnrunJobsLocked(buildID, reportingJobID s
 		if _, bound := r.bindings[id]; bound {
 			return false
 		}
+		if _, hasIntent := r.externalImageBuilds.builds[id]; hasIntent {
+			return false
+		}
 		eligible[id] = stepIndex
 	}
 	for id, stepIndex := range eligible {

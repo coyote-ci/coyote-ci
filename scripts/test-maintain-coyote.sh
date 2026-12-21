@@ -36,9 +36,22 @@ case "$tool" in
     case "$1" in
       status) jq -n --argjson version "$revision" '{name:"coyote",namespace:"control",$version,info:{status:"deployed"}}' ;;
       template)
-        while [[ "$1" != --output-dir ]]; do shift; done
-        mkdir -p "$2/coyote-ci/templates"
-        touch "$2/coyote-ci/templates/"{deployments,migration-job}.yaml ;;
+        site_values=''
+        while [[ "$1" != --output-dir ]]; do
+          if [[ "$1" == --values && -z "$site_values" ]]; then site_values="$2"; fi
+          shift
+        done
+        templates="$2/coyote-ci/templates"
+        mkdir -p "$templates"
+        jq -n --arg image "$FIXTURE_IMAGE" '
+          {kind:"List",items:(["server","frontend"]|map(. as $role|{kind:"Deployment",metadata:{name:("coyote-"+$role),namespace:"control"},spec:{replicas:2,template:{spec:{containers:[{name:$role,$image}]}}}}))}' > "$templates/deployments.yaml"
+        jq '{kind:"Job",metadata:{namespace:"control"},spec:{template:{spec:{serviceAccountName:"migrate",volumes:[
+          {name:"database-url"} + (if .secrets then {csi:{volumeAttributes:{secretProviderClass:"coyote-migrate-secrets"}}} else {secret:{secretName:"db"}} end)
+        ]}}}}' "$site_values" > "$templates/migration-job.yaml"
+        if jq -e '.secrets and (.secrets.omitClass != true)' "$site_values" >/dev/null; then
+          jq '{kind:"SecretProviderClass",metadata:{name:"coyote-migrate-secrets",namespace:"control"},
+            spec:{provider:"gke",parameters:{secrets:"- resourceName: projects/\(.secrets.project)/secrets/\(.secrets.databaseUrl)/versions/latest\n  path: database-url\n"}}}' "$site_values" > "$templates/secrets.yaml"
+        fi ;;
       upgrade)
         if [[ " $* " == *' --dry-run=server '* ]]; then
           if [[ -f "$FIXTURE/race" ]]; then touch "$FIXTURE/hpa"; fi
@@ -61,9 +74,13 @@ case "$tool" in
         jq -n --arg name "$name" --arg uid "$name-$(cat "$FIXTURE/identity" 2>/dev/null || echo original)" \
           '{metadata:{$name,$uid},status:{phase:"Active"}}' ;;
       *' get configmap '*) jq -n --arg hash "$hash" '{data:{WORKER_KUBERNETES_NAMESPACE:"exec"},metadata:{annotations:{"meta.helm.sh/release-name":"coyote","coyote-ci/release-version":"9.0.0","coyote-ci/manifest-digest":$hash}}}' ;;
-      *' create --dry-run=client '*) jq -n --arg image "$FIXTURE_IMAGE" '
-          {kind:"List",items:(["server","frontend"]|map(. as $role|{kind:"Deployment",metadata:{name:("coyote-"+$role),namespace:"control"},spec:{replicas:2,template:{spec:{containers:[{name:$role,$image}]}}}}))+
-          [{kind:"Job",spec:{template:{spec:{serviceAccountName:"migrate",volumes:[{name:"database-url",secret:{secretName:"db"}}]}}}}]}' ;;
+      *' create --dry-run=client '*)
+        manifests=()
+        while (($#)); do
+          if [[ "$1" == -f ]]; then manifests+=("$2"); shift; fi
+          shift
+        done
+        jq -s '{kind:"List",items:[.[] | if .kind=="List" then .items[] else . end]}' "${manifests[@]}" ;;
       *' get deployments,replicasets,pods,jobs,hpa '*)
         if [[ " $* " == *' -n exec '* ]]; then
           if [[ -f "$FIXTURE/active" ]]; then printf '%s\n' '{"items":[{"kind":"Pod","metadata":{"namespace":"exec","name":"orphan"}}]}'; else echo '{"items":[]}'; fi
@@ -107,7 +124,8 @@ SH
 chmod +x "$fixture/bin/shim"
 for tool in helm kubectl psql coyote gcloud date mv sleep; do ln -s shim "$fixture/bin/$tool"; done
 
-invoke() { bash "$root/scripts/maintain-coyote.sh" "$@" --state "$fixture/state"; }
+state_dir="$fixture/state"
+invoke() { bash "$root/scripts/maintain-coyote.sh" "$@" --state "$state_dir"; }
 run() { invoke "$@" --owner operator; }
 assert_exit() {
   local expected="$1" code=0; shift
@@ -118,11 +136,28 @@ assert_exit() {
 token() { invoke status | jq -er --arg key "$1" '.tokens[$key]'; }
 preflight() {
   run preflight --kube-context kind-test --namespace control --execution-namespace exec --helm-release coyote \
-    --version 9.0.0 --release-source "$fixture" --values "$fixture/values" --pg-service fixture --require-admin
+    --version 9.0.0 --release-source "$fixture" --values "$fixture/values" --pg-service fixture --require-admin "$@"
 }
 upgrade() {
   assert_exit "$1" upgrade --values "$fixture/values" --approve "$(token upgrade)" --backup backup-1 --durable-backup artifacts-1 --restore-test restored-1
 }
+
+printf '%s\n' '{"secrets":{"project":"original","databaseUrl":"primary"}}' > "$fixture/values"
+for change in same project databaseUrl omitClass; do
+  state_dir="$fixture/csi-$change"
+  mkdir "$state_dir"
+  jq --arg change "$change" 'if $change=="same" then . elif $change=="omitClass" then .secrets.omitClass=true else .secrets[$change]="different" end' \
+    "$fixture/values" > "$fixture/stage-values"
+  code=0
+  preflight --stage-values "$fixture/stage-values" > "$fixture/result" 2> "$fixture/preflight-stderr" || code=$?
+  case "$change" in
+    same) [[ "$code" == 0 ]] && jq -e '.data.plans | (.stage.wiring|type=="string" and length>0) and .stage.wiring==.final.wiring' "$state_dir/checkpoint.json" >/dev/null ;;
+    omitClass) [[ "$code" == 2 && ! -e "$state_dir/checkpoint.json" ]] && grep -q 'could not render approved chart workload plan' "$fixture/preflight-stderr" ;;
+    *) [[ "$code" == 2 && ! -e "$state_dir/checkpoint.json" ]] && grep -q 'stage and final must use identical migration database wiring' "$fixture/preflight-stderr" ;;
+  esac || { cat "$fixture/result" "$fixture/preflight-stderr"; echo "unexpected CSI preflight result for $change" >&2; exit 1; }
+done
+state_dir="$fixture/state"
+printf '{}\n' > "$fixture/values"
 
 printf '71\n' > "$fixture/schema"
 if preflight; then echo 'unsupported schema was accepted' >&2; exit 1; fi

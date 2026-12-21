@@ -10,13 +10,22 @@ import (
 )
 
 type ExternalImageBuildRepository struct {
-	mu     sync.RWMutex
+	mu     *sync.RWMutex
+	jobs   *ExecutionJobRepository
 	builds map[string]domain.ExternalImageBuild
 	now    func() time.Time
 }
 
 func NewExternalImageBuildRepository() *ExternalImageBuildRepository {
-	return &ExternalImageBuildRepository{builds: map[string]domain.ExternalImageBuild{}, now: func() time.Time { return time.Now().UTC() }}
+	return newExternalImageBuildRepository(nil)
+}
+
+func newExternalImageBuildRepository(jobs *ExecutionJobRepository) *ExternalImageBuildRepository {
+	mutex := &sync.RWMutex{}
+	if jobs != nil {
+		mutex = &jobs.mu
+	}
+	return &ExternalImageBuildRepository{mu: mutex, jobs: jobs, builds: map[string]domain.ExternalImageBuild{}, now: func() time.Time { return time.Now().UTC() }}
 }
 
 func (r *ExternalImageBuildRepository) CreateIntent(_ context.Context, build domain.ExternalImageBuild) (domain.ExternalImageBuild, error) {
@@ -25,8 +34,15 @@ func (r *ExternalImageBuildRepository) CreateIntent(_ context.Context, build dom
 	if existing, found := r.builds[build.ExecutionJobID]; found {
 		return cloneExternalImageBuild(existing), nil
 	}
+	now := r.now()
+	if r.jobs != nil {
+		job := r.jobs.jobsByID[build.ExecutionJobID]
+		if job.Status != domain.ExecutionJobStatusRunning || job.ClaimToken == nil || job.ClaimExpiresAt == nil || !job.ClaimExpiresAt.After(now) {
+			return domain.ExternalImageBuild{}, repository.ErrExternalImageBuildNotFound
+		}
+	}
 	build.SubmissionState = domain.ExternalImageBuildSubmissionIntent
-	build.CreatedAt = r.now()
+	build.CreatedAt = now
 	build.UpdatedAt = build.CreatedAt
 	r.builds[build.ExecutionJobID] = cloneExternalImageBuild(build)
 	return cloneExternalImageBuild(build), nil

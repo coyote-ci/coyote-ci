@@ -331,15 +331,26 @@ render_plan() {
     --output-dir "$directory" >/dev/null 2>&1 || return 1
   local manifests=(-f "$directory/coyote-ci/templates/deployments.yaml" -f "$directory/coyote-ci/templates/migration-job.yaml")
   if [[ -s "$directory/coyote-ci/templates/worker.yaml" ]]; then manifests+=(-f "$directory/coyote-ci/templates/worker.yaml"); fi
+  if [[ -s "$directory/coyote-ci/templates/secrets.yaml" ]]; then manifests+=(-f "$directory/coyote-ci/templates/secrets.yaml"); fi
   kube create --dry-run=client --validate=false "${manifests[@]}" -o json 2>/dev/null |
     jq -ces --arg ns "$namespace" --argjson images "$images" '
-    [ .[] | if .kind=="List" then .items[] else . end ] |
+    [ .[] | if .kind=="List" then .items[] else . end ] as $objects | $objects |
     {roles: ([.[] | select(.kind=="Deployment") |
       {name:.metadata.name,namespace:(.metadata.namespace // $ns),replicas:.spec.replicas,
        containers:[.spec.template.spec.containers[]|{name,image}]}] | sort_by(.namespace,.name)),
-     db: [.[] | select(.kind=="Job") | .spec.template.spec |
+     db: [.[] | select(.kind=="Job") | (.metadata.namespace // $ns) as $jobNamespace | .spec.template.spec |
        {volumes:[.volumes[]|select(.name=="database-url")], account:.serviceAccountName,
-        proxy:[.initContainers[]?|select(.name=="cloud-sql-proxy")|{image,args}]}]} |
+        proxy:[.initContainers[]?|select(.name=="cloud-sql-proxy")|{image,args}]} |
+       if .volumes[0].csi != null then
+         .volumes[0].csi.volumeAttributes.secretProviderClass as $class |
+         [$objects[] | select(.kind=="SecretProviderClass" and .metadata.name==$class and
+           (.metadata.namespace // $ns)==$jobNamespace) | .spec] as $specs |
+         if ($class|type=="string" and length>0) and ($specs|length)==1 and
+            ($specs[0].provider|type=="string" and length>0) and
+            ($specs[0].parameters.secrets|type=="string" and length>0)
+         then .secretProviderClass=$specs[0]
+         else error("migration database CSI volume requires one rendered SecretProviderClass with a resource mapping") end
+       else . end]} |
     select((.roles|length)>=2 and (.db|length)==1 and (.db[0].volumes|length)==1 and
       any(.roles[]; .name=="coyote-server" and .namespace==$ns) and any(.roles[]; .name=="coyote-frontend" and .namespace==$ns) and
       all(.roles[]; any(.containers[]; . as $main | $images[$main.name]==$main.image)))'

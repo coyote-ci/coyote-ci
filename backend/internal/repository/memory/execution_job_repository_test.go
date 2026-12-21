@@ -692,9 +692,7 @@ func TestExecutionJobRepository_ClaimNextRunnableJob_SkipsCanceledBuild(t *testi
 	if _, err := buildRepo.Create(context.Background(), domain.Build{ID: "build-canceled", ProjectID: "project-1", Status: domain.BuildStatusCanceled, CreatedAt: now}); err != nil {
 		t.Fatalf("create build failed: %v", err)
 	}
-	if _, err := repo.CreateJobsForBuild(context.Background(), []domain.ExecutionJob{{ID: "job-canceled", BuildID: "build-canceled", StepID: "step-canceled", NodeID: "node-canceled", Name: "canceled", StepIndex: 0, AttemptNumber: 1, Status: domain.ExecutionJobStatusQueued, ResolvedSpecJSON: "{}", CreatedAt: now}}); err != nil {
-		t.Fatalf("create jobs failed: %v", err)
-	}
+	repo.insertJobsLocked([]domain.ExecutionJob{{ID: "job-canceled", BuildID: "build-canceled", StepID: "step-canceled", NodeID: "node-canceled", Name: "canceled", StepIndex: 0, AttemptNumber: 1, Status: domain.ExecutionJobStatusQueued, ResolvedSpecJSON: "{}", CreatedAt: now}})
 
 	_, ok, err := repo.ClaimNextRunnableJob(context.Background(), repository.StepClaim{WorkerID: "worker-1", ClaimToken: "claim-1", ClaimedAt: now, LeaseExpiresAt: now.Add(time.Minute)})
 	if err != nil {
@@ -711,7 +709,7 @@ func TestExecutionJobRepository_ClaimJobByStepID_SkipsNonRunningBuild(t *testing
 	repo.SetBuildRepository(buildRepo)
 	now := time.Now().UTC()
 
-	if _, err := buildRepo.Create(context.Background(), domain.Build{ID: "build-canceled", ProjectID: "project-1", Status: domain.BuildStatusCanceled, CreatedAt: now}); err != nil {
+	if _, err := buildRepo.Create(context.Background(), domain.Build{ID: "build-canceled", ProjectID: "project-1", Status: domain.BuildStatusQueued, CreatedAt: now}); err != nil {
 		t.Fatalf("create build failed: %v", err)
 	}
 	if _, err := repo.CreateJobsForBuild(context.Background(), []domain.ExecutionJob{{ID: "job-canceled", BuildID: "build-canceled", StepID: "step-canceled", NodeID: "node-canceled", Name: "canceled", StepIndex: 0, AttemptNumber: 1, Status: domain.ExecutionJobStatusQueued, ResolvedSpecJSON: "{}", CreatedAt: now}}); err != nil {
@@ -723,7 +721,7 @@ func TestExecutionJobRepository_ClaimJobByStepID_SkipsNonRunningBuild(t *testing
 		t.Fatalf("claim by step failed: %v", err)
 	}
 	if claimed {
-		t.Fatal("expected direct step job claim to skip canceled build")
+		t.Fatal("expected direct step job claim to skip queued build")
 	}
 	if job.Status != domain.ExecutionJobStatusQueued {
 		t.Fatalf("expected job to remain queued, got %q", job.Status)

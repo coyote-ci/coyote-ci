@@ -56,8 +56,8 @@ func TestResourceProfileAdmissionAndReplay(t *testing.T) {
 	if _, outcome, failureErr := jobs.CompleteJobFailure(t.Context(), compile.ID, "source", now, "fixture", domain.ExecutionFailureKindExecution, nil, nil); failureErr != nil || outcome != repository.StepCompletionCompleted {
 		t.Fatal(outcome, failureErr)
 	}
-	if _, statusErr := builds.UpdateStatus(t.Context(), build.ID, domain.BuildStatusFailed, nil); statusErr != nil {
-		t.Fatal(statusErr)
+	if _, _, cancelErr := builds.CancelBuild(t.Context(), build.ID, "fixture", now); cancelErr != nil {
+		t.Fatal(cancelErr)
 	}
 	replay, err := svc.RerunBuild(t.Context(), build.ID)
 	if err != nil {

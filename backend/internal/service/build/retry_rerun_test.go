@@ -169,6 +169,9 @@ func TestBuildService_RetryJob_RejectsNonTerminalJobs(t *testing.T) {
 	svc.SetExecutionJobRepository(execRepo)
 
 	now := time.Now().UTC()
+	if _, createErr := buildRepo.Create(t.Context(), domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusQueued, CreatedAt: now}); createErr != nil {
+		t.Fatal(createErr)
+	}
 	timeout := 30
 	queuedJob := domain.ExecutionJob{
 		ID:             "job-queued",
@@ -508,7 +511,7 @@ func TestBuildService_RerunBuild_AssignsFreshPerJobNumbersAndImmediateLineage(t 
 	if err != nil {
 		t.Fatalf("second rerun failed: %v", err)
 	}
-	terminalizedFirstRerun, err := buildRepo.UpdateStatus(context.Background(), firstRerun.ID, domain.BuildStatusSuccess, nil)
+	terminalizedFirstRerun, _, err := buildRepo.CancelBuild(context.Background(), firstRerun.ID, "fixture", time.Now().UTC())
 	if err != nil {
 		t.Fatalf("terminalize first rerun failed: %v", err)
 	}
@@ -572,17 +575,9 @@ func TestBuildService_RerunBuild_RejectsActiveBuilds(t *testing.T) {
 		t.Run(string(activeStatus), func(t *testing.T) {
 			buildRepo := memoryrepo.NewBuildRepository()
 			svc := NewBuildService(buildRepo, nil, &fakeLogSink{})
-			sourceBuild, _ := seedRerunnableBuild(t, buildRepo, domain.BuildStatusSuccess)
+			sourceBuild, _ := seedRerunnableBuild(t, buildRepo, activeStatus)
 
-			updatedBuild, err := buildRepo.UpdateStatus(context.Background(), sourceBuild.ID, activeStatus, nil)
-			if err != nil {
-				t.Fatalf("set active build status failed: %v", err)
-			}
-			if updatedBuild.Status != activeStatus {
-				t.Fatalf("expected active status %q, got %q", activeStatus, updatedBuild.Status)
-			}
-
-			_, err = svc.RerunBuild(context.Background(), sourceBuild.ID)
+			_, err := svc.RerunBuild(context.Background(), sourceBuild.ID)
 			if !errors.Is(err, ErrInvalidBuildStatusTransition) {
 				t.Fatalf("expected ErrInvalidBuildStatusTransition, got %v", err)
 			}
@@ -635,16 +630,11 @@ func TestBuildService_RerunBuildFromJob_DelegatesToStepRerun(t *testing.T) {
 	if createBuildErr != nil {
 		t.Fatalf("create source build failed: %v", createBuildErr)
 	}
-	terminalBuild, terminalErr := buildRepo.UpdateStatus(context.Background(), sourceBuild.ID, domain.BuildStatusFailed, stringPtr("failed"))
-	if terminalErr != nil {
-		t.Fatalf("terminalize source build failed: %v", terminalErr)
-	}
-
 	timeout := 120
 	lineageRoot := "job-1"
 	sourceJob := domain.ExecutionJob{
 		ID:               "job-1",
-		BuildID:          terminalBuild.ID,
+		BuildID:          sourceBuild.ID,
 		StepID:           "step-1",
 		Name:             "test",
 		StepIndex:        1,
@@ -667,6 +657,13 @@ func TestBuildService_RerunBuildFromJob_DelegatesToStepRerun(t *testing.T) {
 	_, createJobsErr := execRepo.CreateJobsForBuild(context.Background(), []domain.ExecutionJob{sourceJob})
 	if createJobsErr != nil {
 		t.Fatalf("seed source job failed: %v", createJobsErr)
+	}
+	if _, startErr := buildRepo.UpdateStatus(t.Context(), sourceBuild.ID, domain.BuildStatusRunning, nil); startErr != nil {
+		t.Fatal(startErr)
+	}
+	terminalBuild, terminalErr := buildRepo.UpdateStatus(t.Context(), sourceBuild.ID, domain.BuildStatusFailed, stringPtr("failed"))
+	if terminalErr != nil {
+		t.Fatalf("terminalize source build failed: %v", terminalErr)
 	}
 
 	rerunBuild, rerunErr := svc.RerunBuildFromJob(context.Background(), sourceJob.ID)
@@ -741,11 +738,6 @@ func TestBuildService_RerunBuildFromStep_FallsBackWhenSourceJobMissing(t *testin
 	if createBuildErr != nil {
 		t.Fatalf("create source build failed: %v", createBuildErr)
 	}
-	_, terminalErr := buildRepo.UpdateStatus(context.Background(), sourceBuild.ID, domain.BuildStatusFailed, stringPtr("failed"))
-	if terminalErr != nil {
-		t.Fatalf("terminalize source build failed: %v", terminalErr)
-	}
-
 	timeout := 120
 	root := "job-step-1"
 	onlySourceJob := domain.ExecutionJob{
@@ -770,6 +762,12 @@ func TestBuildService_RerunBuildFromStep_FallsBackWhenSourceJobMissing(t *testin
 	_, createJobsErr := execRepo.CreateJobsForBuild(context.Background(), []domain.ExecutionJob{onlySourceJob})
 	if createJobsErr != nil {
 		t.Fatalf("seed source job failed: %v", createJobsErr)
+	}
+	if _, startErr := buildRepo.UpdateStatus(t.Context(), sourceBuild.ID, domain.BuildStatusRunning, nil); startErr != nil {
+		t.Fatal(startErr)
+	}
+	if _, terminalErr := buildRepo.UpdateStatus(t.Context(), sourceBuild.ID, domain.BuildStatusFailed, stringPtr("failed")); terminalErr != nil {
+		t.Fatalf("terminalize source build failed: %v", terminalErr)
 	}
 
 	rerunBuild, rerunErr := svc.RerunBuildFromStep(context.Background(), sourceBuild.ID, 1)
@@ -872,6 +870,11 @@ func seedRerunnableBuild(t *testing.T, buildRepo *memoryrepo.BuildRepository, st
 	createdBuild, err := buildRepo.CreateQueuedBuild(context.Background(), sourceBuild, sourceSteps)
 	if err != nil {
 		t.Fatalf("seed build failed: %v", err)
+	}
+	if status == domain.BuildStatusSuccess || status == domain.BuildStatusFailed {
+		if _, startErr := buildRepo.UpdateStatus(t.Context(), createdBuild.ID, domain.BuildStatusRunning, nil); startErr != nil {
+			t.Fatal(startErr)
+		}
 	}
 	errorMessage := stringPtr("terminal source")
 	updatedBuild, err := buildRepo.UpdateStatus(context.Background(), createdBuild.ID, status, errorMessage)

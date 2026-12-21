@@ -3,9 +3,11 @@ package memory
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +18,7 @@ import (
 
 type BuildRepository struct {
 	mu                  sync.RWMutex
+	executionJobs       atomic.Pointer[ExecutionJobRepository]
 	builds              map[string]domain.Build
 	notificationPlans   map[string]bool
 	buildSteps          map[string][]domain.BuildStep
@@ -30,6 +33,7 @@ type QueuedPlanRepository struct {
 }
 
 func NewQueuedPlanRepository(builds *BuildRepository, jobs *ExecutionJobRepository, outputs *ExecutionJobOutputRepository) *QueuedPlanRepository {
+	jobs.SetBuildRepository(builds)
 	return &QueuedPlanRepository{BuildRepository: builds, jobs: jobs, outputs: outputs}
 }
 
@@ -115,6 +119,11 @@ func (r *BuildRepository) Create(_ context.Context, build domain.Build) (domain.
 
 // CancelBuild terminalizes a cancelable build and cancellable steps atomically under lock.
 func (r *BuildRepository) CancelBuild(_ context.Context, id string, reason string, canceledAt time.Time) (domain.Build, int, error) {
+	jobs := r.executionJobs.Load()
+	if jobs != nil {
+		jobs.mu.Lock()
+		defer jobs.mu.Unlock()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -125,6 +134,9 @@ func (r *BuildRepository) CancelBuild(_ context.Context, id string, reason strin
 
 	if !domain.CanCancelBuild(build.Status) {
 		return domain.Build{}, 0, repository.ErrInvalidBuildStatusTransition
+	}
+	if jobs != nil {
+		jobs.cancelJobsForBuildLocked(id, reason, canceledAt)
 	}
 
 	trimmedReason := strings.TrimSpace(reason)
@@ -164,6 +176,10 @@ func (r *BuildRepository) CancelBuild(_ context.Context, id string, reason strin
 	r.storeBuildLocked(build)
 
 	return cloneBuildApplicationVersion(build), updatedSteps, nil
+}
+
+func (r *BuildRepository) CancelBuildIncludesExecutionJobs() bool {
+	return r.executionJobs.Load() != nil
 }
 
 func (r *BuildRepository) CreateQueuedBuild(_ context.Context, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
@@ -533,7 +549,16 @@ func (r *BuildRepository) SetApplicationVersionIfUnset(_ context.Context, id str
 	return cloneBuildApplicationVersion(build), nil
 }
 
-func (r *BuildRepository) UpdateStatus(_ context.Context, id string, status domain.BuildStatus, errorMessage *string) (domain.Build, error) {
+func (r *BuildRepository) UpdateStatus(ctx context.Context, id string, status domain.BuildStatus, errorMessage *string) (domain.Build, error) {
+	if status == domain.BuildStatusCanceled {
+		build, _, err := r.CancelBuild(ctx, id, readOptionalString(errorMessage), time.Now().UTC())
+		return build, err
+	}
+	jobs := r.executionJobs.Load()
+	if jobs != nil && domain.IsTerminalBuildStatus(status) {
+		jobs.mu.Lock()
+		defer jobs.mu.Unlock()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -541,8 +566,32 @@ func (r *BuildRepository) UpdateStatus(_ context.Context, id string, status doma
 	if !ok {
 		return domain.Build{}, repository.ErrBuildNotFound
 	}
+	if domain.IsTerminalBuildStatus(build.Status) {
+		return domain.Build{}, repository.ErrInvalidBuildStatusTransition
+	}
 
 	now := time.Now().UTC()
+	if domain.IsTerminalBuildStatus(status) && jobs != nil && len(jobs.jobsByBuild[id]) != 0 {
+		if !domain.CanTransitionBuild(build.Status, status) {
+			return domain.Build{}, repository.ErrInvalidBuildStatusTransition
+		}
+		steps := r.buildSteps[id]
+		stats := loadBuildStepProgressStats(steps)
+		if status == domain.BuildStatusSuccess {
+			if stats.totalCount == 0 || stats.successCount != stats.totalCount || jobs.hasExecutionSuccessBlockersLocked(id, "") {
+				return domain.Build{}, repository.ErrInvalidBuildStatusTransition
+			}
+		} else {
+			reason := "execution did not run because build preparation failed"
+			if build.Status == domain.BuildStatusRunning {
+				reason = blockedExecutionReason
+			}
+			if stats.runningCount > 0 || (build.Status == domain.BuildStatusRunning && hasRunnablePendingStep(steps)) ||
+				!jobs.retireUnrunJobsLocked(id, "", steps, now, reason) {
+				return domain.Build{}, repository.ErrInvalidBuildStatusTransition
+			}
+		}
+	}
 	build.Status = status
 	if status == domain.BuildStatusQueued && build.QueuedAt == nil {
 		build.QueuedAt = &now
@@ -621,6 +670,9 @@ func (r *BuildRepository) QueueBuild(_ context.Context, id string, steps []domai
 	build, ok := r.builds[id]
 	if !ok {
 		return domain.Build{}, repository.ErrBuildNotFound
+	}
+	if domain.IsTerminalBuildStatus(build.Status) {
+		return domain.Build{}, repository.ErrInvalidBuildStatusTransition
 	}
 
 	now := time.Now().UTC()
@@ -914,12 +966,19 @@ func (r *BuildRepository) CompleteStepIfRunning(_ context.Context, buildID strin
 }
 
 func (r *BuildRepository) CompleteStep(_ context.Context, request repository.CompleteStepRequest) (repository.CompleteStepResult, error) {
+	jobs := r.executionJobs.Load()
+	if jobs != nil {
+		jobs.mu.Lock()
+		defer jobs.mu.Unlock()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.completeStepLocked(request)
+	return r.completeStepLocked(request, jobs, "")
 }
 
-func (r *BuildRepository) completeStepLocked(request repository.CompleteStepRequest) (repository.CompleteStepResult, error) {
+const blockedExecutionReason = "execution did not run because the build could not make further progress"
+
+func (r *BuildRepository) completeStepLocked(request repository.CompleteStepRequest, jobs *ExecutionJobRepository, reportingJobID string) (repository.CompleteStepResult, error) {
 	build, ok := r.builds[request.BuildID]
 	if !ok {
 		return repository.CompleteStepResult{Outcome: repository.StepCompletionInvalidTransition}, repository.ErrBuildNotFound
@@ -987,37 +1046,25 @@ func (r *BuildRepository) completeStepLocked(request repository.CompleteStepRequ
 		}
 
 		stats := loadBuildStepProgressStats(steps)
-		if stats.totalCount > 0 && stats.successCount == stats.totalCount {
-			if !domain.CanTransitionBuild(build.Status, domain.BuildStatusSuccess) {
-				return repository.CompleteStepResult{Outcome: repository.StepCompletionInvalidTransition}, nil
-			}
+		if stats.totalCount > 0 && stats.successCount == stats.totalCount && (jobs == nil || !jobs.hasExecutionSuccessBlockersLocked(build.ID, reportingJobID)) {
 			build.Status = domain.BuildStatusSuccess
 			build.FinishedAt = &now
 			build.ErrorMessage = nil
-		} else if stats.runningCount == 0 {
-			runnableExists := false
-			statusByNode := stepStatusByNodeID(steps)
-			for _, candidate := range steps {
-				if candidate.Status != domain.BuildStepStatusPending {
-					continue
-				}
-				if isStepRunnable(candidate, steps, statusByNode) {
-					runnableExists = true
-					break
+		} else if stats.runningCount == 0 && (stats.failedCount > 0 || stats.pendingCount > 0) && !hasRunnablePendingStep(steps) &&
+			(jobs == nil || jobs.retireUnrunJobsLocked(build.ID, reportingJobID, steps, now, blockedExecutionReason)) {
+			build.Status = domain.BuildStatusFailed
+			build.FinishedAt = &now
+			if steps[idx].ErrorMessage != nil {
+				build.ErrorMessage = steps[idx].ErrorMessage
+			}
+			for _, step := range steps {
+				if build.ErrorMessage == nil && step.Status == domain.BuildStepStatusFailed {
+					build.ErrorMessage = step.ErrorMessage
 				}
 			}
-			if !runnableExists && (stats.failedCount > 0 || stats.pendingCount > 0) {
-				if !domain.CanTransitionBuild(build.Status, domain.BuildStatusFailed) {
-					return repository.CompleteStepResult{Outcome: repository.StepCompletionInvalidTransition}, nil
-				}
-				build.Status = domain.BuildStatusFailed
-				build.FinishedAt = &now
-				if steps[idx].ErrorMessage != nil {
-					build.ErrorMessage = steps[idx].ErrorMessage
-				} else {
-					message := "build cannot make further progress toward success"
-					build.ErrorMessage = &message
-				}
+			if build.ErrorMessage == nil {
+				message := "build cannot make further progress toward success"
+				build.ErrorMessage = &message
 			}
 		}
 
@@ -1027,6 +1074,81 @@ func (r *BuildRepository) completeStepLocked(request repository.CompleteStepRequ
 	}
 
 	return repository.CompleteStepResult{Outcome: repository.StepCompletionInvalidTransition}, repository.ErrBuildNotFound
+}
+
+func hasRunnablePendingStep(steps []domain.BuildStep) bool {
+	statusByNode := stepStatusByNodeID(steps)
+	for _, step := range steps {
+		if step.Status == domain.BuildStepStatusPending && isStepRunnable(step, steps, statusByNode) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ExecutionJobRepository) hasExecutionSuccessBlockersLocked(buildID, reportingJobID string) bool {
+	latest := make(map[string]domain.ExecutionJob)
+	for _, id := range r.jobsByBuild[buildID] {
+		job := r.jobsByID[id]
+		if id == reportingJobID {
+			job.Status = domain.ExecutionJobStatusSuccess
+		}
+		if !domain.IsTerminalExecutionJobStatus(job.Status) {
+			return true
+		}
+		current, found := latest[job.StepID]
+		if !found || job.AttemptNumber > current.AttemptNumber || (job.AttemptNumber == current.AttemptNumber && job.CreatedAt.After(current.CreatedAt)) {
+			latest[job.StepID] = job
+		}
+	}
+	for _, job := range latest {
+		if job.Status != domain.ExecutionJobStatusSuccess {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ExecutionJobRepository) retireUnrunJobsLocked(buildID, reportingJobID string, steps []domain.BuildStep, finishedAt time.Time, reason string) bool {
+	stepIndexes := make(map[string]int, len(steps))
+	for index, step := range steps {
+		stepIndexes[step.ID] = index
+	}
+	eligible := make(map[string]int)
+	for _, id := range r.jobsByBuild[buildID] {
+		job := r.jobsByID[id]
+		if id == reportingJobID || domain.IsTerminalExecutionJobStatus(job.Status) {
+			continue
+		}
+		stepIndex, hasStep := stepIndexes[job.StepID]
+		if !hasStep || !isUnrunJobAndStep(job, steps[stepIndex]) {
+			return false
+		}
+		if _, bound := r.bindings[id]; bound {
+			return false
+		}
+		eligible[id] = stepIndex
+	}
+	for id, stepIndex := range eligible {
+		job := r.jobsByID[id]
+		job.Status, job.FinishedAt, job.ErrorMessage = domain.ExecutionJobStatusCanceled, &finishedAt, &reason
+		r.jobsByID[id] = job
+		steps[stepIndex].Status, steps[stepIndex].FinishedAt, steps[stepIndex].ErrorMessage = domain.BuildStepStatusCanceled, &finishedAt, &reason
+	}
+	return true
+}
+
+func isUnrunJobAndStep(job domain.ExecutionJob, step domain.BuildStep) bool {
+	nodeID := step.NodeID
+	if nodeID == "" {
+		nodeID = domain.FallbackNodeID(step.StepIndex)
+	}
+	return job.Status == domain.ExecutionJobStatusQueued && step.Status == domain.BuildStepStatusPending &&
+		job.StepIndex == step.StepIndex && job.NodeID == nodeID && slices.Equal(job.DependsOnNodeIDs, step.DependsOnNodes) &&
+		job.ClaimToken == nil && job.ClaimedBy == nil && job.ClaimExpiresAt == nil && job.StartedAt == nil && job.FinishedAt == nil &&
+		job.ExitCode == nil && job.FailureKind == nil && job.ErrorMessage == nil && job.Diagnostic == nil && job.Timing == nil && len(job.OutputRefs) == 0 &&
+		step.WorkerID == nil && step.ClaimToken == nil && step.ClaimedAt == nil && step.LeaseExpiresAt == nil &&
+		step.StartedAt == nil && step.FinishedAt == nil && step.ExitCode == nil && step.ErrorMessage == nil && step.Stdout == nil && step.Stderr == nil
 }
 
 func (r *BuildRepository) UpdateCurrentStepIndex(_ context.Context, id string, currentStepIndex int) (domain.Build, error) {

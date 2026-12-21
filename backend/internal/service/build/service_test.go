@@ -1368,6 +1368,37 @@ func TestBuildService_InvalidTransitions(t *testing.T) {
 	}
 }
 
+func TestBuildService_DirectTerminalStatusMapsRepositoryConflict(t *testing.T) {
+	unexpected := errors.New("storage unavailable")
+	for _, test := range []struct {
+		name       string
+		status     domain.BuildStatus
+		transition func(*BuildService, context.Context, string) (domain.Build, error)
+	}{
+		{"complete", domain.BuildStatusSuccess, (*BuildService).CompleteBuild},
+		{"fail", domain.BuildStatusFailed, (*BuildService).FailBuild},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, outcome := range []struct {
+				name             string
+				repoErr, wantErr error
+			}{
+				{"conflict", repository.ErrInvalidBuildStatusTransition, ErrInvalidBuildStatusTransition},
+				{"unexpected", unexpected, unexpected},
+				{"success", nil, nil},
+			} {
+				t.Run(outcome.name, func(t *testing.T) {
+					repo := &fakeBuildRepository{build: domain.Build{ID: "build-1", Status: domain.BuildStatusRunning}, updateErr: outcome.repoErr}
+					build, err := test.transition(NewBuildService(repo, nil, nil), t.Context(), "build-1")
+					if err != outcome.wantErr || (err == nil && build.Status != test.status) || repo.updateCalls != 1 {
+						t.Fatalf("status=%s updates=%d error=%v, want %s and %v", build.Status, repo.updateCalls, err, test.status, outcome.wantErr)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestBuildService_CompleteBuild_GeneratesArtifactVersionAndChannel(t *testing.T) {
 	jobID := "job-1"
 	pipelineYAML := strings.Join([]string{

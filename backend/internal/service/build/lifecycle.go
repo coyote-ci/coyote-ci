@@ -26,7 +26,7 @@ func (s *BuildService) transitionBuildStatus(ctx context.Context, id string, toS
 func (s *BuildService) persistBuildStatus(ctx context.Context, id string, toStatus domain.BuildStatus, errorMessage *string) (domain.Build, error) {
 	build, err := s.buildRepo.UpdateStatus(ctx, id, toStatus, errorMessage)
 	if err != nil {
-		return domain.Build{}, err
+		return domain.Build{}, mapRepoErr(err)
 	}
 	s.notifySCMBuildStatus(ctx, build)
 	s.postTerminalBuild(ctx, build)

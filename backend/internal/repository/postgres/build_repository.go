@@ -649,6 +649,31 @@ func (r *BuildRepository) GetByID(ctx context.Context, id string) (domain.Build,
 }
 
 func (r *BuildRepository) UpdateStatus(ctx context.Context, id string, status domain.BuildStatus, errorMessage *string) (domain.Build, error) {
+	if status == domain.BuildStatusCanceled {
+		var reason string
+		if errorMessage != nil {
+			reason = *errorMessage
+		}
+		build, _, err := r.CancelBuild(ctx, id, reason, time.Now().UTC())
+		return build, err
+	}
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return domain.Build{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := lockBuildStatusTx(ctx, tx, id)
+	if err != nil {
+		return domain.Build{}, err
+	}
+	if domain.IsTerminalBuildStatus(current) {
+		return domain.Build{}, repository.ErrInvalidBuildStatusTransition
+	}
+	if domain.IsTerminalBuildStatus(status) {
+		if checkErr := guardDirectTerminalTransitionTx(ctx, tx, id, current, status); checkErr != nil {
+			return domain.Build{}, checkErr
+		}
+	}
 	query := `
 		UPDATE builds
 		SET status = $2,
@@ -660,15 +685,67 @@ func (r *BuildRepository) UpdateStatus(ctx context.Context, id string, status do
 		RETURNING ` + buildColumns + `
 	`
 
-	build, err := scanBuild(r.db.QueryRowContext(ctx, query, id, string(status), errorMessage))
+	build, err := scanBuild(tx.QueryRowContext(ctx, query, id, string(status), errorMessage))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Build{}, repository.ErrBuildNotFound
 		}
 		return domain.Build{}, err
 	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.Build{}, commitErr
+	}
 
 	return build, nil
+}
+
+func guardDirectTerminalTransitionTx(ctx context.Context, tx *sql.Tx, buildID string, current, requested domain.BuildStatus) error {
+	var jobBacked bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM build_jobs WHERE build_id = $1)`, buildID).Scan(&jobBacked); err != nil || !jobBacked {
+		return err
+	}
+	if !domain.CanTransitionBuild(current, requested) {
+		return repository.ErrInvalidBuildStatusTransition
+	}
+	if err := lockUnresolvedJobsTx(ctx, tx, buildID); err != nil {
+		return err
+	}
+	stats, err := loadBuildStepProgressTx(ctx, tx, buildID)
+	if err != nil {
+		return err
+	}
+	if requested == domain.BuildStatusSuccess {
+		blocked, checkErr := hasExecutionSuccessBlockersTx(ctx, tx, buildID)
+		if checkErr != nil {
+			return checkErr
+		}
+		if blocked || stats.totalCount == 0 || stats.successCount != stats.totalCount {
+			return repository.ErrInvalidBuildStatusTransition
+		}
+		return nil
+	}
+	if stats.runningCount > 0 {
+		return repository.ErrInvalidBuildStatusTransition
+	}
+	reason := "execution did not run because build preparation failed"
+	if current == domain.BuildStatusRunning {
+		runnable, runnableErr := hasRunnablePendingStepTx(ctx, tx, buildID)
+		if runnableErr != nil {
+			return runnableErr
+		}
+		if runnable {
+			return repository.ErrInvalidBuildStatusTransition
+		}
+		reason = blockedExecutionReason
+	}
+	retired, retireErr := retireUnrunExecutionJobsTx(ctx, tx, buildID, reason)
+	if retireErr != nil {
+		return retireErr
+	}
+	if !retired {
+		return repository.ErrInvalidBuildStatusTransition
+	}
+	return nil
 }
 
 func (r *BuildRepository) UpdateSourceCommitSHA(ctx context.Context, id string, commitSHA string) (domain.Build, error) {
@@ -742,11 +819,14 @@ func (r *BuildRepository) QueueBuild(ctx context.Context, id string, steps []dom
 	if err != nil {
 		return domain.Build{}, err
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
+	defer func() { _ = tx.Rollback() }()
+	status, err := lockBuildStatusTx(ctx, tx, id)
+	if err != nil {
+		return domain.Build{}, err
+	}
+	if domain.IsTerminalBuildStatus(status) {
+		return domain.Build{}, repository.ErrInvalidBuildStatusTransition
+	}
 
 	queueQuery := `
 		UPDATE builds

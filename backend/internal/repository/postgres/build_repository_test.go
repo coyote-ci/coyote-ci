@@ -650,10 +650,14 @@ func TestBuildRepository_UpdateStatus(t *testing.T) {
 			}
 
 			repo := NewBuildRepository(db)
-			exp := mock.ExpectQuery("UPDATE builds")
+			mock.ExpectBegin()
+			lock := mock.ExpectQuery("SELECT status FROM builds WHERE id = .+ FOR NO KEY UPDATE").WithArgs("build-1")
 			if tc.err != nil {
-				exp.WillReturnError(tc.err)
+				lock.WillReturnError(tc.err)
+				mock.ExpectRollback()
 			} else {
+				lock.WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow("preparing"))
+				exp := mock.ExpectQuery("UPDATE builds")
 				columns := strings.Split(strings.ReplaceAll(buildColumns, " ", ""), ",")
 				row := make([]driver.Value, len(columns))
 				row[buildColumnPosition(columns, "id")] = "build-1"
@@ -669,6 +673,7 @@ func TestBuildRepository_UpdateStatus(t *testing.T) {
 				row[buildColumnPosition(columns, "trigger_kind")] = "manual"
 				row[buildColumnPosition(columns, "image_source_kind")] = "external"
 				exp.WillReturnRows(sqlmock.NewRows(columns).AddRow(row...))
+				mock.ExpectCommit()
 			}
 
 			got, err := repo.UpdateStatus(context.Background(), "build-1", domain.BuildStatusRunning, nil)
@@ -770,6 +775,7 @@ func TestBuildRepository_QueueBuild_PersistsBuildAndSteps(t *testing.T) {
 	row[buildColumnPosition(columns, "image_source_kind")] = "external"
 
 	mock.ExpectBegin()
+	expectBuildStatusLock(mock, "pending")
 	mock.ExpectQuery("UPDATE builds").WillReturnRows(
 		sqlmock.NewRows(columns).AddRow(row...),
 	)

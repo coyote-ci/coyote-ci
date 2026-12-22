@@ -42,17 +42,29 @@ The SCM settings endpoints require a global admin session. Use the UI or inspect
 
 The browser job creation form takes a Git URL, not a repository registration ID. The editor displays an existing registration and supports basic trigger settings, but does not link or replace a registration or expose the full branch/tag allowlists. A URL-only job is not linked for GitHub App routing, even if its URL matches a registered repository.
 
-### Stage project access before enforcement
+### Project-to-connection enforcement
 
-Project-to-connection grants can be staged now, but this release does not enforce them for jobs or builds. Before upgrading to a release that enforces grants, inventory the project and connection IDs used by saved jobs and queued work. Review each pair explicitly: a grant delegates use of repositories accessible through that installation, including private repositories. Existing bindings do not create grants automatically.
+SCM-linked work requires a grant for the exact Coyote project UUID and the exact Coyote connection UUID behind the registered repository. A grant on another connection, even one for the same GitHub installation, does not count. A grant delegates use of repositories accessible through that installation, including private repositories; it does not enable a disabled connection. Existing job bindings do not create grants automatically.
+
+Revoking a grant leaves existing job bindings in place but prevents saving a binding that requires the revoked grant and admitting new SCM builds, including webhook, manual, and replay builds. Queued work is checked when claimed, and claimed work is checked again before a fresh workload launch. Runtime source and checkout handoffs recheck authorization before delivering private source or credentials, even when an installation credential is cached. An infrastructure failure is not a grant denial; it must not authorize work or be treated as proof that a workload is absent.
+
+Revocation does not change access to historical builds, logs, artifacts, or provenance under existing read permissions. It does not forcibly cancel an already launched workload or prevent recovery and observation of an existing Kubernetes Job or remote image build. It does block a subsequent handoff that needs fresh authorization. Credentials or source already delivered are not recalled.
+
+Revoking and regranting a pair creates a new grant incarnation. It does not retroactively restore an authorization already captured under the revoked incarnation, including a credential handoff in progress. Freshly admitted work can use the new grant. Repeating `PUT` without revoking preserves the existing incarnation.
+
+### Prepare and verify an enforcement rollout
+
+Before upgrading, inventory the exact project and connection pairs used by saved jobs, queued work, and integrations expected to trigger or replay builds. Explicitly approve and stage each intended pair; investigate unmatched pairs rather than granting them automatically.
 
 Use an interactive global administrator session (not a PAT or service account) and the Coyote connection and project UUIDs:
 
 - `PUT /api/settings/scm/connections/{connectionID}/project-grants/{projectID}` with no body creates the grant (`201`) or returns the unchanged grant (`200`). A disabled connection can be staged, but remains disabled.
-- `GET /api/settings/scm/connections/{connectionID}/project-grants` returns `data.grants`. Verify every intended pair before enabling enforcement.
+- `GET /api/settings/scm/connections/{connectionID}/project-grants` returns `data.grants`. Compare this list with the approved inventory before restoring traffic or dispatch.
 - `DELETE /api/settings/scm/connections/{connectionID}/project-grants/{projectID}` with no body returns `204` even if the grant was already absent, provided both resources still exist. It does not delete jobs, repository registrations, or build history.
 
-Before relying on enforcement, drain or replace old workers and control planes that do not check grants.
+Pause SCM build admission and dispatch during cutover. Drain or isolate old control planes and workers, including standalone workers and embedded execution controllers. Apply the database migrations and replace both tiers before resuming; do not rely on a mixed-version fleet. In staging, verify a granted pair can admit, claim, launch, and acquire source; an ungranted or revoked pair cannot; and historical reads and recovery of an existing workload still work. Do not rely on revocation to finish an ambiguous remote image submission: if the provider cannot locate it, recovery can remain pending without resubmitting. Resolve that recovery gap before enabling enforcement for this workload path.
+
+Prefer rolling forward. If a binary rollback is necessary, keep SCM admission, dispatch, and runtime credential acquisition stopped or isolated from non-enforcing binaries until the enforcing fleet is restored and reverified. Do not use a rollback or a blanket regrant to work around policy denials.
 
 Run the following in the developer console of the **signed-in Coyote tab**, on the Coyote origin. Read and fill in the values before running it. It uses the browser's same-origin session cookie and does not ask you to extract it. `GET /api/jobs/resolve?project=migration-demo&name=Route%20Slug%20CI` and `GET /api/jobs/{jobID}` can also be called with a personal token carrying `project:read` and project access. **`PUT /api/jobs/{jobID}` requires interactive authorization; there is no PAT scope or service-account credential for it.** For an agent without that session, give the prepared update to a human operator for review and execution. See [API tokens](../../backend/docs/api-tokens.md) and the [REST contract](../../backend/docs/swagger.yaml).
 

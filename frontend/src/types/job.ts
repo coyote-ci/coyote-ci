@@ -80,11 +80,20 @@ export interface JobListResponse {
   jobs: Job[];
 }
 
-export interface CreateJobRequest {
+export type CreateJobRepositorySource =
+  | { repository_url: string; scm_repository?: never }
+  | {
+      repository_url?: never;
+      scm_repository: {
+        connection_id: string;
+        provider_repository_id: string;
+      };
+    };
+
+export type CreateJobRequest = CreateJobRepositorySource & {
   project_id: string;
   name: string;
   priority?: number;
-  repository_url: string;
   default_ref: string;
   push_enabled?: boolean;
   pull_request_enabled?: boolean;
@@ -93,7 +102,7 @@ export interface CreateJobRequest {
   pipeline_path?: string;
   managed_image?: CreateJobManagedImageConfigRequest;
   enabled?: boolean;
-}
+};
 
 export interface UpdateJobRequest {
   name?: string;

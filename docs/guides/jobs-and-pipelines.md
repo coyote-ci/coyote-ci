@@ -4,6 +4,12 @@ A project groups jobs and controls who can work with them. A job saves the repos
 
 For a complete before-and-after example and manual run, see [Migrate a GitHub Actions workflow](migrate-from-github-actions.md).
 
+## Choose a repository
+
+In **Create Job**, select your project and leave **Connected source control** selected to browse repositories. Project owners and maintainers can use enabled connections already granted to the project without opening Source Control settings. Choose a connection if more than one is available, then select a repository. **Filter loaded repositories** searches only the results already shown; use **Load more repositories** to fetch the next page.
+
+**Default Ref** starts with the selected repository's default branch. You can keep it, enter another ref, or supply a ref when the provider does not report a default. Coyote registers previously unused repositories automatically when saving the job and reuses existing registrations. Choose **Manual URL** to enter a repository URL and ref instead.
+
 ## Put a pipeline under review
 
 1. In your own repository, add the working Proof YAML to `.coyote/pipeline.yml`, commit it, and push the branch to a remote Coyote can read.

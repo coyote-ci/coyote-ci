@@ -152,7 +152,7 @@ See [artifact paths in the pipeline reference](../reference/pipeline.md#artifact
 
 1. On a branch in your target repository, add `.coyote/pipeline.yml` alongside the existing workflow. If reproducing the example, also add the four files under `app/` and the Actions workflow. Commit and push the branch to the remote Coyote will read. Record the full commit SHA with `git rev-parse HEAD` after committing. Coyote reads from Git; it cannot run changes that exist only in your working tree.
 2. In Coyote, open **Projects > Project directory**, create a project named `Migration Demo`, and use the slug `migration-demo`.
-3. Open **Projects > All jobs > Create Job**. Select `Migration Demo`, name the job `Route Slug CI`, and enter the target repository's URL and your pushed branch as the default ref. Select **File in repository**, enter `.coyote/pipeline.yml`, keep the job enabled, and save it. Leave push, pull request, and other automatic triggers off. These settings live on the saved job, not in the YAML.
+3. Open **Projects > All jobs > Create Job**. Select `Migration Demo`, name the job `Route Slug CI`, choose **Manual URL**, and enter the target repository's URL and your pushed branch as the default ref. Select **File in repository**, enter `.coyote/pipeline.yml`, keep the job enabled, and save it. Leave push, pull request, and other automatic triggers off. These settings live on the saved job, not in the YAML.
 
 ## Run and inspect in the browser
 

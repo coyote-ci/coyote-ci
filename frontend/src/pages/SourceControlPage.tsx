@@ -170,10 +170,6 @@ function ProjectAccess({ connection }: { connection: SCMConnection }) {
         connection. They do not grant personal GitHub access or configure
         individual repositories.
       </p>
-      <p className="subtle-text">
-        Grants are not enforced for jobs or builds yet. Revoking a grant does
-        not stop existing jobs from running.
-      </p>
       {!connection.enabled && (
         <p>
           This connection is disabled. Grants can be staged without enabling it.

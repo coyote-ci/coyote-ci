@@ -9,11 +9,97 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
+
+func TestSCMProjectGrantRoutes(t *testing.T) {
+	ctx := t.Context()
+	projects := repositorymemory.NewProjectRepository(repositorymemory.NewJobRepository())
+	connections := repositorymemory.NewSCMConnectionRepository().WithGrantProjects(projects)
+	admin := service.NewSCMAdminService(connections, nil).WithProjectGrantRepository(connections)
+	registration, err := admin.CreateGitHubAppRegistration(ctx, service.CreateGitHubAppRegistrationInput{
+		AppID: "12345", PrivateKeySecretRef: "test-key", WebhookSecretRef: "test-hook",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := false
+	connection, err := admin.CreateGitHubAppInstallationConnection(ctx, service.CreateGitHubAppInstallationConnectionInput{
+		AppRegistrationID: registration.ID, DisplayName: "test connection", Enabled: &enabled,
+		InstallationID: "123", AccountLogin: "example", AccountType: "Organization", TargetID: "456",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := projects.Create(ctx, domain.Project{Slug: "grant-project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewSCMHandler(admin)
+	router := chi.NewRouter()
+	router.Use(middleware.RequestID)
+	const route = "/settings/scm/connections/{connectionID}/project-grants"
+	router.Get(route, handler.ListProjectGrants)
+	router.Put(route+"/{projectID}", handler.GrantProject)
+	router.Delete(route+"/{projectID}", handler.RevokeProject)
+	list := "/settings/scm/connections/" + connection.Connection.ID + "/project-grants"
+	pair := list + "/" + project.ID
+	request := func(requestCtx context.Context, method, path string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, nil).WithContext(requestCtx)
+		req.Header.Set(middleware.RequestIDHeader, uuid.NewString())
+		router.ServeHTTP(response, req)
+		if response.Code != status {
+			t.Fatalf("%s %s: got %d %s, want %d", method, path, response.Code, response.Body, status)
+		}
+		return response
+	}
+	handler.SetAuthorization(auth.ModeOIDC)
+	adminCtx := auth.WithAuthMethod(withTestUser(ctx, domain.User{ID: uuid.NewString(), GlobalRole: domain.GlobalRoleAdmin}), auth.MethodOIDC)
+	memberCtx := withTestUser(ctx, domain.User{ID: uuid.NewString(), GlobalRole: domain.GlobalRoleUser})
+	for _, operation := range []struct{ method, path string }{{http.MethodGet, list}, {http.MethodPut, pair}, {http.MethodDelete, pair}} {
+		request(ctx, operation.method, operation.path, http.StatusUnauthorized)
+		request(memberCtx, operation.method, operation.path, http.StatusForbidden)
+		request(auth.WithAuthenticatedAPIToken(adminCtx, uuid.NewString(), domain.APITokenScopes()), operation.method, operation.path, http.StatusForbidden)
+		request(auth.WithAuthMethod(adminCtx, auth.MethodMachineCredential), operation.method, operation.path, http.StatusForbidden)
+	}
+	if body := request(adminCtx, http.MethodGet, list, http.StatusOK).Body.String(); !bytes.Contains([]byte(body), []byte(`"grants":[]`)) {
+		t.Fatalf("empty list: %s", body)
+	}
+	first := request(adminCtx, http.MethodPut, pair, http.StatusCreated)
+	data := decodeDataMap(t, first)
+	if len(data) != 3 || data["project_id"] != project.ID || data["connection_id"] != connection.Connection.ID || data["created_at"] == nil {
+		t.Fatalf("grant data: %+v", data)
+	}
+	if replay := request(adminCtx, http.MethodPut, pair, http.StatusOK); replay.Body.String() != first.Body.String() {
+		t.Fatalf("replay changed response: %s", replay.Body)
+	}
+	if body := request(adminCtx, http.MethodGet, list, http.StatusOK).Body.String(); !bytes.Contains([]byte(body), []byte(project.ID)) {
+		t.Fatalf("grant not listed: %s", body)
+	}
+	request(adminCtx, http.MethodPut, list+"/invalid", http.StatusBadRequest)
+	request(adminCtx, http.MethodGet, "/settings/scm/connections/invalid/project-grants", http.StatusBadRequest)
+	request(adminCtx, http.MethodDelete, list+"/"+uuid.NewString(), http.StatusNotFound)
+	request(adminCtx, http.MethodGet, "/settings/scm/connections/"+uuid.NewString()+"/project-grants", http.StatusNotFound)
+	for range 2 {
+		if response := request(adminCtx, http.MethodDelete, pair, http.StatusNoContent); response.Body.Len() != 0 {
+			t.Fatalf("delete response must have no body: %s", response.Body)
+		}
+	}
+	handler.SetAuthorization(auth.ModeDisabled)
+	request(ctx, http.MethodPut, pair, http.StatusCreated)
+	request(ctx, http.MethodDelete, pair, http.StatusNoContent)
+	request(auth.WithAuthMethod(ctx, auth.MethodMachineCredential), http.MethodGet, list, http.StatusForbidden)
+}
 
 func TestSCMHandler_CRUDFoundationRoutes(t *testing.T) {
 	connectionRepo := repositorymemory.NewSCMConnectionRepository()
@@ -471,6 +557,7 @@ func TestSCMHandler_TestConnectionRoute_ErrorMappings(t *testing.T) {
 }
 
 type fakeSCMAdminServiceForHandler struct {
+	scmAdminService
 	testConnection                  domain.SCMConnectionDetail
 	testConnectionErr               error
 	createRegisteredRepository      domain.SCMRepositoryRegistration

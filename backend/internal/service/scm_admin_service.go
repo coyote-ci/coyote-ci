@@ -51,12 +51,13 @@ type scmGitHubRepositoryResolver interface {
 }
 
 type SCMAdminService struct {
-	connections  repository.SCMConnectionRepository
-	repositories repository.SCMRepositoryRegistrationRepository
-	secrets      scmSecretResolver
-	githubApps   scmGitHubAppClient
-	githubRepos  scmGitHubRepositoryResolver
-	now          func() time.Time
+	connections   repository.SCMConnectionRepository
+	projectGrants repository.SCMProjectConnectionGrantRepository
+	repositories  repository.SCMRepositoryRegistrationRepository
+	secrets       scmSecretResolver
+	githubApps    scmGitHubAppClient
+	githubRepos   scmGitHubRepositoryResolver
+	now           func() time.Time
 }
 
 type CreateGitHubAppInstallationConnectionInput struct {
@@ -83,6 +84,61 @@ type CreateSCMRepositoryRegistrationInput struct {
 	ProviderRepositoryID string
 	Owner                string
 	Name                 string
+}
+
+var ErrSCMProjectGrantInvalidID = errors.New("connection and project IDs must be UUIDs")
+var errSCMProjectGrantsUnavailable = errors.New("scm project grants are not configured")
+
+func (s *SCMAdminService) WithProjectGrantRepository(grants repository.SCMProjectConnectionGrantRepository) *SCMAdminService {
+	s.projectGrants = grants
+	return s
+}
+
+func (s *SCMAdminService) ListProjectGrants(ctx context.Context, connectionID string) ([]domain.SCMProjectConnectionGrant, error) {
+	connection, err := parseSCMProjectGrantID(connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if s.projectGrants == nil {
+		return nil, errSCMProjectGrantsUnavailable
+	}
+	return s.projectGrants.ListProjectGrants(ctx, connection)
+}
+
+func (s *SCMAdminService) GrantProject(ctx context.Context, connectionID, projectID string) (domain.SCMProjectConnectionGrant, bool, error) {
+	grant, err := s.projectGrant(connectionID, projectID)
+	if err != nil {
+		return domain.SCMProjectConnectionGrant{}, false, err
+	}
+	return s.projectGrants.GrantProjectAudited(ctx, grant)
+}
+
+func (s *SCMAdminService) RevokeProject(ctx context.Context, connectionID, projectID string) error {
+	grant, err := s.projectGrant(connectionID, projectID)
+	if err != nil {
+		return err
+	}
+	return s.projectGrants.RevokeProjectAudited(ctx, grant.ProjectID, grant.ConnectionID, grant.CreatedAt)
+}
+
+func (s *SCMAdminService) projectGrant(connectionID, projectID string) (domain.SCMProjectConnectionGrant, error) {
+	connection, connectionErr := parseSCMProjectGrantID(connectionID)
+	project, projectErr := parseSCMProjectGrantID(projectID)
+	if connectionErr != nil || projectErr != nil {
+		return domain.SCMProjectConnectionGrant{}, ErrSCMProjectGrantInvalidID
+	}
+	if s.projectGrants == nil {
+		return domain.SCMProjectConnectionGrant{}, errSCMProjectGrantsUnavailable
+	}
+	return domain.SCMProjectConnectionGrant{ProjectID: project, ConnectionID: connection, CreatedAt: s.now().UTC()}, nil
+}
+
+func parseSCMProjectGrantID(value string) (string, error) {
+	id, err := uuid.Parse(value)
+	if err != nil || !strings.EqualFold(value, id.String()) {
+		return "", ErrSCMProjectGrantInvalidID
+	}
+	return id.String(), nil
 }
 
 func NewSCMAdminService(connections repository.SCMConnectionRepository, repositories repository.SCMRepositoryRegistrationRepository) *SCMAdminService {

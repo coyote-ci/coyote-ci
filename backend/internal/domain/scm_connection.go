@@ -7,6 +7,12 @@ import (
 	"time"
 )
 
+type SCMProjectConnectionGrant struct {
+	ProjectID    string
+	ConnectionID string
+	CreatedAt    time.Time
+}
+
 type SCMProvider string
 
 const (

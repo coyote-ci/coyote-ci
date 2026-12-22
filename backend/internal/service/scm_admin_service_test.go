@@ -17,6 +17,23 @@ import (
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
 
+func TestSCMProjectGrantServiceValidation(t *testing.T) {
+	const validID = "52f4fe6b-cc3e-4d58-ae61-156acfbc7661"
+	admin := NewSCMAdminService(nil, nil)
+	if _, listErr := admin.ListProjectGrants(t.Context(), validID); !errors.Is(listErr, errSCMProjectGrantsUnavailable) {
+		t.Fatalf("unconfigured list: %v", listErr)
+	}
+	if _, _, grantErr := admin.GrantProject(t.Context(), validID, validID); !errors.Is(grantErr, errSCMProjectGrantsUnavailable) {
+		t.Fatalf("unconfigured grant: %v", grantErr)
+	}
+	if revokeErr := admin.RevokeProject(t.Context(), "not-a-uuid", validID); !errors.Is(revokeErr, ErrSCMProjectGrantInvalidID) {
+		t.Fatalf("invalid connection: %v", revokeErr)
+	}
+	if parsed, parseErr := parseSCMProjectGrantID(strings.ToUpper(validID)); parseErr != nil || parsed != validID {
+		t.Fatalf("UUID normalization: %s, %v", parsed, parseErr)
+	}
+}
+
 func TestSCMAdminService_CreateConnectionAndRepository(t *testing.T) {
 	connectionRepo := repositorymemory.NewSCMConnectionRepository()
 	repositoryRepo := repositorymemory.NewSCMRepositoryRegistrationRepository()

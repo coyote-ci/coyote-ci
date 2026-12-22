@@ -77,6 +77,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/notification-targets/", "/api/notification-subscriptions/",
 			"/api/settings/scm/github-apps/", "/api/settings/scm/github-apps/{registrationID}",
 			"/api/settings/scm/connections/", "/api/settings/scm/connections/{connectionID}",
+			"/api/settings/scm/connections/{connectionID}/project-grants",
 			"/api/settings/scm/repositories/", "/api/settings/scm/repositories/{repositoryID}",
 			"/api/projects/{id}/members", "/api/source-credentials/", "/api/source-credentials/{credentialID}",
 		},
@@ -100,6 +101,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/admin/service-accounts/{id}/projects/{projectID}", "/api/me/notification-targets/email",
 			"/api/me/notification-preferences/commit-author-failures", "/api/me/notification-preferences/commit-author-successes",
 			"/api/settings/notifications/defaults", "/api/settings/integrations/slack", "/api/jobs/{jobID}",
+			"/api/settings/scm/connections/{connectionID}/project-grants/{projectID}",
 			"/api/projects/{id}/members/{user_id}", "/api/source-credentials/{credentialID}",
 		},
 		nethttp.MethodPatch: {
@@ -114,6 +116,7 @@ func newRESTOperationPolicies() operationPolicies {
 			"/api/admin/service-accounts/{id}/projects/{projectID}", "/api/admin/service-accounts/{id}/credentials/{credentialID}",
 			"/api/me/tokens/{token_id}", "/api/me/slack-identity", "/api/settings/integrations/slack",
 			"/api/notification-targets/{targetID}", "/api/notification-subscriptions/{subscriptionID}",
+			"/api/settings/scm/connections/{connectionID}/project-grants/{projectID}",
 			"/api/projects/{id}", "/api/projects/{id}/members/{user_id}", "/api/source-credentials/{credentialID}",
 		},
 	} {

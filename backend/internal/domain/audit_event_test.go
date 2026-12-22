@@ -8,6 +8,30 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestSCMProjectGrantAuditEvent(t *testing.T) {
+	actor := HumanAuditActor(uuid.NewString(), AuditOriginOIDC, uuid.NewString())
+	target := AuditTarget{Kind: AuditTargetSCMProjectConnectionGrant, ID: uuid.NewString()}
+	for _, operation := range []AuditOperation{AuditSCMProjectConnectionGrant, AuditSCMProjectConnectionRevoke} {
+		event := NewAuditEvent(actor, target, operation, time.Now())
+		event.ProjectID = uuid.NewString()
+		if err := event.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		for _, invalidate := range []func(*AuditEvent){
+			func(event *AuditEvent) { event.ProjectID = "" },
+			func(event *AuditEvent) { event.Audience = AuditAudienceProject },
+			func(event *AuditEvent) { event.Target.Kind = AuditTargetSCMConnection },
+			func(event *AuditEvent) { event.Metadata = ApplicationConfigurationAuditMetadata{Revision: 1} },
+		} {
+			invalid := event
+			invalidate(&invalid)
+			if validationErr := invalid.Validate(); !errors.Is(validationErr, ErrInvalidAuditEvent) {
+				t.Fatalf("expected invalid grant event, got %v", validationErr)
+			}
+		}
+	}
+}
+
 func TestApplicationConfigurationAuditEvent(t *testing.T) {
 	target := AuditTarget{Kind: AuditTargetApplicationConfiguration, ID: uuid.NewString()}
 	actor := AuditActor{Origin: AuditOriginSystem, RequestID: uuid.NewString()}

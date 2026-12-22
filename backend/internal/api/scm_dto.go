@@ -1,5 +1,23 @@
 package api
 
+type SCMProjectConnectionGrantResponse struct {
+	ProjectID    string `json:"project_id" format:"uuid"`
+	ConnectionID string `json:"connection_id" format:"uuid"`
+	CreatedAt    string `json:"created_at" format:"date-time"`
+}
+
+type SCMProjectConnectionGrantEnvelope struct {
+	Data SCMProjectConnectionGrantResponse `json:"data"`
+}
+
+type SCMProjectConnectionGrantListResponse struct {
+	Grants []SCMProjectConnectionGrantResponse `json:"grants"`
+}
+
+type SCMProjectConnectionGrantListEnvelope struct {
+	Data SCMProjectConnectionGrantListResponse `json:"data"`
+}
+
 type CreateGitHubAppRegistrationRequest struct {
 	AppID               string  `json:"app_id"`
 	DisplayName         *string `json:"display_name,omitempty"`

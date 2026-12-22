@@ -290,7 +290,8 @@ func main() {
 		WithManagedImageConfigRepository(jobManagedImageConfigRepo, sourceCredentialRepo).
 		WithArtifactTriggerDeliveryRepository(artifactTriggerDeliveryRepo)
 	sourceCredentialService := service.NewSourceCredentialService(sourceCredentialRepo)
-	scmAdminService := service.NewSCMAdminService(scmConnectionRepo, scmRepositoryRegistrationRepo)
+	scmAdminService := service.NewSCMAdminService(scmConnectionRepo, scmRepositoryRegistrationRepo).
+		WithProjectGrantRepository(scmConnectionRepo)
 	notificationService := service.NewNotificationService(notificationSubscriptionRepo).
 		WithPreferenceRepository(notificationPreferenceRepo).
 		WithInstanceSettingsRepository(notificationInstanceSettingsRepo).

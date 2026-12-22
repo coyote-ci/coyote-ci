@@ -6121,6 +6121,198 @@ const docTemplate = `{
                 }
             }
         },
+        "/settings/scm/connections/{connectionID}/project-grants": {
+            "get": {
+                "description": "Requires an interactive global administrator.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scm"
+                ],
+                "summary": "List project grants for an SCM connection",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "SCM connection UUID",
+                        "name": "connectionID",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.SCMProjectConnectionGrantListEnvelope"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/settings/scm/connections/{connectionID}/project-grants/{projectID}": {
+            "put": {
+                "description": "Requires an interactive global administrator. No request body. Replaying a grant preserves its creation time.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scm"
+                ],
+                "summary": "Grant a project access to an SCM connection",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "SCM connection UUID",
+                        "name": "connectionID",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Project UUID",
+                        "name": "projectID",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.SCMProjectConnectionGrantEnvelope"
+                        }
+                    },
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/api.SCMProjectConnectionGrantEnvelope"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Requires an interactive global administrator. No request body. Revoking an absent grant succeeds if both parents exist.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scm"
+                ],
+                "summary": "Revoke a project's grant for an SCM connection",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "SCM connection UUID",
+                        "name": "connectionID",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Project UUID",
+                        "name": "projectID",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/settings/scm/connections/{connectionID}/test": {
             "post": {
                 "description": "Verifies GitHub App installation authentication for one SCM connection and updates bounded health metadata.",
@@ -10479,6 +10671,50 @@ const docTemplate = `{
                 }
             }
         },
+        "api.SCMProjectConnectionGrantEnvelope": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "$ref": "#/definitions/api.SCMProjectConnectionGrantResponse"
+                }
+            }
+        },
+        "api.SCMProjectConnectionGrantListEnvelope": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "$ref": "#/definitions/api.SCMProjectConnectionGrantListResponse"
+                }
+            }
+        },
+        "api.SCMProjectConnectionGrantListResponse": {
+            "type": "object",
+            "properties": {
+                "grants": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.SCMProjectConnectionGrantResponse"
+                    }
+                }
+            }
+        },
+        "api.SCMProjectConnectionGrantResponse": {
+            "type": "object",
+            "properties": {
+                "connection_id": {
+                    "type": "string",
+                    "format": "uuid"
+                },
+                "created_at": {
+                    "type": "string",
+                    "format": "date-time"
+                },
+                "project_id": {
+                    "type": "string",
+                    "format": "uuid"
+                }
+            }
+        },
         "api.SCMRepositoryRegistrationEnvelope": {
             "type": "object",
             "properties": {
@@ -11325,6 +11561,8 @@ const docTemplate = `{
                 "scm_app_registration.create",
                 "scm_connection.create",
                 "scm_connection.update",
+                "scm_project_connection_grant.grant",
+                "scm_project_connection_grant.revoke",
                 "scm_repository.create",
                 "scm_repository.refresh",
                 "notification_subscription.create",
@@ -11392,6 +11630,8 @@ const docTemplate = `{
                 "AuditSCMAppCreate",
                 "AuditSCMConnectionCreate",
                 "AuditSCMConnectionChange",
+                "AuditSCMProjectConnectionGrant",
+                "AuditSCMProjectConnectionRevoke",
                 "AuditSCMRepositoryCreate",
                 "AuditSCMRepositoryRefresh",
                 "AuditNotificationSubscriptionCreate",
@@ -11458,6 +11698,7 @@ const docTemplate = `{
                 "source_credential",
                 "scm_app_registration",
                 "scm_connection",
+                "scm_project_connection_grant",
                 "scm_repository",
                 "notification_subscription",
                 "notification_target",
@@ -11481,6 +11722,7 @@ const docTemplate = `{
                 "AuditTargetSourceCredential",
                 "AuditTargetSCMApp",
                 "AuditTargetSCMConnection",
+                "AuditTargetSCMProjectConnectionGrant",
                 "AuditTargetSCMRepository",
                 "AuditTargetNotificationSubscription",
                 "AuditTargetNotificationTarget",

@@ -18,6 +18,14 @@ const (
 	BuildStatusCanceled  BuildStatus = "canceled"
 )
 
+type BuildSourceMode string
+
+const (
+	BuildSourceUnknown       BuildSourceMode = ""
+	BuildSourceURLOnly       BuildSourceMode = "url_only"
+	BuildSourceRegisteredSCM BuildSourceMode = "registered_scm"
+)
+
 type Build struct {
 	ID                 string
 	BuildNumber        int64
@@ -38,6 +46,7 @@ type Build struct {
 	ApplicationVersion *string
 
 	// Repository identity is snapshotted from a registered job repository.
+	SourceMode             BuildSourceMode
 	RegisteredRepositoryID *string
 	SCMConnectionID        *string
 	ProviderRepositoryID   *string
@@ -110,4 +119,17 @@ func ValidateRepositoryIdentitySnapshot(registeredRepositoryID, scmConnectionID,
 
 func (b Build) ValidateRepositoryIdentitySnapshot() error {
 	return ValidateRepositoryIdentitySnapshot(b.RegisteredRepositoryID, b.SCMConnectionID, b.ProviderRepositoryID)
+}
+
+func (b Build) ReplaySourceMode() BuildSourceMode {
+	if b.ValidateRepositoryIdentitySnapshot() != nil {
+		return BuildSourceUnknown
+	}
+	if b.RegisteredRepositoryID != nil && (b.SourceMode == BuildSourceRegisteredSCM || b.SourceMode == BuildSourceUnknown) {
+		return BuildSourceRegisteredSCM
+	}
+	if b.RegisteredRepositoryID == nil && b.SourceMode == BuildSourceURLOnly {
+		return BuildSourceURLOnly
+	}
+	return BuildSourceUnknown
 }

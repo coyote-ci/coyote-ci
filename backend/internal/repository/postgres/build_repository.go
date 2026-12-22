@@ -81,6 +81,9 @@ func (r *BuildRepository) Create(ctx context.Context, build domain.Build) (domai
 	if repository.HasSCMBuildIdentity(build) {
 		return domain.Build{}, repository.ErrSCMProjectAccessDenied
 	}
+	if modeErr := repository.SetAdmittedBuildSourceMode(&build); modeErr != nil {
+		return domain.Build{}, modeErr
+	}
 	const query = `
 		WITH observed_build_number AS (
 			UPDATE jobs
@@ -94,8 +97,8 @@ func (r *BuildRepository) Create(ctx context.Context, build domain.Build) (domai
 			WHERE id = $3 AND $4 <= 0
 			RETURNING next_build_number - 1 AS build_number
 		)
-		INSERT INTO builds (id, build_number, project_id, job_id, priority, status, created_at, current_step_index, attempt_number, rerun_of_build_id, rerun_from_step_index, pipeline_config_yaml, pipeline_name, pipeline_source, pipeline_path, repo_url, ref, commit_sha, trigger_kind, scm_provider, event_type, trigger_repository_owner, trigger_repository_name, trigger_repository_url, trigger_raw_ref, trigger_ref, trigger_ref_type, trigger_ref_name, trigger_deleted, trigger_commit_sha, trigger_delivery_id, trigger_actor, trigger_producer_project_id, trigger_producer_job_id, trigger_producer_build_id, trigger_artifact_id, trigger_artifact_path, trigger_artifact_name, trigger_artifact_size_bytes, trigger_artifact_checksum_sha256, requested_image_ref, resolved_image_ref, image_source_kind, managed_image_id, managed_image_version_id, registered_repository_id, scm_connection_id, provider_repository_id, pull_request_number, pull_request_action, pull_request_url, pull_request_base_ref, pull_request_base_sha, pull_request_head_ref, pull_request_head_sha, pull_request_source_mode)
-		VALUES ($1, COALESCE(NULLIF($4, 0), (SELECT build_number FROM next_build_number), CASE WHEN $3 IS NULL THEN nextval('builds_build_number_seq') ELSE NULL END), $2, $3, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56)
+		INSERT INTO builds (id, build_number, project_id, job_id, priority, status, created_at, current_step_index, attempt_number, rerun_of_build_id, rerun_from_step_index, pipeline_config_yaml, pipeline_name, pipeline_source, pipeline_path, repo_url, ref, commit_sha, trigger_kind, scm_provider, event_type, trigger_repository_owner, trigger_repository_name, trigger_repository_url, trigger_raw_ref, trigger_ref, trigger_ref_type, trigger_ref_name, trigger_deleted, trigger_commit_sha, trigger_delivery_id, trigger_actor, trigger_producer_project_id, trigger_producer_job_id, trigger_producer_build_id, trigger_artifact_id, trigger_artifact_path, trigger_artifact_name, trigger_artifact_size_bytes, trigger_artifact_checksum_sha256, requested_image_ref, resolved_image_ref, image_source_kind, managed_image_id, managed_image_version_id, registered_repository_id, scm_connection_id, provider_repository_id, pull_request_number, pull_request_action, pull_request_url, pull_request_base_ref, pull_request_base_sha, pull_request_head_ref, pull_request_head_sha, pull_request_source_mode, source_mode)
+		VALUES ($1, COALESCE(NULLIF($4, 0), (SELECT build_number FROM next_build_number), CASE WHEN $3 IS NULL THEN nextval('builds_build_number_seq') ELSE NULL END), $2, $3, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57)
 		RETURNING ` + buildColumns + `
 	`
 
@@ -118,7 +121,7 @@ func (r *BuildRepository) Create(ctx context.Context, build domain.Build) (domai
 
 	queryRow := r.db.QueryRowContext
 	var tx *sql.Tx
-	if build.JobID != nil && build.RerunOfBuildID == nil {
+	if build.JobID != nil || build.RerunOfBuildID != nil {
 		var beginErr error
 		tx, beginErr = r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 		if beginErr != nil {
@@ -189,6 +192,7 @@ func (r *BuildRepository) Create(ctx context.Context, build domain.Build) (domai
 		pullRequestHeadRef(build.Trigger.PullRequest),
 		pullRequestHeadSHA(build.Trigger.PullRequest),
 		pullRequestSourceMode(build.Trigger.PullRequest),
+		build.SourceMode,
 	))
 	if err != nil {
 		return domain.Build{}, err
@@ -230,7 +234,7 @@ func (r *BuildRepository) SetApplicationVersionIfUnset(ctx context.Context, id s
 }
 
 func (r *BuildRepository) CreateQueuedBuild(ctx context.Context, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
-	if build.RerunOfBuildID == nil && repository.HasSCMBuildIdentity(build) {
+	if repository.HasSCMBuildIdentity(build) {
 		return domain.Build{}, repository.ErrSCMProjectAccessDenied
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -238,6 +242,9 @@ func (r *BuildRepository) CreateQueuedBuild(ctx context.Context, build domain.Bu
 		return domain.Build{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if bindingErr := lockURLOnlyBuildJob(ctx, tx, build); bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
 	created, err := insertQueuedBuild(ctx, tx, build, steps)
 	if err != nil {
 		return domain.Build{}, err
@@ -249,7 +256,7 @@ func (r *BuildRepository) CreateQueuedBuild(ctx context.Context, build domain.Bu
 }
 
 func (r *BuildRepository) CreateQueuedPlan(ctx context.Context, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
-	if build.RerunOfBuildID == nil && repository.HasSCMBuildIdentity(build) {
+	if repository.HasSCMBuildIdentity(build) {
 		return domain.Build{}, repository.ErrSCMProjectAccessDenied
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -257,6 +264,9 @@ func (r *BuildRepository) CreateQueuedPlan(ctx context.Context, build domain.Bui
 		return domain.Build{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if bindingErr := lockURLOnlyBuildJob(ctx, tx, build); bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
 	created, err := insertQueuedPlan(ctx, tx, build, steps, jobs, outputs)
 	if err != nil {
 		return domain.Build{}, err
@@ -306,8 +316,8 @@ func appendReplayAudit(ctx context.Context, tx *sql.Tx, created domain.Build, jo
 }
 
 func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
-	if bindingErr := lockURLOnlyBuildJob(ctx, tx, build); bindingErr != nil {
-		return domain.Build{}, bindingErr
+	if modeErr := repository.SetAdmittedBuildSourceMode(&build); modeErr != nil {
+		return domain.Build{}, modeErr
 	}
 	var err error
 	const createQuery = `
@@ -323,8 +333,8 @@ func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, step
 			WHERE id = $3 AND $4 <= 0
 			RETURNING next_build_number - 1 AS build_number
 		)
-		INSERT INTO builds (id, build_number, project_id, job_id, priority, status, created_at, queued_at, current_step_index, attempt_number, rerun_of_build_id, rerun_from_step_index, error_message, pipeline_config_yaml, pipeline_name, pipeline_source, pipeline_path, repo_url, ref, commit_sha, trigger_kind, scm_provider, event_type, trigger_repository_owner, trigger_repository_name, trigger_repository_url, trigger_raw_ref, trigger_ref, trigger_ref_type, trigger_ref_name, trigger_deleted, trigger_commit_sha, trigger_delivery_id, trigger_actor, trigger_producer_project_id, trigger_producer_job_id, trigger_producer_build_id, trigger_artifact_id, trigger_artifact_path, trigger_artifact_name, trigger_artifact_size_bytes, trigger_artifact_checksum_sha256, requested_image_ref, resolved_image_ref, image_source_kind, managed_image_id, managed_image_version_id, registered_repository_id, scm_connection_id, provider_repository_id, pull_request_number, pull_request_action, pull_request_url, pull_request_base_ref, pull_request_base_sha, pull_request_head_ref, pull_request_head_sha, pull_request_source_mode)
-		VALUES ($1, COALESCE(NULLIF($4, 0), (SELECT build_number FROM next_build_number), CASE WHEN $3 IS NULL THEN nextval('builds_build_number_seq') ELSE NULL END), $2, $3, $5, 'queued', $6, COALESCE($7, NOW()), 0, $8, $9, $10, NULL, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55)
+		INSERT INTO builds (id, build_number, project_id, job_id, priority, status, created_at, queued_at, current_step_index, attempt_number, rerun_of_build_id, rerun_from_step_index, error_message, pipeline_config_yaml, pipeline_name, pipeline_source, pipeline_path, repo_url, ref, commit_sha, trigger_kind, scm_provider, event_type, trigger_repository_owner, trigger_repository_name, trigger_repository_url, trigger_raw_ref, trigger_ref, trigger_ref_type, trigger_ref_name, trigger_deleted, trigger_commit_sha, trigger_delivery_id, trigger_actor, trigger_producer_project_id, trigger_producer_job_id, trigger_producer_build_id, trigger_artifact_id, trigger_artifact_path, trigger_artifact_name, trigger_artifact_size_bytes, trigger_artifact_checksum_sha256, requested_image_ref, resolved_image_ref, image_source_kind, managed_image_id, managed_image_version_id, registered_repository_id, scm_connection_id, provider_repository_id, pull_request_number, pull_request_action, pull_request_url, pull_request_base_ref, pull_request_base_sha, pull_request_head_ref, pull_request_head_sha, pull_request_source_mode, source_mode)
+		VALUES ($1, COALESCE(NULLIF($4, 0), (SELECT build_number FROM next_build_number), CASE WHEN $3 IS NULL THEN nextval('builds_build_number_seq') ELSE NULL END), $2, $3, $5, 'queued', $6, COALESCE($7, NOW()), 0, $8, $9, $10, NULL, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56)
 		RETURNING ` + buildColumns + `
 	`
 	if build.AttemptNumber <= 0 {
@@ -340,7 +350,7 @@ func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, step
 		return domain.Build{}, identityErr
 	}
 
-	build, err = scanBuild(tx.QueryRowContext(ctx, createQuery, build.ID, build.ProjectID, build.JobID, build.BuildNumber, build.Priority, build.CreatedAt, build.QueuedAt, build.AttemptNumber, build.RerunOfBuildID, build.RerunFromStepIdx, build.PipelineConfigYAML, build.PipelineName, build.PipelineSource, build.PipelinePath, build.RepoURL, build.Ref, build.CommitSHA, string(build.Trigger.Kind), build.Trigger.SCMProvider, build.Trigger.EventType, build.Trigger.RepositoryOwner, build.Trigger.RepositoryName, build.Trigger.RepositoryURL, build.Trigger.RawRef, build.Trigger.Ref, build.Trigger.RefType, build.Trigger.RefName, build.Trigger.Deleted, build.Trigger.CommitSHA, build.Trigger.DeliveryID, build.Trigger.Actor, build.Trigger.ProducerProjectID, build.Trigger.ProducerJobID, build.Trigger.ProducerBuildID, build.Trigger.ArtifactID, build.Trigger.ArtifactPath, build.Trigger.ArtifactName, build.Trigger.ArtifactSizeBytes, build.Trigger.ArtifactChecksumSHA256, build.RequestedImageRef, build.ResolvedImageRef, string(defaultBuildImageSourceKind(build.ImageSourceKind)), build.ManagedImageID, build.ManagedImageVersionID, build.RegisteredRepositoryID, build.SCMConnectionID, build.ProviderRepositoryID, pullRequestNumber(build.Trigger.PullRequest), pullRequestAction(build.Trigger.PullRequest), pullRequestURL(build.Trigger.PullRequest), pullRequestBaseRef(build.Trigger.PullRequest), pullRequestBaseSHA(build.Trigger.PullRequest), pullRequestHeadRef(build.Trigger.PullRequest), pullRequestHeadSHA(build.Trigger.PullRequest), pullRequestSourceMode(build.Trigger.PullRequest)))
+	build, err = scanBuild(tx.QueryRowContext(ctx, createQuery, build.ID, build.ProjectID, build.JobID, build.BuildNumber, build.Priority, build.CreatedAt, build.QueuedAt, build.AttemptNumber, build.RerunOfBuildID, build.RerunFromStepIdx, build.PipelineConfigYAML, build.PipelineName, build.PipelineSource, build.PipelinePath, build.RepoURL, build.Ref, build.CommitSHA, string(build.Trigger.Kind), build.Trigger.SCMProvider, build.Trigger.EventType, build.Trigger.RepositoryOwner, build.Trigger.RepositoryName, build.Trigger.RepositoryURL, build.Trigger.RawRef, build.Trigger.Ref, build.Trigger.RefType, build.Trigger.RefName, build.Trigger.Deleted, build.Trigger.CommitSHA, build.Trigger.DeliveryID, build.Trigger.Actor, build.Trigger.ProducerProjectID, build.Trigger.ProducerJobID, build.Trigger.ProducerBuildID, build.Trigger.ArtifactID, build.Trigger.ArtifactPath, build.Trigger.ArtifactName, build.Trigger.ArtifactSizeBytes, build.Trigger.ArtifactChecksumSHA256, build.RequestedImageRef, build.ResolvedImageRef, string(defaultBuildImageSourceKind(build.ImageSourceKind)), build.ManagedImageID, build.ManagedImageVersionID, build.RegisteredRepositoryID, build.SCMConnectionID, build.ProviderRepositoryID, pullRequestNumber(build.Trigger.PullRequest), pullRequestAction(build.Trigger.PullRequest), pullRequestURL(build.Trigger.PullRequest), pullRequestBaseRef(build.Trigger.PullRequest), pullRequestBaseSHA(build.Trigger.PullRequest), pullRequestHeadRef(build.Trigger.PullRequest), pullRequestHeadSHA(build.Trigger.PullRequest), pullRequestSourceMode(build.Trigger.PullRequest), build.SourceMode))
 	if err != nil {
 		return domain.Build{}, err
 	}
@@ -355,7 +365,17 @@ func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, step
 }
 
 func lockURLOnlyBuildJob(ctx context.Context, tx *sql.Tx, build domain.Build) error {
-	if build.JobID == nil || build.RerunOfBuildID != nil || repository.HasSCMBuildIdentity(build) {
+	if build.RerunOfBuildID != nil {
+		if counterErr := lockReplayBuildCounter(ctx, tx, build.JobID); counterErr != nil {
+			return counterErr
+		}
+		source, err := lockReplaySource(ctx, tx, *build.RerunOfBuildID)
+		if err != nil {
+			return err
+		}
+		return repository.ValidateURLOnlyBuildReplay(source, build)
+	}
+	if build.JobID == nil {
 		return nil
 	}
 	var registered bool

@@ -12,8 +12,90 @@ import (
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 )
+
+type historicalReplayRepo struct {
+	*memoryrepo.BuildRepository
+	source domain.Build
+	denial error
+	writes int
+}
+
+func (repo *historicalReplayRepo) GetByID(ctx context.Context, id string) (domain.Build, error) {
+	if id == repo.source.ID {
+		return repo.source, nil
+	}
+	return repo.BuildRepository.GetByID(ctx, id)
+}
+
+func (repo *historicalReplayRepo) CheckBuildReplayAccess(_ context.Context, admission repository.BuildReplayAdmission) error {
+	if validationErr := admission.ValidateSource(repo.source); validationErr != nil {
+		return validationErr
+	}
+	return repo.denial
+}
+
+func (repo *historicalReplayRepo) CreateBuildReplay(_ context.Context, admission repository.BuildReplayAdmission, plan repository.InitialJobBuildPlan) (domain.Build, error) {
+	if validationErr := admission.ValidateBuild(plan.Build); validationErr != nil {
+		return domain.Build{}, validationErr
+	}
+	if len(plan.Steps) != 1 || len(plan.Jobs) != 1 || plan.Jobs[0].BuildID != plan.Build.ID || plan.Jobs[0].StepID != plan.Steps[0].ID {
+		return domain.Build{}, errors.New("incomplete replay plan")
+	}
+	repo.writes++
+	return plan.Build, nil
+}
+
+func TestHistoricalSCMReplayEntryPoints(t *testing.T) {
+	ctx := t.Context()
+	builds := memoryrepo.NewBuildRepository()
+	executions := memoryrepo.NewExecutionJobRepository()
+	now := time.Now().UTC()
+	source := domain.Build{ID: "historical", ProjectID: "source-project", JobID: stringPtr("saved-job"), RepoURL: stringPtr("https://example.invalid/old"), CreatedAt: now}
+	step := domain.BuildStep{ID: "source-step", BuildID: source.ID, Name: "test", NodeID: "test", Command: "true"}
+	if _, createErr := builds.CreateQueuedBuild(ctx, source, []domain.BuildStep{step}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	failed := domain.ExecutionJob{ID: "failed-execution", BuildID: source.ID, StepID: step.ID, Name: step.Name, NodeID: step.NodeID,
+		Status: domain.ExecutionJobStatusFailed, CreatedAt: now, AttemptNumber: 1}
+	if _, createErr := executions.CreateJobsForBuild(ctx, []domain.ExecutionJob{failed}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	source.Status = domain.BuildStatusFailed
+	source.RegisteredRepositoryID, source.SCMConnectionID, source.ProviderRepositoryID = stringPtr("old-registration"), stringPtr("old-connection"), stringPtr("123")
+	repo := &historicalReplayRepo{BuildRepository: builds, source: source}
+	svc := NewBuildService(repo, nil, nil)
+	svc.SetExecutionJobRepository(executions)
+	for _, entry := range []struct {
+		name string
+		run  func() (domain.Build, error)
+	}{
+		{"build rerun", func() (domain.Build, error) { return svc.RerunBuild(ctx, source.ID) }},
+		{"step rerun", func() (domain.Build, error) { return svc.RerunBuildFromStep(ctx, source.ID, 0) }},
+		{"execution rerun", func() (domain.Build, error) { return svc.RerunBuildFromJob(ctx, failed.ID) }},
+		{"execution retry", func() (domain.Build, error) { result, err := svc.RetryJob(ctx, failed.ID); return result.Build, err }},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			writes := repo.writes
+			repo.denial = repository.ErrSCMProjectAccessDenied
+			if _, runErr := entry.run(); !errors.Is(runErr, repo.denial) || repo.writes != writes {
+				t.Fatalf("denial did not stop admission: %v", runErr)
+			}
+			repo.denial = nil
+			created, runErr := entry.run()
+			if runErr != nil || repo.writes != writes+1 || created.SourceMode != domain.BuildSourceRegisteredSCM || *created.SCMConnectionID != *source.SCMConnectionID {
+				t.Fatalf("success did not preserve the source identity: %+v, %v", created, runErr)
+			}
+			repo.source.SCMConnectionID = nil
+			if _, runErr = entry.run(); !errors.Is(runErr, repository.ErrBuildReplaySourceUnknown) || !strings.Contains(runErr.Error(), "start a fresh run") || repo.writes != writes+1 {
+				t.Fatalf("partial source was not rejected with guidance: %v", runErr)
+			}
+			repo.source = source
+		})
+	}
+}
 
 func TestCloneStepForAttemptPreservesRemoteImageBuild(t *testing.T) {
 	source := domain.BuildStep{

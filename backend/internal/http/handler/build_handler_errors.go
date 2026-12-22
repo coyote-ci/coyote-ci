@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
@@ -40,6 +41,18 @@ func (h *BuildHandler) writeServiceError(w http.ResponseWriter, err error) {
 
 	if errors.Is(err, buildsvc.ErrBuildRerunUnavailable) {
 		writeErrorJSON(w, http.StatusBadRequest, "rerun_unavailable", err.Error())
+		return
+	}
+	if errors.Is(err, repository.ErrSCMProjectAccessDenied) {
+		writeErrorJSON(w, http.StatusForbidden, "scm_access_denied", repository.ErrSCMProjectAccessDenied.Error())
+		return
+	}
+	if errors.Is(err, repository.ErrSCMBindingChanged) {
+		writeErrorJSON(w, http.StatusConflict, "scm_binding_changed", "build source identity changed; start a fresh run")
+		return
+	}
+	if errors.Is(err, repository.ErrBuildReplayCommitUnknown) {
+		writeErrorJSON(w, http.StatusInternalServerError, "build_replay_commit_unknown", "replay may have been queued; check build history before retrying")
 		return
 	}
 

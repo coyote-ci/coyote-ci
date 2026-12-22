@@ -89,6 +89,7 @@ func TestScanBuild_MapsArtifactTriggerFields(t *testing.T) {
 		"project-upstream", "job-upstream", "build-upstream", "artifact-1", "dist/app.tgz", "app.tgz", int64(77), "sha256:abc",
 		"golang:1.24", "registry.example.com/build@sha256:123", "managed", "managed-image-1", "managed-version-1",
 		int64(42), "synchronize", "https://github.example.com/acme/repo/pull/42", "main", "base-sha", "feature/pr-42", "head-sha", "head",
+		string(domain.BuildSourceURLOnly),
 	)
 	mock.ExpectQuery("SELECT").WillReturnRows(rows)
 
@@ -102,6 +103,9 @@ func TestScanBuild_MapsArtifactTriggerFields(t *testing.T) {
 	}
 	if build.Trigger.Kind != domain.BuildTriggerKindArtifact {
 		t.Fatalf("expected artifact trigger kind, got %q", build.Trigger.Kind)
+	}
+	if build.SourceMode != domain.BuildSourceURLOnly {
+		t.Fatalf("expected URL-only source, got %q", build.SourceMode)
 	}
 	if build.Trigger.ArtifactID == nil || *build.Trigger.ArtifactID != "artifact-1" {
 		t.Fatalf("expected artifact id, got %#v", build.Trigger.ArtifactID)

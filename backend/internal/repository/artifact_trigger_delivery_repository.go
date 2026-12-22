@@ -26,8 +26,11 @@ type ArtifactBuildPlan struct {
 func (plan ArtifactBuildPlan) Matches(delivery domain.ArtifactTriggerDelivery, claim time.Time) bool {
 	build := plan.Build
 	trigger := build.Trigger
+	if candidate := plan.SCMAdmission; candidate != nil && (candidate.JobID != delivery.ConsumerJobID || candidate.ProjectID != delivery.ProducerProjectID) {
+		return false
+	}
 	return delivery.Status == domain.ArtifactTriggerDeliveryStatusPending && delivery.QueuedBuildID == nil && delivery.UpdatedAt.Equal(claim) &&
-		build.JobID != nil && *build.JobID == delivery.ConsumerJobID && build.ProjectID == delivery.ProducerProjectID && delivery.ConsumerJobID != delivery.ProducerJobID &&
+		build.RerunOfBuildID == nil && build.JobID != nil && *build.JobID == delivery.ConsumerJobID && build.ProjectID == delivery.ProducerProjectID && delivery.ConsumerJobID != delivery.ProducerJobID &&
 		trigger.Kind == domain.BuildTriggerKindArtifact && trigger.ArtifactID != nil && *trigger.ArtifactID == delivery.ArtifactID &&
 		trigger.ProducerBuildID != nil && *trigger.ProducerBuildID == delivery.ProducerBuildID && trigger.ProducerJobID != nil && *trigger.ProducerJobID == delivery.ProducerJobID &&
 		trigger.ProducerProjectID != nil && *trigger.ProducerProjectID == delivery.ProducerProjectID && trigger.ArtifactPath != nil && *trigger.ArtifactPath == delivery.ArtifactPath &&

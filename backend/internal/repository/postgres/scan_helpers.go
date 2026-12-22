@@ -13,7 +13,7 @@ type rowScanner interface {
 }
 
 // buildColumns is the canonical column list for build SELECT/RETURNING clauses (full detail).
-const buildColumns = `id, build_number, project_id, job_id, priority, status, created_at, queued_at, started_at, finished_at, current_step_index, attempt_number, rerun_of_build_id, rerun_from_step_index, error_message, application_version, registered_repository_id, scm_connection_id, provider_repository_id, pipeline_config_yaml, pipeline_name, pipeline_source, pipeline_path, repo_url, ref, commit_sha, source_author_name, source_author_email, source_committer_name, source_committer_email, trigger_kind, scm_provider, event_type, trigger_repository_owner, trigger_repository_name, trigger_repository_url, trigger_raw_ref, trigger_ref, trigger_ref_type, trigger_ref_name, trigger_deleted, trigger_commit_sha, trigger_delivery_id, trigger_actor, trigger_producer_project_id, trigger_producer_job_id, trigger_producer_build_id, trigger_artifact_id, trigger_artifact_path, trigger_artifact_name, trigger_artifact_size_bytes, trigger_artifact_checksum_sha256, requested_image_ref, resolved_image_ref, image_source_kind, managed_image_id, managed_image_version_id, pull_request_number, pull_request_action, pull_request_url, pull_request_base_ref, pull_request_base_sha, pull_request_head_ref, pull_request_head_sha, pull_request_source_mode`
+const buildColumns = `id, build_number, project_id, job_id, priority, status, created_at, queued_at, started_at, finished_at, current_step_index, attempt_number, rerun_of_build_id, rerun_from_step_index, error_message, application_version, registered_repository_id, scm_connection_id, provider_repository_id, pipeline_config_yaml, pipeline_name, pipeline_source, pipeline_path, repo_url, ref, commit_sha, source_author_name, source_author_email, source_committer_name, source_committer_email, trigger_kind, scm_provider, event_type, trigger_repository_owner, trigger_repository_name, trigger_repository_url, trigger_raw_ref, trigger_ref, trigger_ref_type, trigger_ref_name, trigger_deleted, trigger_commit_sha, trigger_delivery_id, trigger_actor, trigger_producer_project_id, trigger_producer_job_id, trigger_producer_build_id, trigger_artifact_id, trigger_artifact_path, trigger_artifact_name, trigger_artifact_size_bytes, trigger_artifact_checksum_sha256, requested_image_ref, resolved_image_ref, image_source_kind, managed_image_id, managed_image_version_id, pull_request_number, pull_request_action, pull_request_url, pull_request_base_ref, pull_request_base_sha, pull_request_head_ref, pull_request_head_sha, pull_request_source_mode, source_mode`
 
 // buildListColumns is a minimal column list used for list queries (omits large pipeline YAML).
 const buildListColumns = `id, build_number, project_id, job_id, priority, status, created_at, queued_at, started_at, finished_at, current_step_index, attempt_number, rerun_of_build_id, rerun_from_step_index, error_message, application_version, pipeline_name, pipeline_source, pipeline_path, repo_url, ref, commit_sha, source_author_name, source_author_email, source_committer_name, source_committer_email, trigger_kind, scm_provider, event_type, trigger_repository_owner, trigger_repository_name, trigger_repository_url, trigger_raw_ref, trigger_ref, trigger_ref_type, trigger_ref_name, trigger_deleted, trigger_commit_sha, trigger_delivery_id, trigger_actor, trigger_producer_project_id, trigger_producer_job_id, trigger_producer_build_id, trigger_artifact_id, trigger_artifact_path, trigger_artifact_name, trigger_artifact_size_bytes, trigger_artifact_checksum_sha256, requested_image_ref, resolved_image_ref, image_source_kind, managed_image_id, managed_image_version_id, pull_request_number, pull_request_action, pull_request_url, pull_request_base_ref, pull_request_base_sha, pull_request_head_ref, pull_request_head_sha, pull_request_source_mode`
@@ -116,6 +116,7 @@ func scanBuildList(scanner rowScanner, extra ...any) (domain.Build, error) {
 func scanBuild(scanner rowScanner) (domain.Build, error) {
 	var build domain.Build
 	var nf buildNullFields
+	var sourceMode sql.NullString
 
 	err := scanner.Scan(
 		&build.ID,
@@ -183,12 +184,14 @@ func scanBuild(scanner rowScanner) (domain.Build, error) {
 		&nf.pullRequestHeadRef,
 		&nf.pullRequestHeadSHA,
 		&nf.pullRequestSourceMode,
+		&sourceMode,
 	)
 	if err != nil {
 		return domain.Build{}, err
 	}
 
 	nf.applyTo(&build)
+	build.SourceMode = domain.BuildSourceMode(sourceMode.String)
 	return build, nil
 }
 

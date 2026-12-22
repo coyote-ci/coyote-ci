@@ -39,6 +39,10 @@ func (s *BuildService) RetryJob(ctx context.Context, jobID string) (RetryJobResu
 	if err != nil {
 		return RetryJobResult{}, mapRepoErr(err)
 	}
+	admission, err := s.checkReplayAccess(ctx, sourceBuild)
+	if err != nil {
+		return RetryJobResult{}, err
+	}
 	sourceSteps, err := s.buildRepo.GetStepsByBuildID(ctx, failedJob.BuildID)
 	if err != nil {
 		return RetryJobResult{}, mapRepoErr(err)
@@ -64,13 +68,13 @@ func (s *BuildService) RetryJob(ctx context.Context, jobID string) (RetryJobResu
 	if snapshotErr != nil {
 		return RetryJobResult{}, snapshotErr
 	}
-	if snapshot != nil || s.canAdmitAuditedReplay(ctx) {
+	if snapshot != nil || s.canAdmitReplay(ctx) {
 		job := cloneRetryJobAttempt(failedJob, newBuild.ID, newStep, now)
 		outputs, outputErr := s.outputsForReplay(ctx, map[string]string{failedJob.ID: job.ID}, newBuild.ID)
 		if outputErr != nil {
 			return RetryJobResult{}, outputErr
 		}
-		created, createErr := s.admitReplay(ctx, newBuild, []domain.BuildStep{newStep}, []domain.ExecutionJob{job}, outputs)
+		created, createErr := s.admitReplay(ctx, admission, newBuild, []domain.BuildStep{newStep}, []domain.ExecutionJob{job}, outputs)
 		if createErr != nil {
 			return RetryJobResult{}, createErr
 		}
@@ -130,6 +134,10 @@ func (s *BuildService) RerunBuildFromStep(ctx context.Context, buildID string, s
 	if err != nil {
 		return domain.Build{}, mapRepoErr(err)
 	}
+	admission, err := s.checkReplayAccess(ctx, sourceBuild)
+	if err != nil {
+		return domain.Build{}, err
+	}
 	sourceSteps, err := s.buildRepo.GetStepsByBuildID(ctx, buildID)
 	if err != nil {
 		return domain.Build{}, mapRepoErr(err)
@@ -187,12 +195,12 @@ func (s *BuildService) RerunBuildFromStep(ctx context.Context, buildID string, s
 		jobsToCreate = append(jobsToCreate, fallback)
 	}
 
-	if profiled {
+	if profiled || s.canAdmitReplay(ctx) {
 		outputs, outputErr := s.outputsForReplay(ctx, sourceToCreatedJobID, newBuild.ID)
 		if outputErr != nil {
 			return domain.Build{}, outputErr
 		}
-		created, admitErr := s.admitReplay(ctx, newBuild, newSteps, jobsToCreate, outputs)
+		created, admitErr := s.admitReplay(ctx, admission, newBuild, newSteps, jobsToCreate, outputs)
 		if admitErr == nil {
 			logRerunQueued(created)
 		}
@@ -229,6 +237,10 @@ func (s *BuildService) RerunBuild(ctx context.Context, buildID string) (domain.B
 	if validateErr != nil {
 		return domain.Build{}, validateErr
 	}
+	admission, err := s.checkReplayAccess(ctx, sourceBuild)
+	if err != nil {
+		return domain.Build{}, err
+	}
 
 	sort.Slice(sourceSteps, func(left, right int) bool {
 		return sourceSteps[left].StepIndex < sourceSteps[right].StepIndex
@@ -260,7 +272,7 @@ func (s *BuildService) RerunBuild(ctx context.Context, buildID string) (domain.B
 		profiled = profiled || snapshot != nil
 		newSteps = append(newSteps, step)
 	}
-	if profiled || s.canAdmitAuditedReplay(ctx) {
+	if profiled || s.canAdmitReplay(ctx) {
 		jobs, planErr := s.executionPlanner.Plan(newBuild, newSteps, s.resolveExecutionImage(newBuild))
 		if planErr != nil {
 			return domain.Build{}, planErr
@@ -269,7 +281,7 @@ func (s *BuildService) RerunBuild(ctx context.Context, buildID string) (domain.B
 		if outputErr != nil {
 			return domain.Build{}, outputErr
 		}
-		created, admitErr := s.admitReplay(ctx, newBuild, newSteps, jobs, outputs)
+		created, admitErr := s.admitReplay(ctx, admission, newBuild, newSteps, jobs, outputs)
 		if admitErr == nil {
 			logRerunQueued(created)
 		}
@@ -350,6 +362,7 @@ func buildAttemptFromSource(source domain.Build, now time.Time, rerunFrom *int) 
 		ImageSourceKind:        source.ImageSourceKind,
 		ManagedImageID:         cloneStringPtr(source.ManagedImageID),
 		ManagedImageVersionID:  cloneStringPtr(source.ManagedImageVersionID),
+		SourceMode:             source.ReplaySourceMode(),
 		RegisteredRepositoryID: cloneStringPtr(source.RegisteredRepositoryID),
 		SCMConnectionID:        cloneStringPtr(source.SCMConnectionID),
 		ProviderRepositoryID:   cloneStringPtr(source.ProviderRepositoryID),

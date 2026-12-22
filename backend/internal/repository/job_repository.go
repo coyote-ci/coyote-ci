@@ -24,7 +24,90 @@ type SCMJobBuildAdmission struct {
 }
 
 func HasSCMBuildIdentity(build domain.Build) bool {
-	return build.RegisteredRepositoryID != nil || build.SCMConnectionID != nil || build.ProviderRepositoryID != nil
+	return build.SourceMode == domain.BuildSourceRegisteredSCM || build.RegisteredRepositoryID != nil || build.SCMConnectionID != nil || build.ProviderRepositoryID != nil
+}
+
+var ErrBuildReplaySourceUnknown = errors.New("historical build source identity could not be verified; start a fresh run")
+var ErrBuildReplayCommitUnknown = errors.New("build replay commit outcome unknown")
+
+func SetAdmittedBuildSourceMode(build *domain.Build) error {
+	if build.SourceMode == domain.BuildSourceUnknown {
+		build.SourceMode = domain.BuildSourceURLOnly
+		if HasSCMBuildIdentity(*build) {
+			build.SourceMode = domain.BuildSourceRegisteredSCM
+		}
+	}
+	if build.ReplaySourceMode() == domain.BuildSourceUnknown {
+		return ErrSCMProjectAccessDenied
+	}
+	return nil
+}
+
+type BuildReplayAdmission struct {
+	SourceID      string
+	ProjectID     string
+	JobID         string
+	RepositoryURL string
+	Mode          domain.BuildSourceMode
+	Identity      domain.RepositoryIdentitySnapshot
+}
+
+func NewBuildReplayAdmission(source domain.Build) (BuildReplayAdmission, error) {
+	admission := BuildReplayAdmission{
+		SourceID: source.ID, ProjectID: source.ProjectID, JobID: optionalBuildIdentity(source.JobID),
+		RepositoryURL: optionalBuildIdentity(source.RepoURL), Mode: source.ReplaySourceMode(),
+	}
+	switch admission.Mode {
+	case domain.BuildSourceURLOnly:
+	case domain.BuildSourceRegisteredSCM:
+		if admission.ProjectID == "" {
+			return BuildReplayAdmission{}, ErrBuildReplaySourceUnknown
+		}
+		admission.Identity = domain.RepositoryIdentitySnapshot{
+			RegisteredRepositoryID: *source.RegisteredRepositoryID,
+			SCMConnectionID:        *source.SCMConnectionID, ProviderRepositoryID: *source.ProviderRepositoryID,
+		}
+	default:
+		return BuildReplayAdmission{}, ErrBuildReplaySourceUnknown
+	}
+	return admission, nil
+}
+
+func (admission BuildReplayAdmission) ValidateSource(source domain.Build) error {
+	current, err := NewBuildReplayAdmission(source)
+	if err != nil || current != admission {
+		return ErrSCMBindingChanged
+	}
+	return nil
+}
+
+func (admission BuildReplayAdmission) ValidateBuild(build domain.Build) error {
+	if build.RerunOfBuildID == nil || *build.RerunOfBuildID != admission.SourceID {
+		return ErrSCMBindingChanged
+	}
+	build.ID = admission.SourceID
+	return admission.ValidateSource(build)
+}
+
+func ValidateURLOnlyBuildReplay(source, build domain.Build) error {
+	admission, err := NewBuildReplayAdmission(source)
+	if err != nil {
+		return err
+	}
+	if admission.Mode != domain.BuildSourceURLOnly {
+		return ErrSCMProjectAccessDenied
+	}
+	if modeErr := SetAdmittedBuildSourceMode(&build); modeErr != nil {
+		return modeErr
+	}
+	return admission.ValidateBuild(build)
+}
+
+func optionalBuildIdentity(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 func (admission SCMJobBuildAdmission) ValidateBuild(build domain.Build) error {
@@ -34,7 +117,7 @@ func (admission SCMJobBuildAdmission) ValidateBuild(build domain.Build) error {
 		build.ProviderRepositoryID == nil || *build.ProviderRepositoryID != identity.ProviderRepositoryID {
 		return ErrSCMProjectAccessDenied
 	}
-	if build.JobID == nil || *build.JobID != admission.JobID || build.ProjectID != admission.ProjectID ||
+	if build.RerunOfBuildID != nil || build.JobID == nil || *build.JobID != admission.JobID || build.ProjectID != admission.ProjectID ||
 		build.RepoURL == nil || *build.RepoURL != admission.RepositoryURL {
 		return ErrSCMBindingChanged
 	}
@@ -76,11 +159,11 @@ func (change *SCMJobBindingChange) Validate(current, next domain.Job) error {
 }
 
 func ValidateInitialSCMJobBinding(job domain.Job, plan *InitialJobBuildPlan, identity *domain.RepositoryIdentitySnapshot) error {
-	if job.Enabled != (plan != nil) || (plan != nil && (plan.Build.JobID == nil || *plan.Build.JobID != job.ID || plan.Build.ProjectID != job.ProjectID)) {
+	if job.Enabled != (plan != nil) || (plan != nil && (plan.Build.RerunOfBuildID != nil || plan.Build.JobID == nil || *plan.Build.JobID != job.ID || plan.Build.ProjectID != job.ProjectID)) {
 		return domain.ErrInvalidAuditEvent
 	}
 	if identity == nil {
-		if jobRepositoryID(job) != "" || (plan != nil && (plan.Build.RegisteredRepositoryID != nil || plan.Build.SCMConnectionID != nil || plan.Build.ProviderRepositoryID != nil)) {
+		if jobRepositoryID(job) != "" || (plan != nil && HasSCMBuildIdentity(plan.Build)) {
 			return ErrSCMProjectAccessDenied
 		}
 		return nil

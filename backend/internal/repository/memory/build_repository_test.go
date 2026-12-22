@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
@@ -26,6 +28,74 @@ func TestQueuedPlanRejectsConflictingIDsAtomically(t *testing.T) {
 	}
 	if len(repo.builds) != 1 || len(repo.buildSteps) != 1 || len(repo.jobs.jobsByID) != 1 || len(repo.outputs.outputsByID) != 1 || repo.outputs.outputsByID["output"].BuildID != "build" {
 		t.Fatal("rejected plan changed persisted state")
+	}
+}
+
+func TestHistoricalSCMReplayMemory(t *testing.T) {
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	builds := NewQueuedPlanRepository(NewBuildRepository(), NewExecutionJobRepository(), NewExecutionJobOutputRepository())
+	jobs := NewJobRepository()
+	projects := NewProjectRepository(jobs)
+	connections := NewSCMConnectionRepository().WithGrantProjects(projects)
+	registrations := NewSCMRepositoryRegistrationRepository()
+	jobs.WithSCMBindings(connections, registrations, builds)
+	project := domain.Project{ID: uuid.NewString(), Slug: "project"}
+	if _, createErr := projects.Create(ctx, project); createErr != nil {
+		t.Fatal(createErr)
+	}
+	identity := domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: uuid.NewString(), SCMConnectionID: uuid.NewString(), ProviderRepositoryID: "123"}
+	cloneURL := "https://example.invalid/old"
+	connections.connections[identity.SCMConnectionID] = domain.SCMConnection{ID: identity.SCMConnectionID, Enabled: true}
+	registrations.repositories[identity.RegisteredRepositoryID] = domain.SCMRepositoryRegistration{ID: identity.RegisteredRepositoryID, ConnectionID: identity.SCMConnectionID, ProviderRepositoryID: identity.ProviderRepositoryID, CloneURL: cloneURL}
+	grant := func() {
+		t.Helper()
+		if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: project.ID, ConnectionID: identity.SCMConnectionID, CreatedAt: time.Now().UTC()}); grantErr != nil {
+			t.Fatal(grantErr)
+		}
+	}
+	grant()
+	job := domain.Job{ID: "job", ProjectID: project.ID, RepositoryID: &identity.RegisteredRepositoryID, RepositoryURL: cloneURL, Enabled: true}
+	_, source, createErr := jobs.CreateAuthorizedSCMJob(ctx, job, &repository.InitialJobBuildPlan{Build: domain.Build{ID: "old-build", ProjectID: project.ID, JobID: &job.ID, RepoURL: &cloneURL,
+		RegisteredRepositoryID: &identity.RegisteredRepositoryID, SCMConnectionID: &identity.SCMConnectionID, ProviderRepositoryID: &identity.ProviderRepositoryID}}, identity)
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	admission, err := repository.NewBuildReplayAdmission(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := repository.InitialJobBuildPlan{Build: source}
+	plan.Build.ID, plan.Build.BuildNumber, plan.Build.RerunOfBuildID = "replay", 0, &source.ID
+	otherRegistration := "replacement"
+	job.RepositoryID, job.RepositoryURL = &otherRegistration, "https://example.invalid/replacement"
+	jobs.jobs[job.ID] = job
+	if revokeErr := connections.RevokeProjectAudited(ctx, project.ID, identity.SCMConnectionID, time.Now().UTC()); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	if accessErr := builds.CheckBuildReplayAccess(ctx, admission); !errors.Is(accessErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("relinked job did not preserve original connection denial: %v", accessErr)
+	}
+	if _, replayErr := builds.CreateBuildReplay(ctx, admission, plan); !errors.Is(replayErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("durable admission did not preserve original connection denial: %v", replayErr)
+	}
+	if _, genericErr := builds.CreateQueuedPlan(ctx, plan.Build, nil, nil, nil); !errors.Is(genericErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("generic replay accepted SCM identity: %v", genericErr)
+	}
+	stripped := plan.Build
+	stripped.RegisteredRepositoryID, stripped.SCMConnectionID, stripped.ProviderRepositoryID = nil, nil, nil
+	stripped.SourceMode = domain.BuildSourceURLOnly
+	if _, genericErr := builds.CreateQueuedBuild(ctx, stripped, nil); !errors.Is(genericErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("split replay accepted stripped SCM identity: %v", genericErr)
+	}
+	grant()
+	replayed, replayErr := builds.CreateBuildReplay(ctx, admission, plan)
+	if replayErr != nil || replayed.BuildNumber != source.BuildNumber+1 || replayed.SourceMode != domain.BuildSourceRegisteredSCM || *replayed.SCMConnectionID != identity.SCMConnectionID {
+		t.Fatalf("grant restoration did not admit replay of the original connection: %+v, %v", replayed, replayErr)
+	}
+	*source.SCMConnectionID = "mutated"
+	persisted, readErr := builds.GetByID(ctx, source.ID)
+	if readErr != nil || *persisted.SCMConnectionID != identity.SCMConnectionID {
+		t.Fatalf("caller mutated stored source identity: %+v, %v", persisted, readErr)
 	}
 }
 

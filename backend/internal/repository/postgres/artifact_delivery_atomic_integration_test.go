@@ -170,6 +170,18 @@ func TestArtifactBuildTransaction(t *testing.T) {
 		plan.Outputs = []domain.ExecutionJobOutput{{ID: uuid.NewString(), JobID: plan.Jobs[1].ID, BuildID: build.ID, Name: "out", Kind: "artifact", DeclaredPath: "out", Status: domain.ExecutionJobOutputStatusDeclared, CreatedAt: now}}
 		return plan
 	}
+	t.Run("candidate identity must match delivery", func(t *testing.T) {
+		plan := planForAttempt()
+		if !plan.Matches(delivery, delivery.UpdatedAt) {
+			t.Fatal("fixture did not match the delivery")
+		}
+		for _, candidate := range []repository.SCMJobBuildAdmission{{JobID: second, ProjectID: project}, {JobID: consumer, ProjectID: uuid.NewString()}} {
+			plan.SCMAdmission = &candidate
+			if plan.Matches(delivery, delivery.UpdatedAt) {
+				t.Fatal("matched delivery with a different SCM consumer or project")
+			}
+		}
+	})
 	assertCounts := func(t *testing.T, builds, steps, jobs, outputs, next int) {
 		t.Helper()
 		var got [5]int

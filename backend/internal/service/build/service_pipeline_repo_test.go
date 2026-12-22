@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 // Pipeline-driven build creation behavior.
@@ -101,7 +102,14 @@ steps:
 		svc := NewBuildService(repo, nil, nil)
 		identity := &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-1", SCMConnectionID: "connection-1", ProviderRepositoryID: "provider-repository-1"}
 
-		build, err := svc.CreateBuildFromPipeline(context.Background(), CreatePipelineBuildInput{ProjectID: "proj-1", PipelineYAML: validYAML, RepositoryIdentity: identity})
+		input := CreatePipelineBuildInput{ProjectID: "proj-1", PipelineYAML: validYAML, RepositoryIdentity: identity}
+		if _, createErr := svc.CreateBuildFromPipeline(t.Context(), input); !errors.Is(createErr, ErrSCMBuildPlanWriterRequired) {
+			t.Fatalf("expected fail-closed persistence, got %v", createErr)
+		}
+		input.PersistJobBuild = func(_ context.Context, plan repository.InitialJobBuildPlan) (domain.Build, error) {
+			return plan.Build, nil
+		}
+		build, err := svc.CreateBuildFromPipeline(t.Context(), input)
 		if err != nil {
 			t.Fatalf("create pipeline build: %v", err)
 		}

@@ -49,9 +49,7 @@ func TestBuildRepository_ListSCMTerminalBuilds(t *testing.T) {
 		if test.id != "unregistered" {
 			build.RegisteredRepositoryID, build.SCMConnectionID, build.ProviderRepositoryID = &registration, &connection, &providerID
 		}
-		if _, createErr := repo.Create(ctx, build); createErr != nil {
-			t.Fatal(createErr)
-		}
+		repo.storeBuildLocked(build)
 	}
 	before, cursor := end, ""
 	for _, want := range []string{"b", "a", "c"} {

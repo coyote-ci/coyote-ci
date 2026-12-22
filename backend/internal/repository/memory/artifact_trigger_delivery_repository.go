@@ -30,7 +30,47 @@ func NewArtifactBuildDeliveryRepository(consumers *JobRepository, builds *BuildR
 	return r
 }
 
-func (r *ArtifactTriggerDeliveryRepository) CreateArtifactBuild(_ context.Context, id string, claim time.Time, plan repository.ArtifactBuildPlan) (domain.Build, error) {
+func (r *ArtifactTriggerDeliveryRepository) CreateArtifactBuild(ctx context.Context, id string, claim time.Time, plan repository.ArtifactBuildPlan) (domain.Build, error) {
+	admission := plan.SCMAdmission
+	if admission == nil {
+		return r.createArtifactBuild(id, claim, plan)
+	}
+	if linked, found, linkErr := r.readLinkedBuild(ctx, id); found || linkErr != nil {
+		return linked, linkErr
+	}
+	if validationErr := admission.ValidateBuild(plan.Build); validationErr != nil {
+		return domain.Build{}, validationErr
+	}
+	if r.consumers == nil || r.consumers.scmConnections == nil || r.consumers.scmRegistrations == nil {
+		return domain.Build{}, errors.New("SCM artifact build writer not configured")
+	}
+	var created domain.Build
+	err := r.consumers.scmConnections.withSCMProjectAccess(ctx, admission.ProjectID, admission.Identity, func() error {
+		var createErr error
+		created, createErr = r.createArtifactBuild(id, claim, plan)
+		return createErr
+	})
+	if errors.Is(err, repository.ErrSCMProjectAccessDenied) {
+		if linked, found, linkErr := r.readLinkedBuild(ctx, id); found || linkErr != nil {
+			return linked, linkErr
+		}
+	}
+	return created, err
+}
+
+func (r *ArtifactTriggerDeliveryRepository) readLinkedBuild(ctx context.Context, id string) (domain.Build, bool, error) {
+	delivery, err := r.GetByID(ctx, id)
+	if err != nil || delivery.Status != domain.ArtifactTriggerDeliveryStatusQueued || delivery.QueuedBuildID == nil {
+		return domain.Build{}, false, err
+	}
+	if r.builds == nil {
+		return domain.Build{}, false, errors.New("artifact build repository not configured")
+	}
+	build, err := r.builds.GetByID(ctx, *delivery.QueuedBuildID)
+	return build, true, err
+}
+
+func (r *ArtifactTriggerDeliveryRepository) createArtifactBuild(id string, claim time.Time, plan repository.ArtifactBuildPlan) (domain.Build, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delivery, ok := r.deliveries[id]
@@ -40,34 +80,51 @@ func (r *ArtifactTriggerDeliveryRepository) CreateArtifactBuild(_ context.Contex
 	if r.consumers == nil || r.builds == nil || r.jobs == nil || r.outputs == nil {
 		return domain.Build{}, errors.New("artifact build repositories not configured")
 	}
-	r.consumers.mu.RLock()
-	defer r.consumers.mu.RUnlock()
-	r.jobs.mu.Lock()
-	defer r.jobs.mu.Unlock()
-	r.builds.mu.Lock()
-	defer r.builds.mu.Unlock()
-	r.outputs.mu.Lock()
-	defer r.outputs.mu.Unlock()
 	if delivery.Status == domain.ArtifactTriggerDeliveryStatusQueued && delivery.QueuedBuildID != nil {
+		r.builds.mu.RLock()
+		defer r.builds.mu.RUnlock()
 		linked, found := r.builds.builds[*delivery.QueuedBuildID]
 		if !found {
 			return domain.Build{}, repository.ErrBuildNotFound
 		}
 		return cloneBuildApplicationVersion(linked), nil
 	}
+	r.consumers.mu.RLock()
+	defer r.consumers.mu.RUnlock()
 	consumer := r.consumers.jobs[delivery.ConsumerJobID]
-	if !plan.Matches(delivery, claim) || consumer.ProjectID != delivery.ProducerProjectID || !consumer.UpdatedAt.Equal(plan.ConsumerUpdatedAt) {
+	if !plan.Matches(delivery, claim) {
 		return domain.Build{}, repository.ErrArtifactTriggerDeliveryRetryNotClaimable
 	}
-	created, err := r.builds.createQueuedBuildLocked(plan.Build, plan.Steps)
-	if err != nil {
-		return domain.Build{}, err
+	var created domain.Build
+	persist := func() error {
+		r.jobs.mu.Lock()
+		defer r.jobs.mu.Unlock()
+		r.builds.mu.Lock()
+		defer r.builds.mu.Unlock()
+		r.outputs.mu.Lock()
+		defer r.outputs.mu.Unlock()
+		writer := QueuedPlanRepository{BuildRepository: r.builds, jobs: r.jobs, outputs: r.outputs}
+		var createErr error
+		created, createErr = writer.createQueuedPlanLocked(plan.Build, plan.Steps, plan.Jobs, plan.Outputs)
+		if createErr != nil {
+			return createErr
+		}
+		delivery.QueuedBuildID, delivery.ErrorMessage, delivery.UpdatedAt, delivery.Status = &created.ID, nil, time.Now().UTC(), domain.ArtifactTriggerDeliveryStatusQueued
+		r.deliveries[id] = delivery
+		return nil
 	}
-	r.jobs.insertJobsLocked(plan.Jobs)
-	r.outputs.insertOutputsLocked(plan.Outputs)
-	delivery.QueuedBuildID, delivery.ErrorMessage, delivery.UpdatedAt, delivery.Status = &created.ID, nil, time.Now().UTC(), domain.ArtifactTriggerDeliveryStatusQueued
-	r.deliveries[id] = delivery
-	return created, nil
+	if plan.SCMAdmission != nil {
+		err := r.consumers.withSCMJobBuildBindingLocked(*plan.SCMAdmission, persist)
+		return created, err
+	}
+	if consumer.ProjectID != delivery.ProducerProjectID || !consumer.UpdatedAt.Equal(plan.ConsumerUpdatedAt) {
+		return domain.Build{}, repository.ErrArtifactTriggerDeliveryRetryNotClaimable
+	}
+	if consumer.RepositoryID != nil || repository.HasSCMBuildIdentity(plan.Build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	err := persist()
+	return created, err
 }
 
 func (r *ArtifactTriggerDeliveryRepository) FailPending(_ context.Context, id string, claim time.Time, message string) (domain.ArtifactTriggerDelivery, error) {

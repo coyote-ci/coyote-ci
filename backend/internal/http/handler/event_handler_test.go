@@ -95,10 +95,12 @@ func TestEventHandler_IngestGitHubWebhook_IdempotentDuplicateNoSecondBuild(t *te
 	webhookSvc := webhooksvc.NewDeliveryIngressService(deliveryRepo, jobSvc)
 	metrics := observability.NewInMemoryWebhookIngressMetrics()
 	webhookSvc.SetMetrics(metrics)
-	h := newTestGitHubEventHandler(jobSvc, webhookSvc, metrics, "secret")
+	registrations := testWebhookRegistrations()
+	connections, ctx := configureWebhookSCM(t, jobRepo, buildRepo, registrations)
+	h := newTestGitHubEventHandler(jobSvc.WithSCMProjectAccess(connections), webhookSvc, metrics, "secret", registrations)
 
 	input := service.CreateJobInput{
-		ProjectID:     "project-1",
+		ProjectID:     testWebhookProjectID,
 		Name:          "backend-ci",
 		RepositoryURL: "https://github.com/example/backend.git",
 		DefaultRef:    "main",
@@ -111,9 +113,9 @@ func TestEventHandler_IngestGitHubWebhook_IdempotentDuplicateNoSecondBuild(t *te
 	if err != nil {
 		t.Fatalf("create job failed: %v", err)
 	}
-	staging := job
-	staging.ID, staging.Name, staging.RepositoryID, staging.PushEnabled = "", "staging", strPtr("repo-1"), false
-	if _, createErr := jobRepo.Create(t.Context(), staging); createErr != nil {
+	staging := input
+	staging.RepositoryURL, staging.Name, staging.RepositoryID, staging.PushEnabled = "", "staging", testWebhookRepositoryID, boolPtr(false)
+	if _, createErr := jobSvc.CreateJob(ctx, staging); createErr != nil {
 		t.Fatal(createErr)
 	}
 	baseline, err := buildRepo.List(t.Context())
@@ -152,8 +154,7 @@ func TestEventHandler_IngestGitHubWebhook_IdempotentDuplicateNoSecondBuild(t *te
 	if data := deliver("before-binding", map[string]string{"outcome": "no_eligible_jobs", "eligible_jobs": "0", "matched_jobs": "0", "created_builds": "0"}); data["matched_jobs"] != float64(0) || data["created_builds"] != float64(0) {
 		t.Fatalf("URL-only job or push-disabled sibling matched: %v", data)
 	}
-	job.RepositoryID = strPtr("repo-1")
-	if _, updateErr := jobRepo.Update(t.Context(), job); updateErr != nil {
+	if _, updateErr := jobSvc.UpdateJob(ctx, job.ID, service.UpdateJobInput{RepositoryIDSet: true, RepositoryID: strPtr(testWebhookRepositoryID)}); updateErr != nil {
 		t.Fatal(updateErr)
 	}
 	if data := deliver("delivery-1", map[string]string{"outcome": "builds_queued", "eligible_jobs": "1", "matched_jobs": "1", "created_builds": "1"}); data["matched_jobs"] != float64(1) || data["created_builds"] != float64(1) {
@@ -161,6 +162,13 @@ func TestEventHandler_IngestGitHubWebhook_IdempotentDuplicateNoSecondBuild(t *te
 	}
 	if data := deliver("delivery-1", map[string]string{"outcome": "duplicate_delivery", "eligible_jobs": "", "matched_jobs": "", "created_builds": ""}); data["duplicate"] != true {
 		t.Fatalf("expected duplicate delivery: %v", data)
+	}
+	if revokeErr := connections.RevokeProjectAudited(ctx, testWebhookProjectID, testWebhookConnectionID, time.Now()); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	deliver("denied-delivery", map[string]string{"outcome": "no_eligible_jobs", "eligible_jobs": "1", "matched_jobs": "0", "created_builds": "0"})
+	if denied, lookupErr := deliveryRepo.GetByProviderDeliveryID(ctx, "github", "denied-delivery"); lookupErr != nil || denied.Status != domain.WebhookDeliveryStatusIgnoredNoMatch {
+		t.Fatalf("denied delivery was not terminal: %+v, %v", denied, lookupErr)
 	}
 
 	builds, err := buildRepo.List(context.Background())
@@ -189,14 +197,20 @@ func TestEventHandler_IngestGitHubWebhook_IdempotentDuplicateNoSecondBuild(t *te
 	if got := metrics.OutcomeCount("github", "push", observability.WebhookOutcomeDuplicate); got != 1 {
 		t.Fatalf("expected duplicate metric count 1, got %d", got)
 	}
-	if got := metrics.OutcomeCount("github", "push", observability.WebhookOutcomeDeliveriesVerified); got != 2 {
-		t.Fatalf("expected deliveries_verified metric count 2, got %d", got)
+	if got := metrics.OutcomeCount("github", "push", observability.WebhookOutcomeDeliveriesVerified); got != 3 {
+		t.Fatalf("expected deliveries_verified metric count 3, got %d", got)
 	}
 	if got := metrics.OutcomeCount("github", "push", observability.WebhookOutcomeBuildQueued); got != 1 {
 		t.Fatalf("expected build_queued metric count 1, got %d", got)
 	}
 	if got := metrics.DurationSampleCount("github", "push", observability.WebhookOutcomeDuplicate); got != 1 {
 		t.Fatalf("expected one duplicate duration sample, got %d", got)
+	}
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: testWebhookProjectID, ConnectionID: testWebhookConnectionID, CreatedAt: time.Now().UTC()}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	if data := deliver("denied-delivery", map[string]string{"outcome": "duplicate_delivery"}); data["duplicate"] != true {
+		t.Fatalf("denied delivery replayed after grant restoration: %v", data)
 	}
 }
 
@@ -207,18 +221,19 @@ func TestEventHandler_IngestGitHubWebhook_PullRequestQueuesEnabledJobAndDeduplic
 	buildSvc := buildsvc.NewBuildService(buildRepo, nil, nil)
 	jobSvc := service.NewJobService(jobRepo, buildSvc)
 	webhookSvc := webhooksvc.NewDeliveryIngressService(deliveryRepo, jobSvc)
-	h := newTestGitHubEventHandler(jobSvc, webhookSvc, observability.NewNoopWebhookIngressMetrics(), "secret")
+	registrations := testWebhookRegistrations()
+	connections, ctx := configureWebhookSCM(t, jobRepo, buildRepo, registrations)
+	h := newTestGitHubEventHandler(jobSvc.WithSCMProjectAccess(connections), webhookSvc, observability.NewNoopWebhookIngressMetrics(), "secret", registrations)
 
-	_, err := jobRepo.Create(t.Context(), domain.Job{
-		ProjectID:          "project-1",
+	job, err := jobSvc.CreateJob(ctx, service.CreateJobInput{
+		ProjectID:          testWebhookProjectID,
 		Name:               "pull-request-ci",
-		RepositoryID:       strPtr("repo-1"),
-		RepositoryURL:      "https://github.com/example/backend.git",
+		RepositoryID:       testWebhookRepositoryID,
 		DefaultRef:         "main",
-		PullRequestEnabled: true,
+		PullRequestEnabled: boolPtr(true),
 		PushBranch:         strPtr("main"),
 		PipelineYAML:       "version: 1\nsteps:\n  - name: test\n    run: go test ./...\n",
-		Enabled:            true,
+		Enabled:            boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("create pull-request job failed: %v", err)
@@ -254,17 +269,21 @@ func TestEventHandler_IngestGitHubWebhook_PullRequestQueuesEnabledJobAndDeduplic
 	if listErr != nil {
 		t.Fatalf("list builds failed: %v", listErr)
 	}
-	if len(builds) != 1 {
-		t.Fatalf("expected one queued pull-request build, got %d", len(builds))
+	webhookIndex := slices.IndexFunc(builds, func(build domain.Build) bool { return build.Trigger.Kind == domain.BuildTriggerKindWebhook })
+	if len(builds) != 2 || webhookIndex == -1 {
+		t.Fatalf("expected the initial build and one queued pull-request build, got %d", len(builds))
 	}
-	build := builds[0]
+	build := builds[webhookIndex]
+	if build.JobID == nil || *build.JobID != job.ID {
+		t.Fatalf("pull-request build does not belong to %s", job.ID)
+	}
 	if build.CommitSHA == nil || *build.CommitSHA != "head-sha" || build.SourceSHA == nil || *build.SourceSHA != "head-sha" {
 		t.Fatalf("expected persisted pull-request head SHA, got %+v", build)
 	}
 	if build.Trigger.CommitSHA == nil || *build.Trigger.CommitSHA != "head-sha" || build.Trigger.PullRequest == nil || build.Trigger.PullRequest.Number != 42 || build.Trigger.PullRequest.BaseSHA != "base-sha" || build.Trigger.PullRequest.HeadSHA != "head-sha" || build.Trigger.PullRequest.SourceMode != domain.PullRequestSourceModeHead {
 		t.Fatalf("expected persisted pull-request snapshot and head trigger SHA, got %+v", build.Trigger)
 	}
-	if build.RegisteredRepositoryID == nil || *build.RegisteredRepositoryID != "repo-1" || build.SCMConnectionID == nil || *build.SCMConnectionID != "connection-1" || build.ProviderRepositoryID == nil || *build.ProviderRepositoryID != "1001" {
+	if build.RegisteredRepositoryID == nil || *build.RegisteredRepositoryID != testWebhookRepositoryID || build.SCMConnectionID == nil || *build.SCMConnectionID != testWebhookConnectionID || build.ProviderRepositoryID == nil || *build.ProviderRepositoryID != "1001" {
 		t.Fatalf("expected persisted repository identity snapshot, got %+v", build)
 	}
 }
@@ -804,12 +823,44 @@ func githubTestSignature(secret string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func newTestGitHubEventHandler(jobSvc *service.JobService, deliverySvc *webhooksvc.DeliveryIngressService, metrics observability.WebhookIngressMetrics, secret string) *EventHandler {
+const testWebhookProjectID = "00000000-0000-4000-8000-000000000101"
+const testWebhookConnectionID = "00000000-0000-4000-8000-000000000102"
+const testWebhookRepositoryID = "00000000-0000-4000-8000-000000000103"
+
+func configureWebhookSCM(t *testing.T, jobs *repositorymemory.JobRepository, builds *repositorymemory.BuildRepository, registrations *repositorymemory.SCMRepositoryRegistrationRepository) (*repositorymemory.SCMConnectionRepository, context.Context) {
+	t.Helper()
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	projects := repositorymemory.NewProjectRepository(jobs)
+	if _, projectErr := projects.Create(ctx, domain.Project{ID: testWebhookProjectID, Slug: "webhook"}); projectErr != nil {
+		t.Fatal(projectErr)
+	}
+	connections := repositorymemory.NewSCMConnectionRepository().WithGrantProjects(projects)
+	admin := service.NewSCMAdminService(connections, registrations)
+	app, err := admin.CreateGitHubAppRegistration(ctx, service.CreateGitHubAppRegistrationInput{AppID: "12345", PrivateKeySecretRef: "test-key", WebhookSecretRef: "test-hook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, connectionErr := connections.CreateGitHubAppInstallationConnection(ctx, domain.SCMConnectionDetail{
+		Connection:            domain.SCMConnection{ID: testWebhookConnectionID, Provider: domain.SCMProviderGitHub, DeploymentKind: domain.SCMDeploymentKindCloud, DisplayName: "webhook", Enabled: true, CreatedAt: now, UpdatedAt: now},
+		GitHubAppRegistration: &app,
+		GitHubAppInstallation: &domain.GitHubAppInstallation{ConnectionID: testWebhookConnectionID, AppRegistrationID: app.ID, InstallationID: "999", AccountLogin: "example", AccountType: "Organization", AccountID: "321", CreatedAt: now, UpdatedAt: now},
+	}); connectionErr != nil {
+		t.Fatal(connectionErr)
+	}
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: testWebhookProjectID, ConnectionID: testWebhookConnectionID, CreatedAt: now}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	jobs.WithSCMBindings(connections, registrations, repositorymemory.NewQueuedPlanRepository(builds, repositorymemory.NewExecutionJobRepository(), repositorymemory.NewExecutionJobOutputRepository()))
+	return connections, ctx
+}
+
+func testWebhookRegistrations() *repositorymemory.SCMRepositoryRegistrationRepository {
 	registeredRepo := repositorymemory.NewSCMRepositoryRegistrationRepository()
 	now := time.Now().UTC()
 	if _, err := registeredRepo.Create(context.Background(), domain.SCMRepositoryRegistration{
-		ID:                   "repo-1",
-		ConnectionID:         "connection-1",
+		ID:                   testWebhookRepositoryID,
+		ConnectionID:         testWebhookConnectionID,
 		ProviderRepositoryID: "1001",
 		Owner:                "example",
 		Name:                 "backend",
@@ -822,8 +873,15 @@ func newTestGitHubEventHandler(jobSvc *service.JobService, deliverySvc *webhooks
 	}); err != nil {
 		panic(err)
 	}
-	jobSvc.WithSCMRepositoryRegistrationRepository(registeredRepo)
-	return NewEventHandler(jobSvc, deliverySvc, metrics, testGitHubWebhookResolver{secret: secret, resolution: webhooksvc.GitHubWebhookConnectionResolution{ConnectionID: "connection-1", Found: true, Enabled: true}})
+	return registeredRepo
+}
+
+func newTestGitHubEventHandler(jobSvc *service.JobService, deliverySvc *webhooksvc.DeliveryIngressService, metrics observability.WebhookIngressMetrics, secret string, registrations ...*repositorymemory.SCMRepositoryRegistrationRepository) *EventHandler {
+	if len(registrations) == 0 {
+		registrations = append(registrations, testWebhookRegistrations())
+	}
+	jobSvc.WithSCMRepositoryRegistrationRepository(registrations[0])
+	return NewEventHandler(jobSvc, deliverySvc, metrics, testGitHubWebhookResolver{secret: secret, resolution: webhooksvc.GitHubWebhookConnectionResolution{ConnectionID: testWebhookConnectionID, Found: true, Enabled: true}})
 }
 
 func ingestTestGitHubWebhook(handler *EventHandler, recorder *httptest.ResponseRecorder, request *http.Request) {
@@ -877,9 +935,9 @@ func TestEventHandler_IngestGitHubWebhook_RoutingOutcome(t *testing.T) {
 		want          map[string]string
 	}{
 		{name: "association missing", status: 200, want: map[string]string{"level": "WARN", "outcome": "repository_association_not_found", "eligible_jobs": "", "registered_repository_id": ""}},
-		{name: "association disabled", registered: true, disabled: true, status: 200, want: map[string]string{"level": "WARN", "outcome": "repository_disabled", "eligible_jobs": "", "registered_repository_id": "repo-1"}},
+		{name: "association disabled", registered: true, disabled: true, status: 200, want: map[string]string{"level": "WARN", "outcome": "repository_disabled", "eligible_jobs": "", "registered_repository_id": testWebhookRepositoryID}},
 		{name: "repository lookup fails", lookupFailure: true, status: 500, want: map[string]string{"level": "ERROR", "outcome": "repository_resolution_failed", "matched_jobs": "", "created_builds": ""}},
-		{name: "job lookup fails", registered: true, jobFailure: true, status: 500, want: map[string]string{"level": "ERROR", "outcome": "job_lookup_failed", "eligible_jobs": "", "registered_repository_id": "repo-1"}},
+		{name: "job lookup fails", registered: true, jobFailure: true, status: 500, want: map[string]string{"level": "ERROR", "outcome": "job_lookup_failed", "eligible_jobs": "", "registered_repository_id": testWebhookRepositoryID}},
 		{name: "eligible job ref rejected", registered: true, branches: []string{"release"}, status: 200, want: map[string]string{"level": "INFO", "outcome": "ref_filtered", "eligible_jobs": "1", "matched_jobs": "0", "created_builds": "0", "filter_filtered_branch": "1"}},
 		{name: "build failure with no confirmed creates", registered: true, branches: []string{"main"}, badPipeline: 1, status: 500, want: map[string]string{"level": "ERROR", "outcome": "build_creation_failed", "eligible_jobs": "1", "matched_jobs": "1", "created_builds": "", "partial": "true"}},
 		{name: "build failure after confirmed create", registered: true, branches: []string{"main", "main", "main"}, badPipeline: 2, status: 500, builds: 1, want: map[string]string{"level": "ERROR", "outcome": "build_creation_failed", "eligible_jobs": "3", "matched_jobs": "2", "created_builds": "1", "partial": "true"}},
@@ -891,7 +949,7 @@ func TestEventHandler_IngestGitHubWebhook_RoutingOutcome(t *testing.T) {
 			if testCase.registered {
 				now := time.Unix(100, 0).UTC()
 				_, registrationErr := registered.Create(t.Context(), domain.SCMRepositoryRegistration{
-					ID: "repo-1", ConnectionID: "connection-1", ProviderRepositoryID: "1001",
+					ID: testWebhookRepositoryID, ConnectionID: testWebhookConnectionID, ProviderRepositoryID: "1001",
 					Owner: "private-owner", Name: "private-repo", FullName: "private-owner/private-repo", Disabled: testCase.disabled,
 					CloneURL: "https://example.test/private.git", WebURL: "https://example.test/private",
 					MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now,
@@ -906,8 +964,8 @@ func TestEventHandler_IngestGitHubWebhook_RoutingOutcome(t *testing.T) {
 					pipeline = "version: [private-error-detail"
 				}
 				_, createErr := jobs.Create(t.Context(), domain.Job{
-					ID: uuid.NewString(), Name: "private-job", ProjectID: "project-1", RepositoryID: strPtr("repo-1"),
-					RepositoryURL: "https://secret-user:secret-password@example.test/private.git", Enabled: true,
+					ID: uuid.NewString(), Name: "private-job", ProjectID: testWebhookProjectID, RepositoryID: strPtr(testWebhookRepositoryID),
+					RepositoryURL: "https://example.test/private.git", Enabled: true,
 					PushEnabled: true, BranchAllowlist: []string{branch}, PipelineYAML: pipeline, CreatedAt: time.Unix(int64(100-index), 0),
 				})
 				if createErr != nil {
@@ -915,6 +973,10 @@ func TestEventHandler_IngestGitHubWebhook_RoutingOutcome(t *testing.T) {
 				}
 			}
 			jobSvc := service.NewJobService(jobs, buildsvc.NewBuildService(buildRepo, nil, nil)).WithSCMRepositoryRegistrationRepository(registered)
+			if len(testCase.branches) > 0 {
+				connections, _ := configureWebhookSCM(t, jobs.JobRepository, buildRepo, registered.SCMRepositoryRegistrationRepository)
+				jobSvc.WithSCMProjectAccess(connections)
+			}
 			deliveries := repositorymemory.NewWebhookDeliveryRepository()
 			handler := NewEventHandler(jobSvc, webhooksvc.NewDeliveryIngressService(deliveries, jobSvc), nil, enabledOutcomeResolver())
 			deliveryID := uuid.NewString()
@@ -972,11 +1034,14 @@ func TestEventHandler_IngestGitHubWebhook_LedgerOutcome(t *testing.T) {
 			buildRepo := repositorymemory.NewBuildRepository()
 			jobs := repositorymemory.NewJobRepository()
 			jobSvc := service.NewJobService(jobs, buildsvc.NewBuildService(buildRepo, nil, nil))
-			handler := newTestGitHubEventHandler(jobSvc, webhooksvc.NewDeliveryIngressService(repo, jobSvc), nil, "secret")
+			registrations := testWebhookRegistrations()
+			handler := newTestGitHubEventHandler(jobSvc, webhooksvc.NewDeliveryIngressService(repo, jobSvc), nil, "secret", registrations)
 			if testCase.builds {
+				connections, _ := configureWebhookSCM(t, jobs, buildRepo, registrations)
+				jobSvc.WithSCMProjectAccess(connections)
 				_, createErr := jobs.Create(t.Context(), domain.Job{
-					ID: "private-job", ProjectID: "project-1", RepositoryID: strPtr("repo-1"),
-					RepositoryURL: "https://example.test/private.git", Enabled: true, PushEnabled: true,
+					ID: "private-job", ProjectID: testWebhookProjectID, RepositoryID: strPtr(testWebhookRepositoryID),
+					RepositoryURL: "https://github.com/example/backend.git", Enabled: true, PushEnabled: true,
 					PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo ok\n",
 				})
 				if createErr != nil {
@@ -1169,7 +1234,7 @@ func outcomeWebhookRequest(event, deliveryID string, body []byte) *http.Request 
 }
 
 func enabledOutcomeResolver() testGitHubWebhookResolver {
-	return testGitHubWebhookResolver{secret: "secret", resolution: webhooksvc.GitHubWebhookConnectionResolution{ConnectionID: "connection-1", Found: true, Enabled: true}}
+	return testGitHubWebhookResolver{secret: "secret", resolution: webhooksvc.GitHubWebhookConnectionResolution{ConnectionID: testWebhookConnectionID, Found: true, Enabled: true}}
 }
 
 var errPrivateWebhookDetail = errors.New("private-error-detail with https://secret-user:secret-password@example.test/private.git")

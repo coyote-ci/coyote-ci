@@ -802,16 +802,33 @@ func (s *JobService) createBuildForJobWithTrigger(ctx context.Context, job domai
 	return s.createBuildForJobWithPlan(ctx, job, trigger, nil, nil)
 }
 
-func (s *JobService) createBuildForJobWithPlan(ctx context.Context, job domain.Job, trigger *buildsvc.CreateBuildTriggerInput, identity *domain.RepositoryIdentitySnapshot, persistInitialJob buildsvc.InitialJobBuildWriter) (domain.Build, error) {
+func (s *JobService) createBuildForJobWithPlan(ctx context.Context, job domain.Job, trigger *buildsvc.CreateBuildTriggerInput, identity *domain.RepositoryIdentitySnapshot, persistJobBuild buildsvc.JobBuildPlanWriter) (domain.Build, error) {
 	if s.buildService == nil {
 		return domain.Build{}, ErrJobBuildServiceNotConfigured
 	}
 
-	if persistInitialJob == nil {
+	if persistJobBuild == nil {
 		var identityErr error
 		identity, identityErr = s.buildRepositoryIdentity(ctx, job)
 		if identityErr != nil {
 			return domain.Build{}, identityErr
+		}
+		if identity != nil {
+			admission := scmJobBuildAdmission(job, *identity)
+			if trigger != nil && trigger.PersistArtifactBuild != nil {
+				withAdmission := *trigger
+				persistArtifact := trigger.PersistArtifactBuild
+				withAdmission.PersistArtifactBuild = func(ctx context.Context, plan repository.ArtifactBuildPlan) (domain.Build, error) {
+					plan.SCMAdmission = &admission
+					return persistArtifact(ctx, plan)
+				}
+				trigger = &withAdmission
+			} else {
+				persistJobBuild, identityErr = s.scmJobBuildWriter(admission)
+				if identityErr != nil {
+					return domain.Build{}, identityErr
+				}
+			}
 		}
 	}
 
@@ -826,7 +843,7 @@ func (s *JobService) createBuildForJobWithPlan(ctx context.Context, job domain.J
 			PipelinePath:       readStringPtr(job.PipelinePath),
 			Trigger:            trigger,
 			RepositoryIdentity: identity,
-			PersistInitialJob:  persistInitialJob,
+			PersistJobBuild:    persistJobBuild,
 			Source: &buildsvc.CreateBuildSourceInput{
 				RepositoryURL: job.RepositoryURL,
 				Ref:           job.DefaultRef,
@@ -844,7 +861,7 @@ func (s *JobService) createBuildForJobWithPlan(ctx context.Context, job domain.J
 			PipelinePath:       strings.TrimSpace(*job.PipelinePath),
 			Trigger:            trigger,
 			RepositoryIdentity: identity,
-			PersistInitialJob:  persistInitialJob,
+			PersistJobBuild:    persistJobBuild,
 		})
 	} else {
 		build, err = s.buildService.CreateBuildFromPipeline(ctx, buildsvc.CreatePipelineBuildInput{
@@ -854,7 +871,7 @@ func (s *JobService) createBuildForJobWithPlan(ctx context.Context, job domain.J
 			PipelineYAML:       job.PipelineYAML,
 			Trigger:            trigger,
 			RepositoryIdentity: identity,
-			PersistInitialJob:  persistInitialJob,
+			PersistJobBuild:    persistJobBuild,
 			Source: &buildsvc.CreateBuildSourceInput{
 				RepositoryURL: job.RepositoryURL,
 				Ref:           job.DefaultRef,
@@ -870,25 +887,33 @@ func (s *JobService) createBuildForJobWithPlan(ctx context.Context, job domain.J
 }
 
 func (s *JobService) buildRepositoryIdentity(ctx context.Context, job domain.Job) (*domain.RepositoryIdentitySnapshot, error) {
-	if job.RepositoryID == nil || strings.TrimSpace(*job.RepositoryID) == "" {
+	if job.RepositoryID == nil {
 		return nil, nil
 	}
-	if s.registeredRepositories == nil {
-		return nil, ErrJobRegisteredRepositoryStoreNotConfigured
-	}
-	registration, err := s.registeredRepositories.GetByID(ctx, strings.TrimSpace(*job.RepositoryID))
+	_, cloneURL, identity, err := s.resolveAuthorizedJobRepository(ctx, job.ProjectID, *job.RepositoryID)
 	if err != nil {
 		return nil, err
 	}
-	identity := &domain.RepositoryIdentitySnapshot{
-		RegisteredRepositoryID: registration.ID,
-		SCMConnectionID:        registration.ConnectionID,
-		ProviderRepositoryID:   registration.ProviderRepositoryID,
-	}
-	if err := identity.Validate(); err != nil {
-		return nil, err
+	if identity.RegisteredRepositoryID != *job.RepositoryID || cloneURL != job.RepositoryURL {
+		return nil, repository.ErrSCMBindingChanged
 	}
 	return identity, nil
+}
+
+func scmJobBuildAdmission(job domain.Job, identity domain.RepositoryIdentitySnapshot) repository.SCMJobBuildAdmission {
+	return repository.SCMJobBuildAdmission{JobID: job.ID, ProjectID: job.ProjectID, RepositoryURL: job.RepositoryURL, UpdatedAt: job.UpdatedAt, Identity: identity}
+}
+
+func (s *JobService) scmJobBuildWriter(admission repository.SCMJobBuildAdmission) (buildsvc.JobBuildPlanWriter, error) {
+	writer, ok := s.jobRepo.(interface {
+		CreateAuthorizedSCMJobBuild(context.Context, repository.SCMJobBuildAdmission, repository.InitialJobBuildPlan) (domain.Build, error)
+	})
+	if !ok {
+		return nil, buildsvc.ErrSCMBuildPlanWriterRequired
+	}
+	return func(ctx context.Context, plan repository.InitialJobBuildPlan) (domain.Build, error) {
+		return writer.CreateAuthorizedSCMJobBuild(ctx, admission, plan)
+	}, nil
 }
 
 func (s *JobService) queueArtifactTriggerDelivery(ctx context.Context, delivery domain.ArtifactTriggerDelivery, producerBuild domain.Build, artifact domain.BuildArtifact, consumerJob domain.Job) (domain.ArtifactTriggerDelivery, error) {
@@ -933,7 +958,13 @@ func (s *JobService) queueArtifactTriggerDelivery(ctx context.Context, delivery 
 		if errors.Is(queueErr, repository.ErrArtifactBuildCommitUnknown) {
 			updated, updateErr = s.artifactTriggerDeliveries.GetByID(ctx, delivery.ID)
 		} else {
-			updated, updateErr = s.artifactTriggerDeliveries.FailPending(ctx, delivery.ID, delivery.UpdatedAt, queueErr.Error())
+			reason := queueErr.Error()
+			if errors.Is(queueErr, repository.ErrSCMProjectAccessDenied) {
+				reason = repository.ErrSCMProjectAccessDenied.Error()
+			} else if errors.Is(queueErr, repository.ErrSCMBindingChanged) {
+				reason = repository.ErrSCMBindingChanged.Error()
+			}
+			updated, updateErr = s.artifactTriggerDeliveries.FailPending(ctx, delivery.ID, delivery.UpdatedAt, reason)
 		}
 		if updateErr != nil {
 			return domain.ArtifactTriggerDelivery{}, errors.Join(queueErr, updateErr)

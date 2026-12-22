@@ -29,6 +29,9 @@ func (r *JobRepository) WithSCMBindings(connections *SCMConnectionRepository, re
 	r.scmConnections = connections
 	r.scmRegistrations = registrations
 	r.initialBuilds = builds
+	if builds != nil {
+		builds.jobDefinitions.Store(r)
+	}
 	return r
 }
 
@@ -53,7 +56,7 @@ func (r *JobRepository) CreateAuthorizedSCMJob(ctx context.Context, job domain.J
 		}
 		if plan != nil {
 			var planErr error
-			build, planErr = r.initialBuilds.CreateQueuedPlan(ctx, plan.Build, plan.Steps, plan.Jobs, plan.Outputs)
+			build, planErr = r.initialBuilds.createQueuedPlan(plan.Build, plan.Steps, plan.Jobs, plan.Outputs)
 			if planErr != nil {
 				return planErr
 			}
@@ -77,6 +80,38 @@ func (r *JobRepository) validateSCMRepositoryLocked(cloneURL string, identity do
 		return repository.ErrSCMBindingChanged
 	}
 	return nil
+}
+
+func (r *JobRepository) CreateAuthorizedSCMJobBuild(ctx context.Context, admission repository.SCMJobBuildAdmission, plan repository.InitialJobBuildPlan) (domain.Build, error) {
+	if validationErr := admission.ValidateBuild(plan.Build); validationErr != nil {
+		return domain.Build{}, validationErr
+	}
+	if r.scmConnections == nil || r.scmRegistrations == nil || r.initialBuilds == nil {
+		return domain.Build{}, errors.New("SCM build plan writer not configured")
+	}
+	var created domain.Build
+	err := r.scmConnections.withSCMProjectAccess(ctx, admission.ProjectID, admission.Identity, func() error {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		return r.withSCMJobBuildBindingLocked(admission, func() error {
+			var planErr error
+			created, planErr = r.initialBuilds.createQueuedPlan(plan.Build, plan.Steps, plan.Jobs, plan.Outputs)
+			return planErr
+		})
+	})
+	return created, err
+}
+
+func (r *JobRepository) withSCMJobBuildBindingLocked(admission repository.SCMJobBuildAdmission, persist func() error) error {
+	if bindingErr := admission.ValidateJob(r.jobs[admission.JobID]); bindingErr != nil {
+		return bindingErr
+	}
+	r.scmRegistrations.mu.RLock()
+	defer r.scmRegistrations.mu.RUnlock()
+	if registrationErr := r.validateSCMRepositoryLocked(admission.RepositoryURL, admission.Identity); registrationErr != nil {
+		return registrationErr
+	}
+	return persist()
 }
 
 func (r *JobRepository) UpdateWithSCMBinding(ctx context.Context, id string, change *repository.SCMJobBindingChange, patch func(domain.Job) (domain.Job, error)) (domain.Job, error) {
@@ -269,7 +304,7 @@ func (r *JobRepository) ListPushEnabledByRepository(_ context.Context, repositor
 
 	out := make([]domain.Job, 0)
 	for _, job := range r.jobs {
-		if !job.Enabled || !job.PushEnabled {
+		if !job.Enabled || !job.PushEnabled || job.RepositoryID != nil {
 			continue
 		}
 		if normalizeRepositoryURLForMatch(job.RepositoryURL) != normalizedRepo {

@@ -337,7 +337,7 @@ func (h *JobHandler) UpdateJob(w http.ResponseWriter, r *http.Request) {
 
 // RunNow godoc
 // @Summary Run job now
-// @Description Triggers an immediate build for a saved job. Personal API tokens require build:run and receive build metadata only.
+// @Description Triggers an immediate build for a saved job. Registered SCM repositories require an active project grant. Personal API tokens require build:run and receive build metadata only.
 // @Failure 401 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
 // @Tags jobs
@@ -468,13 +468,20 @@ func (h *JobHandler) filterJobsForRead(ctx context.Context, jobs []domain.Job) (
 	return filtered, nil
 }
 
-func (h *JobHandler) writeJobServiceError(w http.ResponseWriter, err error) {
+func writeSCMAdmissionError(w http.ResponseWriter, err error) bool {
 	if errors.Is(err, repository.ErrSCMProjectAccessDenied) {
 		writeErrorJSON(w, http.StatusForbidden, "scm_access_denied", repository.ErrSCMProjectAccessDenied.Error())
-		return
+		return true
 	}
 	if errors.Is(err, repository.ErrSCMBindingChanged) {
 		writeErrorJSON(w, http.StatusConflict, "scm_binding_changed", repository.ErrSCMBindingChanged.Error())
+		return true
+	}
+	return false
+}
+
+func (h *JobHandler) writeJobServiceError(w http.ResponseWriter, err error) {
+	if writeSCMAdmissionError(w, err) {
 		return
 	}
 	if errors.Is(err, service.ErrJobNotFound) {

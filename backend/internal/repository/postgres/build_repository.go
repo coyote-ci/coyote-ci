@@ -78,6 +78,9 @@ func NewBuildRepository(db *sql.DB) *BuildRepository {
 }
 
 func (r *BuildRepository) Create(ctx context.Context, build domain.Build) (domain.Build, error) {
+	if repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
 	const query = `
 		WITH observed_build_number AS (
 			UPDATE jobs
@@ -113,7 +116,21 @@ func (r *BuildRepository) Create(ctx context.Context, build domain.Build) (domai
 		return domain.Build{}, identityErr
 	}
 
-	build, err := scanBuild(r.db.QueryRowContext(
+	queryRow := r.db.QueryRowContext
+	var tx *sql.Tx
+	if build.JobID != nil && build.RerunOfBuildID == nil {
+		var beginErr error
+		tx, beginErr = r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if beginErr != nil {
+			return domain.Build{}, beginErr
+		}
+		defer func() { _ = tx.Rollback() }()
+		if bindingErr := lockURLOnlyBuildJob(ctx, tx, build); bindingErr != nil {
+			return domain.Build{}, bindingErr
+		}
+		queryRow = tx.QueryRowContext
+	}
+	build, err := scanBuild(queryRow(
 		ctx,
 		query,
 		build.ID,
@@ -176,6 +193,11 @@ func (r *BuildRepository) Create(ctx context.Context, build domain.Build) (domai
 	if err != nil {
 		return domain.Build{}, err
 	}
+	if tx != nil {
+		if commitErr := tx.Commit(); commitErr != nil {
+			return domain.Build{}, commitErr
+		}
+	}
 
 	return build, nil
 }
@@ -208,6 +230,9 @@ func (r *BuildRepository) SetApplicationVersionIfUnset(ctx context.Context, id s
 }
 
 func (r *BuildRepository) CreateQueuedBuild(ctx context.Context, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
+	if build.RerunOfBuildID == nil && repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Build{}, err
@@ -224,6 +249,9 @@ func (r *BuildRepository) CreateQueuedBuild(ctx context.Context, build domain.Bu
 }
 
 func (r *BuildRepository) CreateQueuedPlan(ctx context.Context, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
+	if build.RerunOfBuildID == nil && repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Build{}, err
@@ -278,6 +306,9 @@ func appendReplayAudit(ctx context.Context, tx *sql.Tx, created domain.Build, jo
 }
 
 func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
+	if bindingErr := lockURLOnlyBuildJob(ctx, tx, build); bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
 	var err error
 	const createQuery = `
 		WITH observed_build_number AS (
@@ -321,6 +352,21 @@ func insertQueuedBuild(ctx context.Context, tx *sql.Tx, build domain.Build, step
 	}
 
 	return build, nil
+}
+
+func lockURLOnlyBuildJob(ctx context.Context, tx *sql.Tx, build domain.Build) error {
+	if build.JobID == nil || build.RerunOfBuildID != nil || repository.HasSCMBuildIdentity(build) {
+		return nil
+	}
+	var registered bool
+	readErr := tx.QueryRowContext(ctx, `SELECT repository_id IS NOT NULL FROM jobs WHERE id=$1 FOR NO KEY UPDATE`, *build.JobID).Scan(&registered)
+	if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
+		return readErr
+	}
+	if registered {
+		return repository.ErrSCMBindingChanged
+	}
+	return nil
 }
 
 func (r *BuildRepository) ListQueue(ctx context.Context, params repository.QueueListParams) (entries []domain.QueueEntry, err error) {

@@ -19,6 +19,7 @@ import (
 type BuildRepository struct {
 	mu                  sync.RWMutex
 	executionJobs       atomic.Pointer[ExecutionJobRepository]
+	jobDefinitions      atomic.Pointer[JobRepository]
 	builds              map[string]domain.Build
 	notificationPlans   map[string]bool
 	buildSteps          map[string][]domain.BuildStep
@@ -38,12 +39,28 @@ func NewQueuedPlanRepository(builds *BuildRepository, jobs *ExecutionJobReposito
 }
 
 func (r *QueuedPlanRepository) CreateQueuedPlan(_ context.Context, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
+	if build.RerunOfBuildID == nil && repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	unlock, bindingErr := r.lockURLOnlyBuildJob(build)
+	if bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
+	defer unlock()
+	return r.createQueuedPlan(build, steps, jobs, outputs)
+}
+
+func (r *QueuedPlanRepository) createQueuedPlan(build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
 	r.jobs.mu.Lock()
 	defer r.jobs.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.outputs.mu.Lock()
 	defer r.outputs.mu.Unlock()
+	return r.createQueuedPlanLocked(build, steps, jobs, outputs)
+}
+
+func (r *QueuedPlanRepository) createQueuedPlanLocked(build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
 	if _, exists := r.builds[build.ID]; build.ID == "" || exists {
 		return domain.Build{}, errors.New("invalid build in queued execution plan")
 	}
@@ -96,6 +113,14 @@ func NewBuildRepository() *BuildRepository {
 }
 
 func (r *BuildRepository) Create(_ context.Context, build domain.Build) (domain.Build, error) {
+	if repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	unlock, bindingErr := r.lockURLOnlyBuildJob(build)
+	if bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
+	defer unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -105,7 +130,6 @@ func (r *BuildRepository) Create(_ context.Context, build domain.Build) (domain.
 	if build.AttemptNumber <= 0 {
 		build.AttemptNumber = 1
 	}
-	r.assignBuildNumberLocked(&build)
 	build.Priority = domain.NormalizePriority(build.Priority)
 	build.Trigger = domain.NormalizeBuildTrigger(build.Trigger)
 	build = domain.NormalizeBuildMetadata(build)
@@ -113,6 +137,7 @@ func (r *BuildRepository) Create(_ context.Context, build domain.Build) (domain.
 		return domain.Build{}, err
 	}
 
+	r.assignBuildNumberLocked(&build)
 	r.storeBuildLocked(build)
 	return cloneBuildApplicationVersion(build), nil
 }
@@ -183,9 +208,30 @@ func (r *BuildRepository) CancelBuildIncludesExecutionJobs() bool {
 }
 
 func (r *BuildRepository) CreateQueuedBuild(_ context.Context, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
+	if build.RerunOfBuildID == nil && repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	unlock, bindingErr := r.lockURLOnlyBuildJob(build)
+	if bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
+	defer unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.createQueuedBuildLocked(build, steps)
+}
+
+func (r *BuildRepository) lockURLOnlyBuildJob(build domain.Build) (func(), error) {
+	definitions := r.jobDefinitions.Load()
+	if definitions == nil || build.JobID == nil || build.RerunOfBuildID != nil {
+		return func() {}, nil
+	}
+	definitions.mu.RLock()
+	if definitions.jobs[*build.JobID].RepositoryID != nil {
+		definitions.mu.RUnlock()
+		return nil, repository.ErrSCMBindingChanged
+	}
+	return definitions.mu.RUnlock, nil
 }
 
 func (r *BuildRepository) createQueuedBuildLocked(build domain.Build, steps []domain.BuildStep) (domain.Build, error) {

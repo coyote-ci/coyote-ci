@@ -20,6 +20,7 @@ type ArtifactBuildPlan struct {
 	Jobs              []domain.ExecutionJob
 	Outputs           []domain.ExecutionJobOutput
 	ConsumerUpdatedAt time.Time
+	SCMAdmission      *SCMJobBuildAdmission
 }
 
 func (plan ArtifactBuildPlan) Matches(delivery domain.ArtifactTriggerDelivery, claim time.Time) bool {

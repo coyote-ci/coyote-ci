@@ -2,6 +2,7 @@ package build
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -46,6 +47,9 @@ type QueueBuildCustomStepInput struct {
 }
 
 func (s *BuildService) CreateBuild(ctx context.Context, input CreateBuildInput) (domain.Build, error) {
+	if input.RepositoryIdentity != nil {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
 	if input.ProjectID == "" {
 		return domain.Build{}, ErrProjectIDRequired
 	}
@@ -73,9 +77,6 @@ func (s *BuildService) CreateBuild(ctx context.Context, input CreateBuildInput) 
 		CommitSHA:        buildSourceCommitSHA(sourceSpec),
 		Trigger:          toDomainBuildTrigger(input.Trigger),
 		ImageSourceKind:  domain.ImageSourceKindExternal,
-	}
-	if identityErr := applyBuildRepositoryIdentity(&build, input.RepositoryIdentity); identityErr != nil {
-		return domain.Build{}, identityErr
 	}
 	build = domain.NormalizeBuildMetadata(build)
 	if triggerErr := build.Trigger.Validate(); triggerErr != nil {
@@ -147,8 +148,9 @@ func logBuildPlanningFailure(buildID string) {
 	)
 }
 
-// CreatePipelineBuildInput is the service-level input for creating a build from pipeline YAML.
-type InitialJobBuildWriter func(context.Context, repository.InitialJobBuildPlan) (domain.Build, error)
+var ErrSCMBuildPlanWriterRequired = errors.New("registered SCM builds require authorized atomic plan admission")
+
+type JobBuildPlanWriter func(context.Context, repository.InitialJobBuildPlan) (domain.Build, error)
 
 type CreatePipelineBuildInput struct {
 	ProjectID          string
@@ -159,12 +161,15 @@ type CreatePipelineBuildInput struct {
 	Source             *CreateBuildSourceInput
 	Trigger            *CreateBuildTriggerInput
 	RepositoryIdentity *domain.RepositoryIdentitySnapshot
-	PersistInitialJob  InitialJobBuildWriter
+	PersistJobBuild    JobBuildPlanWriter
 }
 
 // CreateBuildFromPipeline parses, validates, and resolves pipeline YAML, then creates
 // a queued build with canonical build steps. The raw YAML is snapshot-persisted on the build.
 func (s *BuildService) CreateBuildFromPipeline(ctx context.Context, input CreatePipelineBuildInput) (domain.Build, error) {
+	if admissionErr := validateSCMPlanWriter(input.RepositoryIdentity, input.Trigger, input.PersistJobBuild); admissionErr != nil {
+		return domain.Build{}, admissionErr
+	}
 	if input.ProjectID == "" {
 		return domain.Build{}, ErrProjectIDRequired
 	}
@@ -236,10 +241,10 @@ func (s *BuildService) CreateBuildFromPipeline(ctx context.Context, input Create
 		return domain.Build{}, triggerErr
 	}
 
-	return s.persistPipelineBuild(ctx, build, steps, input.Trigger, input.PersistInitialJob)
+	return s.persistPipelineBuild(ctx, build, steps, input.Trigger, input.PersistJobBuild)
 }
 
-func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Build, steps []domain.BuildStep, trigger *CreateBuildTriggerInput, persistInitialJob InitialJobBuildWriter) (domain.Build, error) {
+func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Build, steps []domain.BuildStep, trigger *CreateBuildTriggerInput, persistJobBuild JobBuildPlanWriter) (domain.Build, error) {
 	profiled := false
 	for index := range steps {
 		step := &steps[index]
@@ -258,7 +263,7 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 	}
 	writer, atomic := s.buildRepo.(queuedPlanWriter)
 	artifactAdmission := trigger != nil && trigger.PersistArtifactBuild != nil
-	if persistInitialJob != nil || artifactAdmission || (atomic && s.executionJobRepo != nil && s.executionOutputRepo != nil) {
+	if persistJobBuild != nil || artifactAdmission || (atomic && s.executionJobRepo != nil && s.executionOutputRepo != nil) {
 		jobs, err := s.executionPlanner.Plan(build, steps, s.resolveExecutionImage(build))
 		if err != nil {
 			return domain.Build{}, err
@@ -268,8 +273,8 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 			return domain.Build{}, err
 		}
 		var created domain.Build
-		if persistInitialJob != nil {
-			created, err = persistInitialJob(ctx, repository.InitialJobBuildPlan{Build: build, Steps: steps, Jobs: jobs, Outputs: outputs})
+		if persistJobBuild != nil {
+			created, err = persistJobBuild(ctx, repository.InitialJobBuildPlan{Build: build, Steps: steps, Jobs: jobs, Outputs: outputs})
 		} else if artifactAdmission {
 			created, err = trigger.PersistArtifactBuild(ctx, repository.ArtifactBuildPlan{Build: build, Steps: steps, Jobs: jobs, Outputs: outputs})
 		} else {
@@ -295,6 +300,19 @@ func (s *BuildService) persistPipelineBuild(ctx context.Context, build domain.Bu
 	}
 	s.notifySCMBuildStatus(ctx, queuedBuild)
 	return queuedBuild, nil
+}
+
+func validateSCMPlanWriter(identity *domain.RepositoryIdentitySnapshot, trigger *CreateBuildTriggerInput, persistJobBuild JobBuildPlanWriter) error {
+	if identity == nil {
+		return nil
+	}
+	if identity.Validate() != nil {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	if persistJobBuild == nil && (trigger == nil || trigger.PersistArtifactBuild == nil) {
+		return ErrSCMBuildPlanWriterRequired
+	}
+	return nil
 }
 
 func applyBuildRepositoryIdentity(build *domain.Build, snapshot *domain.RepositoryIdentitySnapshot) error {

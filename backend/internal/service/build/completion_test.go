@@ -18,7 +18,9 @@ import (
 func newMemoryCompletionBuildRepository(t *testing.T, build domain.Build, steps []domain.BuildStep) *memoryrepo.BuildRepository {
 	t.Helper()
 	repo := memoryrepo.NewBuildRepository()
-	if _, createErr := repo.CreateQueuedBuild(context.Background(), build, steps); createErr != nil {
+	if repository.HasSCMBuildIdentity(build) {
+		seedSCMStatusBuild(t, repo, build, steps)
+	} else if _, createErr := repo.CreateQueuedBuild(context.Background(), build, steps); createErr != nil {
 		t.Fatal(createErr)
 	}
 	if _, updateErr := repo.UpdateStatus(context.Background(), build.ID, domain.BuildStatusRunning, nil); updateErr != nil {

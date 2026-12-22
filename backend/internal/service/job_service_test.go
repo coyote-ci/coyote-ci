@@ -368,8 +368,56 @@ func TestJobService_CreateAndUpdateWithRegisteredRepository(t *testing.T) {
 	}
 	initial := createBinding
 	initial.Enabled = boolPtr(true)
-	if _, initialErr := jobService.CreateJob(ctx, initial); initialErr != nil {
+	initialJob, initialErr := jobService.CreateJob(ctx, initial)
+	if initialErr != nil {
 		t.Fatalf("create registered job and initial plan: %v", initialErr)
+	}
+	if revokeErr := connections.RevokeProjectAudited(ctx, projectID, first.Connection.ID, time.Now().UTC()); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	if _, denied := jobService.RunJobNow(ctx, initialJob.ID, nil); !errors.Is(denied, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("manual run after revocation: %v", denied)
+	}
+	grant(first.Connection.ID)
+	if run, runErr := jobService.RunJobNow(t.Context(), initialJob.ID, nil); runErr != nil || run.BuildNumber != 2 || run.SCMConnectionID == nil || *run.SCMConnectionID != first.Connection.ID {
+		t.Fatalf("granted run after revocation: build=%+v err=%v", run, runErr)
+	}
+	path := ".coyote/pipeline.yml"
+	probe := initialJob
+	probe.ID, probe.ProjectID, probe.PipelineYAML, probe.PipelinePath = uuid.NewString(), otherProjectID, "", &path
+	if _, seedErr := jobRepo.Create(ctx, probe); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	if _, runErr := jobService.RunJobNow(ctx, probe.ID, nil); !errors.Is(runErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("repo-backed run used another project's grant: %v", runErr)
+	}
+	probe.ID, probe.ProjectID = uuid.NewString(), projectID
+	if _, seedErr := jobRepo.Create(ctx, probe); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	if _, runErr := jobService.RunJobNow(ctx, probe.ID, nil); !errors.Is(runErr, buildsvc.ErrRepoFetcherNotConfigured) {
+		t.Fatalf("granted repo-backed run did not reach planning: %v", runErr)
+	}
+	withoutAtomicWriter := NewJobService(struct{ repository.JobRepository }{jobRepo}, buildService).
+		WithSCMRepositoryRegistrationRepository(registeredRepo).WithSCMProjectAccess(connections)
+	if _, runErr := withoutAtomicWriter.RunJobNow(ctx, probe.ID, nil); !errors.Is(runErr, buildsvc.ErrSCMBuildPlanWriterRequired) {
+		t.Fatalf("missing atomic writer did not short-circuit repository planning: %v", runErr)
+	}
+	if _, disableErr := connections.SetEnabled(ctx, first.Connection.ID, false, time.Now()); disableErr != nil {
+		t.Fatal(disableErr)
+	}
+	if _, runErr := jobService.RunJobNow(ctx, probe.ID, nil); !errors.Is(runErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("disabled connection did not short-circuit repository planning: %v", runErr)
+	}
+	if _, enableErr := connections.SetEnabled(ctx, first.Connection.ID, true, time.Now()); enableErr != nil {
+		t.Fatal(enableErr)
+	}
+	probe.RepositoryID, probe.RepositoryURL = &disabled.ID, disabled.CloneURL
+	if _, updateErr := jobRepo.Update(ctx, probe); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if _, runErr := jobService.RunJobNow(ctx, probe.ID, nil); !errors.Is(runErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("disabled registration did not short-circuit repository planning: %v", runErr)
 	}
 
 	mappedJob, err := jobService.CreateJob(ctx, CreateJobInput{
@@ -944,6 +992,89 @@ func publishAndProcessTestArtifact(ctx context.Context, svc *JobService, builds 
 	}
 	_, err = svc.processArtifactDelivery(ctx, delivery)
 	return err
+}
+
+func TestJobService_RegisteredArtifactAdmission(t *testing.T) {
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	jobs := memory.NewJobRepository()
+	builds := memory.NewBuildRepository()
+	registrations := memory.NewSCMRepositoryRegistrationRepository()
+	connections, ids, project := webhookFixtureSCM(t, jobs, builds, registrations)
+	executionJobs := memory.NewExecutionJobRepository()
+	outputs := memory.NewExecutionJobOutputRepository()
+	deliveries := memory.NewArtifactBuildDeliveryRepository(jobs, builds, executionJobs, outputs)
+	buildService := buildsvc.NewBuildService(builds, nil, nil)
+	svc := NewJobService(jobs, buildService).WithArtifactTriggerDeliveryRepository(deliveries).
+		WithSCMRepositoryRegistrationRepository(registrations).WithSCMProjectAccess(connections)
+	now := time.Now().UTC()
+	registration, registerErr := registrations.Create(ctx, domain.SCMRepositoryRegistration{
+		ID: uuid.NewString(), ConnectionID: ids["connection-a"], ProviderRepositoryID: "123", Owner: "octo", Name: "consumer",
+		FullName: "octo/consumer", CloneURL: "https://github.com/octo/consumer.git", WebURL: "https://github.com/octo/consumer",
+		CreatedAt: now, UpdatedAt: now, MetadataRefreshedAt: now,
+	})
+	if registerErr != nil {
+		t.Fatal(registerErr)
+	}
+	upstream, producerErr := jobs.Create(ctx, domain.Job{ID: uuid.NewString(), ProjectID: project, Enabled: true})
+	if producerErr != nil {
+		t.Fatal(producerErr)
+	}
+	consumer, consumerErr := jobs.Create(ctx, domain.Job{
+		ID: uuid.NewString(), ProjectID: project, Enabled: true, UpdatedAt: now,
+		RepositoryID: &registration.ID, RepositoryURL: registration.CloneURL, DefaultRef: "main",
+		PipelineYAML:     "version: 1\nsteps:\n  - name: consume\n    run: make\nartifacts:\n  paths: [out]\n",
+		ArtifactTriggers: []domain.JobArtifactTrigger{{ProducerJobID: upstream.ID, Path: "package"}},
+	})
+	if consumerErr != nil {
+		t.Fatal(consumerErr)
+	}
+	producer, buildErr := builds.CreateQueuedBuild(ctx, domain.Build{ID: uuid.NewString(), ProjectID: project, JobID: &upstream.ID, CreatedAt: now}, nil)
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
+	revoke := func() {
+		t.Helper()
+		if revokeErr := connections.RevokeProjectAudited(ctx, project, registration.ConnectionID, time.Now()); revokeErr != nil {
+			t.Fatal(revokeErr)
+		}
+	}
+	revoke()
+	artifact := domain.BuildArtifact{ID: uuid.NewString(), BuildID: producer.ID, LogicalPath: "package"}
+	if processErr := publishAndProcessTestArtifact(ctx, svc, builds, deliveries, consumer.ID, artifact); !errors.Is(processErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("artifact admitted without the consumer grant: %v", processErr)
+	}
+	failed, getErr := deliveries.GetByArtifactIDAndConsumerJobID(ctx, artifact.ID, consumer.ID)
+	if getErr != nil || failed.Status != domain.ArtifactTriggerDeliveryStatusFailed || failed.QueuedBuildID != nil ||
+		failed.ErrorMessage == nil || *failed.ErrorMessage != repository.ErrSCMProjectAccessDenied.Error() {
+		t.Fatalf("expected sanitized unlinked failure: %+v %v", failed, getErr)
+	}
+	if _, retryErr := svc.RetryArtifactTriggerDelivery(ctx, failed.ID); !errors.Is(retryErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("retry without a grant: %v", retryErr)
+	}
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: project, ConnectionID: registration.ConnectionID, CreatedAt: time.Now()}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	if cursor, pageErr := svc.recoverArtifactPage(ctx, "", 10); pageErr != nil || cursor != "" {
+		t.Fatalf("regrant replayed a failed obligation: %s %v", cursor, pageErr)
+	}
+	result, retryErr := svc.RetryArtifactTriggerDelivery(ctx, failed.ID)
+	if retryErr != nil || result.Result != "retried" || result.View.Delivery.QueuedBuildID == nil {
+		t.Fatalf("explicit retry after regrant: %+v %v", result, retryErr)
+	}
+	buildID := *result.View.Delivery.QueuedBuildID
+	revoke()
+	result, retryErr = svc.RetryArtifactTriggerDelivery(ctx, failed.ID)
+	if retryErr != nil || result.Result != "already_satisfied" || result.View.Delivery.QueuedBuildID == nil || *result.View.Delivery.QueuedBuildID != buildID {
+		t.Fatalf("revocation affected a linked delivery: %+v %v", result, retryErr)
+	}
+	admitted, listErr := buildService.ListBuildsByJobID(ctx, consumer.ID)
+	if listErr != nil || len(admitted) != 1 || admitted[0].BuildNumber != 1 || admitted[0].RegisteredRepositoryID == nil ||
+		*admitted[0].RegisteredRepositoryID != registration.ID {
+		t.Fatalf("unexpected consumer builds after retry: %+v %v", admitted, listErr)
+	}
+	if declared, outputErr := outputs.ListByBuildID(ctx, buildID); outputErr != nil || len(declared) != 1 {
+		t.Fatalf("missing atomic output: %+v %v", declared, outputErr)
+	}
 }
 
 func TestJobService_RecoverArtifactTriggers_QueuesManagedImageConfiguredRepoJob(t *testing.T) {
@@ -2649,18 +2780,44 @@ func TestJobService_TriggerWebhookEvent_DeletePushIgnored(t *testing.T) {
 	}
 }
 
+func webhookFixtureSCM(t *testing.T, jobs *memory.JobRepository, builds *memory.BuildRepository, registrations *memory.SCMRepositoryRegistrationRepository) (*memory.SCMConnectionRepository, map[string]string, string) {
+	t.Helper()
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	projects := memory.NewProjectRepository(jobs)
+	projectID := uuid.NewString()
+	if _, projectErr := projects.Create(ctx, domain.Project{ID: projectID, Slug: "project-1"}); projectErr != nil {
+		t.Fatal(projectErr)
+	}
+	connections := memory.NewSCMConnectionRepository().WithGrantProjects(projects)
+	admin := NewSCMAdminService(connections, registrations)
+	ids := map[string]string{
+		"connection-a": createSCMInstallationConnection(t, admin, "first", "100").Connection.ID,
+		"connection-b": createSCMInstallationConnection(t, admin, "second", "200").Connection.ID,
+	}
+	for _, connectionID := range ids {
+		if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: projectID, ConnectionID: connectionID, CreatedAt: time.Now().UTC()}); grantErr != nil {
+			t.Fatal(grantErr)
+		}
+	}
+	jobs.WithSCMBindings(connections, registrations, memory.NewQueuedPlanRepository(builds, memory.NewExecutionJobRepository(), memory.NewExecutionJobOutputRepository()))
+	return connections, ids, projectID
+}
+
 func TestJobService_TriggerWebhookEvent_UsesRegisteredRepositoryIdentity(t *testing.T) {
 	ctx := context.Background()
 	jobRepo := &urlLookupDetectingJobRepo{JobRepository: memory.NewJobRepository()}
 	registeredRepo := memory.NewSCMRepositoryRegistrationRepository()
 	buildRepo := memory.NewBuildRepository()
 	buildService := buildsvc.NewBuildService(buildRepo, nil, nil)
-	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo)
+	connections, connectionIDs, projectID := webhookFixtureSCM(t, jobRepo.JobRepository, buildRepo, registeredRepo)
+	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo).WithSCMProjectAccess(connections)
 	now := time.Now().UTC()
+	repositoryIDs := map[string]string{"repo-a": uuid.NewString(), "repo-b": uuid.NewString()}
 	for _, registration := range []domain.SCMRepositoryRegistration{
 		{ID: "repo-a", ConnectionID: "connection-a", ProviderRepositoryID: "1001", Owner: "same", Name: "repository", FullName: "same/repository", CloneURL: "https://github.com/same/repository.git", WebURL: "https://github.com/same/repository", MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now},
 		{ID: "repo-b", ConnectionID: "connection-b", ProviderRepositoryID: "1001", Owner: "same", Name: "repository", FullName: "same/repository", CloneURL: "https://github.com/same/repository.git", WebURL: "https://github.com/same/repository", MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now},
 	} {
+		registration.ID, registration.ConnectionID = repositoryIDs[registration.ID], connectionIDs[registration.ConnectionID]
 		if _, err := registeredRepo.Create(ctx, registration); err != nil {
 			t.Fatalf("create registration %s: %v", registration.ID, err)
 		}
@@ -2669,14 +2826,21 @@ func TestJobService_TriggerWebhookEvent_UsesRegisteredRepositoryIdentity(t *test
 		{ID: "job-a-1", ProjectID: "project-1", Name: "a-1", RepositoryID: strPtr("repo-a"), RepositoryURL: "https://github.com/old/name.git", PushEnabled: true, Enabled: true, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo a1\n", CreatedAt: now, UpdatedAt: now},
 		{ID: "job-a-2", ProjectID: "project-1", Name: "a-2", RepositoryID: strPtr("repo-a"), RepositoryURL: "https://github.com/old/name.git", PushEnabled: true, Enabled: true, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo a2\n", CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second)},
 		{ID: "job-b", ProjectID: "project-1", Name: "b", RepositoryID: strPtr("repo-b"), RepositoryURL: "https://github.com/old/name.git", PushEnabled: true, Enabled: true, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo b\n", CreatedAt: now.Add(2 * time.Second), UpdatedAt: now.Add(2 * time.Second)},
+		{ID: "job-ungranted", ProjectID: "other-project", Name: "ungranted", RepositoryID: strPtr("repo-a"), PushEnabled: true, Enabled: true, CreatedAt: now.Add(3 * time.Second), UpdatedAt: now},
 		{ID: "job-unmapped", ProjectID: "project-1", Name: "unmapped", RepositoryURL: "https://github.com/old/name.git", PushEnabled: true, Enabled: true, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo unmapped\n", CreatedAt: now.Add(3 * time.Second), UpdatedAt: now.Add(3 * time.Second)},
 	} {
+		if job.RepositoryID != nil {
+			job.RepositoryID, job.RepositoryURL = strPtr(repositoryIDs[*job.RepositoryID]), "https://github.com/same/repository.git"
+		}
+		if job.ProjectID == "project-1" {
+			job.ProjectID = projectID
+		}
 		if _, err := jobRepo.Create(ctx, job); err != nil {
 			t.Fatalf("create job %s: %v", job.ID, err)
 		}
 	}
 
-	input := webhooksvc.WebhookTriggerInput{ConnectionID: "connection-a", SCMProvider: "github", EventType: "push", ProviderRepositoryID: "1001", RepositoryOwner: "renamed", RepositoryName: "transferred", RepositoryURL: "https://github.com/renamed/transferred.git", RawRef: "refs/heads/main", CommitSHA: "abc123"}
+	input := webhooksvc.WebhookTriggerInput{ConnectionID: connectionIDs["connection-a"], SCMProvider: "github", EventType: "push", ProviderRepositoryID: "1001", RepositoryOwner: "renamed", RepositoryName: "transferred", RepositoryURL: "https://github.com/renamed/transferred.git", RawRef: "refs/heads/main", CommitSHA: "abc123"}
 	result, triggerErr := jobService.TriggerWebhookEvent(ctx, input)
 	if triggerErr != nil {
 		t.Fatalf("trigger connection-a webhook: %v", triggerErr)
@@ -2685,12 +2849,23 @@ func TestJobService_TriggerWebhookEvent_UsesRegisteredRepositoryIdentity(t *test
 		t.Fatalf("expected only connection-a mapped jobs, got %+v", result.Builds)
 	}
 	for _, triggered := range result.Builds {
-		if triggered.Build.RegisteredRepositoryID == nil || *triggered.Build.RegisteredRepositoryID != "repo-a" || triggered.Build.SCMConnectionID == nil || *triggered.Build.SCMConnectionID != "connection-a" || triggered.Build.ProviderRepositoryID == nil || *triggered.Build.ProviderRepositoryID != "1001" {
+		if triggered.Build.RegisteredRepositoryID == nil || *triggered.Build.RegisteredRepositoryID != repositoryIDs["repo-a"] || triggered.Build.SCMConnectionID == nil || *triggered.Build.SCMConnectionID != input.ConnectionID || triggered.Build.ProviderRepositoryID == nil || *triggered.Build.ProviderRepositoryID != "1001" {
 			t.Fatalf("expected build identity snapshot for %s, got %+v", triggered.Job.ID, triggered.Build)
 		}
 	}
 
-	input.ConnectionID = "connection-b"
+	auditCtx := domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	if revokeErr := connections.RevokeProjectAudited(auditCtx, projectID, input.ConnectionID, now); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	if denied, denyErr := jobService.TriggerWebhookEvent(ctx, input); denyErr != nil || len(denied.Builds) != 0 || denied.Diagnostics.Outcome != webhooksvc.TriggerNoEligibleJobs {
+		t.Fatalf("expected terminal no-op after revoke: %+v, %v", denied, denyErr)
+	}
+	legacy := NewJobService(jobRepo.JobRepository, buildService)
+	if legacyResult, legacyErr := legacy.TriggerPushEvent(ctx, PushEventInput{RepositoryURL: "https://github.com/same/repository.git", Ref: "main", CommitSHA: "abc123"}); legacyErr != nil || legacyResult.MatchedJobs != 0 {
+		t.Fatalf("legacy URL push matched registered jobs: %+v, %v", legacyResult, legacyErr)
+	}
+	input.ConnectionID = connectionIDs["connection-b"]
 	result, triggerErr = jobService.TriggerWebhookEvent(ctx, input)
 	if triggerErr != nil {
 		t.Fatalf("trigger connection-b webhook: %v", triggerErr)
@@ -2707,13 +2882,17 @@ func TestJobService_TriggerWebhookEvent_PullRequestSelectionAndSnapshot(t *testi
 	ctx := context.Background()
 	jobRepo := memory.NewJobRepository()
 	registeredRepo := memory.NewSCMRepositoryRegistrationRepository()
-	buildService := buildsvc.NewBuildService(memory.NewBuildRepository(), nil, nil)
-	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo)
+	buildRepo := memory.NewBuildRepository()
+	buildService := buildsvc.NewBuildService(buildRepo, nil, nil)
+	connections, connectionIDs, projectID := webhookFixtureSCM(t, jobRepo, buildRepo, registeredRepo)
+	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo).WithSCMProjectAccess(connections)
 	now := time.Now().UTC()
+	repositoryIDs := map[string]string{"repo-a": uuid.NewString(), "repo-b": uuid.NewString()}
 	for _, registration := range []domain.SCMRepositoryRegistration{
 		{ID: "repo-a", ConnectionID: "connection-a", ProviderRepositoryID: "1001", Owner: "same", Name: "repository", FullName: "same/repository", CloneURL: "https://github.com/same/repository.git", WebURL: "https://github.com/same/repository", MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now},
 		{ID: "repo-b", ConnectionID: "connection-b", ProviderRepositoryID: "1001", Owner: "same", Name: "repository", FullName: "same/repository", CloneURL: "https://github.com/same/repository.git", WebURL: "https://github.com/same/repository", MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now},
 	} {
+		registration.ID, registration.ConnectionID = repositoryIDs[registration.ID], connectionIDs[registration.ConnectionID]
 		if _, err := registeredRepo.Create(ctx, registration); err != nil {
 			t.Fatalf("create registration %s: %v", registration.ID, err)
 		}
@@ -2723,12 +2902,14 @@ func TestJobService_TriggerWebhookEvent_PullRequestSelectionAndSnapshot(t *testi
 		{ID: "pr-disabled", ProjectID: "project-1", Name: "pr disabled", RepositoryID: strPtr("repo-a"), RepositoryURL: "https://github.com/same/repository.git", PullRequestEnabled: false, Enabled: true, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo disabled\n", CreatedAt: now, UpdatedAt: now},
 		{ID: "push-only", ProjectID: "project-1", Name: "push only", RepositoryID: strPtr("repo-a"), RepositoryURL: "https://github.com/same/repository.git", PushEnabled: true, Enabled: true, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo push\n", CreatedAt: now, UpdatedAt: now},
 	} {
+		job.RepositoryID = strPtr(repositoryIDs[*job.RepositoryID])
+		job.ProjectID = projectID
 		if _, err := jobRepo.Create(ctx, job); err != nil {
 			t.Fatalf("create job %s: %v", job.ID, err)
 		}
 	}
 
-	input := webhooksvc.WebhookTriggerInput{ConnectionID: "connection-a", SCMProvider: "github", EventType: "pull_request", ProviderRepositoryID: "1001", RepositoryOwner: "same", RepositoryName: "repository", RepositoryURL: "https://github.com/same/repository.git", RawRef: "refs/heads/feature/pr-42", CommitSHA: "head-sha"}
+	input := webhooksvc.WebhookTriggerInput{ConnectionID: connectionIDs["connection-a"], SCMProvider: "github", EventType: "pull_request", ProviderRepositoryID: "1001", RepositoryOwner: "same", RepositoryName: "repository", RepositoryURL: "https://github.com/same/repository.git", RawRef: "refs/heads/feature/pr-42", CommitSHA: "head-sha"}
 	result, triggerErr := jobService.TriggerWebhookEvent(ctx, input)
 	if triggerErr != nil {
 		t.Fatalf("trigger pull request webhook: %v", triggerErr)
@@ -2740,11 +2921,11 @@ func TestJobService_TriggerWebhookEvent_PullRequestSelectionAndSnapshot(t *testi
 	if build.CommitSHA == nil || *build.CommitSHA != "head-sha" || build.SourceSHA == nil || *build.SourceSHA != "head-sha" {
 		t.Fatalf("expected pull request head SHA to be persisted, got %+v", build)
 	}
-	if build.RegisteredRepositoryID == nil || *build.RegisteredRepositoryID != "repo-a" || build.SCMConnectionID == nil || *build.SCMConnectionID != "connection-a" || build.ProviderRepositoryID == nil || *build.ProviderRepositoryID != "1001" {
+	if build.RegisteredRepositoryID == nil || *build.RegisteredRepositoryID != repositoryIDs["repo-a"] || build.SCMConnectionID == nil || *build.SCMConnectionID != input.ConnectionID || build.ProviderRepositoryID == nil || *build.ProviderRepositoryID != "1001" {
 		t.Fatalf("expected connection-a repository identity snapshot, got %+v", build)
 	}
 
-	input.ConnectionID = "connection-b"
+	input.ConnectionID = connectionIDs["connection-b"]
 	result, triggerErr = jobService.TriggerWebhookEvent(ctx, input)
 	if triggerErr != nil {
 		t.Fatalf("trigger isolated pull request webhook: %v", triggerErr)
@@ -2763,8 +2944,8 @@ func TestJobServiceBuildRepositoryIdentityValidation(t *testing.T) {
 
 	repositoryID := "repository-1"
 	_, err = jobService.buildRepositoryIdentity(context.Background(), domain.Job{RepositoryID: &repositoryID})
-	if !errors.Is(err, ErrJobRegisteredRepositoryStoreNotConfigured) {
-		t.Fatalf("expected missing registration repository error, got %v", err)
+	if !errors.Is(err, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("expected invalid repository identity denial, got %v", err)
 	}
 }
 
@@ -2772,14 +2953,18 @@ func TestJobService_TriggerWebhookEvent_RegisteredRepositoryNoOpsAndFilters(t *t
 	ctx := context.Background()
 	jobRepo := memory.NewJobRepository()
 	registeredRepo := memory.NewSCMRepositoryRegistrationRepository()
-	buildService := buildsvc.NewBuildService(memory.NewBuildRepository(), nil, nil)
-	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo)
+	buildRepo := memory.NewBuildRepository()
+	buildService := buildsvc.NewBuildService(buildRepo, nil, nil)
+	connections, connectionIDs, projectID := webhookFixtureSCM(t, jobRepo, buildRepo, registeredRepo)
+	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo).WithSCMProjectAccess(connections)
 	now := time.Now().UTC()
+	repositoryIDs := map[string]string{"repo-disabled": uuid.NewString(), "repo-archived": uuid.NewString(), "repo-tags": uuid.NewString()}
 	for _, registration := range []domain.SCMRepositoryRegistration{
 		{ID: "repo-disabled", ConnectionID: "connection-a", ProviderRepositoryID: "1001", Owner: "owner", Name: "disabled", FullName: "owner/disabled", CloneURL: "https://github.com/owner/disabled.git", WebURL: "https://github.com/owner/disabled", Disabled: true, MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now},
 		{ID: "repo-archived", ConnectionID: "connection-a", ProviderRepositoryID: "1002", Owner: "owner", Name: "archived", FullName: "owner/archived", CloneURL: "https://github.com/owner/archived.git", WebURL: "https://github.com/owner/archived", Archived: true, MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now},
 		{ID: "repo-tags", ConnectionID: "connection-a", ProviderRepositoryID: "1003", Owner: "owner", Name: "tags", FullName: "owner/tags", CloneURL: "https://github.com/owner/tags.git", WebURL: "https://github.com/owner/tags", MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now},
 	} {
+		registration.ID, registration.ConnectionID = repositoryIDs[registration.ID], connectionIDs[registration.ConnectionID]
 		if _, err := registeredRepo.Create(ctx, registration); err != nil {
 			t.Fatalf("create registration %s: %v", registration.ID, err)
 		}
@@ -2789,6 +2974,8 @@ func TestJobService_TriggerWebhookEvent_RegisteredRepositoryNoOpsAndFilters(t *t
 		{ID: "job-archived-repository", ProjectID: "project-1", Name: "archived", RepositoryID: strPtr("repo-archived"), RepositoryURL: "https://github.com/owner/archived.git", PushEnabled: true, Enabled: true, TriggerMode: domain.JobTriggerModeBranches, BranchAllowlist: []string{"main"}, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo archived\n", CreatedAt: now, UpdatedAt: now},
 		{ID: "job-tags-repository", ProjectID: "project-1", Name: "tags", RepositoryID: strPtr("repo-tags"), RepositoryURL: "https://github.com/owner/tags.git", PushEnabled: true, Enabled: true, TriggerMode: domain.JobTriggerModeTags, TagAllowlist: []string{"v*"}, PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo tags\n", CreatedAt: now, UpdatedAt: now},
 	} {
+		job.RepositoryID = strPtr(repositoryIDs[*job.RepositoryID])
+		job.ProjectID = projectID
 		if _, err := jobRepo.Create(ctx, job); err != nil {
 			t.Fatalf("create job %s: %v", job.ID, err)
 		}
@@ -2810,7 +2997,7 @@ func TestJobService_TriggerWebhookEvent_RegisteredRepositoryNoOpsAndFilters(t *t
 		{name: "tag filter rejects nonmatching tag", providerID: "1003", ref: "refs/tags/release"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			result, triggerErr := jobService.TriggerWebhookEvent(ctx, webhooksvc.WebhookTriggerInput{ConnectionID: "connection-a", SCMProvider: "github", EventType: "push", ProviderRepositoryID: testCase.providerID, RawRef: testCase.ref, Deleted: testCase.deleted, CommitSHA: "abc123"})
+			result, triggerErr := jobService.TriggerWebhookEvent(ctx, webhooksvc.WebhookTriggerInput{ConnectionID: connectionIDs["connection-a"], SCMProvider: "github", EventType: "push", ProviderRepositoryID: testCase.providerID, RawRef: testCase.ref, Deleted: testCase.deleted, CommitSHA: "abc123"})
 			if triggerErr != nil {
 				t.Fatalf("trigger webhook: %v", triggerErr)
 			}

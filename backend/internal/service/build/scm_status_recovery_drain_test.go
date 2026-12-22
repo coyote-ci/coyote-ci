@@ -6,11 +6,71 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
+
+const scmStatusFixtureConnectionID = "00000000-0000-4000-8000-000000000001"
+
+func seedSCMStatusBuild(t *testing.T, builds *memoryrepo.BuildRepository, build domain.Build, steps []domain.BuildStep) domain.Build {
+	t.Helper()
+	now := time.Now().UTC()
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	jobs := memoryrepo.NewJobRepository()
+	projects := memoryrepo.NewProjectRepository(jobs)
+	if build.ProjectID == "" {
+		build.ProjectID = uuid.NewString()
+	}
+	if _, err := projects.Create(ctx, domain.Project{ID: build.ProjectID, Slug: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	connections := memoryrepo.NewSCMConnectionRepository().WithGrantProjects(projects)
+	app, err := connections.CreateGitHubAppRegistration(ctx, domain.GitHubAppRegistration{ID: uuid.NewString(), AppID: "123", APIBaseURL: "https://api.github.com", WebBaseURL: "https://github.com", PrivateKeySecretRef: "test-key", WebhookSecretRef: "test-hook", CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	build.SCMConnectionID = strPtr(scmStatusFixtureConnectionID)
+	identity := domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: *build.RegisteredRepositoryID, SCMConnectionID: *build.SCMConnectionID, ProviderRepositoryID: *build.ProviderRepositoryID}
+	if _, connectionErr := connections.CreateGitHubAppInstallationConnection(ctx, domain.SCMConnectionDetail{
+		Connection:            domain.SCMConnection{ID: identity.SCMConnectionID, Provider: domain.SCMProviderGitHub, DisplayName: "test", DeploymentKind: "cloud", APIBaseURL: app.APIBaseURL, WebBaseURL: app.WebBaseURL, Enabled: true, CreatedAt: now, UpdatedAt: now},
+		GitHubAppRegistration: &app,
+		GitHubAppInstallation: &domain.GitHubAppInstallation{ConnectionID: identity.SCMConnectionID, AppRegistrationID: app.ID, InstallationID: "123", AccountLogin: "test", AccountType: "Organization", AccountID: "456", CreatedAt: now, UpdatedAt: now},
+	}); connectionErr != nil {
+		t.Fatal(connectionErr)
+	}
+	registrations := memoryrepo.NewSCMRepositoryRegistrationRepository()
+	if build.RepoURL == nil {
+		build.RepoURL = strPtr("https://github.com/test/project.git")
+	}
+	registration, registerErr := registrations.Create(ctx, domain.SCMRepositoryRegistration{ID: identity.RegisteredRepositoryID, ConnectionID: identity.SCMConnectionID, ProviderRepositoryID: identity.ProviderRepositoryID,
+		Owner: "test", Name: "project", FullName: "test/project", CloneURL: *build.RepoURL, WebURL: "https://github.com/test/project", CreatedAt: now, UpdatedAt: now, MetadataRefreshedAt: now})
+	if registerErr != nil {
+		t.Fatal(registerErr)
+	}
+	build.RepoURL = &registration.CloneURL
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: build.ProjectID, ConnectionID: identity.SCMConnectionID, CreatedAt: time.Now()}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	jobs.WithSCMBindings(connections, registrations, memoryrepo.NewQueuedPlanRepository(builds, memoryrepo.NewExecutionJobRepository(), memoryrepo.NewExecutionJobOutputRepository()))
+	_, stored, createErr := jobs.CreateAuthorizedSCMJob(ctx, domain.Job{ID: *build.JobID, ProjectID: build.ProjectID, RepositoryID: build.RegisteredRepositoryID, RepositoryURL: *build.RepoURL, Enabled: true}, &repository.InitialJobBuildPlan{Build: build, Steps: steps}, identity)
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	switch build.Status {
+	case domain.BuildStatusCanceled:
+		stored, _, err = builds.CancelBuild(ctx, build.ID, "", *build.FinishedAt)
+	case domain.BuildStatusRunning, domain.BuildStatusSuccess, domain.BuildStatusFailed:
+		stored, err = builds.UpdateStatus(ctx, build.ID, build.Status, nil)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stored
+}
 
 func newTerminalTestDrain(t *testing.T, builds *memoryrepo.BuildRepository, publisher *recordingSCMPublisher, batchSize int) *SCMStatusRecoveryDrain {
 	t.Helper()
@@ -29,10 +89,7 @@ func TestSCMStatusDiscoveryReusesContextAfterProjectRename(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	builds := memoryrepo.NewBuildRepository()
-	build, err := builds.Create(ctx, scmMappedBuild(domain.Build{ID: "build", JobID: strPtr("job"), CommitSHA: strPtr("sha"), CreatedAt: now, Status: domain.BuildStatusRunning}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	build := seedSCMStatusBuild(t, builds, scmMappedBuild(domain.Build{ID: "build", JobID: strPtr("job"), CommitSHA: strPtr("sha"), CreatedAt: now, Status: domain.BuildStatusRunning}), nil)
 	publisher := &recordingSCMPublisher{}
 	drain := newTerminalTestDrain(t, builds, publisher, 2)
 	if notifyErr := drain.reporter.NotifyBuildStatus(ctx, build); notifyErr != nil {
@@ -109,8 +166,9 @@ func TestSCMStatusDiscoveryPagesAndWraps(t *testing.T) {
 	create := func(id string, finished time.Time, sha *string, mapped bool) domain.Build {
 		build := domain.Build{ID: id, JobID: strPtr("job"), CreatedAt: finished, FinishedAt: &finished, Status: domain.BuildStatusCanceled, CommitSHA: sha, RepoURL: strPtr("https://github.com/test/project")}
 		if mapped {
-			build = scmMappedBuild(build)
+			return seedSCMStatusBuild(t, builds, scmMappedBuild(build), nil)
 		}
+		build.JobID = strPtr("legacy-job")
 		stored, err := builds.Create(ctx, build)
 		if err != nil {
 			t.Fatal(err)
@@ -169,10 +227,7 @@ func TestSCMStatusDiscoveryContinuesAfterIntentLookupError(t *testing.T) {
 	publisher := &recordingSCMPublisher{}
 	drain := newTerminalTestDrain(t, builds, publisher, 3)
 	for _, sha := range []string{"unavailable", "available"} {
-		_, createErr := builds.Create(ctx, scmMappedBuild(domain.Build{ID: sha, JobID: strPtr("job"), CommitSHA: strPtr(sha), Status: domain.BuildStatusSuccess, CreatedAt: now, FinishedAt: &now}))
-		if createErr != nil {
-			t.Fatal(createErr)
-		}
+		seedSCMStatusBuild(t, builds, scmMappedBuild(domain.Build{ID: sha, JobID: strPtr("job"), CommitSHA: strPtr(sha), Status: domain.BuildStatusSuccess, CreatedAt: now}), nil)
 	}
 	deliveries := drain.reporter.deliveryRepo
 	failure := errors.New("identity lookup unavailable")
@@ -209,17 +264,14 @@ func TestSCMStatusDiscoveryContinuesWhenRetryScanFails(t *testing.T) {
 		if attempt == 2 {
 			id = "newer"
 		}
-		_, err := builds.Create(ctx, scmMappedBuild(domain.Build{ID: id, CreatedAt: now, FinishedAt: &now, Status: domain.BuildStatusSuccess, JobID: strPtr("job"), CommitSHA: strPtr("sha"), AttemptNumber: attempt}))
-		if err != nil {
-			t.Fatal(err)
-		}
+		seedSCMStatusBuild(t, builds, scmMappedBuild(domain.Build{ID: id, CreatedAt: now, Status: domain.BuildStatusSuccess, JobID: strPtr("job"), CommitSHA: strPtr("sha"), AttemptNumber: attempt}), nil)
 	}
 	for range 2 {
 		if _, err := drain.RunIteration(ctx); !errors.Is(err, failure) {
 			t.Fatalf("retry error: %v", err)
 		}
 	}
-	row, err := drain.reporter.deliveryRepo.GetByRepositoryIdentity(ctx, "scm-connection-1", "provider-repository-1", "sha", "coyote/test/job")
+	row, err := drain.reporter.deliveryRepo.GetByRepositoryIdentity(ctx, scmStatusFixtureConnectionID, "provider-repository-1", "sha", "coyote/test/job")
 	if err != nil || row.BuildID != "newer" || len(publisher.reqs) != 1 {
 		t.Fatalf("delivery: %+v posts: %+v error: %v", row, publisher.reqs, err)
 	}
@@ -231,10 +283,7 @@ func TestSCMStatusDiscoveryLeavesTerminalFailuresAlone(t *testing.T) {
 			ctx := context.Background()
 			now := time.Now().UTC()
 			builds := memoryrepo.NewBuildRepository()
-			build, err := builds.Create(ctx, scmMappedBuild(domain.Build{ID: "build", CreatedAt: now, FinishedAt: &now, Status: domain.BuildStatusFailed, JobID: strPtr("job"), CommitSHA: strPtr("sha")}))
-			if err != nil {
-				t.Fatal(err)
-			}
+			build := seedSCMStatusBuild(t, builds, scmMappedBuild(domain.Build{ID: "build", CreatedAt: now, Status: domain.BuildStatusFailed, JobID: strPtr("job"), CommitSHA: strPtr("sha")}), nil)
 			publisher := &recordingSCMPublisher{err: failure}
 			drain := newTerminalTestDrain(t, builds, publisher, 2)
 			drain.reporter.retryPolicy.maxAttempts = 1

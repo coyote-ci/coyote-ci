@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
@@ -12,6 +13,40 @@ type InitialJobBuildPlan struct {
 	Steps   []domain.BuildStep
 	Jobs    []domain.ExecutionJob
 	Outputs []domain.ExecutionJobOutput
+}
+
+type SCMJobBuildAdmission struct {
+	JobID         string
+	ProjectID     string
+	RepositoryURL string
+	UpdatedAt     time.Time
+	Identity      domain.RepositoryIdentitySnapshot
+}
+
+func HasSCMBuildIdentity(build domain.Build) bool {
+	return build.RegisteredRepositoryID != nil || build.SCMConnectionID != nil || build.ProviderRepositoryID != nil
+}
+
+func (admission SCMJobBuildAdmission) ValidateBuild(build domain.Build) error {
+	identity := admission.Identity
+	if identity.Validate() != nil || build.RegisteredRepositoryID == nil || *build.RegisteredRepositoryID != identity.RegisteredRepositoryID ||
+		build.SCMConnectionID == nil || *build.SCMConnectionID != identity.SCMConnectionID ||
+		build.ProviderRepositoryID == nil || *build.ProviderRepositoryID != identity.ProviderRepositoryID {
+		return ErrSCMProjectAccessDenied
+	}
+	if build.JobID == nil || *build.JobID != admission.JobID || build.ProjectID != admission.ProjectID ||
+		build.RepoURL == nil || *build.RepoURL != admission.RepositoryURL {
+		return ErrSCMBindingChanged
+	}
+	return nil
+}
+
+func (admission SCMJobBuildAdmission) ValidateJob(job domain.Job) error {
+	if job.ID != admission.JobID || job.ProjectID != admission.ProjectID || !job.Enabled ||
+		!job.UpdatedAt.Equal(admission.UpdatedAt) || jobRepositoryID(job) != admission.Identity.RegisteredRepositoryID || job.RepositoryURL != admission.RepositoryURL {
+		return ErrSCMBindingChanged
+	}
+	return nil
 }
 
 type SCMJobBindingChange struct {

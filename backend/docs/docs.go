@@ -1806,6 +1806,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/api.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -3813,7 +3819,7 @@ const docTemplate = `{
         },
         "/jobs/{jobID}/run": {
             "post": {
-                "description": "Triggers an immediate build for a saved job. Personal API tokens require build:run and receive build metadata only.",
+                "description": "Triggers an immediate build for a saved job. Registered SCM repositories require an active project grant. Personal API tokens require build:run and receive build metadata only.",
                 "consumes": [
                     "application/json"
                 ],

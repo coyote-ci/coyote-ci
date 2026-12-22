@@ -339,7 +339,7 @@ func TestJobHandler_RegisteredRepositoryAssignmentAndResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobRepo.WithSCMBindings(connections, registeredRepo, nil)
+	jobRepo.WithSCMBindings(connections, registeredRepo, repositorymemory.NewQueuedPlanRepository(buildRepo, repositorymemory.NewExecutionJobRepository(), repositorymemory.NewExecutionJobOutputRepository()))
 	buildSvc := buildsvc.NewBuildService(buildRepo, nil, nil)
 	jobSvc := service.NewJobService(jobRepo, buildSvc).WithSCMRepositoryRegistrationRepository(registeredRepo).WithSCMProjectAccess(connections)
 	h := NewJobHandler(jobSvc)
@@ -406,6 +406,45 @@ func TestJobHandler_RegisteredRepositoryAssignmentAndResponses(t *testing.T) {
 	jobID, ok := created["id"].(string)
 	if !ok || jobID == "" {
 		t.Fatalf("expected created job id, got %v", created["id"])
+	}
+	saved, getErr := jobRepo.GetByID(ctx, jobID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	saved.Enabled = true
+	if _, updateErr := jobRepo.Update(ctx, saved); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if revokeErr := connections.RevokeProjectAudited(ctx, projectID, connection.Connection.ID, time.Now()); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	run := func(caller context.Context) *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/jobs/"+jobID+"/run", nil).WithContext(caller)
+		h.RunNow(res, addURLParam(req, "jobID", jobID))
+		return res
+	}
+	adminUser := withTestUser(ctx, domain.User{ID: uuid.NewString(), GlobalRole: domain.GlobalRoleAdmin})
+	for _, caller := range []struct {
+		mode auth.Mode
+		ctx  context.Context
+	}{
+		{auth.ModeDisabled, ctx},
+		{auth.ModeOIDC, auth.WithAuthMethod(adminUser, auth.MethodOIDC)},
+		{auth.ModeOIDC, auth.WithAuthenticatedAPIToken(adminUser, "pat-id", []domain.APITokenScope{domain.APITokenScopeBuildRun})},
+	} {
+		h.SetAuthorization(caller.mode, roles)
+		res := run(caller.ctx)
+		if res.Code != http.StatusForbidden || !strings.Contains(res.Body.String(), `"scm_access_denied"`) || strings.Contains(res.Body.String(), registration.ID) {
+			t.Fatalf("manual admission in %v: %d %s", caller.mode, res.Code, res.Body.String())
+		}
+	}
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: projectID, ConnectionID: connection.Connection.ID, CreatedAt: time.Now()}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	h.SetAuthorization(auth.ModeDisabled, nil)
+	if res := run(ctx); res.Code != http.StatusCreated || decodeDataMap(t, res)["build_number"] != float64(1) {
+		t.Fatalf("manual admission after regrant did not create first build: %d %s", res.Code, res.Body.String())
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/jobs", nil)

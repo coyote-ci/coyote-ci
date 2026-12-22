@@ -546,7 +546,7 @@ func seedLegacyAuditServiceAccount(t *testing.T, ctx context.Context, db *sql.DB
 	}
 }
 
-func TestPostgresSCMProjectGrantMigration77(t *testing.T) {
+func TestPostgresSCMAdmissionMigrations77And78(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -590,6 +590,27 @@ func TestPostgresSCMProjectGrantMigration77(t *testing.T) {
 	var count int
 	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM scm_project_connection_grants`).Scan(&count); readErr != nil || count != 0 {
 		t.Fatalf("migration backfilled grants: %d, %v", count, readErr)
+	}
+	const legacyBuildID = "d4077000-0000-4000-8000-000000000004"
+	const registeredBuildID = "d4077000-0000-4000-8000-000000000005"
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO builds (id, project_id, job_id, build_number, status, created_at, repo_url,
+		registered_repository_id, scm_connection_id, provider_repository_id) VALUES
+		($1, $3, $4, 1, 'failed', now(), $5, NULL, NULL, NULL),
+		($2, $3, $4, 2, 'success', now(), $5, $6, $7, '123')`,
+		legacyBuildID, registeredBuildID, projectID, jobID, cloneURL, registrationID, connectionID); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	if _, upgradeErr := provider.UpTo(ctx, 78); upgradeErr != nil {
+		t.Fatal(upgradeErr)
+	}
+	var preserved bool
+	if readErr := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM builds WHERE id=$1 AND job_id=$3 AND build_number=1
+		AND status='failed' AND repo_url=$4 AND source_mode IS NULL AND registered_repository_id IS NULL
+		AND scm_connection_id IS NULL AND provider_repository_id IS NULL)
+		AND EXISTS (SELECT FROM builds WHERE id=$2 AND job_id=$3 AND build_number=2 AND status='success'
+		AND repo_url=$4 AND source_mode IS NULL AND registered_repository_id=$5 AND scm_connection_id=$6 AND provider_repository_id='123')`,
+		legacyBuildID, registeredBuildID, jobID, cloneURL, registrationID, connectionID).Scan(&preserved); readErr != nil || !preserved {
+		t.Fatalf("migration 78 did not preserve both historical snapshots without backfill: %t, %v", preserved, readErr)
 	}
 }
 

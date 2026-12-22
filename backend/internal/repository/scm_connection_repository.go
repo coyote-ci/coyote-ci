@@ -9,6 +9,8 @@ import (
 )
 
 var ErrSCMConnectionNotFound = errors.New("scm connection not found")
+var ErrSCMProjectAccessDenied = errors.New("SCM repository is unavailable to this project")
+var ErrSCMBindingChanged = errors.New("job repository binding changed; retry the request")
 var ErrSCMConnectionConflict = errors.New("scm connection conflict")
 var ErrSCMGitHubAppRegistrationNotFound = errors.New("github app registration not found")
 var ErrSCMGitHubAppRegistrationConflict = errors.New("github app registration conflict")

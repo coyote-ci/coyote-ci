@@ -92,8 +92,8 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 			SCMConnectionID:        registeredRepository.ConnectionID,
 			ProviderRepositoryID:   registeredRepository.ProviderRepositoryID,
 		}
-		if identityErr := repositoryIdentity.Validate(); identityErr != nil {
-			return finish(webhooksvc.TriggerRepositoryResolutionFailed, identityErr)
+		if repositoryIdentity.Validate() != nil || repositoryIdentity.SCMConnectionID != connectionID || repositoryIdentity.ProviderRepositoryID != providerRepositoryID {
+			return finish(webhooksvc.TriggerRepositoryNotFound, nil)
 		}
 		result.Diagnostics.RegisteredRepositoryID = registeredRepository.ID
 		if eventType == "pull_request" {
@@ -114,13 +114,14 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 	logJobs := webhooksvc.WebhookLogContextFromContext(ctx).Provider != "github"
 	webhookFields := webhooksvc.WebhookLogFields(ctx)
 	var firstNoMatchReason *string
+	deniedJobs := 0
 	if eventType != "pull_request" && !webhooksvc.WebhookFilterShouldTriggerBuild(normalizedRef, webhooksvc.WebhookFilterConfig{}).Matched {
 		defaultReason := string(webhooksvc.WebhookFilterShouldTriggerBuild(normalizedRef, webhooksvc.WebhookFilterConfig{}).Reason)
 		firstNoMatchReason = &defaultReason
 	}
 
 	for _, job := range jobs {
-		if connectionID == "" && !matchesSCMRepositoryIdentity(job.RepositoryURL, scmProvider, repositoryOwner, repositoryName) {
+		if connectionID == "" && (job.RepositoryID != nil || !matchesSCMRepositoryIdentity(job.RepositoryURL, scmProvider, repositoryOwner, repositoryName)) {
 			continue
 		}
 
@@ -137,6 +138,21 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 		}
 		if commitSHA == "" {
 			return finish(webhooksvc.TriggerInputInvalid, ErrPushEventCommitSHARequired)
+		}
+		var persistJobBuild buildsvc.JobBuildPlanWriter
+		if repositoryIdentity != nil {
+			identity, accessErr := s.buildRepositoryIdentity(ctx, job)
+			if scmAdmissionDenied(accessErr) || (accessErr == nil && (identity == nil || *identity != *repositoryIdentity)) {
+				deniedJobs++
+				continue
+			}
+			if accessErr != nil {
+				return finish(webhooksvc.TriggerBuildCreationFailed, accessErr)
+			}
+			persistJobBuild, accessErr = s.scmJobBuildWriter(scmJobBuildAdmission(job, *identity))
+			if accessErr != nil {
+				return finish(webhooksvc.TriggerBuildCreationFailed, accessErr)
+			}
 		}
 		result.MatchedJobs++
 		if logJobs {
@@ -174,6 +190,7 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 				PipelinePath:       strings.TrimSpace(*job.PipelinePath),
 				Trigger:            triggerInput,
 				RepositoryIdentity: repositoryIdentity,
+				PersistJobBuild:    persistJobBuild,
 			})
 		} else {
 			build, buildErr = s.buildService.CreateBuildFromPipeline(ctx, buildsvc.CreatePipelineBuildInput{
@@ -187,7 +204,13 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 				},
 				Trigger:            triggerInput,
 				RepositoryIdentity: repositoryIdentity,
+				PersistJobBuild:    persistJobBuild,
 			})
+		}
+		if scmAdmissionDenied(buildErr) {
+			deniedJobs++
+			result.MatchedJobs--
+			continue
 		}
 		if buildErr != nil {
 			return finish(webhooksvc.TriggerBuildCreationFailed, fmt.Errorf("creating build from webhook event for job %s: %w", job.ID, buildErr))
@@ -204,7 +227,7 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 		if logJobs {
 			log.Printf("INFO webhook job not matched %s owner=%s repository=%s ref=%s ref_type=%s reason=%s", webhookFields, repositoryOwner, repositoryName, normalizedRef.RefName, normalizedRef.RefType, readStringPtr(firstNoMatchReason))
 		}
-		if eligibleJobs == 0 {
+		if eligibleJobs == 0 || deniedJobs > 0 {
 			return finish(webhooksvc.TriggerNoEligibleJobs, nil)
 		}
 		if connectionID != "" && len(result.Diagnostics.FilterCounts) > 0 {
@@ -213,6 +236,10 @@ func (s *JobService) TriggerWebhookEvent(ctx context.Context, input webhooksvc.W
 	}
 
 	return result, nil
+}
+
+func scmAdmissionDenied(err error) bool {
+	return errors.Is(err, repository.ErrSCMProjectAccessDenied) || errors.Is(err, repository.ErrSCMBindingChanged)
 }
 
 func webhookNoMatchResult(scmProvider string, eventType string, repoURL string, normalizedRef domain.WebhookRef, commitSHA string) webhooksvc.WebhookTriggerResult {

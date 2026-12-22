@@ -80,6 +80,13 @@ func TestJobRepository_CreateGetListUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list push enabled jobs failed: %v", err)
 	}
+	if len(matched) != 0 {
+		t.Fatalf("legacy URL lookup matched a registered job: %v", matched)
+	}
+	matched, err = repo.ListPushEnabledByRepositoryID(context.Background(), *updated.RepositoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(matched) != 1 {
 		t.Fatalf("expected 1 matched job, got %d", len(matched))
 	}

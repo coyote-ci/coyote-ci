@@ -150,6 +150,7 @@ func (h *BuildHandler) writePATArtifactTriggerDiagnostics(w http.ResponseWriter,
 // @Param deliveryID path string true "Delivery ID"
 // @Success 200 {object} api.BuildArtifactTriggerDeliveryRetryEnvelope
 // @Failure 400 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
 // @Failure 409 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse
@@ -249,6 +250,9 @@ func toBuildArtifactTriggerDeliveryResponse(view service.ArtifactTriggerDelivery
 }
 
 func (h *BuildHandler) writeArtifactTriggerDeliveryError(w http.ResponseWriter, err error) {
+	if writeSCMAdmissionError(w, err) {
+		return
+	}
 	if errors.Is(err, service.ErrJobArtifactTriggerDeliveryRepositoryNotConfigured) || errors.Is(err, service.ErrJobBuildServiceNotConfigured) {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return

@@ -21,6 +21,41 @@ import (
 
 type failWriter struct{}
 
+func TestBuildRetrySCMPolicyResponse(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		status   int
+		response string
+		want     string
+		exit     int
+	}{
+		{"denied", 403, `{"error":{"code":"scm_access_denied","message":"SCM project access denied"}}`, "SCM project access denied", 5},
+		{"unknown source", 400, `{"error":{"code":"rerun_unavailable","message":"start a fresh run"}}`, "start a fresh run", 2},
+		{"authorized", 200, `{"data":{"id":"new-build","status":"queued"}}`, "Retried build old-build -> new-build", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requests := make(chan string, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.Method + " " + r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.response)
+			}))
+			defer server.Close()
+			t.Setenv("COYOTE_SERVER", server.URL)
+			t.Setenv("COYOTE_TOKEN", "test-token")
+			stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+			code := Run(Dependencies{Stdout: stdout, Stderr: stderr, ConfigStore: config.NewStore(filepath.Join(t.TempDir(), "config.json")), Args: []string{"build", "retry", "old-build", "--yes"}})
+			if code != test.exit || !strings.Contains(stdout.String()+stderr.String(), test.want) || (test.exit != 0 && stdout.Len() != 0) {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			if len(requests) != 1 || !strings.HasSuffix(<-requests, "/builds/old-build/rerun") {
+				t.Fatal("retry did not submit exactly one rerun request")
+			}
+		})
+	}
+}
+
 func (failWriter) Write([]byte) (int, error) {
 	return 0, errors.New("write failed")
 }

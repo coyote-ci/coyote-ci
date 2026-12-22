@@ -27,7 +27,7 @@ type CreateRepoBuildInput struct {
 	PipelinePath       string
 	Trigger            *CreateBuildTriggerInput
 	RepositoryIdentity *domain.RepositoryIdentitySnapshot
-	PersistInitialJob  InitialJobBuildWriter
+	PersistJobBuild    JobBuildPlanWriter
 }
 
 const pipelineFilePath = ".coyote/pipeline.yml"
@@ -37,6 +37,9 @@ const pipelineSourceInline = "inline"
 // CreateBuildFromRepo clones the repo, loads .coyote/pipeline.yml, parses/validates/resolves
 // it, then creates a queued build with canonical build steps and repo source metadata.
 func (s *BuildService) CreateBuildFromRepo(ctx context.Context, input CreateRepoBuildInput) (domain.Build, error) {
+	if admissionErr := validateSCMPlanWriter(input.RepositoryIdentity, input.Trigger, input.PersistJobBuild); admissionErr != nil {
+		return domain.Build{}, admissionErr
+	}
 	if input.ProjectID == "" {
 		return domain.Build{}, ErrProjectIDRequired
 	}
@@ -143,7 +146,7 @@ func (s *BuildService) CreateBuildFromRepo(ctx context.Context, input CreateRepo
 	}
 	build = domain.NormalizeBuildMetadata(build)
 
-	queuedBuild, err := s.persistPipelineBuild(ctx, build, steps, input.Trigger, input.PersistInitialJob)
+	queuedBuild, err := s.persistPipelineBuild(ctx, build, steps, input.Trigger, input.PersistJobBuild)
 	if err != nil {
 		return domain.Build{}, err
 	}

@@ -165,11 +165,27 @@ func (r *ArtifactTriggerDeliveryRepository) CreateArtifactBuild(ctx context.Cont
 }
 
 func (r *ArtifactTriggerDeliveryRepository) createArtifactBuild(ctx context.Context, id string, claim time.Time, plan repository.ArtifactBuildPlan, commit func(*sql.Tx) error) (domain.Build, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return domain.Build{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if admission := plan.SCMAdmission; admission != nil {
+		if linked, found, linkErr := readLinkedArtifactBuild(ctx, tx, id); found || linkErr != nil {
+			return linked, linkErr
+		}
+		if validationErr := admission.ValidateBuild(plan.Build); validationErr != nil {
+			return domain.Build{}, validationErr
+		}
+		if grantErr := lockSCMProjectAccess(ctx, tx, admission.ProjectID, admission.Identity); grantErr != nil {
+			if errors.Is(grantErr, repository.ErrSCMProjectAccessDenied) {
+				if linked, found, linkErr := readLinkedArtifactBuild(ctx, tx, id); found || linkErr != nil {
+					return linked, linkErr
+				}
+			}
+			return domain.Build{}, grantErr
+		}
+	}
 	delivery, err := scanArtifactTriggerDelivery(tx.QueryRowContext(ctx, `SELECT `+artifactTriggerDeliveryColumns+` FROM artifact_trigger_deliveries WHERE id=$1 AND atomic_creation FOR UPDATE`, id))
 	if err != nil {
 		return domain.Build{}, err
@@ -180,20 +196,22 @@ func (r *ArtifactTriggerDeliveryRepository) createArtifactBuild(ctx context.Cont
 	if !plan.Matches(delivery, claim) {
 		return domain.Build{}, repository.ErrArtifactTriggerDeliveryRetryNotClaimable
 	}
-	var consumerID string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM jobs WHERE id=$1 AND project_id=$2 AND updated_at=$3 FOR NO KEY UPDATE`, delivery.ConsumerJobID, delivery.ProducerProjectID, plan.ConsumerUpdatedAt).Scan(&consumerID)
-	if err != nil {
-		return domain.Build{}, fmt.Errorf("validate artifact consumer: %w", err)
+	if admission := plan.SCMAdmission; admission != nil {
+		if bindingErr := lockSCMJobBuildBinding(ctx, tx, *admission); bindingErr != nil {
+			return domain.Build{}, bindingErr
+		}
+	} else {
+		var registered bool
+		if consumerErr := tx.QueryRowContext(ctx, `SELECT repository_id IS NOT NULL FROM jobs WHERE id=$1 AND project_id=$2 AND updated_at=$3 FOR NO KEY UPDATE`, delivery.ConsumerJobID, delivery.ProducerProjectID, plan.ConsumerUpdatedAt).Scan(&registered); consumerErr != nil {
+			return domain.Build{}, fmt.Errorf("validate artifact consumer: %w", consumerErr)
+		}
+		if registered || repository.HasSCMBuildIdentity(plan.Build) {
+			return domain.Build{}, repository.ErrSCMProjectAccessDenied
+		}
 	}
-	created, err := insertQueuedBuild(ctx, tx, plan.Build, plan.Steps)
+	created, err := insertQueuedPlan(ctx, tx, plan.Build, plan.Steps, plan.Jobs, plan.Outputs)
 	if err != nil {
 		return domain.Build{}, err
-	}
-	if _, jobsErr := insertExecutionJobs(ctx, tx, plan.Jobs); jobsErr != nil {
-		return domain.Build{}, jobsErr
-	}
-	if outputsErr := insertExecutionOutputs(ctx, tx, plan.Outputs); outputsErr != nil {
-		return domain.Build{}, outputsErr
 	}
 	if _, linkErr := tx.ExecContext(ctx, `UPDATE artifact_trigger_deliveries SET queued_build_id=$2,status='queued',error_message=NULL,updated_at=clock_timestamp() WHERE id=$1`, id, created.ID); linkErr != nil {
 		return domain.Build{}, linkErr
@@ -202,6 +220,19 @@ func (r *ArtifactTriggerDeliveryRepository) createArtifactBuild(ctx context.Cont
 		return domain.Build{}, errors.Join(repository.ErrArtifactBuildCommitUnknown, commitErr)
 	}
 	return created, nil
+}
+
+func readLinkedArtifactBuild(ctx context.Context, tx *sql.Tx, id string) (domain.Build, bool, error) {
+	var buildID string
+	linkErr := tx.QueryRowContext(ctx, `SELECT queued_build_id FROM artifact_trigger_deliveries WHERE id=$1 AND atomic_creation AND status='queued' AND queued_build_id IS NOT NULL`, id).Scan(&buildID)
+	if errors.Is(linkErr, sql.ErrNoRows) {
+		return domain.Build{}, false, nil
+	}
+	if linkErr != nil {
+		return domain.Build{}, false, linkErr
+	}
+	build, err := scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildColumns+` FROM builds WHERE id=$1`, buildID))
+	return build, true, err
 }
 
 func (r *ArtifactTriggerDeliveryRepository) FailPending(ctx context.Context, id string, claim time.Time, message string) (domain.ArtifactTriggerDelivery, error) {

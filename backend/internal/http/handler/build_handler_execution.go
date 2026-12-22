@@ -427,6 +427,7 @@ func (h *BuildHandler) transitionBuild(w http.ResponseWriter, r *http.Request, c
 // @Param jobID path string true "Execution Job ID"
 // @Success 200 {object} api.RetryJobEnvelope
 // @Failure 400 {object} api.ErrorResponse
+// @Failure 403 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
 // @Failure 409 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse

@@ -517,6 +517,11 @@ func TestBuildRepository_CreateQueuedBuild(t *testing.T) {
 	rerunOfBuildID := "build-0"
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT 1 FROM jobs").WithArgs(jobID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+	mock.ExpectQuery("SELECT id, project_id, job_id, repo_url, source_mode").WithArgs(rerunOfBuildID).WillReturnRows(
+		sqlmock.NewRows([]string{"id", "project_id", "job_id", "repo_url", "source_mode", "registered_repository_id", "scm_connection_id", "provider_repository_id"}).
+			AddRow(rerunOfBuildID, "project-1", jobID, nil, string(domain.BuildSourceURLOnly), nil, nil, nil),
+	)
 	buildRowColumns := strings.Split(strings.ReplaceAll(buildColumns, " ", ""), ",")
 	buildRow := make([]driver.Value, len(buildRowColumns))
 	buildRow[buildColumnPosition(buildRowColumns, "id")] = "build-1"
@@ -530,6 +535,7 @@ func TestBuildRepository_CreateQueuedBuild(t *testing.T) {
 	buildRow[buildColumnPosition(buildRowColumns, "current_step_index")] = 0
 	buildRow[buildColumnPosition(buildRowColumns, "attempt_number")] = 1
 	buildRow[buildColumnPosition(buildRowColumns, "rerun_of_build_id")] = rerunOfBuildID
+	buildRow[buildColumnPosition(buildRowColumns, "source_mode")] = string(domain.BuildSourceURLOnly)
 	buildRow[buildColumnPosition(buildRowColumns, "trigger_kind")] = "manual"
 	buildRow[buildColumnPosition(buildRowColumns, "image_source_kind")] = "external"
 	mock.ExpectQuery("INSERT INTO builds").WillReturnRows(

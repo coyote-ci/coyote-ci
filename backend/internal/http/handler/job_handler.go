@@ -45,7 +45,7 @@ func (h *JobHandler) SetAuthorization(mode auth.Mode, projectRoles auth.ProjectR
 // @Produce json
 // @Param request body api.CreateJobRequest true "Job create request"
 // @Success 201 {object} api.JobEnvelope
-// @Failure 400 {object} api.ErrorResponse
+// @Failure 400,403 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse
 // @Router /jobs [post]
 func (h *JobHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
@@ -275,8 +275,7 @@ func (h *JobHandler) ResolveJob(w http.ResponseWriter, r *http.Request) {
 // @Param request body api.UpdateJobRequest true "Job update request"
 // @Success 200 {object} api.JobEnvelope
 // @Failure 400 {object} api.ErrorResponse
-// @Failure 404 {object} api.ErrorResponse
-// @Failure 500 {object} api.ErrorResponse
+// @Failure 403,404,409,500 {object} api.ErrorResponse
 // @Router /jobs/{jobID} [put]
 func (h *JobHandler) UpdateJob(w http.ResponseWriter, r *http.Request) {
 	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
@@ -338,7 +337,7 @@ func (h *JobHandler) UpdateJob(w http.ResponseWriter, r *http.Request) {
 
 // RunNow godoc
 // @Summary Run job now
-// @Description Triggers an immediate build for a saved job. Personal API tokens require build:run and receive build metadata only.
+// @Description Triggers an immediate build for a saved job. Registered SCM repositories require an active project grant. Personal API tokens require build:run and receive build metadata only.
 // @Failure 401 {object} api.ErrorResponse
 // @Failure 403 {object} api.ErrorResponse
 // @Tags jobs
@@ -469,7 +468,22 @@ func (h *JobHandler) filterJobsForRead(ctx context.Context, jobs []domain.Job) (
 	return filtered, nil
 }
 
+func writeSCMAdmissionError(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, repository.ErrSCMProjectAccessDenied) {
+		writeErrorJSON(w, http.StatusForbidden, "scm_access_denied", repository.ErrSCMProjectAccessDenied.Error())
+		return true
+	}
+	if errors.Is(err, repository.ErrSCMBindingChanged) {
+		writeErrorJSON(w, http.StatusConflict, "scm_binding_changed", repository.ErrSCMBindingChanged.Error())
+		return true
+	}
+	return false
+}
+
 func (h *JobHandler) writeJobServiceError(w http.ResponseWriter, err error) {
+	if writeSCMAdmissionError(w, err) {
+		return
+	}
 	if errors.Is(err, service.ErrJobNotFound) {
 		writeErrorJSON(w, http.StatusNotFound, "job_not_found", "job not found")
 		return

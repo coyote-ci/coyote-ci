@@ -201,8 +201,12 @@ func TestBuildRepository_Create_ExplicitJobBuildNumber(t *testing.T) {
 	row[buildColumnPosition(columns, "attempt_number")] = 1
 	row[buildColumnPosition(columns, "trigger_kind")] = "manual"
 	row[buildColumnPosition(columns, "image_source_kind")] = "external"
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT repository_id IS NOT NULL FROM jobs WHERE id=\$1 FOR NO KEY UPDATE`).WithArgs(jobID).
+		WillReturnRows(sqlmock.NewRows([]string{"registered"}).AddRow(false))
 	mock.ExpectQuery(`GREATEST\(next_build_number, \$4 \+ 1\)[\s\S]*NULLIF\(\$4, 0\)`).
 		WillReturnRows(sqlmock.NewRows(columns).AddRow(row...))
+	mock.ExpectCommit()
 
 	build := domain.Build{ID: "build-1", ProjectID: "project-1", JobID: &jobID, BuildNumber: 7, Status: domain.BuildStatusPending, CreatedAt: now}
 	got, err := repo.Create(context.Background(), build)
@@ -242,6 +246,8 @@ func TestBuildRepository_CreateQueuedBuild_ExplicitJobBuildNumber(t *testing.T) 
 	buildRow[buildColumnPosition(buildColumns, "image_source_kind")] = "external"
 
 	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT repository_id IS NOT NULL FROM jobs WHERE id=\$1 FOR NO KEY UPDATE`).WithArgs(jobID).
+		WillReturnRows(sqlmock.NewRows([]string{"registered"}).AddRow(false))
 	mock.ExpectQuery(`GREATEST\(next_build_number, \$4 \+ 1\)[\s\S]*NULLIF\(\$4, 0\)`).
 		WillReturnRows(sqlmock.NewRows(buildColumns).AddRow(buildRow...))
 	mock.ExpectExec(`INSERT INTO build_steps`).WillReturnResult(sqlmock.NewResult(1, 1))

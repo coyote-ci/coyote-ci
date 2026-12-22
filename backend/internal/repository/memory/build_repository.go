@@ -19,6 +19,7 @@ import (
 type BuildRepository struct {
 	mu                  sync.RWMutex
 	executionJobs       atomic.Pointer[ExecutionJobRepository]
+	jobDefinitions      atomic.Pointer[JobRepository]
 	builds              map[string]domain.Build
 	notificationPlans   map[string]bool
 	buildSteps          map[string][]domain.BuildStep
@@ -38,12 +39,85 @@ func NewQueuedPlanRepository(builds *BuildRepository, jobs *ExecutionJobReposito
 }
 
 func (r *QueuedPlanRepository) CreateQueuedPlan(_ context.Context, build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
+	if repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	unlock, bindingErr := r.lockURLOnlyBuildJob(build)
+	if bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
+	defer unlock()
+	return r.createQueuedPlan(build, steps, jobs, outputs)
+}
+
+func (r *QueuedPlanRepository) createQueuedPlan(build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
+	return r.persistQueuedPlan(build, steps, jobs, outputs, nil)
+}
+
+func (r *QueuedPlanRepository) persistQueuedPlan(build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput, admission *repository.BuildReplayAdmission) (domain.Build, error) {
 	r.jobs.mu.Lock()
 	defer r.jobs.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.outputs.mu.Lock()
 	defer r.outputs.mu.Unlock()
+	if build.RerunOfBuildID != nil {
+		if validationErr := r.validateReplayLocked(build, admission); validationErr != nil {
+			return domain.Build{}, validationErr
+		}
+	}
+	return r.createQueuedPlanLocked(build, steps, jobs, outputs)
+}
+
+func (r *QueuedPlanRepository) CheckBuildReplayAccess(ctx context.Context, admission repository.BuildReplayAdmission) error {
+	return r.withBuildReplayAccess(ctx, admission, func() error { return nil })
+}
+
+func (r *QueuedPlanRepository) CreateBuildReplay(ctx context.Context, admission repository.BuildReplayAdmission, plan repository.InitialJobBuildPlan) (domain.Build, error) {
+	if validationErr := admission.ValidateBuild(plan.Build); validationErr != nil {
+		return domain.Build{}, validationErr
+	}
+	var created domain.Build
+	err := r.withBuildReplayAccess(ctx, admission, func() error {
+		var planErr error
+		created, planErr = r.persistQueuedPlan(plan.Build, plan.Steps, plan.Jobs, plan.Outputs, &admission)
+		return planErr
+	})
+	return created, err
+}
+
+func (r *BuildRepository) withBuildReplayAccess(ctx context.Context, admission repository.BuildReplayAdmission, persist func() error) error {
+	if admission.Mode != domain.BuildSourceRegisteredSCM {
+		return persist()
+	}
+	definitions := r.jobDefinitions.Load()
+	if definitions == nil || definitions.scmConnections == nil || definitions.scmRegistrations == nil {
+		return errors.New("SCM build replay writer not configured")
+	}
+	return definitions.scmConnections.withSCMProjectAccess(ctx, admission.ProjectID, admission.Identity, func() error {
+		registrations := definitions.scmRegistrations
+		registrations.mu.RLock()
+		defer registrations.mu.RUnlock()
+		registration := registrations.repositories[admission.Identity.RegisteredRepositoryID]
+		if validationErr := definitions.validateSCMRepositoryLocked(registration.CloneURL, admission.Identity); validationErr != nil {
+			return validationErr
+		}
+		return persist()
+	})
+}
+
+func (r *BuildRepository) validateReplayLocked(build domain.Build, admission *repository.BuildReplayAdmission) error {
+	source, found := r.builds[*build.RerunOfBuildID]
+	if !found {
+		return repository.ErrSCMBindingChanged
+	}
+	if admission == nil {
+		return repository.ValidateURLOnlyBuildReplay(source, build)
+	}
+	return admission.ValidateSource(source)
+}
+
+func (r *QueuedPlanRepository) createQueuedPlanLocked(build domain.Build, steps []domain.BuildStep, jobs []domain.ExecutionJob, outputs []domain.ExecutionJobOutput) (domain.Build, error) {
 	if _, exists := r.builds[build.ID]; build.ID == "" || exists {
 		return domain.Build{}, errors.New("invalid build in queued execution plan")
 	}
@@ -96,8 +170,24 @@ func NewBuildRepository() *BuildRepository {
 }
 
 func (r *BuildRepository) Create(_ context.Context, build domain.Build) (domain.Build, error) {
+	if repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	unlock, bindingErr := r.lockURLOnlyBuildJob(build)
+	if bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
+	defer unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if build.RerunOfBuildID != nil {
+		if validationErr := r.validateReplayLocked(build, nil); validationErr != nil {
+			return domain.Build{}, validationErr
+		}
+	}
+	if modeErr := repository.SetAdmittedBuildSourceMode(&build); modeErr != nil {
+		return domain.Build{}, modeErr
+	}
 
 	if build.ID == "" {
 		build.ID = uuid.NewString()
@@ -105,7 +195,6 @@ func (r *BuildRepository) Create(_ context.Context, build domain.Build) (domain.
 	if build.AttemptNumber <= 0 {
 		build.AttemptNumber = 1
 	}
-	r.assignBuildNumberLocked(&build)
 	build.Priority = domain.NormalizePriority(build.Priority)
 	build.Trigger = domain.NormalizeBuildTrigger(build.Trigger)
 	build = domain.NormalizeBuildMetadata(build)
@@ -113,6 +202,7 @@ func (r *BuildRepository) Create(_ context.Context, build domain.Build) (domain.
 		return domain.Build{}, err
 	}
 
+	r.assignBuildNumberLocked(&build)
 	r.storeBuildLocked(build)
 	return cloneBuildApplicationVersion(build), nil
 }
@@ -183,12 +273,41 @@ func (r *BuildRepository) CancelBuildIncludesExecutionJobs() bool {
 }
 
 func (r *BuildRepository) CreateQueuedBuild(_ context.Context, build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
+	if repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	unlock, bindingErr := r.lockURLOnlyBuildJob(build)
+	if bindingErr != nil {
+		return domain.Build{}, bindingErr
+	}
+	defer unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if build.RerunOfBuildID != nil {
+		if validationErr := r.validateReplayLocked(build, nil); validationErr != nil {
+			return domain.Build{}, validationErr
+		}
+	}
 	return r.createQueuedBuildLocked(build, steps)
 }
 
+func (r *BuildRepository) lockURLOnlyBuildJob(build domain.Build) (func(), error) {
+	definitions := r.jobDefinitions.Load()
+	if definitions == nil || build.JobID == nil || build.RerunOfBuildID != nil {
+		return func() {}, nil
+	}
+	definitions.mu.RLock()
+	if definitions.jobs[*build.JobID].RepositoryID != nil {
+		definitions.mu.RUnlock()
+		return nil, repository.ErrSCMBindingChanged
+	}
+	return definitions.mu.RUnlock, nil
+}
+
 func (r *BuildRepository) createQueuedBuildLocked(build domain.Build, steps []domain.BuildStep) (domain.Build, error) {
+	if modeErr := repository.SetAdmittedBuildSourceMode(&build); modeErr != nil {
+		return domain.Build{}, modeErr
+	}
 	if build.ID == "" {
 		build.ID = uuid.NewString()
 	}
@@ -1174,11 +1293,13 @@ func (r *BuildRepository) storeBuildLocked(build domain.Build) {
 }
 
 func cloneBuildApplicationVersion(build domain.Build) domain.Build {
-	if build.ApplicationVersion == nil {
-		return build
+	for _, value := range []**string{&build.ApplicationVersion, &build.JobID, &build.RepoURL, &build.RerunOfBuildID,
+		&build.RegisteredRepositoryID, &build.SCMConnectionID, &build.ProviderRepositoryID} {
+		if *value != nil {
+			cloned := **value
+			*value = &cloned
+		}
 	}
-	version := *build.ApplicationVersion
-	build.ApplicationVersion = &version
 	return build
 }
 

@@ -56,10 +56,58 @@ func (r *SCMConnectionRepository) ListProjectGrants(ctx context.Context, connect
 }
 
 func (r *SCMConnectionRepository) HasProjectGrant(ctx context.Context, projectID, connectionID string) (bool, error) {
+	return hasSCMProjectGrant(ctx, r.db, projectID, connectionID)
+}
+
+func hasSCMProjectGrant(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, projectID, connectionID string) (bool, error) {
 	var found bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scm_project_connection_grants
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scm_project_connection_grants
 		WHERE project_id = $1 AND connection_id = $2)`, projectID, connectionID).Scan(&found)
 	return found, err
+}
+
+func lockSCMProjectAccess(ctx context.Context, tx *sql.Tx, projectID string, identity domain.RepositoryIdentitySnapshot) error {
+	if identity.Validate() != nil {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	var enabled bool
+	if lockErr := tx.QueryRowContext(ctx, `SELECT enabled FROM scm_connections WHERE id=$1 FOR SHARE`, identity.SCMConnectionID).Scan(&enabled); lockErr != nil {
+		if errors.Is(lockErr, sql.ErrNoRows) {
+			return repository.ErrSCMProjectAccessDenied
+		}
+		return lockErr
+	}
+	if !enabled {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	var present int
+	if projectErr := tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE id=$1 FOR KEY SHARE`, projectID).Scan(&present); projectErr != nil {
+		if errors.Is(projectErr, sql.ErrNoRows) {
+			return repository.ErrSCMProjectAccessDenied
+		}
+		return projectErr
+	}
+	granted, err := hasSCMProjectGrant(ctx, tx, projectID, identity.SCMConnectionID)
+	if err != nil {
+		return err
+	}
+	if !granted {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	return nil
+}
+
+func lockAuthorizedSCMRepository(ctx context.Context, tx *sql.Tx, identity domain.RepositoryIdentitySnapshot) (string, error) {
+	var cloneURL string
+	err := tx.QueryRowContext(ctx, `SELECT clone_url FROM scm_registered_repositories
+		WHERE id=$1 AND connection_id=$2 AND provider_repository_id=$3 AND NOT disabled FOR SHARE`,
+		identity.RegisteredRepositoryID, identity.SCMConnectionID, identity.ProviderRepositoryID).Scan(&cloneURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", repository.ErrSCMProjectAccessDenied
+	}
+	return cloneURL, err
 }
 
 type scmProjectGrantResult struct {

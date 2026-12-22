@@ -294,8 +294,8 @@ describe("Source Control administration", () => {
       panel.getByText(/do not grant personal GitHub access/),
     ).toBeVisible();
     expect(
-      panel.getByText(/does not stop existing jobs from running/),
-    ).toBeVisible();
+      panel.queryByText(/grants are not enforced for jobs or builds yet/i),
+    ).not.toBeInTheDocument();
     expect(
       requests.filter(({ path }) => path.includes("project-grants")),
     ).toEqual([{ path: cloudGrants, method: "GET", body: undefined }]);

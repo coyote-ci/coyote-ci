@@ -31,6 +31,8 @@ type executionService interface {
 	CompleteKubernetesRunnableStep(context.Context, workersvc.WorkerRunnableStep, runner.RunStepResult) (repository.StepCompletionOutcome, error)
 }
 
+const submissionDiscoveryWindow = 15 * time.Minute
+
 type Controller struct {
 	service        executionService
 	records        repository.ExternalImageBuildRepository
@@ -66,8 +68,11 @@ func (c *Controller) ReconcileClaimed(ctx context.Context, step workersvc.Worker
 	if err != nil {
 		return true, err
 	}
-	if job.Status == domain.ExecutionJobStatusCanceled || domain.IsTerminalExecutionJobStatus(job.Status) {
+	if job.Status == domain.ExecutionJobStatusCanceled {
 		return false, c.cancel(ctx, job.ID)
+	}
+	if domain.IsTerminalExecutionJobStatus(job.Status) {
+		return false, nil
 	}
 	var spec domain.ExecutionJobSpec
 	decodeErr := json.Unmarshal([]byte(job.ResolvedSpecJSON), &spec)
@@ -163,6 +168,10 @@ func (c *Controller) ReconcileClaimed(ctx context.Context, step workersvc.Worker
 		}
 		if !found {
 			if launchErr := c.service.AuthorizeFreshLaunch(ctx, step); launchErr != nil {
+				if !stagedHere && errors.Is(launchErr, repository.ErrSCMProjectAccessDenied) && !c.now().Before(record.UpdatedAt.Add(submissionDiscoveryWindow)) {
+					completeErr := c.complete(ctx, step, false, "Remote image submission outcome is unknown. Recovery deadline exceeded after SCM access was revoked. Check Cloud Build for an existing workload before retrying.", nil)
+					return completeErr != nil, completeErr
+				}
 				return c.handleLaunchDenial(ctx, step, launchErr, stagedHere)
 			}
 			handle, findErr = c.builder.Submit(ctx, domain.ImageBuildRequest{ExecutionJobID: job.ID, Source: record.Source, Spec: *spec.RemoteImageBuild, PublishedImageReference: publishedImageReference, Timeout: time.Duration(spec.TimeoutSeconds) * time.Second, Artifacts: record.ConsumedArtifacts})

@@ -277,6 +277,10 @@ func TestControllerAdoptsExistingProviderBuildAndCancelsCanceledJob(t *testing.T
 	if builder.submitCalls != 0 {
 		t.Fatalf("submit calls=%d, want adoption only", builder.submitCalls)
 	}
+	execution.job.Status = domain.ExecutionJobStatusFailed
+	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); reconcileErr != nil || active || builder.cancelCalls != 0 || builder.getCalls != 1 {
+		t.Fatalf("failed job active=%t err=%v cancellations=%d polls=%d", active, reconcileErr, builder.cancelCalls, builder.getCalls)
+	}
 	execution.job.Status = domain.ExecutionJobStatusCanceled
 	if active, reconcileErr := controller.ReconcileClaimed(context.Background(), execution.step); reconcileErr != nil || active || builder.cancelCalls != 1 {
 		t.Fatalf("cancel reconcile active=%t err=%v cancel=%d", active, reconcileErr, builder.cancelCalls)
@@ -374,35 +378,104 @@ func TestControllerSCMFreshLaunchFence(t *testing.T) {
 	}
 }
 
-func TestControllerSCMRevocationPreservesAmbiguousSubmission(t *testing.T) {
-	execution := newExecutionFake(t)
-	execution.build.SourceMode = domain.BuildSourceRegisteredSCM
-	transient := retryableBuilderError{err: errors.New("service unavailable"), retryable: true}
-	builder := &builderFake{submitErr: transient, result: domain.ImageBuildResult{Status: domain.ImageBuildStatusRunning}}
-	records := memoryrepo.NewExternalImageBuildRepository()
-	controller, newErr := NewController(execution, records, builder, &stagerFake{}, &sourceFake{})
-	if newErr != nil {
-		t.Fatal(newErr)
-	}
-	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || !errors.Is(reconcileErr, transient) || execution.launchCalls != 2 || builder.submitCalls != 1 {
-		t.Fatalf("initial submission active=%t err=%v checks=%d submissions=%d", active, reconcileErr, execution.launchCalls, builder.submitCalls)
-	}
-	execution.launchErr = repository.ErrSCMProjectAccessDenied
-	builder.lookupErr = errors.New("inconclusive provider lookup")
-	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || !errors.Is(reconcileErr, builder.lookupErr) || execution.launchCalls != 2 {
-		t.Fatalf("lookup failure active=%t err=%v checks=%d", active, reconcileErr, execution.launchCalls)
-	}
-	builder.lookupErr = nil
-	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || reconcileErr != nil || execution.launchCalls != 3 || execution.renewCalls != 2 || execution.completions != 0 || builder.submitCalls != 1 {
-		t.Fatalf("missing handle active=%t err=%v checks=%d renewals=%d completions=%d submissions=%d", active, reconcileErr, execution.launchCalls, execution.renewCalls, execution.completions, builder.submitCalls)
-	}
-	builder.found = true
-	builder.handle = domain.ImageBuildHandle{ID: "adopted-after-revocation"}
-	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || reconcileErr != nil || builder.getCalls != 1 || execution.launchCalls != 3 || builder.submitCalls != 1 {
-		t.Fatalf("adoption active=%t err=%v polls=%d checks=%d submissions=%d", active, reconcileErr, builder.getCalls, execution.launchCalls, builder.submitCalls)
-	}
-	if record, getErr := records.GetByExecutionJobID(t.Context(), execution.step.JobID); getErr != nil || record.ExternalBuildID != builder.handle.ID {
-		t.Fatalf("adopted handle not persisted: %q, %v", record.ExternalBuildID, getErr)
+func TestControllerSCMAmbiguousSubmissionRecovery(t *testing.T) {
+	for _, scenario := range []string{"expire", "adopt", "authorize"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			execution := newExecutionFake(t)
+			execution.build.SourceMode = domain.BuildSourceRegisteredSCM
+			transient := retryableBuilderError{err: errors.New("service unavailable"), retryable: true}
+			builder := &builderFake{submitErr: transient, result: domain.ImageBuildResult{Status: domain.ImageBuildStatusRunning}}
+			records := memoryrepo.NewExternalImageBuildRepository()
+			newController := func(now func() time.Time) *Controller {
+				t.Helper()
+				controller, newErr := NewController(execution, records, builder, &stagerFake{}, &sourceFake{})
+				if newErr != nil {
+					t.Fatal(newErr)
+				}
+				controller.now = now
+				return controller
+			}
+			clock := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+			controller := newController(func() time.Time { return clock })
+			if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || !errors.Is(reconcileErr, transient) || execution.launchCalls != 2 || builder.submitCalls != 1 {
+				t.Fatalf("initial submission active=%t err=%v checks=%d submissions=%d", active, reconcileErr, execution.launchCalls, builder.submitCalls)
+			}
+			staged, getErr := records.GetByExecutionJobID(ctx, execution.step.JobID)
+			if getErr != nil || staged.SubmissionState != domain.ExternalImageBuildSubmissionStaged {
+				t.Fatalf("expected persisted staged intent, got %+v, %v", staged, getErr)
+			}
+			deadline := staged.UpdatedAt.Add(15 * time.Minute)
+			clock = deadline.Add(-time.Nanosecond)
+			execution.launchErr = repository.ErrSCMProjectAccessDenied
+			builder.lookupErr = errors.New("inconclusive provider lookup")
+			if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || !errors.Is(reconcileErr, builder.lookupErr) || execution.launchCalls != 2 {
+				t.Fatalf("lookup failure before expiry active=%t err=%v checks=%d", active, reconcileErr, execution.launchCalls)
+			}
+			builder.lookupErr = nil
+			if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || reconcileErr != nil || execution.renewCalls != 2 || execution.completions != 0 || builder.submitCalls != 1 {
+				t.Fatalf("before expiry active=%t err=%v renewals=%d completions=%d submissions=%d", active, reconcileErr, execution.renewCalls, execution.completions, builder.submitCalls)
+			}
+			clock = deadline
+			execution.step.ClaimToken = "reclaimed"
+			controller = newController(func() time.Time { return clock })
+			builder.lookupErr = errors.New("provider unavailable at expiry")
+			if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || !errors.Is(reconcileErr, builder.lookupErr) || execution.launchCalls != 3 || execution.completions != 0 {
+				t.Fatalf("lookup failure at expiry active=%t err=%v checks=%d completions=%d", active, reconcileErr, execution.launchCalls, execution.completions)
+			}
+			builder.lookupErr = nil
+			builder.handle = domain.ImageBuildHandle{ID: "provider-build"}
+			switch scenario {
+			case "adopt", "authorize":
+				wantLaunchCalls, wantSubmitCalls := 3, 1
+				if scenario == "adopt" {
+					builder.found = true
+				} else {
+					execution.launchErr, builder.submitErr = nil, nil
+					wantLaunchCalls, wantSubmitCalls = 4, 2
+				}
+				if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || reconcileErr != nil || builder.getCalls != 1 || execution.launchCalls != wantLaunchCalls || builder.submitCalls != wantSubmitCalls {
+					t.Fatalf("recovery active=%t err=%v polls=%d checks=%d submissions=%d", active, reconcileErr, builder.getCalls, execution.launchCalls, builder.submitCalls)
+				}
+				builder.found = false
+				execution.launchErr = repository.ErrSCMProjectAccessDenied
+				if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || reconcileErr != nil || builder.getCalls != 2 || execution.launchCalls != wantLaunchCalls || builder.submitCalls != wantSubmitCalls || execution.completions != 0 || builder.cancelCalls != 0 {
+					t.Fatalf("known workload active=%t err=%v polls=%d checks=%d submissions=%d completions=%d cancellations=%d", active, reconcileErr, builder.getCalls, execution.launchCalls, builder.submitCalls, execution.completions, builder.cancelCalls)
+				}
+			case "expire":
+				execution.launchErr = repository.ErrExecutionLaunchStaleClaim
+				if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); active || reconcileErr != nil || execution.completions != 0 {
+					t.Fatalf("stale claim active=%t err=%v completions=%d", active, reconcileErr, execution.completions)
+				}
+				execution.launchErr = errors.New("authorization unavailable")
+				if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || !errors.Is(reconcileErr, execution.launchErr) || execution.completions != 0 {
+					t.Fatalf("authorization error active=%t err=%v completions=%d", active, reconcileErr, execution.completions)
+				}
+				execution.launchErr = repository.ErrSCMProjectAccessDenied
+				execution.completeErr = errors.New("completion persistence unavailable")
+				if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); !active || !errors.Is(reconcileErr, execution.completeErr) || execution.completions != 1 {
+					t.Fatalf("completion error active=%t err=%v completions=%d", active, reconcileErr, execution.completions)
+				}
+				execution.completeErr = nil
+				clock = deadline.Add(time.Second)
+				if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); active || reconcileErr != nil || execution.completions != 2 || builder.submitCalls != 1 || execution.renewCalls != 2 || builder.getCalls != 0 || builder.cancelCalls != 0 {
+					t.Fatalf("expiry active=%t err=%v completions=%d submissions=%d renewals=%d polls=%d cancellations=%d", active, reconcileErr, execution.completions, builder.submitCalls, execution.renewCalls, builder.getCalls, builder.cancelCalls)
+				}
+				if execution.result.Status != runner.RunStepStatusFailed || execution.result.TimedOut || execution.result.Stderr != "Remote image submission outcome is unknown. Recovery deadline exceeded after SCM access was revoked. Check Cloud Build for an existing workload before retrying." {
+					t.Fatalf("unexpected result: %+v", execution.result)
+				}
+				preserved, preservedErr := records.GetByExecutionJobID(ctx, execution.step.JobID)
+				if preservedErr != nil || preserved.SubmissionState != staged.SubmissionState || !preserved.UpdatedAt.Equal(staged.UpdatedAt) || preserved.ExternalBuildID != "" || preserved.TerminalResult != "" || preserved.FailureDetail != "" {
+					t.Fatalf("staged evidence changed: %+v, %v", preserved, preservedErr)
+				}
+				execution.job.Status = domain.ExecutionJobStatusFailed
+				builder.found = true
+				builder.result.Status = domain.ImageBuildStatusSuccess
+				if active, reconcileErr := controller.ReconcileClaimed(ctx, execution.step); active || reconcileErr != nil || builder.getCalls != 0 || execution.completions != 2 {
+					t.Fatalf("late result active=%t err=%v polls=%d completions=%d", active, reconcileErr, builder.getCalls, execution.completions)
+				}
+			}
+		})
 	}
 }
 
@@ -746,6 +819,7 @@ type executionFake struct {
 	renewLost   bool
 	renewErr    error
 	completions int
+	completeErr error
 	result      runner.RunStepResult
 	timing      domain.ExecutionTiming
 	timingErr   error
@@ -788,6 +862,9 @@ func (f *executionFake) UpdateRunnableStepTiming(_ context.Context, _ workersvc.
 }
 func (f *executionFake) CompleteKubernetesRunnableStep(_ context.Context, _ workersvc.WorkerRunnableStep, result runner.RunStepResult) (repository.StepCompletionOutcome, error) {
 	f.completions++
+	if f.completeErr != nil {
+		return repository.StepCompletionInvalidTransition, f.completeErr
+	}
 	f.result = result
 	return repository.StepCompletionCompleted, nil
 }

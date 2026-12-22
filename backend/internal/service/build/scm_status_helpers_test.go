@@ -563,6 +563,15 @@ func TestSCMStatusRecoveryDrainHelpers(t *testing.T) {
 
 func TestSCMStatusReporter_ReassertAuthoritativeDelivery(t *testing.T) {
 	stale := domain.SCMStatusDelivery{Provider: "github", RepositoryOwner: "octo", RepositoryName: "repo", CommitSHA: "deadbeef", Context: "ctx", DesiredState: domain.SCMCommitStatusStatePending, Description: "pending"}
+	owner := scmMappedBuild(domain.Build{ID: "authoritative-build", ProjectID: "authoritative-project"})
+	buildRepo := &multiBuildRepository{builds: map[string]domain.Build{owner.ID: owner}}
+	authoritative := stale
+	authoritative.BuildID = owner.ID
+	authoritative.RegisteredRepositoryID = owner.RegisteredRepositoryID
+	authoritative.SCMConnectionID = owner.SCMConnectionID
+	authoritative.ProviderRepositoryID = owner.ProviderRepositoryID
+	authoritative.DesiredState = domain.SCMCommitStatusStateSuccess
+	authoritative.Description = "success"
 
 	t.Run("not found ignored", func(t *testing.T) {
 		reporter := &SCMStatusReporter{deliveryRepo: &helperSCMDeliveryRepo{getByKey: func(context.Context, string, string, string, string, string) (domain.SCMStatusDelivery, error) {
@@ -575,24 +584,46 @@ func TestSCMStatusReporter_ReassertAuthoritativeDelivery(t *testing.T) {
 
 	t.Run("changed authoritative state republishes", func(t *testing.T) {
 		publisher := &helperPublisher{}
-		reporter := &SCMStatusReporter{deliveryRepo: &helperSCMDeliveryRepo{getByKey: func(context.Context, string, string, string, string, string) (domain.SCMStatusDelivery, error) {
-			return domain.SCMStatusDelivery{Provider: "github", RepositoryOwner: "octo", RepositoryName: "repo", CommitSHA: "deadbeef", Context: "ctx", DesiredState: domain.SCMCommitStatusStateSuccess, Description: "success"}, nil
+		reporter := &SCMStatusReporter{buildRepo: buildRepo, deliveryRepo: &helperSCMDeliveryRepo{getByKey: func(context.Context, string, string, string, string, string) (domain.SCMStatusDelivery, error) {
+			return authoritative, nil
 		}}, publisher: publisher}
 		if err := reporter.reassertAuthoritativeDelivery(context.Background(), stale); err != nil {
 			t.Fatalf("expected nil error, got %v", err)
 		}
-		if len(publisher.reqs) != 1 || publisher.reqs[0].State != domain.SCMCommitStatusStateSuccess {
+		if len(publisher.reqs) != 1 || publisher.reqs[0].State != domain.SCMCommitStatusStateSuccess ||
+			publisher.reqs[0].ProjectID != owner.ProjectID || buildReadOptionalString(publisher.reqs[0].RegisteredRepositoryID) != *owner.RegisteredRepositoryID ||
+			buildReadOptionalString(publisher.reqs[0].SCMConnectionID) != *owner.SCMConnectionID || buildReadOptionalString(publisher.reqs[0].ProviderRepositoryID) != *owner.ProviderRepositoryID {
 			t.Fatalf("expected one reassert publish, got %+v", publisher.reqs)
 		}
 	})
 
 	t.Run("publisher failure swallowed", func(t *testing.T) {
 		publisher := &helperPublisher{err: net.UnknownNetworkError("boom")}
-		reporter := &SCMStatusReporter{deliveryRepo: &helperSCMDeliveryRepo{getByKey: func(context.Context, string, string, string, string, string) (domain.SCMStatusDelivery, error) {
-			return domain.SCMStatusDelivery{Provider: "github", RepositoryOwner: "octo", RepositoryName: "repo", CommitSHA: "deadbeef", Context: "ctx", DesiredState: domain.SCMCommitStatusStateSuccess, Description: "success"}, nil
+		reporter := &SCMStatusReporter{buildRepo: buildRepo, deliveryRepo: &helperSCMDeliveryRepo{getByKey: func(context.Context, string, string, string, string, string) (domain.SCMStatusDelivery, error) {
+			return authoritative, nil
 		}}, publisher: publisher}
 		if err := reporter.reassertAuthoritativeDelivery(context.Background(), stale); err != nil {
 			t.Fatalf("expected nil error, got %v", err)
+		}
+	})
+
+	t.Run("grant denial permanently fences the observed unclaimed reassertion", func(t *testing.T) {
+		publisher := &helperPublisher{err: repository.ErrSCMProjectAccessDenied}
+		marks := 0
+		reporter := &SCMStatusReporter{buildRepo: buildRepo, now: time.Now, deliveryRepo: &helperSCMDeliveryRepo{
+			getByKey: func(context.Context, string, string, string, string, string) (domain.SCMStatusDelivery, error) {
+				return authoritative, nil
+			},
+			recordPermanentFailure: func(_ context.Context, input repository.SCMStatusDeliveryRecordFailureInput) (repository.SCMStatusDeliveryUpdateResult, error) {
+				marks++
+				if input.UnclaimedReassertion == nil || input.UnclaimedReassertion.BuildID != owner.ID || input.FailureReason != "scm_project_access_denied" {
+					t.Fatalf("unexpected denial snapshot: %+v", input)
+				}
+				return repository.SCMStatusDeliveryUpdateResult{}, nil
+			},
+		}, publisher: publisher}
+		if reassertErr := reporter.reassertAuthoritativeDelivery(context.Background(), stale); reassertErr != nil || marks != 1 {
+			t.Fatalf("reassert denial: marks=%d err=%v", marks, reassertErr)
 		}
 	})
 }
@@ -843,6 +874,9 @@ func TestSCMStatusReporter_ControlFlowBranches(t *testing.T) {
 			MaxAttempts:     3,
 			ClaimedAt:       &claimedAt,
 		}
+		baseDelivery.RegisteredRepositoryID = build.RegisteredRepositoryID
+		baseDelivery.SCMConnectionID = build.SCMConnectionID
+		baseDelivery.ProviderRepositoryID = build.ProviderRepositoryID
 
 		newer := build
 		newer.ID = "build-2"
@@ -876,7 +910,7 @@ func TestSCMStatusReporter_ControlFlowBranches(t *testing.T) {
 			claimOwner: "worker",
 			deliveryRepo: &helperSCMDeliveryRepo{markSent: func(_ context.Context, input repository.SCMStatusDeliveryMarkSentInput) (repository.SCMStatusDeliveryUpdateResult, error) {
 				return repository.SCMStatusDeliveryUpdateResult{Outcome: repository.SCMStatusDeliveryUpdateOutcomeLostClaim}, nil
-			}, getByKey: func(_ context.Context, provider string, repositoryOwner string, repositoryName string, commitSHA string, contextName string) (domain.SCMStatusDelivery, error) {
+			}, getByRepositoryIdentity: func(_ context.Context, connectionID string, providerRepositoryID string, commitSHA string, contextName string) (domain.SCMStatusDelivery, error) {
 				return authoritative, nil
 			}},
 			publisher: publisher,

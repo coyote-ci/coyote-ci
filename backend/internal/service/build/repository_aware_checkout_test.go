@@ -29,6 +29,10 @@ type checkoutConnectionFake struct {
 	calls int
 }
 
+func (f *checkoutConnectionFake) AuthorizeSCMRuntime(context.Context, string, domain.RepositoryIdentitySnapshot, string) (string, error) {
+	return "test-incarnation", nil
+}
+
 func (f *checkoutConnectionFake) GetByID(context.Context, string) (domain.SCMConnectionDetail, error) {
 	f.calls++
 	return f.value, f.err
@@ -128,9 +132,8 @@ func (f *checkoutGitHubFake) GetFreshInstallationToken(_ context.Context, reques
 	return platformgithubapp.InstallationToken{Value: "fresh-secret-token"}, nil
 }
 
-func (f *checkoutGitHubFake) GetRepositoryByID(_ context.Context, request platformgithubapp.InstallationTokenRequest, _ string) (platformgithubapp.Repository, error) {
+func (f *checkoutGitHubFake) GetRepositoryByIDWithToken(context.Context, string, platformgithubapp.InstallationToken, string) (platformgithubapp.Repository, error) {
 	f.repoCalls++
-	f.request = request
 	return f.repository, f.repoErr
 }
 
@@ -152,7 +155,7 @@ func TestRepositoryAwareCheckoutResolver_UsesExactSnapshottedIdentityAndCurrentC
 		t.Fatalf("new resolver: %v", err)
 	}
 
-	checkout, resolveErr := resolver.Resolve(context.Background(), domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
+	checkout, resolveErr := resolver.Resolve(context.Background(), "project-a", domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
 	if resolveErr != nil {
 		t.Fatalf("resolve: %v", resolveErr)
 	}
@@ -183,7 +186,7 @@ func TestRepositoryAwareCheckoutResolver_RejectsIdentityAndStateBeforeCredential
 			if err != nil {
 				t.Fatalf("new resolver: %v", err)
 			}
-			_, resolveErr := resolver.Resolve(context.Background(), domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
+			_, resolveErr := resolver.Resolve(context.Background(), "project-a", domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
 			if !errors.Is(resolveErr, testCase.wantErr) {
 				t.Fatalf("expected %v, got %v", testCase.wantErr, resolveErr)
 			}
@@ -200,20 +203,20 @@ func TestRepositoryAwareCheckoutResolver_RejectsProviderMismatchAndInaccessibleR
 	secrets := &checkoutSecretFake{value: "private-key"}
 	github := &checkoutGitHubFake{repository: platformgithubapp.Repository{ID: "other", CloneURL: "https://github.com/other/repository.git"}}
 	resolver, _ := NewRepositoryAwareCheckoutResolver(RepositoryAwareCheckoutResolverConfig{Connections: connection, Registrations: registration, Secrets: secrets, GitHub: github})
-	_, err := resolver.Resolve(context.Background(), domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
-	if !errors.Is(err, ErrRepositoryCheckoutIdentityMismatch) || github.tokenCalls != 0 {
-		t.Fatalf("expected identity mismatch before token, err=%v token_calls=%d", err, github.tokenCalls)
+	_, err := resolver.Resolve(context.Background(), "project-a", domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
+	if !errors.Is(err, ErrRepositoryCheckoutIdentityMismatch) || github.repoCalls != 1 {
+		t.Fatalf("expected identity mismatch after authorized metadata lookup, err=%v repo_calls=%d", err, github.repoCalls)
 	}
 
 	github.repository = platformgithubapp.Repository{}
 	github.repoErr = platformgithubapp.ErrRepositoryInaccessible
-	_, err = resolver.Resolve(context.Background(), domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
+	_, err = resolver.Resolve(context.Background(), "project-a", domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
 	if !errors.Is(err, ErrRepositoryCheckoutRepositoryUnavailable) {
 		t.Fatalf("expected inaccessible repository error, got %v", err)
 	}
 
 	registration.err = repository.ErrSCMRepositoryRegistrationNotFound
-	_, err = resolver.Resolve(context.Background(), domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
+	_, err = resolver.Resolve(context.Background(), "project-a", domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
 	if !errors.Is(err, repository.ErrSCMRepositoryRegistrationNotFound) {
 		t.Fatalf("expected missing registration, got %v", err)
 	}
@@ -233,18 +236,18 @@ func TestRepositoryAwareCheckoutResolver_ClassifiesConfigurationAndTokenFailures
 	invalidDetail := checkoutDetail(true)
 	invalidDetail.GitHubAppRegistration = nil
 	resolver, _ := NewRepositoryAwareCheckoutResolver(RepositoryAwareCheckoutResolverConfig{Connections: &checkoutConnectionFake{value: invalidDetail}, Registrations: registration, Secrets: &checkoutSecretFake{value: "private-key"}, GitHub: github})
-	if _, err := resolver.Resolve(context.Background(), snapshot); !errors.Is(err, ErrRepositoryCheckoutConnectionInvalid) {
+	if _, err := resolver.Resolve(context.Background(), "project-a", snapshot); !errors.Is(err, ErrRepositoryCheckoutConnectionInvalid) {
 		t.Fatalf("expected invalid connection, got %v", err)
 	}
 
 	resolver, _ = NewRepositoryAwareCheckoutResolver(RepositoryAwareCheckoutResolverConfig{Connections: &checkoutConnectionFake{value: checkoutDetail(true)}, Registrations: registration, Secrets: &checkoutSecretFake{}, GitHub: github})
-	if _, err := resolver.Resolve(context.Background(), snapshot); !errors.Is(err, ErrRepositoryCheckoutPrivateKeyUnavailable) {
+	if _, err := resolver.Resolve(context.Background(), "project-a", snapshot); !errors.Is(err, ErrRepositoryCheckoutPrivateKeyUnavailable) {
 		t.Fatalf("expected unavailable key, got %v", err)
 	}
 
 	github.tokenErr = platformgithubapp.ErrInstallationUnavailable
 	resolver, _ = NewRepositoryAwareCheckoutResolver(RepositoryAwareCheckoutResolverConfig{Connections: &checkoutConnectionFake{value: checkoutDetail(true)}, Registrations: registration, Secrets: &checkoutSecretFake{value: "private-key"}, GitHub: github})
-	if _, err := resolver.Resolve(context.Background(), snapshot); !errors.Is(err, ErrRepositoryCheckoutRepositoryUnavailable) {
+	if _, err := resolver.Resolve(context.Background(), "project-a", snapshot); !errors.Is(err, ErrRepositoryCheckoutRepositoryUnavailable) {
 		t.Fatalf("expected unavailable repository for token failure, got %v", err)
 	}
 }
@@ -279,7 +282,7 @@ func TestRepositoryAwareCheckoutResolver_RetriesExactlyOnceWithFreshCredentialAf
 	if err != nil {
 		t.Fatalf("new resolver: %v", err)
 	}
-	checkout, err := resolver.Resolve(context.Background(), domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
+	checkout, err := resolver.Resolve(context.Background(), "project-a", domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -374,6 +377,7 @@ func TestRepositoryAwareCheckoutResolver_MappedPipelineFetchUsesAuthenticationRe
 	service.SetRepoFetcher(fetcher)
 	service.SetRepositoryAwareCheckoutResolver(resolver)
 	localPath, commitSHA, fetchErr := service.fetchRepositoryForBuildCreation(context.Background(), CreateRepoBuildInput{
+		ProjectID:          "project-a",
 		RepositoryIdentity: &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"},
 	}, "main")
 	if fetchErr != nil || localPath != "/tmp/repository" || commitSHA != "abc123" {
@@ -398,7 +402,7 @@ func TestRepositoryAwareCheckoutResolver_MappedPipelineFetchRejectsMissingChecko
 	identity := &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"}
 	service := NewBuildService(nil, nil, nil)
 	service.SetRepoFetcher(&fakeRepoFetcher{})
-	if _, _, err := service.fetchRepositoryForBuildCreation(context.Background(), CreateRepoBuildInput{RepositoryIdentity: identity}, "main"); !errors.Is(err, ErrRepositoryCheckoutConnectionInvalid) {
+	if _, _, err := service.fetchRepositoryForBuildCreation(context.Background(), CreateRepoBuildInput{ProjectID: "project-a", RepositoryIdentity: identity}, "main"); !errors.Is(err, ErrRepositoryCheckoutConnectionInvalid) {
 		t.Fatalf("expected missing checkout resolver error, got %v", err)
 	}
 
@@ -407,7 +411,7 @@ func TestRepositoryAwareCheckoutResolver_MappedPipelineFetchRejectsMissingChecko
 		t.Fatalf("new resolver: %v", resolverErr)
 	}
 	service.SetRepositoryAwareCheckoutResolver(resolver)
-	if _, _, err := service.fetchRepositoryForBuildCreation(context.Background(), CreateRepoBuildInput{RepositoryIdentity: identity}, "main"); !errors.Is(err, ErrRepositoryCheckoutConnectionInvalid) {
+	if _, _, err := service.fetchRepositoryForBuildCreation(context.Background(), CreateRepoBuildInput{ProjectID: "project-a", RepositoryIdentity: identity}, "main"); !errors.Is(err, ErrRepositoryCheckoutConnectionInvalid) {
 		t.Fatalf("expected missing authenticated fetcher error, got %v", err)
 	}
 }
@@ -423,7 +427,7 @@ func TestRepositoryAwareCheckoutResolver_MappedPipelineFetchReturnsTerminalFailu
 	service := NewBuildService(nil, nil, nil)
 	service.SetRepoFetcher(fetcher)
 	service.SetRepositoryAwareCheckoutResolver(resolver)
-	_, _, fetchErr := service.fetchRepositoryForBuildCreation(context.Background(), CreateRepoBuildInput{RepositoryIdentity: &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"}}, "main")
+	_, _, fetchErr := service.fetchRepositoryForBuildCreation(context.Background(), CreateRepoBuildInput{ProjectID: "project-a", RepositoryIdentity: &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"}}, "main")
 	if fetchErr == nil || fetcher.calls != 1 || github.freshTokenCalls != 0 {
 		t.Fatalf("expected one terminal fetch failure without refresh, err=%v calls=%d refreshes=%d", fetchErr, fetcher.calls, github.freshTokenCalls)
 	}
@@ -440,7 +444,7 @@ func TestRepositoryAwareCheckoutResolver_MappedWorkspaceCloneUsesAuthenticatedRe
 	service := NewBuildService(nil, nil, nil)
 	service.SetSourceResolver(workspace)
 	service.SetRepositoryAwareCheckoutResolver(resolver)
-	err = service.cloneBuildSourceIntoWorkspace(context.Background(), "/tmp/build", execution.ResolvedBuildSourceSpec{RepositoryURL: "https://stale.example/repository.git", Ref: "main", HasSource: true, RepositoryIdentity: &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"}})
+	err = service.cloneBuildSourceIntoWorkspace(context.Background(), "/tmp/build", execution.ResolvedBuildSourceSpec{ProjectID: "project-a", RepositoryURL: "https://stale.example/repository.git", Ref: "main", HasSource: true, RepositoryIdentity: &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"}})
 	if err != nil {
 		t.Fatalf("authenticated clone: %v", err)
 	}
@@ -462,6 +466,7 @@ func TestRepositoryAwareCheckoutResolver_MappedWorkspaceMaterializationUsesCrede
 	service.SetRepositoryAwareCheckoutResolver(resolver)
 
 	resolved, materializeErr := service.materializeBuildSourceInWorkspace(context.Background(), "/tmp/build", execution.ResolvedBuildSourceSpec{
+		ProjectID:     "project-a",
 		RepositoryURL: "https://stale.example/repository.git",
 		Ref:           "feature/private",
 		HasSource:     true,
@@ -484,7 +489,7 @@ func TestRepositoryAwareCheckoutResolver_WorkspaceCloneRejectsMissingCheckoutOrA
 	legacyResolver := &fakeWorkspaceSourceResolver{}
 	service.SetSourceResolver(legacyResolver)
 	identity := &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: "repository-a", SCMConnectionID: "connection-a", ProviderRepositoryID: "100"}
-	spec := execution.ResolvedBuildSourceSpec{RepositoryURL: "https://example.test/repository.git", RepositoryIdentity: identity}
+	spec := execution.ResolvedBuildSourceSpec{ProjectID: "project-a", RepositoryURL: "https://example.test/repository.git", RepositoryIdentity: identity}
 	if err := service.cloneBuildSourceIntoWorkspace(context.Background(), "/tmp/build", spec); !errors.Is(err, ErrRepositoryCheckoutConnectionInvalid) {
 		t.Fatalf("expected missing checkout resolver error, got %v", err)
 	}

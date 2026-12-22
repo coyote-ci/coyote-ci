@@ -256,9 +256,7 @@ func (r *ExecutionJobRepository) GetJobByStepID(ctx context.Context, stepID stri
 }
 
 func (r *ExecutionJobRepository) ClaimNextRunnableJob(ctx context.Context, claim repository.StepClaim) (domain.ExecutionJob, bool, error) {
-	query := `
-		WITH candidate AS (
-			SELECT bj.id
+	return r.claimRunnableJob(ctx, claim, "", `
 			FROM build_jobs AS bj
 			INNER JOIN builds AS b ON b.id = bj.build_id
 			WHERE b.status = 'running'
@@ -286,63 +284,146 @@ func (r *ExecutionJobRepository) ClaimNextRunnableJob(ctx context.Context, claim
 						)
 					)
 			  )
-			ORDER BY b.priority DESC, COALESCE(b.queued_at, b.created_at) ASC, bj.created_at ASC, bj.step_index ASC, bj.attempt_number ASC, bj.id ASC
-			LIMIT 1
-			FOR UPDATE SKIP LOCKED
-		)
-		UPDATE build_jobs AS j
-		SET status = 'running',
-			claimed_by = $2,
-			claim_token = $3,
-			claim_expires_at = $4,
-			started_at = COALESCE(j.started_at, $1)
-		FROM candidate AS c
-		WHERE j.id = c.id
-		RETURNING ` + executionJobColumnsQualifiedWithJ + `
-	`
+		  AND $2::text = ''`, `ORDER BY b.priority DESC, COALESCE(b.queued_at, b.created_at) ASC, bj.created_at ASC, bj.step_index ASC, bj.attempt_number ASC, bj.id ASC`)
+}
 
-	job, err := scanExecutionJob(r.db.QueryRowContext(ctx, query, claim.ClaimedAt, claim.WorkerID, claim.ClaimToken, claim.LeaseExpiresAt))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+func (r *ExecutionJobRepository) ClaimJobByStepID(ctx context.Context, stepID string, claim repository.StepClaim) (domain.ExecutionJob, bool, error) {
+	return r.claimRunnableJob(ctx, claim, stepID, `
+			FROM build_jobs AS bj
+			INNER JOIN builds AS b ON b.id = bj.build_id
+			WHERE bj.step_id = NULLIF($2, '')::uuid
+			  AND b.status = 'running'
+			  AND (bj.status = 'queued' OR (bj.status = 'running' AND (bj.claim_expires_at <= $1 OR
+			       (b.source_mode IS DISTINCT FROM 'registered_scm' AND b.registered_repository_id IS NULL AND b.scm_connection_id IS NULL AND b.provider_repository_id IS NULL))))`,
+		`ORDER BY bj.attempt_number DESC, bj.created_at DESC`)
+}
+
+func (r *ExecutionJobRepository) claimRunnableJob(ctx context.Context, claim repository.StepClaim, stepID, candidates, order string) (domain.ExecutionJob, bool, error) {
+	var skipped []string
+	for {
+		var jobID, buildID string
+		lookupErr := r.db.QueryRowContext(ctx, `SELECT bj.id, bj.build_id `+candidates+
+			` AND bj.id <> ALL(string_to_array($3, ',')::uuid[]) `+order+` LIMIT 1`,
+			claim.ClaimedAt, stepID, strings.Join(skipped, ",")).Scan(&jobID, &buildID)
+		if errors.Is(lookupErr, sql.ErrNoRows) {
 			return domain.ExecutionJob{}, false, nil
 		}
+		if lookupErr != nil {
+			return domain.ExecutionJob{}, false, lookupErr
+		}
+		job, claimed, err := r.claimExecutionCandidate(ctx, claim, stepID, candidates, jobID, buildID)
+		if err != nil || claimed {
+			return job, claimed, err
+		}
+		skipped = append(skipped, jobID)
+	}
+}
+
+func (r *ExecutionJobRepository) claimExecutionCandidate(ctx context.Context, claim repository.StepClaim, stepID, candidates, jobID, buildID string) (domain.ExecutionJob, bool, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
 		return domain.ExecutionJob{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	build, err := scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildColumns+` FROM builds WHERE id=$1`, buildID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ExecutionJob{}, false, nil
+	}
+	if err != nil {
+		return domain.ExecutionJob{}, false, err
+	}
+	identity, incarnation, policyErr := lockExecutionGrant(ctx, tx, build)
+	if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+		return domain.ExecutionJob{}, false, policyErr
+	}
+	locked, err := scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildColumns+` FROM builds WHERE id=$1 FOR NO KEY UPDATE SKIP LOCKED`, buildID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ExecutionJob{}, false, nil
+	}
+	if err != nil {
+		return domain.ExecutionJob{}, false, err
+	}
+	if !repository.SameExecutionSCMIdentity(build, locked) {
+		return domain.ExecutionJob{}, false, repository.ErrSCMBindingChanged
+	}
+	if policyErr == nil && incarnation != "" {
+		_, policyErr = lockAuthorizedSCMRepository(ctx, tx, identity)
+		if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+			return domain.ExecutionJob{}, false, policyErr
+		}
+	}
+	var prior domain.ExecutionJobStatus
+	readErr := tx.QueryRowContext(ctx, `SELECT bj.status `+candidates+` AND bj.id=$3 FOR UPDATE OF bj SKIP LOCKED`,
+		claim.ClaimedAt, stepID, jobID).Scan(&prior)
+	if errors.Is(readErr, sql.ErrNoRows) {
+		return domain.ExecutionJob{}, false, nil
+	}
+	if readErr != nil {
+		return domain.ExecutionJob{}, false, readErr
+	}
+	job, err := scanExecutionJob(tx.QueryRowContext(ctx, `UPDATE build_jobs AS j SET status='running', claimed_by=$2,
+		claim_token=$3, claim_expires_at=$4, started_at=COALESCE(j.started_at, $5) WHERE j.id=$1 RETURNING `+executionJobColumnsQualifiedWithJ,
+		jobID, claim.WorkerID, claim.ClaimToken, claim.LeaseExpiresAt, claim.ClaimedAt))
+	if err != nil {
+		return domain.ExecutionJob{}, false, err
+	}
+	if policyErr == nil {
+		job.SCMGrantIncarnation = incarnation
+	} else {
+		job.SCMStartDenied = prior == domain.ExecutionJobStatusQueued
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.ExecutionJob{}, false, commitErr
 	}
 	return job, true, nil
 }
 
-func (r *ExecutionJobRepository) ClaimJobByStepID(ctx context.Context, stepID string, claim repository.StepClaim) (domain.ExecutionJob, bool, error) {
-	query := `
-		WITH candidate AS (
-			SELECT bj.id
-			FROM build_jobs AS bj
-			INNER JOIN builds AS b ON b.id = bj.build_id
-			WHERE bj.step_id = $1
-			  AND b.status = 'running'
-			  AND bj.status IN ('queued', 'running')
-			ORDER BY bj.attempt_number DESC, bj.created_at DESC
-			LIMIT 1
-			FOR UPDATE SKIP LOCKED
-		)
-		UPDATE build_jobs AS j
-		SET status = 'running',
-			claimed_by = $2,
-			claim_token = $3,
-			claim_expires_at = $4,
-			started_at = COALESCE(j.started_at, $5)
-		FROM candidate AS c
-		WHERE j.id = c.id
-		RETURNING ` + executionJobColumnsQualifiedWithJ + `
-	`
-
-	job, err := scanExecutionJob(r.db.QueryRowContext(ctx, query, stepID, claim.WorkerID, claim.ClaimToken, claim.LeaseExpiresAt, claim.ClaimedAt))
+func (r *ExecutionJobRepository) AuthorizeExecutionLaunch(ctx context.Context, buildID, jobID, claimToken, expectedIncarnation string, now time.Time) error {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.ExecutionJob{}, false, nil
-		}
-		return domain.ExecutionJob{}, false, err
+		return err
 	}
-	return job, true, nil
+	defer func() { _ = tx.Rollback() }()
+	build, err := scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildColumns+` FROM builds WHERE id=$1`, buildID))
+	if err != nil {
+		return err
+	}
+	identity, incarnation, policyErr := lockExecutionGrant(ctx, tx, build)
+	if !repository.HasSCMBuildIdentity(build) {
+		return nil
+	}
+	if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+		return policyErr
+	}
+	locked, err := scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildColumns+` FROM builds WHERE id=$1 FOR NO KEY UPDATE`, buildID))
+	if err != nil {
+		return err
+	}
+	if !repository.SameExecutionSCMIdentity(build, locked) {
+		return repository.ErrSCMBindingChanged
+	}
+	if locked.Status != domain.BuildStatusRunning || jobID == "" || claimToken == "" {
+		return repository.ErrExecutionLaunchStaleClaim
+	}
+	if policyErr == nil && incarnation != "" && incarnation == expectedIncarnation {
+		_, policyErr = lockAuthorizedSCMRepository(ctx, tx, identity)
+		if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+			return policyErr
+		}
+	}
+	var present int
+	if claimErr := tx.QueryRowContext(ctx, `WITH locked_claim AS MATERIALIZED (
+		SELECT claim_expires_at FROM build_jobs WHERE id=$1 AND build_id=$2 AND status='running' AND claim_token=$3 FOR UPDATE
+	) SELECT 1 FROM locked_claim WHERE claim_expires_at > GREATEST($4::timestamptz, clock_timestamp())`, jobID, buildID, claimToken, now).Scan(&present); claimErr != nil {
+		if errors.Is(claimErr, sql.ErrNoRows) {
+			return repository.ErrExecutionLaunchStaleClaim
+		}
+		return claimErr
+	}
+	if policyErr != nil || incarnation == "" || incarnation != expectedIncarnation {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	return tx.Commit()
 }
 
 func (r *ExecutionJobRepository) RenewJobLease(ctx context.Context, jobID string, claimToken string, leaseExpiresAt time.Time) (domain.ExecutionJob, repository.StepCompletionOutcome, error) {

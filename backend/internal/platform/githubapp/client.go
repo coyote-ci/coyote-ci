@@ -258,7 +258,7 @@ func (c *Client) GetRepositoryByID(ctx context.Context, input InstallationTokenR
 	if err != nil {
 		return Repository{}, err
 	}
-	repository, err := c.getRepositoryByIDWithToken(ctx, input, token, repositoryID)
+	repository, err := c.GetRepositoryByIDWithToken(ctx, input.APIBaseURL, token, repositoryID)
 	if err == nil {
 		return repository, nil
 	}
@@ -268,7 +268,7 @@ func (c *Client) GetRepositoryByID(ctx context.Context, input InstallationTokenR
 		if refreshErr != nil {
 			return Repository{}, refreshErr
 		}
-		return c.getRepositoryByIDWithToken(ctx, input, refreshedToken, repositoryID)
+		return c.GetRepositoryByIDWithToken(ctx, input.APIBaseURL, refreshedToken, repositoryID)
 	}
 	return Repository{}, err
 }
@@ -481,8 +481,8 @@ func decodeGitHubJSON(body io.Reader, maxBytes int64, target any) error {
 	return json.NewDecoder(io.LimitReader(body, maxBytes)).Decode(target)
 }
 
-func (c *Client) getRepositoryByIDWithToken(ctx context.Context, input InstallationTokenRequest, token InstallationToken, repositoryID string) (Repository, error) {
-	repositoryURL := strings.TrimRight(strings.TrimSpace(input.APIBaseURL), "/") + "/repositories/" + url.PathEscape(strings.TrimSpace(repositoryID))
+func (c *Client) GetRepositoryByIDWithToken(ctx context.Context, apiBaseURL string, token InstallationToken, repositoryID string) (Repository, error) {
+	repositoryURL := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/") + "/repositories/" + url.PathEscape(strings.TrimSpace(repositoryID))
 	return c.getRepositoryWithToken(ctx, repositoryURL, token)
 }
 

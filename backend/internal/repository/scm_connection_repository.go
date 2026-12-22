@@ -16,6 +16,30 @@ var ErrSCMGitHubAppRegistrationNotFound = errors.New("github app registration no
 var ErrSCMGitHubAppRegistrationConflict = errors.New("github app registration conflict")
 var ErrSCMGitHubAppInstallationConflict = errors.New("github app installation conflict")
 
+type SCMRuntimeAuthorizer interface {
+	AuthorizeSCMRuntime(ctx context.Context, projectID string, identity domain.RepositoryIdentitySnapshot, expectedIncarnation string) (string, error)
+}
+
+func ExecutionSCMIdentity(build domain.Build) (domain.RepositoryIdentitySnapshot, bool, error) {
+	if !HasSCMBuildIdentity(build) {
+		return domain.RepositoryIdentitySnapshot{}, false, nil
+	}
+	if build.ReplaySourceMode() != domain.BuildSourceRegisteredSCM || build.ProjectID == "" {
+		return domain.RepositoryIdentitySnapshot{}, true, ErrSCMProjectAccessDenied
+	}
+	return domain.RepositoryIdentitySnapshot{
+		RegisteredRepositoryID: *build.RegisteredRepositoryID,
+		SCMConnectionID:        *build.SCMConnectionID,
+		ProviderRepositoryID:   *build.ProviderRepositoryID,
+	}, true, nil
+}
+
+func SameExecutionSCMIdentity(first, second domain.Build) bool {
+	firstIdentity, firstRequired, firstErr := ExecutionSCMIdentity(first)
+	secondIdentity, secondRequired, secondErr := ExecutionSCMIdentity(second)
+	return first.ProjectID == second.ProjectID && firstIdentity == secondIdentity && firstRequired == secondRequired && firstErr == secondErr
+}
+
 type SCMProjectConnectionGrantRepository interface {
 	ListProjectGrants(ctx context.Context, connectionID string) ([]domain.SCMProjectConnectionGrant, error)
 	HasProjectGrant(ctx context.Context, projectID, connectionID string) (bool, error)

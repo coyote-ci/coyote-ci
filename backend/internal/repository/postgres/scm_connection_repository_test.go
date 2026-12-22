@@ -15,6 +15,46 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
+func TestSCMGrantIncarnationPostgres(t *testing.T) {
+	db, ctx := principalTestDB(t)
+	repo := NewAuditedSCMConnectionRepository(db)
+	ctx = domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	grant := domain.SCMProjectConnectionGrant{ProjectID: uuid.NewString(), ConnectionID: uuid.NewString(), CreatedAt: time.Now().UTC()}
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO projects (id, name, slug, description, created_at, updated_at) VALUES ($1, 'incarnation test', $2, '', now(), now())`, grant.ProjectID, grant.ProjectID); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM projects WHERE id=$1`, grant.ProjectID) })
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO scm_connections (id, provider, display_name, deployment_kind, api_base_url, web_base_url, enabled) VALUES ($1, 'github', 'incarnation test', 'cloud', 'https://api.github.com', 'https://github.com', true)`, grant.ConnectionID); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM audit_events WHERE target_id=$1`, grant.ConnectionID)
+		_, _ = db.Exec(`DELETE FROM scm_project_connection_grants WHERE connection_id=$1`, grant.ConnectionID)
+		_, _ = db.Exec(`DELETE FROM scm_connections WHERE id=$1`, grant.ConnectionID)
+	})
+	put := func(wantCreated bool) uuid.UUID {
+		t.Helper()
+		if _, created, grantErr := repo.GrantProjectAudited(ctx, grant); grantErr != nil || created != wantCreated {
+			t.Fatalf("PUT created = %v, error = %v; want %v", created, grantErr, wantCreated)
+		}
+		var incarnation uuid.UUID
+		if scanErr := db.QueryRowContext(ctx, `SELECT incarnation_id FROM scm_project_connection_grants WHERE project_id=$1 AND connection_id=$2`, grant.ProjectID, grant.ConnectionID).Scan(&incarnation); scanErr != nil || incarnation == uuid.Nil {
+			t.Fatalf("grant incarnation = %v, error = %v", incarnation, scanErr)
+		}
+		return incarnation
+	}
+	first := put(true)
+	if second := put(false); second != first {
+		t.Fatal("idempotent grant changed incarnation")
+	}
+	if revokeErr := repo.RevokeProjectAudited(ctx, grant.ProjectID, grant.ConnectionID, grant.CreatedAt); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	if replacement := put(true); replacement == first {
+		t.Fatal("re-grant reused the previous incarnation")
+	}
+}
+
 func TestSCMProjectGrantsPostgres(t *testing.T) {
 	db, ctx := principalTestDB(t)
 	repo := NewAuditedSCMConnectionRepository(db)

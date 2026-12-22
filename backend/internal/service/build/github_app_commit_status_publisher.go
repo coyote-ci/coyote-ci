@@ -9,9 +9,11 @@ import (
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 type scmStatusConnectionRepository interface {
+	repository.SCMRuntimeAuthorizer
 	GetByID(ctx context.Context, id string) (domain.SCMConnectionDetail, error)
 }
 
@@ -58,44 +60,70 @@ func (p *GitHubAppCommitStatusPublisher) PublishCommitStatus(ctx context.Context
 	if identityErr != nil {
 		return identityErr
 	}
-	registration, err := p.registrations.GetByID(ctx, registrationID)
+	identity := domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: registrationID, SCMConnectionID: connectionID, ProviderRepositoryID: providerRepositoryID}
+	grant := scmRuntimeGrant{authorizer: p.connections, projectID: req.ProjectID, identity: identity}
+	var registration domain.SCMRepositoryRegistration
+	var request platformgithubapp.InstallationTokenRequest
+	token, _, err := grant.acquire(ctx, func(ctx context.Context) (platformgithubapp.InstallationToken, error) {
+		var requestErr error
+		registration, request, requestErr = p.tokenRequest(ctx, identity)
+		if requestErr != nil {
+			return platformgithubapp.InstallationToken{}, requestErr
+		}
+		candidate, tokenErr := p.githubApps.GetInstallationToken(ctx, request)
+		return candidate, classifyGitHubAppTokenError(tokenErr)
+	})
 	if err != nil {
-		return scmStatusIdentityError("github_status_registered_repository_unavailable", err)
-	}
-	if registration.ConnectionID != connectionID || registration.ProviderRepositoryID != providerRepositoryID {
-		return scmStatusIdentityError("github_status_repository_identity_mismatch", errors.New("registered repository does not match delivery identity snapshot"))
-	}
-	detail, err := p.connections.GetByID(ctx, connectionID)
-	if err != nil {
-		return scmStatusIdentityError("github_status_connection_unavailable", err)
-	}
-	if !detail.Connection.Enabled {
-		return scmStatusIdentityError("github_status_connection_disabled", errors.New("scm connection is disabled"))
-	}
-	if detail.Connection.Provider != domain.SCMProviderGitHub || detail.GitHubAppRegistration == nil || detail.GitHubAppInstallation == nil {
-		return scmStatusIdentityError("github_status_connection_invalid", errors.New("github app connection configuration is invalid"))
-	}
-	app := detail.GitHubAppRegistration.Normalize()
-	installation := detail.GitHubAppInstallation.Normalize()
-	if app.PrivateKeySecretRef == "" || app.AppID == "" || installation.InstallationID == "" || detail.Connection.APIBaseURL != app.APIBaseURL {
-		return scmStatusIdentityError("github_status_connection_invalid", errors.New("github app connection configuration is invalid"))
-	}
-	privateKey, err := p.secrets.Resolve(ctx, app.PrivateKeySecretRef)
-	if err != nil || strings.TrimSpace(privateKey) == "" {
-		return scmStatusIdentityError("github_status_private_key_unavailable", errors.New("github app private key could not be resolved"))
-	}
-	token, err := p.githubApps.GetInstallationToken(ctx, platformgithubapp.InstallationTokenRequest{AppRegistrationID: app.ID, AppID: app.AppID, InstallationID: installation.InstallationID, APIBaseURL: app.APIBaseURL, PrivateKeyPEM: privateKey})
-	if err != nil {
-		return classifyGitHubAppTokenError(err)
+		return err
 	}
 	req.Provider = "github"
 	req.RepositoryOwner = registration.Owner
 	req.RepositoryName = registration.Name
 	client := p.httpClient
-	if strings.TrimSpace(app.APIBaseURL) != "" && strings.TrimRight(strings.TrimSpace(app.APIBaseURL), "/") != client.baseURL {
-		client = NewGitHubCommitStatusClient(app.APIBaseURL, client.httpClient, "")
+	if strings.TrimSpace(request.APIBaseURL) != "" && strings.TrimRight(strings.TrimSpace(request.APIBaseURL), "/") != client.baseURL {
+		client = NewGitHubCommitStatusClient(request.APIBaseURL, client.httpClient, "")
 	}
 	return client.PublishCommitStatusWithToken(ctx, req, token.Value)
+}
+
+func (p *GitHubAppCommitStatusPublisher) tokenRequest(ctx context.Context, identity domain.RepositoryIdentitySnapshot) (domain.SCMRepositoryRegistration, platformgithubapp.InstallationTokenRequest, error) {
+	var request platformgithubapp.InstallationTokenRequest
+	registration, err := p.registrations.GetByID(ctx, identity.RegisteredRepositoryID)
+	if err != nil {
+		if errors.Is(err, repository.ErrSCMRepositoryRegistrationNotFound) {
+			err = scmStatusIdentityError("github_status_registered_repository_unavailable", err)
+		}
+		return registration, request, err
+	}
+	if registration.ID != identity.RegisteredRepositoryID || registration.ConnectionID != identity.SCMConnectionID || registration.ProviderRepositoryID != identity.ProviderRepositoryID {
+		return registration, request, scmStatusIdentityError("github_status_repository_identity_mismatch", errors.New("registered repository does not match delivery identity snapshot"))
+	}
+	if registration.Disabled {
+		return registration, request, repository.ErrSCMProjectAccessDenied
+	}
+	detail, err := p.connections.GetByID(ctx, identity.SCMConnectionID)
+	if err != nil {
+		if errors.Is(err, repository.ErrSCMConnectionNotFound) {
+			err = scmStatusIdentityError("github_status_connection_unavailable", err)
+		}
+		return registration, request, err
+	}
+	if !detail.Connection.Enabled {
+		return registration, request, scmStatusIdentityError("github_status_connection_disabled", errors.New("scm connection is disabled"))
+	}
+	if detail.Connection.Provider != domain.SCMProviderGitHub || detail.GitHubAppRegistration == nil || detail.GitHubAppInstallation == nil {
+		return registration, request, scmStatusIdentityError("github_status_connection_invalid", errors.New("github app connection configuration is invalid"))
+	}
+	app := detail.GitHubAppRegistration.Normalize()
+	installation := detail.GitHubAppInstallation.Normalize()
+	if app.PrivateKeySecretRef == "" || app.AppID == "" || installation.InstallationID == "" || detail.Connection.APIBaseURL != app.APIBaseURL {
+		return registration, request, scmStatusIdentityError("github_status_connection_invalid", errors.New("github app connection configuration is invalid"))
+	}
+	privateKey, err := p.secrets.Resolve(ctx, app.PrivateKeySecretRef)
+	if err != nil || strings.TrimSpace(privateKey) == "" {
+		return registration, request, scmStatusIdentityError("github_status_private_key_unavailable", errors.New("github app private key could not be resolved"))
+	}
+	return registration, platformgithubapp.InstallationTokenRequest{AppRegistrationID: app.ID, AppID: app.AppID, InstallationID: installation.InstallationID, APIBaseURL: app.APIBaseURL, PrivateKeyPEM: privateKey, RepositoryIDs: []string{identity.ProviderRepositoryID}}, nil
 }
 
 func scmStatusRequestIdentity(req SCMCommitStatusPublishRequest) (string, string, string, error) {

@@ -57,6 +57,7 @@ type scmStatusRuntime struct {
 }
 
 type checkoutResolverConnectionRepository interface {
+	repository.SCMRuntimeAuthorizer
 	GetByID(context.Context, string) (domain.SCMConnectionDetail, error)
 }
 
@@ -732,7 +733,7 @@ type scmStatusBuildStore interface {
 	ListSCMTerminalBuilds(context.Context, time.Time, time.Time, string, int) ([]domain.Build, error)
 }
 
-func configureSCMStatusRuntime(cfg config.Config, buildRepo scmStatusBuildStore, projectRepo repository.ProjectRepository, deliveryRepo repository.SCMStatusDeliveryRepository, connectionRepo repository.SCMConnectionRepository, registrationRepo repository.SCMRepositoryRegistrationRepository) (scmStatusRuntime, error) {
+func configureSCMStatusRuntime(cfg config.Config, buildRepo scmStatusBuildStore, projectRepo repository.ProjectRepository, deliveryRepo repository.SCMStatusDeliveryRepository, connectionRepo checkoutResolverConnectionRepository, registrationRepo repository.SCMRepositoryRegistrationRepository) (scmStatusRuntime, error) {
 	publisher, err := buildsvc.NewGitHubAppCommitStatusPublisher(buildsvc.GitHubAppCommitStatusPublisherConfig{
 		Connections:   connectionRepo,
 		Registrations: registrationRepo,

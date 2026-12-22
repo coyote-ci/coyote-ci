@@ -10,6 +10,7 @@ import (
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 )
@@ -104,7 +105,7 @@ func TestServerSourceArchivePreparerRejectsAuthenticatedSourceWithoutCheckout(t 
 	if newErr != nil {
 		t.Fatalf("new preparer: %v", newErr)
 	}
-	_, prepareErr := preparer.OpenSourceArchive(context.Background(), domain.Build{RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}, domain.ExecutionJob{Source: domain.SourceSnapshotRef{RepositoryURL: "https://example.test/repo.git"}}, domain.ExecutionJobSpec{})
+	_, prepareErr := preparer.OpenSourceArchive(context.Background(), domain.Build{ProjectID: "project-a", RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}, domain.ExecutionJob{Source: domain.SourceSnapshotRef{RepositoryURL: "https://example.test/repo.git"}}, domain.ExecutionJobSpec{})
 	if !errors.Is(prepareErr, buildsvc.ErrRepositoryCheckoutConnectionInvalid) {
 		t.Fatalf("prepare archive: %v", prepareErr)
 	}
@@ -119,7 +120,7 @@ func TestServerSourceArchivePreparerUsesAuthenticatedCheckout(t *testing.T) {
 	registeredRepositoryID := "registered"
 	connectionID := "connection"
 	providerRepositoryID := "provider"
-	payload, prepareErr := preparer.OpenSourceArchive(context.Background(), domain.Build{RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}, domain.ExecutionJob{Source: domain.SourceSnapshotRef{RepositoryURL: "https://stale.example/repository.git", CommitSHA: "commit-1"}}, domain.ExecutionJobSpec{})
+	payload, prepareErr := preparer.OpenSourceArchive(context.Background(), domain.Build{ProjectID: "project-a", RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}, domain.ExecutionJob{Source: domain.SourceSnapshotRef{RepositoryURL: "https://stale.example/repository.git", CommitSHA: "commit-1"}}, domain.ExecutionJobSpec{})
 	if prepareErr != nil {
 		t.Fatalf("prepare authenticated archive: %v", prepareErr)
 	}
@@ -133,7 +134,7 @@ func TestServerSourceArchivePreparerAuthenticatedCheckoutRetriesAndPropagatesClo
 	registeredRepositoryID := "registered"
 	connectionID := "connection"
 	providerRepositoryID := "provider"
-	build := domain.Build{RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}
+	build := domain.Build{ProjectID: "project-a", RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}
 	job := domain.ExecutionJob{Source: domain.SourceSnapshotRef{RepositoryURL: "https://stale.example/repository.git", CommitSHA: "commit-1"}}
 	cloneFailure := errors.New("clone failed")
 	for _, testCase := range []struct {
@@ -166,6 +167,27 @@ func TestServerSourceArchivePreparerAuthenticatedCheckoutRetriesAndPropagatesClo
 				t.Fatalf("resolver=%#v", resolver)
 			}
 		})
+	}
+}
+
+func TestServerSourceArchivePreparerDeniesNewArchiveAfterGrantChange(t *testing.T) {
+	connections := &serverSourceConnectionFake{detail: serverSourceCheckoutDetail()}
+	resolver := &authenticatedServerSourceResolverFake{onCheckout: func() { connections.revoked = true }}
+	preparer, newErr := NewServerSourceArchivePreparer(resolver, newServerSourceArchiveCheckoutResolver(t, connections))
+	if newErr != nil {
+		t.Fatal(newErr)
+	}
+	registered, connection, provider := "registered", "connection", "provider"
+	build := domain.Build{ProjectID: "project-a", RegisteredRepositoryID: &registered, SCMConnectionID: &connection, ProviderRepositoryID: &provider}
+	job := domain.ExecutionJob{Source: domain.SourceSnapshotRef{RepositoryURL: "https://example.test/repo.git", CommitSHA: "commit-1"}}
+	payload, prepareErr := preparer.OpenSourceArchive(context.Background(), build, job, domain.ExecutionJobSpec{})
+	if !errors.Is(prepareErr, repository.ErrSCMProjectAccessDenied) || payload.Archive != nil || len(resolver.checkoutCredentials) != 1 {
+		t.Fatalf("expected source prepared but not handed off: payload=%+v err=%v", payload, prepareErr)
+	}
+	build.ProviderRepositoryID = nil
+	_, prepareErr = preparer.OpenSourceArchive(context.Background(), build, job, domain.ExecutionJobSpec{})
+	if !errors.Is(prepareErr, repository.ErrSCMProjectAccessDenied) || resolver.unauthenticatedCloneCalls != 0 {
+		t.Fatalf("incomplete identity must not fall back to URL-only checkout: %v", prepareErr)
 	}
 }
 
@@ -209,6 +231,7 @@ type authenticatedServerSourceResolverFake struct {
 	credentials         []source.HTTPSCredential
 	checkoutCredentials []source.HTTPSCredential
 	credentialCloneErrs []error
+	onCheckout          func()
 }
 
 func (f *authenticatedServerSourceResolverFake) CloneIntoWorkspaceWithHTTPSCredential(ctx context.Context, workspacePath string, repositoryURL string, credential source.HTTPSCredential) error {
@@ -228,12 +251,25 @@ func (f *authenticatedServerSourceResolverFake) CloneIntoWorkspaceWithHTTPSCrede
 
 func (f *authenticatedServerSourceResolverFake) CheckoutWorkspaceSourceWithHTTPSCredential(ctx context.Context, workspacePath string, spec source.WorkspaceSourceSpec, credential source.HTTPSCredential) (string, error) {
 	f.checkoutCredentials = append(f.checkoutCredentials, credential)
+	if f.onCheckout != nil {
+		f.onCheckout()
+	}
 	return f.CheckoutWorkspaceSource(ctx, workspacePath, spec)
 }
 
 var _ source.AuthenticatedWorkspaceSourceResolver = (*authenticatedServerSourceResolverFake)(nil)
 
-type serverSourceConnectionFake struct{ detail domain.SCMConnectionDetail }
+type serverSourceConnectionFake struct {
+	detail  domain.SCMConnectionDetail
+	revoked bool
+}
+
+func (f *serverSourceConnectionFake) AuthorizeSCMRuntime(_ context.Context, projectID string, identity domain.RepositoryIdentitySnapshot, _ string) (string, error) {
+	if f.revoked || projectID != "project-a" || identity.ProviderRepositoryID != "provider" {
+		return "", repository.ErrSCMProjectAccessDenied
+	}
+	return "test-incarnation", nil
+}
 
 func (f *serverSourceConnectionFake) GetByID(context.Context, string) (domain.SCMConnectionDetail, error) {
 	return f.detail, nil
@@ -263,7 +299,7 @@ func (f *serverSourceGitHubFake) GetFreshInstallationToken(context.Context, plat
 	return platformgithubapp.InstallationToken{Value: "fresh-installation-token"}, nil
 }
 
-func (f *serverSourceGitHubFake) GetRepositoryByID(context.Context, platformgithubapp.InstallationTokenRequest, string) (platformgithubapp.Repository, error) {
+func (f *serverSourceGitHubFake) GetRepositoryByIDWithToken(context.Context, string, platformgithubapp.InstallationToken, string) (platformgithubapp.Repository, error) {
 	return f.repository, nil
 }
 
@@ -275,10 +311,14 @@ func serverSourceCheckoutDetail() domain.SCMConnectionDetail {
 	}
 }
 
-func newServerSourceArchiveCheckoutResolver(t *testing.T) *buildsvc.RepositoryAwareCheckoutResolver {
+func newServerSourceArchiveCheckoutResolver(t *testing.T, overrides ...*serverSourceConnectionFake) *buildsvc.RepositoryAwareCheckoutResolver {
 	t.Helper()
+	connections := &serverSourceConnectionFake{detail: serverSourceCheckoutDetail()}
+	if len(overrides) != 0 {
+		connections = overrides[0]
+	}
 	checkoutResolver, resolverErr := buildsvc.NewRepositoryAwareCheckoutResolver(buildsvc.RepositoryAwareCheckoutResolverConfig{
-		Connections:   &serverSourceConnectionFake{detail: serverSourceCheckoutDetail()},
+		Connections:   connections,
 		Registrations: &serverSourceRegistrationFake{registration: domain.SCMRepositoryRegistration{ID: "registered", ConnectionID: "connection", ProviderRepositoryID: "provider"}},
 		Secrets:       &serverSourceSecretFake{value: "private-key"},
 		GitHub:        &serverSourceGitHubFake{repository: platformgithubapp.Repository{ID: "provider", CloneURL: "https://github.com/acme/repository.git"}},

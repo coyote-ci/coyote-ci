@@ -92,11 +92,15 @@ func (b *StepExecutionContextBuilder) Build(ctx context.Context, request runner.
 	if b.deps.ResolveExecutionImage != nil {
 		executionImage = b.deps.ResolveExecutionImage(build)
 	}
-	buildSource := sourceSpecFromBuild(build)
+	buildSource := SourceSpecFromBuild(build)
 	workspaceInput := domain.WorkspaceInputPlan{Mode: domain.WorkspaceInputModeSource}
 	if persistedJob != nil {
 		executionImage = persistedJob.Image
-		buildSource = sourceSpecFromJob(*persistedJob)
+		jobSource := sourceSpecFromJob(*persistedJob)
+		jobSource.ProjectID = buildSource.ProjectID
+		jobSource.RepositoryIdentity = buildSource.RepositoryIdentity
+		jobSource.HasSource = jobSource.HasSource || jobSource.RepositoryIdentity != nil
+		buildSource = jobSource
 		workspaceInput = workspaceInputFromJob(*persistedJob)
 	}
 

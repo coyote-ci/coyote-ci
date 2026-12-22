@@ -152,6 +152,18 @@ func (s *BuildService) ClaimNextRunnableJob(ctx context.Context, claim repositor
 	return s.executionJobRepo.ClaimNextRunnableJob(ctx, claim)
 }
 
+func (s *BuildService) AuthorizeExecutionLaunch(ctx context.Context, buildID, jobID, claimToken, incarnation string, now time.Time) error {
+	build, err := s.buildRepo.GetByID(ctx, buildID)
+	if err != nil || !repository.HasSCMBuildIdentity(build) {
+		return err
+	}
+	authorizer, ok := s.executionJobRepo.(repository.ExecutionLaunchRepository)
+	if !ok {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	return authorizer.AuthorizeExecutionLaunch(ctx, buildID, jobID, claimToken, incarnation, now)
+}
+
 func (s *BuildService) GetJobByStepID(ctx context.Context, stepID string) (domain.ExecutionJob, error) {
 	if s.executionJobRepo == nil {
 		return domain.ExecutionJob{}, repository.ErrExecutionJobNotFound

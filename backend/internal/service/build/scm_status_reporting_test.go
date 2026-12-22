@@ -24,6 +24,58 @@ type recordingSCMPublisher struct {
 	err  error
 }
 
+func TestSCMStatusReporter_GrantDenialIsPermanentButStorageFailureRecovers(t *testing.T) {
+	ctx := context.Background()
+	jobID := "job-1"
+	owner := scmMappedBuild(domain.Build{ID: "build-1", ProjectID: "persisted-project", JobID: &jobID, Status: domain.BuildStatusSuccess, CommitSHA: strPtr("deadbeef")})
+	storageErr := errors.New("temporary authorization storage failure")
+	for _, test := range []struct {
+		name   string
+		err    error
+		status domain.SCMStatusDeliveryStatus
+	}{
+		{name: "policy", err: repository.ErrSCMProjectAccessDenied, status: domain.SCMStatusDeliveryStatusFailedPermanent},
+		{name: "storage", err: storageErr, status: domain.SCMStatusDeliveryStatusRetryWaiting},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			builds := &multiBuildRepository{builds: map[string]domain.Build{owner.ID: owner}}
+			deliveries := memoryrepo.NewSCMStatusDeliveryRepository()
+			publisher := &recordingSCMPublisher{err: test.err}
+			reporter, err := NewSCMStatusReporter(SCMStatusReporterConfig{BuildRepo: builds, ProjectRepo: &fakeSCMProjectRepository{project: domain.Project{Slug: "payments"}}, DeliveryRepo: deliveries, Publisher: publisher})
+			if err != nil {
+				t.Fatal(err)
+			}
+			callerBuild := owner
+			callerBuild.ProjectID = "caller-project"
+			if sendErr := reporter.NotifyBuildStatus(ctx, callerBuild); !errors.Is(sendErr, test.err) {
+				t.Fatalf("publish error: %v", sendErr)
+			}
+			delivery, readErr := deliveries.GetByRepositoryIdentity(ctx, *owner.SCMConnectionID, *owner.ProviderRepositoryID, "deadbeef", "coyote/payments/job-1")
+			if readErr != nil || delivery.Status != test.status || len(publisher.reqs) != 1 || publisher.reqs[0].ProjectID != owner.ProjectID {
+				t.Fatalf("delivery state=%s requests=%+v error=%v", delivery.Status, publisher.reqs, readErr)
+			}
+			if retryAt := delivery.NextAttemptAt; retryAt != nil {
+				reporter.now = func() time.Time { return retryAt.Add(time.Second) }
+			}
+			publisher.err = nil
+			attempt, recoveryErr := reporter.recoverDelivery(ctx, delivery, scmStatusRecoveryReasonDrain)
+			if recoveryErr != nil {
+				t.Fatal(recoveryErr)
+			}
+			if test.status == domain.SCMStatusDeliveryStatusFailedPermanent {
+				if len(publisher.reqs) != 1 || attempt.claimOutcome != repository.SCMStatusDeliveryClaimOutcomePermanentlyFailed {
+					t.Fatalf("permanent denial was recovered: %+v", attempt)
+				}
+			} else if len(publisher.reqs) != 2 || publisher.reqs[1].ProjectID != owner.ProjectID || attempt.executionOutcome != scmStatusExecutionOutcomeSent {
+				t.Fatalf("storage failure was not recovered: %+v", attempt)
+			}
+			if persisted, buildErr := builds.GetByID(ctx, owner.ID); buildErr != nil || persisted.Status != owner.Status {
+				t.Fatalf("status delivery changed the build result: %v, %v", persisted.Status, buildErr)
+			}
+		})
+	}
+}
+
 func (p *recordingSCMPublisher) PublishCommitStatus(_ context.Context, req SCMCommitStatusPublishRequest) error {
 	p.reqs = append(p.reqs, req)
 	return p.err

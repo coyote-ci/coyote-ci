@@ -9,6 +9,11 @@ import (
 )
 
 var ErrExecutionJobNotFound = errors.New("execution job not found")
+var ErrExecutionLaunchStaleClaim = errors.New("fresh execution requires an active claim")
+
+type ExecutionLaunchRepository interface {
+	AuthorizeExecutionLaunch(ctx context.Context, buildID, jobID, claimToken, incarnation string, now time.Time) error
+}
 
 var ErrWorkloadDenied = errors.New("execution workload identity rejected")
 var ErrWorkloadLeaseTransition = errors.New("execution workload awaiting active claim")

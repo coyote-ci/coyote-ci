@@ -22,6 +22,7 @@ import (
 )
 
 type executionService interface {
+	AuthorizeFreshLaunch(context.Context, workersvc.WorkerRunnableStep) error
 	GetExecutionJob(context.Context, string) (domain.ExecutionJob, error)
 	GetBuild(context.Context, string) (domain.Build, error)
 	GetBuildSteps(context.Context, string) ([]domain.BuildStep, error)
@@ -119,7 +120,13 @@ func (c *Controller) ReconcileClaimed(ctx context.Context, step workersvc.Worker
 		}
 		return false, c.complete(ctx, step, false, message, nil)
 	}
+	stagedHere := false
 	if record.SubmissionState == domain.ExternalImageBuildSubmissionIntent {
+		if repository.HasSCMBuildIdentity(build) {
+			if launchErr := c.service.AuthorizeFreshLaunch(ctx, step); launchErr != nil {
+				return c.handleLaunchDenial(ctx, step, launchErr, true)
+			}
+		}
 		if versionedPublication {
 			if immutableErr := c.inspector.EnsureImmutableTags(ctx, publishedImageReference); immutableErr != nil {
 				return c.completePublicationFailure(ctx, record, step, immutableErr.Error(), nil)
@@ -147,6 +154,7 @@ func (c *Controller) ReconcileClaimed(ctx context.Context, step workersvc.Worker
 		if err != nil {
 			return true, err
 		}
+		stagedHere = true
 	}
 	if record.SubmissionState == domain.ExternalImageBuildSubmissionStaged {
 		handle, found, findErr := c.builder.FindByExecutionJobID(ctx, job.ID)
@@ -154,6 +162,9 @@ func (c *Controller) ReconcileClaimed(ctx context.Context, step workersvc.Worker
 			return true, findErr
 		}
 		if !found {
+			if launchErr := c.service.AuthorizeFreshLaunch(ctx, step); launchErr != nil {
+				return c.handleLaunchDenial(ctx, step, launchErr, stagedHere)
+			}
 			handle, findErr = c.builder.Submit(ctx, domain.ImageBuildRequest{ExecutionJobID: job.ID, Source: record.Source, Spec: *spec.RemoteImageBuild, PublishedImageReference: publishedImageReference, Timeout: time.Duration(spec.TimeoutSeconds) * time.Second, Artifacts: record.ConsumedArtifacts})
 			if findErr != nil {
 				if !isRetryableSubmissionError(findErr) {
@@ -219,6 +230,19 @@ func (c *Controller) ReconcileClaimed(ctx context.Context, step workersvc.Worker
 		return true, err
 	}
 	return false, c.complete(ctx, step, result.Status == domain.ImageBuildStatusSuccess, result.FailureDetail, result.Timing)
+}
+
+func (c *Controller) handleLaunchDenial(ctx context.Context, step workersvc.WorkerRunnableStep, err error, notSubmitted bool) (bool, error) {
+	if errors.Is(err, repository.ErrExecutionLaunchStaleClaim) {
+		return false, nil
+	}
+	if !errors.Is(err, repository.ErrSCMProjectAccessDenied) {
+		return true, err
+	}
+	if notSubmitted {
+		return false, c.complete(ctx, step, false, repository.ErrSCMProjectAccessDenied.Error(), nil)
+	}
+	return c.service.RenewRunnableStepLease(ctx, step)
 }
 
 func (c *Controller) completePublicationFailure(ctx context.Context, record domain.ExternalImageBuild, step workersvc.WorkerRunnableStep, message string, timing *domain.ExecutionTiming) (bool, error) {

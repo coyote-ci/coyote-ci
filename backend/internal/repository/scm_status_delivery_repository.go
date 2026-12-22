@@ -75,6 +75,8 @@ type SCMStatusDeliveryRecordFailureInput struct {
 	FailureCategory domain.SCMStatusDeliveryFailureCategory
 	FailureReason   string
 	LastError       *string
+	// UnclaimedReassertion guards a permanent denial of the observed authoritative delivery.
+	UnclaimedReassertion *domain.SCMStatusDelivery
 }
 
 type SCMStatusDeliveryMarkSupersededInput struct {

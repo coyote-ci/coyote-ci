@@ -352,10 +352,17 @@ func TestExecutionJobRepository_ClaimNextRunnableJob(t *testing.T) {
 	now := time.Now().UTC()
 	lease := now.Add(time.Minute)
 
-	mock.ExpectQuery(`WITH candidate AS \(\s*SELECT bj\.id\s*FROM build_jobs AS bj`).WithArgs(now, "worker-1", "claim-1", lease).WillReturnRows(
+	build := domain.Build{ID: "build-1", Status: domain.BuildStatusRunning}
+	mock.ExpectQuery(`SELECT bj.id, bj.build_id`).WithArgs(now, "", "").WillReturnRows(sqlmock.NewRows([]string{"id", "build_id"}).AddRow("job-1", build.ID))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM builds WHERE id=\$1$`).WithArgs(build.ID).WillReturnRows(buildCancelMockRows(build))
+	mock.ExpectQuery(`FOR NO KEY UPDATE SKIP LOCKED`).WithArgs(build.ID).WillReturnRows(buildCancelMockRows(build))
+	mock.ExpectQuery(`SELECT bj.status.*FOR UPDATE OF bj SKIP LOCKED`).WithArgs(now, "", "job-1").WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow("queued"))
+	mock.ExpectQuery(`UPDATE build_jobs AS j`).WithArgs("job-1", "worker-1", "claim-1", lease, now).WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
 			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, 30, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`, nil),
 	)
+	mock.ExpectCommit()
 
 	job, claimed, err := repo.ClaimNextRunnableJob(context.Background(), repository.StepClaim{
 		WorkerID:       "worker-1",
@@ -389,11 +396,9 @@ func TestExecutionJobRepository_ClaimNextRunnableJob_UsesBuildPriorityOrdering(t
 	lease := now.Add(time.Minute)
 
 	mock.ExpectQuery(`ORDER BY\s+b\.priority DESC,\s+COALESCE\(b\.queued_at, b\.created_at\) ASC,\s+bj\.created_at ASC,\s+bj\.step_index ASC,\s+bj\.attempt_number ASC,\s+bj\.id ASC`).
-		WithArgs(now, "worker-1", "claim-1", lease).
-		WillReturnRows(sqlmock.NewRows(executionJobMockColumns).
-			AddRow("job-priority", "build-priority", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "running", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, 30, ".coyote/pipeline.yml", ".", "https://github.com/acme/repo.git", "abc123", "main", nil, nil, 1, "digest", `{"version":1}`, "claim-1", "worker-1", lease, now, now, nil, nil, nil, nil, `[]`, nil))
+		WithArgs(now, "", "").WillReturnError(sql.ErrNoRows)
 
-	job, claimed, err := repo.ClaimNextRunnableJob(context.Background(), repository.StepClaim{
+	_, claimed, err := repo.ClaimNextRunnableJob(context.Background(), repository.StepClaim{
 		WorkerID:       "worker-1",
 		ClaimToken:     "claim-1",
 		ClaimedAt:      now,
@@ -402,11 +407,8 @@ func TestExecutionJobRepository_ClaimNextRunnableJob_UsesBuildPriorityOrdering(t
 	if err != nil {
 		t.Fatalf("claim next runnable job failed: %v", err)
 	}
-	if !claimed {
-		t.Fatal("expected claim to succeed")
-	}
-	if job.ID != "job-priority" {
-		t.Fatalf("expected job-priority, got %q", job.ID)
+	if claimed {
+		t.Fatal("expected no claim without an eligible candidate")
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -425,7 +427,7 @@ func TestExecutionJobRepository_ClaimJobByStepID_RequiresRunningBuild(t *testing
 	lease := now.Add(time.Minute)
 
 	mock.ExpectQuery(`INNER JOIN builds AS b ON b\.id = bj\.build_id[\s\S]*AND b\.status = 'running'`).
-		WithArgs("step-1", "worker-1", "claim-1", lease, now).
+		WithArgs(now, "step-1", "").
 		WillReturnError(sql.ErrNoRows)
 
 	_, claimed, err := repo.ClaimJobByStepID(context.Background(), "step-1", repository.StepClaim{

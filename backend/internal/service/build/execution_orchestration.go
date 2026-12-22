@@ -148,6 +148,18 @@ func (s *BuildService) RunStep(ctx context.Context, request runner.RunStepReques
 			executionContext.ExecutionRequest.CacheMounts = append([]runner.CacheMount(nil), cacheState.Mounts...)
 		}
 	}
+	if repository.HasSCMBuildIdentity(executionContext.Build) {
+		now := time.Now().UTC()
+		launch := executionContext.ExecutionRequest
+		if launchErr := s.AuthorizeExecutionLaunch(ctx, launch.BuildID, launch.JobID, launch.ClaimToken, launch.SCMGrantIncarnation, now); launchErr != nil {
+			if !errors.Is(launchErr, repository.ErrSCMProjectAccessDenied) {
+				return runner.RunStepResult{}, StepCompletionReport{}, launchErr
+			}
+			result := runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: repository.ErrSCMProjectAccessDenied.Error(), StartedAt: now, FinishedAt: now}
+			report, completionErr := completionManager.CompleteEarlyExit(ctx, executionContext, result, logManager)
+			return result, report, completionErr
+		}
+	}
 	runOutcome := stepRunner.Run(ctx, executionContext, logManager)
 	if s.stepCacheManager != nil && preparedCache.Enabled {
 		saveErr := s.stepCacheManager.Save(ctx, executionContext, logManager, preparedCache, runOutcome.Result)

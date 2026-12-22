@@ -16,6 +16,7 @@ import (
 )
 
 type SCMCommitStatusPublishRequest struct {
+	ProjectID              string
 	Provider               string
 	RepositoryOwner        string
 	RepositoryName         string
@@ -285,19 +286,7 @@ func (r *SCMStatusReporter) executeClaimedDelivery(ctx context.Context, delivery
 		}
 		return scmStatusExecutionOutcomeSuperseded, nil
 	}
-	publishErr := r.publisher.PublishCommitStatus(ctx, SCMCommitStatusPublishRequest{
-		Provider:               delivery.Provider,
-		RepositoryOwner:        delivery.RepositoryOwner,
-		RepositoryName:         delivery.RepositoryName,
-		RegisteredRepositoryID: cloneStringPtr(delivery.RegisteredRepositoryID),
-		SCMConnectionID:        cloneStringPtr(delivery.SCMConnectionID),
-		ProviderRepositoryID:   cloneStringPtr(delivery.ProviderRepositoryID),
-		CommitSHA:              delivery.CommitSHA,
-		Context:                delivery.Context,
-		State:                  delivery.DesiredState,
-		Description:            delivery.Description,
-		DetailsURL:             delivery.DetailsURL,
-	})
+	publishErr := r.publishDelivery(ctx, build, delivery)
 	if publishErr != nil {
 		if errors.Is(publishErr, context.Canceled) || errors.Is(publishErr, context.DeadlineExceeded) {
 			return scmStatusExecutionOutcomeNone, publishErr
@@ -345,7 +334,7 @@ func (r *SCMStatusReporter) recoverDelivery(ctx context.Context, candidate domai
 	if !shouldSend {
 		return attempt, nil
 	}
-	_, buildErr := r.buildRepo.GetByID(ctx, candidate.BuildID)
+	_, buildErr := r.buildRepo.GetByID(ctx, result.Delivery.BuildID)
 	if buildErr != nil {
 		attempt.rehydrationFailed = true
 		outcome, markErr := r.markDeliveryFailed(ctx, result.Delivery, buildErr, r.now().UTC(), recoveryReason)
@@ -464,8 +453,24 @@ func (r *SCMStatusReporter) reassertAuthoritativeDelivery(ctx context.Context, s
 	if scmStatusPublishEquivalent(authoritative, staleDelivery) {
 		return nil
 	}
-	if err := r.publisher.PublishCommitStatus(ctx, scmStatusPublishRequest(authoritative)); err != nil {
-		log.Printf("scm status authoritative reassert failed: build_id=%s provider=%s state=%s err=%s", authoritative.BuildID, authoritative.Provider, authoritative.DesiredState, truncateSCMStatusText(strings.TrimSpace(err.Error()), maxSCMStatusLoggedErrorLength))
+	switch authoritative.Status {
+	case domain.SCMStatusDeliveryStatusFailedPermanent, domain.SCMStatusDeliveryStatusFailedExhausted, domain.SCMStatusDeliveryStatusSuperseded:
+		return nil
+	}
+	build, publishErr := r.buildRepo.GetByID(ctx, authoritative.BuildID)
+	if publishErr == nil {
+		publishErr = r.publishDelivery(ctx, build, authoritative)
+	}
+	if publishErr != nil {
+		log.Printf("scm status authoritative reassert failed: build_id=%s provider=%s state=%s err=%s", authoritative.BuildID, authoritative.Provider, authoritative.DesiredState, truncateSCMStatusText(strings.TrimSpace(publishErr.Error()), maxSCMStatusLoggedErrorLength))
+		if errors.Is(publishErr, repository.ErrSCMProjectAccessDenied) && authoritative.ClaimedBy == nil {
+			decision := classifySCMStatusDeliveryFailure(publishErr)
+			_, markErr := r.deliveryRepo.RecordPermanentFailure(ctx, repository.SCMStatusDeliveryRecordFailureInput{
+				DeliveryID: authoritative.ID, FailedAt: r.now().UTC(), FailureCategory: decision.category,
+				FailureReason: decision.reason, UnclaimedReassertion: &authoritative,
+			})
+			return markErr
+		}
 		return nil
 	}
 	log.Printf("scm status authoritative state reasserted after lost claim: build_id=%s provider=%s state=%s", authoritative.BuildID, authoritative.Provider, authoritative.DesiredState)
@@ -581,6 +586,22 @@ func scmStatusContextName(projectSlug string, jobID string) string {
 	return prefix + truncateSCMStatusText(trimmedSlug, availableSlugRunes) + "/" + trimmedJobID
 }
 
+func (r *SCMStatusReporter) publishDelivery(ctx context.Context, build domain.Build, delivery domain.SCMStatusDelivery) error {
+	identity, registered, err := repository.ExecutionSCMIdentity(build)
+	if err != nil || !registered || build.ID != delivery.BuildID ||
+		identity.RegisteredRepositoryID != buildReadOptionalString(delivery.RegisteredRepositoryID) ||
+		identity.SCMConnectionID != buildReadOptionalString(delivery.SCMConnectionID) ||
+		identity.ProviderRepositoryID != buildReadOptionalString(delivery.ProviderRepositoryID) {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	request := scmStatusPublishRequest(delivery)
+	request.ProjectID = build.ProjectID
+	request.RegisteredRepositoryID = &identity.RegisteredRepositoryID
+	request.SCMConnectionID = &identity.SCMConnectionID
+	request.ProviderRepositoryID = &identity.ProviderRepositoryID
+	return r.publisher.PublishCommitStatus(ctx, request)
+}
+
 func scmStatusPublishRequest(delivery domain.SCMStatusDelivery) SCMCommitStatusPublishRequest {
 	return SCMCommitStatusPublishRequest{
 		Provider:        delivery.Provider,
@@ -626,6 +647,9 @@ func claimedSCMStatusTimestamp(delivery domain.SCMStatusDelivery) (time.Time, er
 }
 
 func classifySCMStatusDeliveryFailure(err error) scmStatusFailureDecision {
+	if errors.Is(err, repository.ErrSCMProjectAccessDenied) {
+		return scmStatusFailureDecision{category: domain.SCMStatusDeliveryFailureCategoryPermanent, reason: "scm_project_access_denied"}
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return scmStatusFailureDecision{category: domain.SCMStatusDeliveryFailureCategoryRetryable, reason: "context_canceled", retryable: true}
 	}

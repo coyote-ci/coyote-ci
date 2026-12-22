@@ -284,7 +284,13 @@ func (r *SCMStatusDeliveryRepository) recordFailure(ctx context.Context, input r
 	if !ok {
 		return repository.SCMStatusDeliveryUpdateResult{}, repository.ErrSCMStatusDeliveryNotFound
 	}
-	if !scmStatusDeliveryClaimMatches(current, strings.TrimSpace(input.ClaimOwner), input.ClaimedAt) {
+	matches := scmStatusDeliveryClaimMatches(current, strings.TrimSpace(input.ClaimOwner), input.ClaimedAt)
+	if observed := input.UnclaimedReassertion; observed != nil && status == domain.SCMStatusDeliveryStatusFailedPermanent {
+		matches = current.BuildID == observed.BuildID && current.UpdatedAt.Equal(observed.UpdatedAt) && current.Status == observed.Status &&
+			current.Attempts == observed.Attempts && current.DesiredState == observed.DesiredState && current.ClaimedBy == nil &&
+			(current.Status == domain.SCMStatusDeliveryStatusPending || current.Status == domain.SCMStatusDeliveryStatusRetryWaiting || current.Status == domain.SCMStatusDeliveryStatusSent)
+	}
+	if !matches {
 		return repository.SCMStatusDeliveryUpdateResult{Delivery: current, Outcome: repository.SCMStatusDeliveryUpdateOutcomeLostClaim}, nil
 	}
 	failedAt := input.FailedAt.UTC()
@@ -297,7 +303,11 @@ func (r *SCMStatusDeliveryRepository) recordFailure(ctx context.Context, input r
 	current.FailureCategory = scmFailureCategoryPtr(input.FailureCategory)
 	current.FailureReason = scmOptionalTrimmedString(input.FailureReason)
 	current.LastError = scmNormalizeOptionalString(input.LastError)
+	current.SentAt = nil
 	current.SupersededAt = nil
+	if status == domain.SCMStatusDeliveryStatusFailedPermanent && current.Attempts == 0 {
+		current.Attempts = 1
+	}
 	if status == domain.SCMStatusDeliveryStatusFailedExhausted && current.Attempts < current.MaxAttempts {
 		current.Attempts = current.MaxAttempts
 	}

@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ type buildClaimOrder struct {
 	priority int
 	queuedAt time.Time
 	status   domain.BuildStatus
+	build    domain.Build
 }
 
 func NewExecutionJobRepository() *ExecutionJobRepository {
@@ -201,7 +203,10 @@ func (r *ExecutionJobRepository) ClaimNextRunnableJob(ctx context.Context, claim
 		return domain.ExecutionJob{}, false, nil
 	}
 
-	buildOrders := loadBuildClaimOrders(ctx, builds, buildIDs)
+	buildOrders, err := loadBuildClaimOrders(ctx, builds, buildIDs)
+	if err != nil {
+		return domain.ExecutionJob{}, false, err
+	}
 	sort.Slice(candidates, func(i, j int) bool {
 		left := buildOrders[candidates[i].BuildID]
 		right := buildOrders[candidates[j].BuildID]
@@ -223,32 +228,16 @@ func (r *ExecutionJobRepository) ClaimNextRunnableJob(ctx context.Context, claim
 		return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
 	})
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	for _, candidate := range candidates {
-		buildStatus := buildOrders[candidate.BuildID].status
+		order := buildOrders[candidate.BuildID]
+		buildStatus := order.status
 		if buildStatus != domain.BuildStatusQueued && buildStatus != domain.BuildStatusRunning {
 			continue
 		}
-		job, ok := r.jobsByID[candidate.ID]
-		if !ok {
-			continue
+		job, claimed, claimErr := r.claimExecutionCandidate(ctx, builds, order.build, candidate, claim, false)
+		if claimErr != nil || claimed {
+			return job, claimed, claimErr
 		}
-		latestByNode := latestJobsByNodeID(r.jobsByBuild[job.BuildID], r.jobsByID)
-		if !isClaimCandidate(job, latestByNode, claim.ClaimedAt) {
-			continue
-		}
-		job.Status = domain.ExecutionJobStatusRunning
-		job.ClaimedBy = &claim.WorkerID
-		job.ClaimToken = &claim.ClaimToken
-		job.ClaimExpiresAt = &claim.LeaseExpiresAt
-		if job.StartedAt == nil {
-			started := claim.ClaimedAt
-			job.StartedAt = &started
-		}
-		r.jobsByID[job.ID] = job
-		return cloneExecutionJob(job), true, nil
 	}
 
 	return domain.ExecutionJob{}, false, nil
@@ -273,18 +262,22 @@ func (r *ExecutionJobRepository) claimCandidatesLocked(now time.Time) ([]domain.
 	return candidates, buildIDs
 }
 
-func loadBuildClaimOrders(ctx context.Context, builds repository.BuildRepository, buildIDs map[string]struct{}) map[string]buildClaimOrder {
+func loadBuildClaimOrders(ctx context.Context, builds repository.BuildRepository, buildIDs map[string]struct{}) (map[string]buildClaimOrder, error) {
 	orders := make(map[string]buildClaimOrder, len(buildIDs))
 	for buildID := range buildIDs {
 		orders[buildID] = defaultBuildClaimOrder()
 	}
 	if builds == nil {
-		return orders
+		return orders, nil
 	}
 	for buildID := range buildIDs {
 		build, err := builds.GetByID(ctx, buildID)
-		if err != nil {
+		if errors.Is(err, repository.ErrBuildNotFound) {
+			delete(orders, buildID)
 			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		queuedAt := build.CreatedAt
 		if build.QueuedAt != nil {
@@ -294,9 +287,10 @@ func loadBuildClaimOrders(ctx context.Context, builds repository.BuildRepository
 			priority: domain.NormalizePriority(build.Priority),
 			queuedAt: queuedAt,
 			status:   build.Status,
+			build:    build,
 		}
 	}
-	return orders
+	return orders, nil
 }
 
 func defaultBuildClaimOrder() buildClaimOrder {
@@ -314,41 +308,134 @@ func isClaimCandidate(job domain.ExecutionJob, latestByNode map[string]domain.Ex
 }
 
 func (r *ExecutionJobRepository) ClaimJobByStepID(ctx context.Context, stepID string, claim repository.StepClaim) (domain.ExecutionJob, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	r.mu.RLock()
 	ids := r.jobsByStep[stepID]
 	if len(ids) == 0 {
+		r.mu.RUnlock()
 		return domain.ExecutionJob{}, false, repository.ErrExecutionJobNotFound
 	}
-	id := ids[len(ids)-1]
-	job, ok := r.jobsByID[id]
+	job, ok := r.jobsByID[ids[len(ids)-1]]
+	builds := r.builds
+	r.mu.RUnlock()
 	if !ok {
 		return domain.ExecutionJob{}, false, repository.ErrExecutionJobNotFound
 	}
-	if job.Status != domain.ExecutionJobStatusQueued && job.Status != domain.ExecutionJobStatusRunning {
-		return cloneExecutionJob(job), false, nil
-	}
-	if r.builds != nil {
-		build, err := r.builds.GetByID(ctx, job.BuildID)
+	var build domain.Build
+	if builds != nil {
+		var err error
+		build, err = builds.GetByID(ctx, job.BuildID)
 		if err != nil {
-			return cloneExecutionJob(job), false, nil
+			return domain.ExecutionJob{}, false, err
 		}
 		if build.Status != domain.BuildStatusRunning {
 			return cloneExecutionJob(job), false, nil
 		}
 	}
+	return r.claimExecutionCandidate(ctx, builds, build, job, claim, true)
+}
 
-	job.Status = domain.ExecutionJobStatusRunning
-	job.ClaimedBy = &claim.WorkerID
-	job.ClaimToken = &claim.ClaimToken
-	job.ClaimExpiresAt = &claim.LeaseExpiresAt
-	if job.StartedAt == nil {
-		started := claim.ClaimedAt
-		job.StartedAt = &started
+func executionBuildStore(builds repository.BuildRepository) *BuildRepository {
+	if owner, ok := builds.(interface{ executionBuildStore() *BuildRepository }); ok {
+		return owner.executionBuildStore()
 	}
-	r.jobsByID[id] = job
-	return cloneExecutionJob(job), true, nil
+	return nil
+}
+
+func (r *ExecutionJobRepository) claimExecutionCandidate(ctx context.Context, builds repository.BuildRepository, build domain.Build, candidate domain.ExecutionJob, claim repository.StepClaim, byStep bool) (domain.ExecutionJob, bool, error) {
+	var claimed domain.ExecutionJob
+	store := executionBuildStore(builds)
+	use := func(incarnation string, policyErr error) error {
+		if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+			return policyErr
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if store != nil {
+			store.mu.RLock()
+			defer store.mu.RUnlock()
+			current, found := store.builds[build.ID]
+			if !found || (current.Status != domain.BuildStatusRunning && (byStep || repository.HasSCMBuildIdentity(current) || current.Status != domain.BuildStatusQueued)) {
+				return nil
+			}
+			if !repository.SameExecutionSCMIdentity(current, build) {
+				return repository.ErrSCMBindingChanged
+			}
+		}
+		job, found := r.jobsByID[candidate.ID]
+		if !found {
+			return nil
+		}
+		if byStep {
+			ids := r.jobsByStep[job.StepID]
+			reclaimable := job.Status == domain.ExecutionJobStatusRunning &&
+				(!repository.HasSCMBuildIdentity(build) || (job.ClaimExpiresAt != nil && !job.ClaimExpiresAt.After(claim.ClaimedAt)))
+			if ids[len(ids)-1] != job.ID || (job.Status != domain.ExecutionJobStatusQueued && !reclaimable) {
+				return nil
+			}
+		} else if !isClaimCandidate(job, latestJobsByNodeID(r.jobsByBuild[job.BuildID], r.jobsByID), claim.ClaimedAt) {
+			return nil
+		}
+		startDenied := policyErr != nil && job.Status == domain.ExecutionJobStatusQueued
+		job.Status = domain.ExecutionJobStatusRunning
+		job.ClaimedBy = &claim.WorkerID
+		job.ClaimToken = &claim.ClaimToken
+		job.ClaimExpiresAt = &claim.LeaseExpiresAt
+		if job.StartedAt == nil {
+			job.StartedAt = &claim.ClaimedAt
+		}
+		r.jobsByID[job.ID] = job
+		claimed = cloneExecutionJob(job)
+		claimed.SCMGrantIncarnation, claimed.SCMStartDenied = incarnation, startDenied
+		return nil
+	}
+	if store != nil {
+		err := store.withExecutionGrant(ctx, build, use)
+		return claimed, claimed.ID != "", err
+	}
+	if repository.HasSCMBuildIdentity(build) {
+		return domain.ExecutionJob{}, false, repository.ErrSCMProjectAccessDenied
+	}
+	err := use("", nil)
+	return claimed, claimed.ID != "", err
+}
+
+func (r *ExecutionJobRepository) AuthorizeExecutionLaunch(ctx context.Context, buildID, jobID, claimToken, expectedIncarnation string, now time.Time) error {
+	r.mu.RLock()
+	builds := r.builds
+	r.mu.RUnlock()
+	if builds == nil {
+		return repository.ErrExecutionLaunchStaleClaim
+	}
+	build, err := builds.GetByID(ctx, buildID)
+	if err != nil || !repository.HasSCMBuildIdentity(build) {
+		return err
+	}
+	store := executionBuildStore(builds)
+	if store == nil {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	return store.withExecutionGrant(ctx, build, func(incarnation string, policyErr error) error {
+		if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+			return policyErr
+		}
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		current, found := store.builds[build.ID]
+		job := r.jobsByID[jobID]
+		if !found || current.Status != domain.BuildStatusRunning || job.BuildID != buildID || job.Status != domain.ExecutionJobStatusRunning ||
+			claimToken == "" || readOptionalString(job.ClaimToken) != claimToken || job.ClaimExpiresAt == nil || !job.ClaimExpiresAt.After(now) {
+			return repository.ErrExecutionLaunchStaleClaim
+		}
+		if !repository.SameExecutionSCMIdentity(current, build) {
+			return repository.ErrSCMBindingChanged
+		}
+		if policyErr != nil || incarnation == "" || incarnation != expectedIncarnation {
+			return repository.ErrSCMProjectAccessDenied
+		}
+		return nil
+	})
 }
 
 func (r *ExecutionJobRepository) RenewJobLease(_ context.Context, jobID string, claimToken string, leaseExpiresAt time.Time) (domain.ExecutionJob, repository.StepCompletionOutcome, error) {

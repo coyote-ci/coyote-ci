@@ -530,6 +530,46 @@ func TestControllerRestartReclaimsExistingDeterministicJob(t *testing.T) {
 	}
 }
 
+func TestControllerSCMFreshLaunchFence(t *testing.T) {
+	transient := errors.New("temporarily unavailable")
+	for _, test := range []struct {
+		name        string
+		existing    bool
+		lookupErr   error
+		launchErr   error
+		wantErr     error
+		checks      int
+		completions int
+		renewals    int
+	}{
+		{name: "revoked", launchErr: repository.ErrSCMProjectAccessDenied, checks: 1, completions: 1},
+		{name: "stale", launchErr: repository.ErrExecutionLaunchStaleClaim, checks: 1},
+		{name: "storage failure", launchErr: transient, wantErr: transient, checks: 1},
+		{name: "inconclusive lookup", lookupErr: transient, wantErr: transient},
+		{name: "adopt after revocation", existing: true, launchErr: repository.ErrSCMProjectAccessDenied, renewals: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			step := testStep()
+			service := &fakeExecutionService{step: step, found: true, launchErr: test.launchErr}
+			client := newFakeClient()
+			client.getErr = test.lookupErr
+			if test.existing {
+				client.jobs[jobName(step.JobID)] = buildJob("default", step)
+			}
+			controller := NewController(client, service, nil, "default")
+			if reconcileErr := controller.Reconcile(t.Context()); !errors.Is(reconcileErr, test.wantErr) {
+				t.Fatalf("reconcile error = %v, want %v", reconcileErr, test.wantErr)
+			}
+			if client.createCalls != 0 || service.launchCalls != test.checks || service.completeCalls != test.completions || service.renewCalls != test.renewals {
+				t.Fatalf("create=%d authorize=%d complete=%d renew=%d", client.createCalls, service.launchCalls, service.completeCalls, service.renewCalls)
+			}
+			if test.completions != 0 && (service.result.Status != runner.RunStepStatusFailed || service.result.Stderr != repository.ErrSCMProjectAccessDenied.Error() || service.result.CleanupTarget != nil) {
+				t.Fatalf("unexpected denied result: %+v", service.result)
+			}
+		})
+	}
+}
+
 func TestControllerLifecycleTracksAttachmentAndReplacementWithoutExtraReads(t *testing.T) {
 	var output bytes.Buffer
 	previous := log.Writer()
@@ -1756,6 +1796,8 @@ func TestClientsetDelegatesKubernetesOperations(t *testing.T) {
 }
 
 type fakeExecutionService struct {
+	launchErr        error
+	launchCalls      int
 	step             workersvc.WorkerRunnableStep
 	steps            []workersvc.WorkerRunnableStep
 	found            bool
@@ -1776,6 +1818,11 @@ type fakeExecutionService struct {
 	completeErr      error
 	completeOutcome  repository.StepCompletionOutcome
 	timing           domain.ExecutionTiming
+}
+
+func (s *fakeExecutionService) AuthorizeFreshLaunch(context.Context, workersvc.WorkerRunnableStep) error {
+	s.launchCalls++
+	return s.launchErr
 }
 
 type fakeImageBuildController struct {

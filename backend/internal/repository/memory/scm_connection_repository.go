@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
@@ -19,6 +21,7 @@ type SCMConnectionRepository struct {
 	registrationIndexByAppHost map[string]string
 	installationIndex          map[string]string
 	projectGrants              map[[2]string]domain.SCMProjectConnectionGrant
+	grantIncarnations          map[[2]string]string
 	grantAudit                 []domain.AuditEvent
 	grantProjects              interface {
 		GetByID(context.Context, string) (domain.Project, error)
@@ -33,6 +36,7 @@ func NewSCMConnectionRepository() *SCMConnectionRepository {
 		registrationIndexByAppHost: map[string]string{},
 		installationIndex:          map[string]string{},
 		projectGrants:              map[[2]string]domain.SCMProjectConnectionGrant{},
+		grantIncarnations:          map[[2]string]string{},
 	}
 }
 
@@ -81,6 +85,13 @@ func (r *SCMConnectionRepository) HasProjectGrant(ctx context.Context, projectID
 func (r *SCMConnectionRepository) withSCMProjectAccess(ctx context.Context, projectID string, identity domain.RepositoryIdentitySnapshot, persist func() error) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if err := r.checkSCMProjectAccessLocked(ctx, projectID, identity); err != nil {
+		return err
+	}
+	return persist()
+}
+
+func (r *SCMConnectionRepository) checkSCMProjectAccessLocked(ctx context.Context, projectID string, identity domain.RepositoryIdentitySnapshot) error {
 	if identity.Validate() != nil || !r.connections[identity.SCMConnectionID].Enabled {
 		return repository.ErrSCMProjectAccessDenied
 	}
@@ -92,7 +103,7 @@ func (r *SCMConnectionRepository) withSCMProjectAccess(ctx context.Context, proj
 	} else if err != nil {
 		return err
 	}
-	return persist()
+	return nil
 }
 
 func (r *SCMConnectionRepository) GrantProjectAudited(ctx context.Context, grant domain.SCMProjectConnectionGrant) (domain.SCMProjectConnectionGrant, bool, error) {
@@ -110,6 +121,7 @@ func (r *SCMConnectionRepository) GrantProjectAudited(ctx context.Context, grant
 		return domain.SCMProjectConnectionGrant{}, false, err
 	}
 	r.projectGrants[key] = grant
+	r.grantIncarnations[key] = uuid.NewString()
 	return grant, true, nil
 }
 
@@ -127,6 +139,7 @@ func (r *SCMConnectionRepository) RevokeProjectAudited(ctx context.Context, proj
 		return err
 	}
 	delete(r.projectGrants, key)
+	delete(r.grantIncarnations, key)
 	return nil
 }
 

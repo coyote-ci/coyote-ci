@@ -225,6 +225,11 @@ func (r *BuildRepository) CancelBuild(_ context.Context, id string, reason strin
 	if !domain.CanCancelBuild(build.Status) {
 		return domain.Build{}, 0, repository.ErrInvalidBuildStatusTransition
 	}
+	return r.cancelLockedBuild(build, jobs, reason, canceledAt)
+}
+
+func (r *BuildRepository) cancelLockedBuild(build domain.Build, jobs *ExecutionJobRepository, reason string, canceledAt time.Time) (domain.Build, int, error) {
+	id := build.ID
 	if jobs != nil {
 		jobs.cancelJobsForBuildLocked(id, reason, canceledAt)
 	}
@@ -266,6 +271,70 @@ func (r *BuildRepository) CancelBuild(_ context.Context, id string, reason strin
 	r.storeBuildLocked(build)
 
 	return cloneBuildApplicationVersion(build), updatedSteps, nil
+}
+
+func (r *BuildRepository) executionBuildStore() *BuildRepository {
+	return r
+}
+
+func (r *BuildRepository) withExecutionGrant(ctx context.Context, build domain.Build, use func(string, error) error) error {
+	identity, required, err := repository.ExecutionSCMIdentity(build)
+	if err != nil || !required {
+		return use("", err)
+	}
+	definitions := r.jobDefinitions.Load()
+	if definitions == nil || definitions.scmConnections == nil || definitions.scmRegistrations == nil {
+		return use("", repository.ErrSCMProjectAccessDenied)
+	}
+	connections, registrations := definitions.scmConnections, definitions.scmRegistrations
+	connections.mu.RLock()
+	defer connections.mu.RUnlock()
+	if accessErr := connections.checkSCMProjectAccessLocked(ctx, build.ProjectID, identity); accessErr != nil {
+		return use("", accessErr)
+	}
+	registrations.mu.RLock()
+	defer registrations.mu.RUnlock()
+	registration := registrations.repositories[identity.RegisteredRepositoryID]
+	if validationErr := definitions.validateSCMRepositoryLocked(registration.CloneURL, identity); validationErr != nil {
+		return use("", validationErr)
+	}
+	return use(connections.grantIncarnations[[2]string{build.ProjectID, identity.SCMConnectionID}], nil)
+}
+
+func (r *BuildRepository) PrepareQueuedBuild(ctx context.Context, build domain.Build, now time.Time) (domain.Build, error) {
+	var result domain.Build
+	err := r.withExecutionGrant(ctx, build, func(_ string, policyErr error) error {
+		if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+			return policyErr
+		}
+		jobs := r.executionJobs.Load()
+		if jobs != nil && policyErr != nil {
+			jobs.mu.Lock()
+			defer jobs.mu.Unlock()
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		current, found := r.builds[build.ID]
+		if !found {
+			return repository.ErrBuildNotFound
+		}
+		if current.Status != domain.BuildStatusQueued {
+			return repository.ErrInvalidBuildStatusTransition
+		}
+		if !repository.SameExecutionSCMIdentity(build, current) {
+			return repository.ErrSCMBindingChanged
+		}
+		if policyErr != nil {
+			var cancelErr error
+			result, _, cancelErr = r.cancelLockedBuild(current, jobs, policyErr.Error(), now)
+			return cancelErr
+		}
+		current.Status, current.ErrorMessage = domain.BuildStatusPreparing, nil
+		r.storeBuildLocked(current)
+		result = cloneBuildApplicationVersion(current)
+		return nil
+	})
+	return result, err
 }
 
 func (r *BuildRepository) CancelBuildIncludesExecutionJobs() bool {

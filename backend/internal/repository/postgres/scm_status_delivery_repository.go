@@ -186,11 +186,12 @@ const scmStatusDeliveryMarkSentQuery = `
 	RETURNING ` + scmStatusDeliveryColumns + `
 `
 
-const scmStatusDeliveryRecordFailureQuery = `
+const scmStatusDeliveryRecordFailureSet = `
 	UPDATE scm_status_deliveries
 	SET status = $4,
 		attempts = CASE
 			WHEN $4 = 'failed_exhausted' AND attempts < max_attempts THEN max_attempts
+			WHEN $4 = 'failed_permanent' THEN GREATEST(attempts, 1)
 			ELSE attempts
 		END,
 		updated_at = $5,
@@ -201,13 +202,21 @@ const scmStatusDeliveryRecordFailureQuery = `
 		failure_category = $7,
 		failure_reason = $8,
 		last_error = $9,
+		sent_at = NULL,
 		superseded_at = NULL
-	WHERE id = $1
+	WHERE id = $1`
+
+const scmStatusDeliveryRecordFailureQuery = scmStatusDeliveryRecordFailureSet + `
 	  AND status = 'sending'
 	  AND claimed_by = $2
 	  AND claimed_at = $3
 	RETURNING ` + scmStatusDeliveryColumns + `
 `
+
+const scmStatusDeliveryDenyReassertionQuery = scmStatusDeliveryRecordFailureSet + `
+	  AND build_id = $2 AND updated_at = $3 AND status = $10 AND attempts = $11 AND desired_state = $12
+	  AND status IN ('pending', 'retry_waiting', 'sent') AND claimed_by IS NULL
+	RETURNING ` + scmStatusDeliveryColumns
 
 const scmStatusDeliveryMarkSupersededQuery = `
 	UPDATE scm_status_deliveries
@@ -517,9 +526,8 @@ func (r *SCMStatusDeliveryRepository) GetByRepositoryIdentity(ctx context.Contex
 }
 
 func (r *SCMStatusDeliveryRepository) recordFailure(ctx context.Context, input repository.SCMStatusDeliveryRecordFailureInput, status domain.SCMStatusDeliveryStatus) (repository.SCMStatusDeliveryUpdateResult, error) {
-	updated, err := scanSCMStatusDelivery(r.db.QueryRowContext(
-		ctx,
-		scmStatusDeliveryRecordFailureQuery,
+	query := scmStatusDeliveryRecordFailureQuery
+	args := []any{
 		strings.TrimSpace(input.DeliveryID),
 		strings.TrimSpace(input.ClaimOwner),
 		input.ClaimedAt.UTC(),
@@ -529,7 +537,13 @@ func (r *SCMStatusDeliveryRepository) recordFailure(ctx context.Context, input r
 		string(input.FailureCategory),
 		nullableTrimmedStringLocal(input.FailureReason),
 		nullableOptionalStringLocal(input.LastError),
-	))
+	}
+	if observed := input.UnclaimedReassertion; observed != nil && status == domain.SCMStatusDeliveryStatusFailedPermanent {
+		query = scmStatusDeliveryDenyReassertionQuery
+		args[1], args[2] = observed.BuildID, observed.UpdatedAt
+		args = append(args, string(observed.Status), observed.Attempts, string(observed.DesiredState))
+	}
+	updated, err := scanSCMStatusDelivery(r.db.QueryRowContext(ctx, query, args...))
 	if err == nil {
 		return repository.SCMStatusDeliveryUpdateResult{Delivery: updated, Outcome: repository.SCMStatusDeliveryUpdateOutcomeUpdated}, nil
 	}

@@ -35,32 +35,6 @@ func (s *BuildService) emitBuildPreparationLog(ctx context.Context, buildID stri
 	}
 }
 
-func buildSourceSpecFromBuild(build domain.Build) execution.ResolvedBuildSourceSpec {
-	if build.Source != nil {
-		result := execution.ResolvedBuildSourceSpec{
-			RepositoryURL: strings.TrimSpace(build.Source.RepositoryURL),
-			Ref:           buildReadOptionalString(build.Source.Ref),
-			CommitSHA:     buildReadOptionalString(build.Source.CommitSHA),
-		}
-		if build.RegisteredRepositoryID != nil && build.SCMConnectionID != nil && build.ProviderRepositoryID != nil {
-			result.RepositoryIdentity = &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: buildReadOptionalString(build.RegisteredRepositoryID), SCMConnectionID: buildReadOptionalString(build.SCMConnectionID), ProviderRepositoryID: buildReadOptionalString(build.ProviderRepositoryID)}
-		}
-		result.HasSource = result.RepositoryURL != ""
-		return result
-	}
-
-	result := execution.ResolvedBuildSourceSpec{
-		RepositoryURL: buildReadOptionalString(build.RepoURL),
-		Ref:           buildReadOptionalString(build.Ref),
-		CommitSHA:     buildReadOptionalString(build.CommitSHA),
-	}
-	if build.RegisteredRepositoryID != nil && build.SCMConnectionID != nil && build.ProviderRepositoryID != nil {
-		result.RepositoryIdentity = &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: buildReadOptionalString(build.RegisteredRepositoryID), SCMConnectionID: buildReadOptionalString(build.SCMConnectionID), ProviderRepositoryID: buildReadOptionalString(build.ProviderRepositoryID)}
-	}
-	result.HasSource = result.RepositoryURL != ""
-	return result
-}
-
 func buildSourceSpecFromInput(input *CreateBuildSourceInput) (*domain.SourceSpec, error) {
 	if input == nil {
 		return nil, nil
@@ -179,7 +153,7 @@ func (s *BuildService) cloneBuildSourceIntoWorkspace(ctx context.Context, worksp
 	if s.repositoryCheckout == nil {
 		return ErrRepositoryCheckoutConnectionInvalid
 	}
-	checkout, err := s.repositoryCheckout.Resolve(ctx, *sourceSpec.RepositoryIdentity)
+	checkout, err := s.repositoryCheckout.Resolve(ctx, sourceSpec.ProjectID, *sourceSpec.RepositoryIdentity)
 	if err != nil {
 		return err
 	}
@@ -207,7 +181,7 @@ func (s *BuildService) materializeBuildSourceInWorkspace(ctx context.Context, wo
 	if s.repositoryCheckout == nil {
 		return "", ErrRepositoryCheckoutConnectionInvalid
 	}
-	checkout, checkoutErr := s.repositoryCheckout.Resolve(ctx, *sourceSpec.RepositoryIdentity)
+	checkout, checkoutErr := s.repositoryCheckout.Resolve(ctx, sourceSpec.ProjectID, *sourceSpec.RepositoryIdentity)
 	if checkoutErr != nil {
 		return "", checkoutErr
 	}
@@ -281,7 +255,23 @@ func (s *BuildService) PrepareBuildExecution(ctx context.Context, id string) (do
 		return domain.Build{}, ErrInvalidBuildStatusTransition
 	}
 
-	build, err = s.transitionBuildStatus(ctx, buildID, domain.BuildStatusPreparing, nil)
+	if preparer, ok := s.buildRepo.(interface {
+		PrepareQueuedBuild(context.Context, domain.Build, time.Time) (domain.Build, error)
+	}); ok {
+		build, err = preparer.PrepareQueuedBuild(ctx, build, prepStartedAt)
+		if err != nil {
+			return domain.Build{}, mapRepoErr(err)
+		}
+		s.notifySCMBuildStatus(ctx, build)
+		s.postTerminalBuild(ctx, build)
+		if build.Status == domain.BuildStatusCanceled {
+			return build, nil
+		}
+	} else if repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	} else {
+		build, err = s.transitionBuildStatus(ctx, buildID, domain.BuildStatusPreparing, nil)
+	}
 	if err != nil {
 		return domain.Build{}, err
 	}
@@ -297,7 +287,7 @@ func (s *BuildService) PrepareBuildExecution(ctx context.Context, id string) (do
 		return failed, nil
 	}
 
-	sourceSpec := buildSourceSpecFromBuild(build)
+	sourceSpec := execution.SourceSpecFromBuild(build)
 	if sourceSpec.HasSource {
 		s.emitBuildPreparationLog(ctx, buildID, "Checking out source")
 		if _, sourceErr := s.resolveBuildSourceInWorkspace(ctx, buildID, sourceSpec); sourceErr != nil {

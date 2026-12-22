@@ -4,9 +4,11 @@ import (
 	"strings"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
 type ResolvedBuildSourceSpec struct {
+	ProjectID          string
 	RepositoryURL      string
 	Ref                string
 	CommitSHA          string
@@ -14,29 +16,21 @@ type ResolvedBuildSourceSpec struct {
 	HasSource          bool
 }
 
-func sourceSpecFromBuild(build domain.Build) ResolvedBuildSourceSpec {
+func SourceSpecFromBuild(build domain.Build) ResolvedBuildSourceSpec {
+	result := ResolvedBuildSourceSpec{ProjectID: build.ProjectID}
+	if identity, required, _ := repository.ExecutionSCMIdentity(build); required {
+		result.RepositoryIdentity = &identity
+	}
 	if build.Source != nil {
-		result := ResolvedBuildSourceSpec{
-			RepositoryURL: strings.TrimSpace(build.Source.RepositoryURL),
-			Ref:           readOptionalString(build.Source.Ref),
-			CommitSHA:     readOptionalString(build.Source.CommitSHA),
-		}
-		if build.RegisteredRepositoryID != nil && build.SCMConnectionID != nil && build.ProviderRepositoryID != nil {
-			result.RepositoryIdentity = &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: strings.TrimSpace(*build.RegisteredRepositoryID), SCMConnectionID: strings.TrimSpace(*build.SCMConnectionID), ProviderRepositoryID: strings.TrimSpace(*build.ProviderRepositoryID)}
-		}
-		result.HasSource = result.RepositoryURL != ""
-		return result
+		result.RepositoryURL = strings.TrimSpace(build.Source.RepositoryURL)
+		result.Ref = readOptionalString(build.Source.Ref)
+		result.CommitSHA = readOptionalString(build.Source.CommitSHA)
+	} else {
+		result.RepositoryURL = readOptionalString(build.RepoURL)
+		result.Ref = readOptionalString(build.Ref)
+		result.CommitSHA = readOptionalString(build.CommitSHA)
 	}
-
-	result := ResolvedBuildSourceSpec{
-		RepositoryURL: readOptionalString(build.RepoURL),
-		Ref:           readOptionalString(build.Ref),
-		CommitSHA:     readOptionalString(build.CommitSHA),
-	}
-	if build.RegisteredRepositoryID != nil && build.SCMConnectionID != nil && build.ProviderRepositoryID != nil {
-		result.RepositoryIdentity = &domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: strings.TrimSpace(*build.RegisteredRepositoryID), SCMConnectionID: strings.TrimSpace(*build.SCMConnectionID), ProviderRepositoryID: strings.TrimSpace(*build.ProviderRepositoryID)}
-	}
-	result.HasSource = result.RepositoryURL != ""
+	result.HasSource = result.RepositoryURL != "" || result.RepositoryIdentity != nil
 	return result
 }
 

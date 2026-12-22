@@ -357,6 +357,55 @@ func TestControllerKeepsRetryableSubmissionErrorActive(t *testing.T) {
 	}
 }
 
+func TestControllerSCMFreshLaunchFence(t *testing.T) {
+	execution := newExecutionFake(t)
+	execution.build.SourceMode = domain.BuildSourceRegisteredSCM
+	execution.launchErr = repository.ErrSCMProjectAccessDenied
+	stager := &stagerFake{}
+	builder := &builderFake{}
+	controller, newErr := NewController(execution, memoryrepo.NewExternalImageBuildRepository(), builder, stager, &sourceFake{})
+	if newErr != nil {
+		t.Fatal(newErr)
+	}
+	active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step)
+	if active || reconcileErr != nil || stager.calls != 0 || builder.submitCalls != 0 || execution.launchCalls != 1 || execution.completions != 1 ||
+		execution.result.Status != runner.RunStepStatusFailed || execution.result.Stderr != repository.ErrSCMProjectAccessDenied.Error() {
+		t.Fatalf("active=%t err=%v stage=%d submit=%d authorize=%d complete=%d result=%+v", active, reconcileErr, stager.calls, builder.submitCalls, execution.launchCalls, execution.completions, execution.result)
+	}
+}
+
+func TestControllerSCMRevocationPreservesAmbiguousSubmission(t *testing.T) {
+	execution := newExecutionFake(t)
+	execution.build.SourceMode = domain.BuildSourceRegisteredSCM
+	transient := retryableBuilderError{err: errors.New("service unavailable"), retryable: true}
+	builder := &builderFake{submitErr: transient, result: domain.ImageBuildResult{Status: domain.ImageBuildStatusRunning}}
+	records := memoryrepo.NewExternalImageBuildRepository()
+	controller, newErr := NewController(execution, records, builder, &stagerFake{}, &sourceFake{})
+	if newErr != nil {
+		t.Fatal(newErr)
+	}
+	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || !errors.Is(reconcileErr, transient) || execution.launchCalls != 2 || builder.submitCalls != 1 {
+		t.Fatalf("initial submission active=%t err=%v checks=%d submissions=%d", active, reconcileErr, execution.launchCalls, builder.submitCalls)
+	}
+	execution.launchErr = repository.ErrSCMProjectAccessDenied
+	builder.lookupErr = errors.New("inconclusive provider lookup")
+	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || !errors.Is(reconcileErr, builder.lookupErr) || execution.launchCalls != 2 {
+		t.Fatalf("lookup failure active=%t err=%v checks=%d", active, reconcileErr, execution.launchCalls)
+	}
+	builder.lookupErr = nil
+	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || reconcileErr != nil || execution.launchCalls != 3 || execution.renewCalls != 2 || execution.completions != 0 || builder.submitCalls != 1 {
+		t.Fatalf("missing handle active=%t err=%v checks=%d renewals=%d completions=%d submissions=%d", active, reconcileErr, execution.launchCalls, execution.renewCalls, execution.completions, builder.submitCalls)
+	}
+	builder.found = true
+	builder.handle = domain.ImageBuildHandle{ID: "adopted-after-revocation"}
+	if active, reconcileErr := controller.ReconcileClaimed(t.Context(), execution.step); !active || reconcileErr != nil || builder.getCalls != 1 || execution.launchCalls != 3 || builder.submitCalls != 1 {
+		t.Fatalf("adoption active=%t err=%v polls=%d checks=%d submissions=%d", active, reconcileErr, builder.getCalls, execution.launchCalls, builder.submitCalls)
+	}
+	if record, getErr := records.GetByExecutionJobID(t.Context(), execution.step.JobID); getErr != nil || record.ExternalBuildID != builder.handle.ID {
+		t.Fatalf("adopted handle not persisted: %q, %v", record.ExternalBuildID, getErr)
+	}
+}
+
 func TestControllerStopsRetryableSubmissionWhenLeaseIsLost(t *testing.T) {
 	execution := newExecutionFake(t)
 	execution.renewLost = true
@@ -688,6 +737,8 @@ func (r *imageBuildArtifactRepositoryFake) ListByStepID(_ context.Context, stepI
 }
 
 type executionFake struct {
+	launchErr   error
+	launchCalls int
 	job         domain.ExecutionJob
 	build       domain.Build
 	step        workersvc.WorkerRunnableStep
@@ -699,6 +750,11 @@ type executionFake struct {
 	timing      domain.ExecutionTiming
 	timingErr   error
 	steps       []domain.BuildStep
+}
+
+func (f *executionFake) AuthorizeFreshLaunch(context.Context, workersvc.WorkerRunnableStep) error {
+	f.launchCalls++
+	return f.launchErr
 }
 
 func newExecutionFake(t *testing.T) *executionFake {
@@ -742,6 +798,7 @@ type builderFake struct {
 	result                   domain.ImageBuildResult
 	resolvedTarget           string
 	submitErr                error
+	lookupErr                error
 	submitCalls, cancelCalls int
 	getCalls                 int
 	request                  domain.ImageBuildRequest
@@ -787,7 +844,7 @@ func (f *builderFake) Cancel(context.Context, domain.ImageBuildHandle) error {
 	return nil
 }
 func (f *builderFake) FindByExecutionJobID(context.Context, string) (domain.ImageBuildHandle, bool, error) {
-	return f.handle, f.found, nil
+	return f.handle, f.found, f.lookupErr
 }
 
 type publicationInspectorFake struct {

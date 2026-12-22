@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
@@ -19,6 +20,7 @@ type kubernetesBoundary struct {
 	jobErr        error
 	result        runner.RunStepResult
 	resultErr     error
+	resultOutcome repository.StepCompletionOutcome
 	sideEffectErr error
 }
 
@@ -28,7 +30,31 @@ func (b *kubernetesBoundary) GetJobByID(context.Context, string) (domain.Executi
 
 func (b *kubernetesBoundary) HandleStepResult(_ context.Context, _ runner.RunStepRequest, result runner.RunStepResult) (buildsvc.StepCompletionReport, error) {
 	b.result = result
-	return buildsvc.StepCompletionReport{SideEffectErr: b.sideEffectErr}, b.resultErr
+	return buildsvc.StepCompletionReport{CompletionOutcome: b.resultOutcome, SideEffectErr: b.sideEffectErr}, b.resultErr
+}
+
+func TestClaimRunnableStepSCMRejectionContinuesScanning(t *testing.T) {
+	denied := domain.Build{ID: "denied", Status: domain.BuildStatusRunning, SourceMode: domain.BuildSourceRegisteredSCM}
+	allowed := domain.Build{ID: "allowed", Status: domain.BuildStatusRunning}
+	boundary := &kubernetesBoundary{
+		fakeExecutionWorkerBoundary: &fakeExecutionWorkerBoundary{
+			listBuildsResp: []domain.Build{denied, allowed},
+			stepsByBuildID: map[string][]domain.BuildStep{
+				denied.ID:  {{ID: "denied-step", BuildID: denied.ID, Status: domain.BuildStepStatusPending}},
+				allowed.ID: {{ID: "allowed-step", BuildID: allowed.ID, Status: domain.BuildStepStatusPending}},
+			},
+			jobsQueue: []domain.ExecutionJob{
+				{ID: "denied-job", BuildID: denied.ID, StepID: "denied-step", Status: domain.ExecutionJobStatusQueued, SCMStartDenied: true},
+				{ID: "allowed-job", BuildID: allowed.ID, StepID: "allowed-step", Status: domain.ExecutionJobStatusQueued, Command: []string{"true"}},
+			},
+		},
+		resultOutcome: repository.StepCompletionCompleted,
+	}
+	worker := NewExecutionWorkerServiceWithLease(boundary, "worker", time.Minute)
+	runnable, found, claimErr := worker.ClaimRunnableStep(t.Context())
+	if claimErr != nil || !found || runnable.JobID != "allowed-job" || boundary.result.Status != runner.RunStepStatusFailed || boundary.result.Stderr != repository.ErrSCMProjectAccessDenied.Error() {
+		t.Fatalf("runnable=%s found=%t err=%v denied result=%+v", runnable.JobID, found, claimErr, boundary.result)
+	}
 }
 
 func TestCorruptClaimFailsWithoutDispatch(t *testing.T) {

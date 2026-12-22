@@ -148,6 +148,22 @@ func (w *ExecutionWorkerService) GetBuild(ctx context.Context, buildID string) (
 	return w.builds.GetBuild(ctx, buildID)
 }
 
+func (w *ExecutionWorkerService) AuthorizeFreshLaunch(ctx context.Context, step WorkerRunnableStep) error {
+	if authorizer, ok := w.builds.(interface {
+		AuthorizeExecutionLaunch(context.Context, string, string, string, string, time.Time) error
+	}); ok {
+		return authorizer.AuthorizeExecutionLaunch(ctx, step.BuildID, step.JobID, step.ClaimToken, step.SCMGrantIncarnation, w.clock().UTC())
+	}
+	build, err := w.builds.GetBuild(ctx, step.BuildID)
+	if err != nil {
+		return err
+	}
+	if repository.HasSCMBuildIdentity(build) {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	return nil
+}
+
 func (w *ExecutionWorkerService) GetBuildSteps(ctx context.Context, buildID string) ([]domain.BuildStep, error) {
 	return w.builds.GetBuildSteps(ctx, buildID)
 }

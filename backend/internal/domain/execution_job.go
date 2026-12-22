@@ -96,42 +96,44 @@ func (s ExecutionJobSpec) ToJSON() (string, error) {
 }
 
 type ExecutionJob struct {
-	ID               string
-	BuildID          string
-	StepID           string
-	NodeID           string
-	GroupName        *string
-	DependsOnNodeIDs []string
-	Name             string
-	StepIndex        int
-	AttemptNumber    int
-	RetryOfJobID     *string
-	LineageRootJobID *string
-	Status           ExecutionJobStatus
-	QueueName        *string
-	Image            string
-	WorkingDir       string
-	Command          []string
-	Environment      map[string]string
-	TimeoutSeconds   *int
-	PipelineFilePath *string
-	ContextDir       *string
-	Source           SourceSnapshotRef
-	SpecVersion      int
-	SpecDigest       *string
-	ResolvedSpecJSON string
-	ClaimToken       *string
-	ClaimedBy        *string
-	ClaimExpiresAt   *time.Time
-	CreatedAt        time.Time
-	StartedAt        *time.Time
-	FinishedAt       *time.Time
-	ErrorMessage     *string
-	FailureKind      *ExecutionFailureKind
-	ExitCode         *int
-	OutputRefs       []ArtifactRef
-	Timing           *ExecutionTiming
-	Diagnostic       *ExecutionDiagnostic
+	SCMGrantIncarnation string `json:"-"`
+	SCMStartDenied      bool   `json:"-"`
+	ID                  string
+	BuildID             string
+	StepID              string
+	NodeID              string
+	GroupName           *string
+	DependsOnNodeIDs    []string
+	Name                string
+	StepIndex           int
+	AttemptNumber       int
+	RetryOfJobID        *string
+	LineageRootJobID    *string
+	Status              ExecutionJobStatus
+	QueueName           *string
+	Image               string
+	WorkingDir          string
+	Command             []string
+	Environment         map[string]string
+	TimeoutSeconds      *int
+	PipelineFilePath    *string
+	ContextDir          *string
+	Source              SourceSnapshotRef
+	SpecVersion         int
+	SpecDigest          *string
+	ResolvedSpecJSON    string
+	ClaimToken          *string
+	ClaimedBy           *string
+	ClaimExpiresAt      *time.Time
+	CreatedAt           time.Time
+	StartedAt           *time.Time
+	FinishedAt          *time.Time
+	ErrorMessage        *string
+	FailureKind         *ExecutionFailureKind
+	ExitCode            *int
+	OutputRefs          []ArtifactRef
+	Timing              *ExecutionTiming
+	Diagnostic          *ExecutionDiagnostic
 }
 
 func BuildSpecDigest(specJSON string) *string {

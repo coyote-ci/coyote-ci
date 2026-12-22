@@ -815,6 +815,23 @@ func TestClaimRunnableStepProfileNeverUsesLegacyFallback(t *testing.T) {
 	}
 }
 
+func TestClaimRunnableStepSCMNeverUsesLegacyFallback(t *testing.T) {
+	for _, status := range []domain.BuildStepStatus{domain.BuildStepStatusPending, domain.BuildStepStatusRunning} {
+		t.Run(string(status), func(t *testing.T) {
+			expired := time.Now().Add(-time.Hour)
+			step := domain.BuildStep{ID: "step", BuildID: "build", Name: "compile", Status: status, LeaseExpiresAt: &expired}
+			boundary := &fakeExecutionWorkerBoundary{
+				listBuildsResp: []domain.Build{{ID: "build", Status: domain.BuildStatusRunning, SourceMode: domain.BuildSourceRegisteredSCM}},
+				stepsByBuildID: map[string][]domain.BuildStep{"build": {step}},
+			}
+			worker := NewExecutionWorkerServiceWithLease(boundary, "worker", time.Minute)
+			if run, found, claimErr := worker.ClaimRunnableStep(t.Context()); found || claimErr != nil {
+				t.Fatalf("legacy fallback returned runnable=%+v found=%v err=%v", run, found, claimErr)
+			}
+		})
+	}
+}
+
 func TestExecutionWorkerService_ClaimRunnableStep_DoesNotBindPersistedJobSpecWhenClaimNotAcquired(t *testing.T) {
 	now := time.Now().UTC()
 	boundary := &fakeExecutionWorkerBoundary{

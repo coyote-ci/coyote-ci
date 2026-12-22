@@ -269,16 +269,26 @@ func (repo *failingAtomicCompletionRepository) CompleteFailedStepAndJob(context.
 }
 
 func newAtomicSynchronousFixture(t *testing.T, configured, publish bool) (*BuildService, *memoryrepo.BuildRepository, *memoryrepo.ExecutionJobRepository, runner.RunStepRequest) {
+	return newAtomicSynchronousSourceFixture(t, configured, publish, false)
+}
+
+func newAtomicSynchronousSourceFixture(t *testing.T, configured, publish, registered bool) (*BuildService, *memoryrepo.BuildRepository, *memoryrepo.ExecutionJobRepository, runner.RunStepRequest) {
 	t.Helper()
 	ctx := context.Background()
 	claimToken := "active-claim"
 	now := time.Now().UTC()
-	builds := newMemoryCompletionBuildRepository(t, scmMappedBuild(domain.Build{ID: "build-atomic", JobID: strPtr("job-definition"), CommitSHA: strPtr("deadbeef"), CreatedAt: now}),
+	build := domain.Build{ID: "build-atomic", JobID: strPtr("job-definition"), CommitSHA: strPtr("deadbeef"), CreatedAt: now}
+	jobStatus := domain.ExecutionJobStatusRunning
+	if registered {
+		build = scmMappedBuild(build)
+		jobStatus = domain.ExecutionJobStatusQueued
+	}
+	builds := newMemoryCompletionBuildRepository(t, build,
 		[]domain.BuildStep{{ID: "step-atomic", StepIndex: 0, Name: "test", NodeID: "test", Status: domain.BuildStepStatusRunning, ClaimToken: &claimToken}})
 	jobs := memoryrepo.NewExecutionJobRepository()
 	if _, createErr := jobs.CreateJobsForBuild(ctx, []domain.ExecutionJob{{
 		ID: "job-atomic", BuildID: "build-atomic", StepID: "step-atomic", NodeID: "test", Name: "test", StepIndex: 0,
-		Status: domain.ExecutionJobStatusRunning, ClaimToken: &claimToken, ClaimExpiresAt: executionTestTimePointer(now.Add(time.Hour)), CreatedAt: now,
+		Status: jobStatus, ClaimToken: &claimToken, ClaimExpiresAt: executionTestTimePointer(now.Add(time.Hour)), CreatedAt: now,
 	}}); createErr != nil {
 		t.Fatal(createErr)
 	}
@@ -292,7 +302,15 @@ func newAtomicSynchronousFixture(t *testing.T, configured, publish bool) (*Build
 		service.SetWorkspaceRevisionPublication(memoryrepo.NewWorkspaceRevisionRepository(jobs), &recordingWorkspaceRevisionStore{})
 		service.workspaceMaterializer = &recordingExecutionWorkspaceMaterializer{}
 	}
-	return service, builds, jobs, runner.RunStepRequest{
+	request := runner.RunStepRequest{
 		BuildID: "build-atomic", JobID: "job-atomic", StepID: "step-atomic", StepIndex: 0, StepName: "test", ClaimToken: claimToken,
 	}
+	if registered {
+		claimedJob, claimed, claimErr := jobs.ClaimNextRunnableJob(ctx, repository.StepClaim{WorkerID: "worker", ClaimToken: claimToken, ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)})
+		if claimErr != nil || !claimed || claimedJob.SCMGrantIncarnation == "" {
+			t.Fatalf("claim registered job: claimed=%t err=%v", claimed, claimErr)
+		}
+		request.SCMGrantIncarnation = claimedJob.SCMGrantIncarnation
+	}
+	return service, builds, jobs, request
 }

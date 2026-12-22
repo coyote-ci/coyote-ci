@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
@@ -750,6 +752,69 @@ func TestExecutionJobRepository_ClaimNextRunnableJob_UsesCallerContextAndCachesB
 			t.Fatalf("expected caller context value to be forwarded, got %q", value)
 		}
 	}
+}
+
+func TestExecutionJobRepository_SCMRuntimeAuthorization(t *testing.T) {
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	now := time.Now().UTC()
+	projects := NewProjectRepository(NewJobRepository())
+	project, err := projects.Create(ctx, domain.Project{Slug: "runtime-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connections := NewSCMConnectionRepository().WithGrantProjects(projects)
+	registrations := NewSCMRepositoryRegistrationRepository()
+	builds := NewBuildRepository()
+	jobs := NewExecutionJobRepository()
+	plans := NewQueuedPlanRepository(builds, jobs, NewExecutionJobOutputRepository())
+	NewJobRepository().WithSCMBindings(connections, registrations, plans)
+	jobs.SetBuildRepository(plans)
+	connectionID, registrationID, providerID := uuid.NewString(), uuid.NewString(), "provider"
+	connections.connections[connectionID] = domain.SCMConnection{ID: connectionID, Enabled: true}
+	registrations.repositories[registrationID] = domain.SCMRepositoryRegistration{ID: registrationID, ConnectionID: connectionID, ProviderRepositoryID: providerID, CloneURL: "https://example.test/repo.git"}
+	build := domain.Build{ID: "build", ProjectID: project.ID, Status: domain.BuildStatusQueued, SourceMode: domain.BuildSourceRegisteredSCM,
+		RegisteredRepositoryID: &registrationID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerID}
+	builds.builds[build.ID] = build
+	grant := domain.SCMProjectConnectionGrant{ProjectID: build.ProjectID, ConnectionID: connectionID, CreatedAt: now}
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, grant); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	prepared, err := plans.PrepareQueuedBuild(ctx, build, now)
+	if err != nil || prepared.Status != domain.BuildStatusPreparing {
+		t.Fatalf("preparation status=%s error=%v", prepared.Status, err)
+	}
+	prepared.Status = domain.BuildStatusRunning
+	builds.builds[build.ID] = prepared
+	if _, createErr := jobs.CreateJobsForBuild(ctx, []domain.ExecutionJob{{ID: "job", BuildID: build.ID, StepID: "step", Status: domain.ExecutionJobStatusQueued}}); createErr != nil {
+		t.Fatal(createErr)
+	}
+	claim := repository.StepClaim{ClaimToken: "active", WorkerID: "worker", ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)}
+	job, claimed, err := jobs.ClaimNextRunnableJob(ctx, claim)
+	if err != nil || !claimed || job.SCMGrantIncarnation == "" {
+		t.Fatalf("claim=%t incarnation=%q error=%v", claimed, job.SCMGrantIncarnation, err)
+	}
+	authorize := func(token, incarnation string, at time.Time, want error) {
+		t.Helper()
+		if launchErr := jobs.AuthorizeExecutionLaunch(ctx, build.ID, job.ID, token, incarnation, at); !errors.Is(launchErr, want) {
+			t.Fatalf("launch error = %v, want %v", launchErr, want)
+		}
+	}
+	authorize(claim.ClaimToken, job.SCMGrantIncarnation, now, nil)
+	authorize("stale", job.SCMGrantIncarnation, now, repository.ErrExecutionLaunchStaleClaim)
+	if revokeErr := connections.RevokeProjectAudited(ctx, build.ProjectID, connectionID, now); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	authorize(claim.ClaimToken, job.SCMGrantIncarnation, now, repository.ErrSCMProjectAccessDenied)
+	claim.ClaimedAt, claim.LeaseExpiresAt, claim.ClaimToken = now.Add(2*time.Hour), now.Add(3*time.Hour), "recovery"
+	recovery, claimed, err := jobs.ClaimJobByStepID(ctx, job.StepID, claim)
+	if err != nil || !claimed || recovery.SCMStartDenied || recovery.SCMGrantIncarnation != "" {
+		t.Fatalf("recovery claim=%t denied=%t incarnation=%q error=%v", claimed, recovery.SCMStartDenied, recovery.SCMGrantIncarnation, err)
+	}
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, grant); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	authorize(claim.ClaimToken, recovery.SCMGrantIncarnation, claim.ClaimedAt, repository.ErrSCMProjectAccessDenied)
+	authorize(claim.ClaimToken, job.SCMGrantIncarnation, claim.ClaimedAt, repository.ErrSCMProjectAccessDenied)
 }
 
 func TestExecutionJobRepository_ClaimNextRunnableJob_SkipsCanceledBuild(t *testing.T) {

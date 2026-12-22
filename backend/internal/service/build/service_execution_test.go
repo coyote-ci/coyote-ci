@@ -489,6 +489,7 @@ func TestBuildService_RunStep_RecoversPublishedWorkspaceRevisionWithoutRerunning
 		t.Fatalf("reclaim execution job: claimed=%t err=%v", claimed, err)
 	}
 
+	buildRepo.build.SourceMode = domain.BuildSourceRegisteredSCM
 	runner := &fakeRunner{result: steprunner.RunStepResult{Status: steprunner.RunStepStatusSuccess, ExitCode: 0}}
 	svc := NewBuildService(buildRepo, runner, &fakeLogSink{})
 	svc.SetExecutionJobRepository(jobRepo)
@@ -506,6 +507,20 @@ func TestBuildService_RunStep_RecoversPublishedWorkspaceRevisionWithoutRerunning
 	completedJob, jobErr := jobRepo.GetJobByID(context.Background(), job.ID)
 	if jobErr != nil || completedJob.Status != domain.ExecutionJobStatusSuccess {
 		t.Fatalf("expected recovered job success, job=%#v err=%v", completedJob, jobErr)
+	}
+}
+
+func TestBuildService_RunStep_DeniesFreshSCMCommand(t *testing.T) {
+	claimToken := "claim-active"
+	buildRepo := &fakeBuildRepository{
+		build: domain.Build{ID: "build-1", Status: domain.BuildStatusRunning, SourceMode: domain.BuildSourceRegisteredSCM},
+		steps: []domain.BuildStep{{ID: "step-1", Status: domain.BuildStepStatusRunning, ClaimToken: &claimToken}},
+	}
+	commandRunner := &fakeRunner{result: steprunner.RunStepResult{Status: steprunner.RunStepStatusSuccess}}
+	svc := NewBuildService(buildRepo, commandRunner, &fakeLogSink{})
+	result, report, runErr := svc.RunStep(t.Context(), steprunner.RunStepRequest{BuildID: "build-1", StepID: "step-1", ClaimToken: claimToken, Command: "echo"})
+	if runErr != nil || commandRunner.called || report.CompletionOutcome != repository.StepCompletionCompleted || result.Status != steprunner.RunStepStatusFailed || result.Stderr != repository.ErrSCMProjectAccessDenied.Error() {
+		t.Fatalf("denied command ran=%t completion=%s err=%v result=%+v", commandRunner.called, report.CompletionOutcome, runErr, result)
 	}
 }
 

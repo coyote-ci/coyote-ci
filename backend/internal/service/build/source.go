@@ -281,7 +281,23 @@ func (s *BuildService) PrepareBuildExecution(ctx context.Context, id string) (do
 		return domain.Build{}, ErrInvalidBuildStatusTransition
 	}
 
-	build, err = s.transitionBuildStatus(ctx, buildID, domain.BuildStatusPreparing, nil)
+	if preparer, ok := s.buildRepo.(interface {
+		PrepareQueuedBuild(context.Context, domain.Build, time.Time) (domain.Build, error)
+	}); ok {
+		build, err = preparer.PrepareQueuedBuild(ctx, build, prepStartedAt)
+		if err != nil {
+			return domain.Build{}, mapRepoErr(err)
+		}
+		s.notifySCMBuildStatus(ctx, build)
+		s.postTerminalBuild(ctx, build)
+		if build.Status == domain.BuildStatusCanceled {
+			return build, nil
+		}
+	} else if repository.HasSCMBuildIdentity(build) {
+		return domain.Build{}, repository.ErrSCMProjectAccessDenied
+	} else {
+		build, err = s.transitionBuildStatus(ctx, buildID, domain.BuildStatusPreparing, nil)
+	}
 	if err != nil {
 		return domain.Build{}, err
 	}

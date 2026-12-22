@@ -42,6 +42,18 @@ func (r *BuildRepository) CancelBuild(ctx context.Context, id string, reason str
 		return domain.Build{}, 0, repository.ErrInvalidBuildStatusTransition
 	}
 
+	canceled, updatedSteps, err := cancelLockedBuild(ctx, tx, id, reason, canceledAt)
+	if err != nil {
+		return domain.Build{}, 0, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.Build{}, 0, commitErr
+	}
+	rollback = false
+	return canceled, updatedSteps, nil
+}
+
+func cancelLockedBuild(ctx context.Context, tx *sql.Tx, id, reason string, canceledAt time.Time) (domain.Build, int, error) {
 	trimmedReason := strings.TrimSpace(reason)
 	var reasonPtr *string
 	if trimmedReason != "" {
@@ -108,11 +120,47 @@ func (r *BuildRepository) CancelBuild(ctx context.Context, id string, reason str
 			return domain.Build{}, 0, auditErr
 		}
 	}
-	if commitErr := tx.Commit(); commitErr != nil {
-		return domain.Build{}, 0, commitErr
-	}
-	rollback = false
 	return canceledBuild, updatedSteps, nil
+}
+
+func (r *BuildRepository) PrepareQueuedBuild(ctx context.Context, build domain.Build, now time.Time) (domain.Build, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return domain.Build{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	identity, incarnation, policyErr := lockExecutionGrant(ctx, tx, build)
+	if policyErr != nil && !errors.Is(policyErr, repository.ErrSCMProjectAccessDenied) {
+		return domain.Build{}, policyErr
+	}
+	locked, err := scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildColumns+` FROM builds WHERE id=$1 FOR NO KEY UPDATE`, build.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Build{}, repository.ErrBuildNotFound
+	}
+	if err != nil {
+		return domain.Build{}, err
+	}
+	if locked.Status != domain.BuildStatusQueued {
+		return domain.Build{}, repository.ErrInvalidBuildStatusTransition
+	}
+	if !repository.SameExecutionSCMIdentity(build, locked) {
+		return domain.Build{}, repository.ErrSCMBindingChanged
+	}
+	if policyErr == nil && incarnation != "" {
+		_, policyErr = lockAuthorizedSCMRepository(ctx, tx, identity)
+	}
+	switch {
+	case errors.Is(policyErr, repository.ErrSCMProjectAccessDenied):
+		locked, _, err = cancelLockedBuild(ctx, tx, build.ID, repository.ErrSCMProjectAccessDenied.Error(), now)
+	case policyErr != nil:
+		return domain.Build{}, policyErr
+	default:
+		locked, err = scanBuild(tx.QueryRowContext(ctx, `UPDATE builds SET status='preparing', error_message=NULL WHERE id=$1 RETURNING `+buildColumns, build.ID))
+	}
+	if err != nil {
+		return domain.Build{}, err
+	}
+	return locked, tx.Commit()
 }
 
 // CancelBuildIncludesExecutionJobs reports that CancelBuild also cancels build_jobs

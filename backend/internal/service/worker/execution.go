@@ -86,19 +86,20 @@ func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step W
 	}()
 
 	result, completionReport, err := w.builds.RunStep(ctx, runner.RunStepRequest{
-		BuildID:        step.BuildID,
-		JobID:          step.JobID,
-		StepID:         step.StepID,
-		StepIndex:      step.StepIndex,
-		StepName:       step.StepName,
-		WorkerID:       step.WorkerID,
-		ClaimToken:     step.ClaimToken,
-		Image:          step.Image,
-		Command:        step.Command,
-		Args:           step.Args,
-		Env:            step.Env,
-		WorkingDir:     step.WorkingDir,
-		TimeoutSeconds: step.TimeoutSeconds,
+		SCMGrantIncarnation: step.SCMGrantIncarnation,
+		BuildID:             step.BuildID,
+		JobID:               step.JobID,
+		StepID:              step.StepID,
+		StepIndex:           step.StepIndex,
+		StepName:            step.StepName,
+		WorkerID:            step.WorkerID,
+		ClaimToken:          step.ClaimToken,
+		Image:               step.Image,
+		Command:             step.Command,
+		Args:                step.Args,
+		Env:                 step.Env,
+		WorkingDir:          step.WorkingDir,
+		TimeoutSeconds:      step.TimeoutSeconds,
 	})
 	stopHeartbeat()
 	<-heartbeatDone

@@ -614,6 +614,52 @@ func TestPostgresSCMAdmissionMigrations77And78(t *testing.T) {
 	}
 }
 
+func TestPostgresSCMGrantIncarnationMigration79(t *testing.T) {
+	db := migrationDatabase(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, online: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 78); upErr != nil {
+		t.Fatal(upErr)
+	}
+	const projectID = "00000000-0000-0000-0000-000000000001"
+	const connectionID = "d4079000-0000-4000-8000-000000000001"
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO scm_connections (id, provider, display_name, deployment_kind, api_base_url, web_base_url)
+		VALUES ($1, 'github', 'migration test', 'cloud', 'https://api.github.com', 'https://github.com')`, connectionID); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	createdAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO scm_project_connection_grants (project_id, connection_id, created_at) VALUES ($1,$2,$3)`, projectID, connectionID, createdAt); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	upgrade := func() string {
+		t.Helper()
+		if _, upgradeErr := provider.UpTo(ctx, 79); upgradeErr != nil {
+			t.Fatal(upgradeErr)
+		}
+		var incarnation string
+		var persistedAt time.Time
+		if readErr := db.QueryRowContext(ctx, `SELECT incarnation_id, created_at FROM scm_project_connection_grants WHERE project_id=$1 AND connection_id=$2`, projectID, connectionID).Scan(&incarnation, &persistedAt); readErr != nil || incarnation == "" || !persistedAt.Equal(createdAt) {
+			t.Fatalf("existing grant changed: incarnation=%q created_at=%v err=%v", incarnation, persistedAt, readErr)
+		}
+		return incarnation
+	}
+	first := upgrade()
+	if _, downErr := provider.Down(ctx); downErr != nil {
+		t.Fatal(downErr)
+	}
+	var columnExists bool
+	if readErr := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND table_name='scm_project_connection_grants' AND column_name='incarnation_id')`).Scan(&columnExists); readErr != nil || columnExists {
+		t.Fatalf("rollback did not remove incarnation column: exists=%t err=%v", columnExists, readErr)
+	}
+	if second := upgrade(); second == first {
+		t.Fatal("re-upgrade reused the grant incarnation")
+	}
+}
+
 func TestPostgresAuditLedgerMigration69(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

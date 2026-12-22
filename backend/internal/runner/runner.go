@@ -25,6 +25,7 @@ type StepOutputCallback func(chunk StepOutputChunk) error
 
 // RunStepRequest describes the command a runner should execute for a build step.
 type RunStepRequest struct {
+	SCMGrantIncarnation              string
 	BuildID                          string
 	JobID                            string
 	StepID                           string

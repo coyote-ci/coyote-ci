@@ -19,6 +19,8 @@ import (
 	executionsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
 )
 
+var errSCMStartRejected = errors.New("SCM execution start rejected and completed")
+
 func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerRunnableStep, bool, error) {
 	w.recordHeartbeat(ctx, false)
 
@@ -27,15 +29,19 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 		return WorkerRunnableStep{}, false, err
 	}
 
-	runnable, found, claimJobErr := w.claimRunnableStepFromJobs(ctx)
-	if claimJobErr != nil {
-		return WorkerRunnableStep{}, false, claimJobErr
-	} else if found {
-		return runnable, true, nil
+	for {
+		runnable, found, claimJobErr := w.claimRunnableStepFromJobs(ctx)
+		if claimJobErr == errSCMStartRejected {
+			continue
+		}
+		if claimJobErr != nil || found {
+			return runnable, found, claimJobErr
+		}
+		break
 	}
 
 	for _, build := range builds {
-		if domain.IsTerminalBuildStatus(build.Status) {
+		if repository.HasSCMBuildIdentity(build) || domain.IsTerminalBuildStatus(build.Status) {
 			continue
 		}
 		if build.Status != domain.BuildStatusRunning && build.Status != domain.BuildStatusPending {
@@ -110,7 +116,7 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 	}
 
 	for _, build := range builds {
-		if domain.IsTerminalBuildStatus(build.Status) {
+		if repository.HasSCMBuildIdentity(build) || domain.IsTerminalBuildStatus(build.Status) {
 			continue
 		}
 		if build.Status != domain.BuildStatusRunning {
@@ -204,8 +210,17 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 		step := identity
 		step.StepID, step.StepName, step.ClaimToken = claimedStep.ID, job.Name, claim.ClaimToken
 		now := w.clock().UTC()
-		_, completeErr := w.CompleteKubernetesRunnableStep(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: cause.Error(), StartedAt: now, FinishedAt: now})
+		outcome, completeErr := w.CompleteKubernetesRunnableStep(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: cause.Error(), StartedAt: now, FinishedAt: now})
+		if completeErr == nil {
+			if job.SCMStartDenied && (outcome == repository.StepCompletionCompleted || outcome == repository.StepCompletionDuplicateTerminal) {
+				return WorkerRunnableStep{}, false, errSCMStartRejected
+			}
+			return WorkerRunnableStep{}, false, cause
+		}
 		return WorkerRunnableStep{}, false, errors.Join(cause, completeErr)
+	}
+	if job.SCMStartDenied {
+		return reject(repository.ErrSCMProjectAccessDenied)
 	}
 	var spec domain.ExecutionJobSpec
 	snapshot, snapshotErr := job.ResourceSnapshot()
@@ -237,25 +252,26 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 		return WorkerRunnableStep{}, false, envErr
 	}
 	runnable := WorkerRunnableStep{
-		BuildID:          job.BuildID,
-		JobID:            job.ID,
-		StepID:           job.StepID,
-		StepIndex:        job.StepIndex,
-		StepName:         job.Name,
-		ExecutionKind:    executionKind,
-		Resources:        snapshot,
-		RemoteImageBuild: cloneRemoteImageBuildSpec(spec.RemoteImageBuild),
-		WorkerID:         claim.WorkerID,
-		ClaimToken:       claim.ClaimToken,
-		NodeID:           job.NodeID,
-		AttemptNumber:    job.AttemptNumber,
-		Image:            job.Image,
-		Command:          workerCommandFromJob(job),
-		Args:             workerArgsFromJob(job),
-		Env:              environment,
-		WorkingDir:       workerDefaultString(job.WorkingDir, "."),
-		TimeoutSeconds:   workerTimeoutFromJob(job),
-		Cache:            claimedStep.Cache.Clone(),
+		SCMGrantIncarnation: job.SCMGrantIncarnation,
+		BuildID:             job.BuildID,
+		JobID:               job.ID,
+		StepID:              job.StepID,
+		StepIndex:           job.StepIndex,
+		StepName:            job.Name,
+		ExecutionKind:       executionKind,
+		Resources:           snapshot,
+		RemoteImageBuild:    cloneRemoteImageBuildSpec(spec.RemoteImageBuild),
+		WorkerID:            claim.WorkerID,
+		ClaimToken:          claim.ClaimToken,
+		NodeID:              job.NodeID,
+		AttemptNumber:       job.AttemptNumber,
+		Image:               job.Image,
+		Command:             workerCommandFromJob(job),
+		Args:                workerArgsFromJob(job),
+		Env:                 environment,
+		WorkingDir:          workerDefaultString(job.WorkingDir, "."),
+		TimeoutSeconds:      workerTimeoutFromJob(job),
+		Cache:               claimedStep.Cache.Clone(),
 	}
 
 	return runnable, true, nil

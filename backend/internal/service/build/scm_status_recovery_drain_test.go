@@ -114,7 +114,7 @@ func TestSCMStatusDiscoveryAfterWorkerCompletion(t *testing.T) {
 		for _, status := range []runner.RunStepStatus{runner.RunStepStatusSuccess, runner.RunStepStatusFailed} {
 			t.Run(path+"/"+string(status), func(t *testing.T) {
 				ctx := context.Background()
-				worker, builds, _, request := newAtomicSynchronousFixture(t, true, false)
+				worker, builds, _, request := newAtomicSynchronousSourceFixture(t, true, false, true)
 				publisher := &recordingSCMPublisher{}
 				drain := newTerminalTestDrain(t, builds, publisher, 2)
 				build, err := builds.GetByID(ctx, request.BuildID)

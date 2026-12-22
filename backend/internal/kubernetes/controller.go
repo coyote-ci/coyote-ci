@@ -69,6 +69,7 @@ type Client interface {
 }
 
 type executionService interface {
+	AuthorizeFreshLaunch(context.Context, workersvc.WorkerRunnableStep) error
 	ClaimRunnableStep(context.Context) (workersvc.WorkerRunnableStep, bool, error)
 	ValidateKubernetesRunnableStep(context.Context, workersvc.WorkerRunnableStep) error
 	RenewRunnableStepLease(context.Context, workersvc.WorkerRunnableStep) (bool, error)
@@ -76,6 +77,10 @@ type executionService interface {
 	UpdateRunnableStepTiming(context.Context, workersvc.WorkerRunnableStep, domain.ExecutionTiming) (bool, error)
 	CompleteKubernetesRunnableStep(context.Context, workersvc.WorkerRunnableStep, runner.RunStepResult) (repository.StepCompletionOutcome, error)
 }
+
+type freshLaunchError struct{ error }
+
+func (err freshLaunchError) Unwrap() error { return err.error }
 
 type imageBuildController interface {
 	ReconcileClaimed(context.Context, workersvc.WorkerRunnableStep) (bool, error)
@@ -269,6 +274,18 @@ func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerR
 	}
 	job, ensureErr := c.ensureJob(ctx, step)
 	if ensureErr != nil {
+		var launchErr freshLaunchError
+		if errors.As(ensureErr, &launchErr) {
+			switch {
+			case errors.Is(launchErr, repository.ErrExecutionLaunchStaleClaim):
+				delete(c.active, step.JobID)
+				return nil
+			case errors.Is(launchErr, repository.ErrSCMProjectAccessDenied):
+				return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: repository.ErrSCMProjectAccessDenied.Error(), StartedAt: c.now(), FinishedAt: c.now()})
+			default:
+				return ensureErr
+			}
+		}
 		if step.Resources != nil {
 			return c.handleProfileEvidenceError(ctx, step, durable, target, fmt.Errorf("cannot obtain admitted Kubernetes Job: %w", errPodEvidenceUnavailable))
 		}
@@ -438,6 +455,9 @@ func (c *Controller) ensureJob(ctx context.Context, step workersvc.WorkerRunnabl
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, err
+	}
+	if launchErr := c.service.AuthorizeFreshLaunch(ctx, step); launchErr != nil {
+		return nil, freshLaunchError{launchErr}
 	}
 	created, createErr := c.client.CreateJob(ctx, c.namespace, buildJobWithNodeName(c.namespace, step, c.workspaceHelper, c.testStepNodeName(step.StepIndex)))
 	if createErr == nil {

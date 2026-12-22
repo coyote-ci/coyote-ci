@@ -69,6 +69,20 @@ func hasSCMProjectGrant(ctx context.Context, db interface {
 }
 
 func lockSCMProjectAccess(ctx context.Context, tx *sql.Tx, projectID string, identity domain.RepositoryIdentitySnapshot) error {
+	if err := lockSCMAccessParents(ctx, tx, projectID, identity); err != nil {
+		return err
+	}
+	granted, err := hasSCMProjectGrant(ctx, tx, projectID, identity.SCMConnectionID)
+	if err != nil {
+		return err
+	}
+	if !granted {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	return nil
+}
+
+func lockSCMAccessParents(ctx context.Context, tx *sql.Tx, projectID string, identity domain.RepositoryIdentitySnapshot) error {
 	if identity.Validate() != nil {
 		return repository.ErrSCMProjectAccessDenied
 	}
@@ -89,14 +103,23 @@ func lockSCMProjectAccess(ctx context.Context, tx *sql.Tx, projectID string, ide
 		}
 		return projectErr
 	}
-	granted, err := hasSCMProjectGrant(ctx, tx, projectID, identity.SCMConnectionID)
-	if err != nil {
-		return err
-	}
-	if !granted {
-		return repository.ErrSCMProjectAccessDenied
-	}
 	return nil
+}
+
+func lockExecutionGrant(ctx context.Context, tx *sql.Tx, build domain.Build) (domain.RepositoryIdentitySnapshot, string, error) {
+	identity, required, err := repository.ExecutionSCMIdentity(build)
+	if err != nil || !required {
+		return identity, "", err
+	}
+	if lockErr := lockSCMAccessParents(ctx, tx, build.ProjectID, identity); lockErr != nil {
+		return identity, "", lockErr
+	}
+	var incarnation string
+	readErr := tx.QueryRowContext(ctx, `SELECT incarnation_id FROM scm_project_connection_grants WHERE project_id=$1 AND connection_id=$2`, build.ProjectID, identity.SCMConnectionID).Scan(&incarnation)
+	if errors.Is(readErr, sql.ErrNoRows) {
+		readErr = repository.ErrSCMProjectAccessDenied
+	}
+	return identity, incarnation, readErr
 }
 
 func lockAuthorizedSCMRepository(ctx context.Context, tx *sql.Tx, identity domain.RepositoryIdentitySnapshot) (string, error) {

@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  discoverProjectSCMRepositories,
+  listProjectSCMConnections,
+} from "./index";
+import {
   APIError,
   formatAPIErrorMessage,
   getArtifact,
@@ -811,6 +815,83 @@ describe("API client - types", () => {
       credentials: "include",
       method: "DELETE",
     });
+  });
+
+  it("fetches paged project SCM discovery with credentials and cancellation", async () => {
+    const connection = {
+      connection_id: "connection/1",
+      display_name: "GitHub",
+    };
+    const connections = { items: [connection], next_page: 4 };
+    const repositories = { items: [], next_page: null };
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: connections })),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: repositories })),
+      );
+    const { signal } = new AbortController();
+
+    await expect(
+      listProjectSCMConnections("project/1", 3, signal),
+    ).resolves.toEqual(connections);
+    await expect(
+      discoverProjectSCMRepositories(
+        "project/1",
+        connection.connection_id,
+        4,
+        signal,
+      ),
+    ).resolves.toEqual(repositories);
+    expect(fetchMock.mock.calls).toEqual([
+      [
+        "/api/projects/project%2F1/scm/connections?page=3",
+        { credentials: "include", signal },
+      ],
+      [
+        "/api/projects/project%2F1/scm/connections/connection%2F1/repositories?page=4",
+        { credentials: "include", signal },
+      ],
+    ]);
+  });
+
+  it("creates a job with only the connected SCM selector and no follow-up run request", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ data: { id: "job-1" } }), {
+        status: 201,
+      }),
+    );
+    const selector = {
+      connection_id: "connection-1",
+      provider_repository_id: "123456789",
+    };
+
+    await expect(
+      createJob({
+        project_id: "project-1",
+        name: "private job",
+        default_ref: "trunk",
+        scm_repository: selector,
+      }),
+    ).resolves.toEqual({ id: "job-1" });
+    expect(fetchMock.mock.calls).toEqual([
+      [
+        "/api/jobs",
+        {
+          credentials: "include",
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            project_id: "project-1",
+            name: "private job",
+            default_ref: "trunk",
+            scm_repository: selector,
+          }),
+        },
+      ],
+    ]);
   });
 
   it("creates and runs job with expected endpoints", async () => {

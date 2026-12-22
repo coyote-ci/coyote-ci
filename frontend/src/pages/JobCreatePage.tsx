@@ -1,11 +1,26 @@
 import { useState, type FormEvent } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { createJob, listProjects, listSourceCredentials } from "../api";
+import {
+  APIError,
+  createJob,
+  discoverProjectSCMRepositories,
+  listProjects,
+  listProjectSCMConnections,
+  listSourceCredentials,
+} from "../api";
+import { captureAuthCacheSession, useAuth } from "../auth-context";
 import {
   ManagedBuildImageFields,
   type ManagedBuildImageValue,
 } from "../components/ManagedBuildImageFields";
+import type { CreateJobRepositorySource } from "../types/job";
+import { ConnectedRepositoryFields } from "./JobCreatePage.sections";
 
 const MIN_PRIORITY = 1;
 const MAX_PRIORITY = 10;
@@ -18,14 +33,165 @@ steps:
     run: go test ./...
 `;
 
+function isRepositoryAccessDenied(error: unknown) {
+  return error instanceof APIError && [401, 403].includes(error.status);
+}
+
+function useConnectedRepository(projectID: string, identity: string) {
+  const client = useQueryClient();
+  const [scope, setScope] = useState(projectID);
+  const [chosenConnection, setChosenConnection] = useState("");
+  const [draft, setDraft] = useState<{
+    connectionID: string;
+    repositoryID: string;
+    ref: string;
+  }>();
+
+  if (scope !== projectID) {
+    setScope(projectID);
+    setChosenConnection("");
+    setDraft(undefined);
+  }
+
+  async function readDiscovery<Page>(
+    signal: AbortSignal,
+    read: () => Promise<Page>,
+  ) {
+    const isCurrent = captureAuthCacheSession(client);
+    const page = await read();
+    signal.throwIfAborted();
+    if (!isCurrent()) throw new DOMException("Session changed", "AbortError");
+    return page;
+  }
+
+  const projectKey = ["job-scm-discovery", identity, projectID];
+  const connectionsQuery = useInfiniteQuery({
+    queryKey: [...projectKey, "connections"],
+    queryFn: ({ pageParam, signal }) =>
+      readDiscovery(signal, () =>
+        listProjectSCMConnections(projectID, pageParam, signal),
+      ),
+    initialPageParam: 1,
+    getNextPageParam: (last) => last.next_page,
+    enabled: Boolean(projectID),
+    retry: false,
+    gcTime: 0,
+  });
+  const connectionsDenied = isRepositoryAccessDenied(connectionsQuery.error);
+  const connections = connectionsDenied
+    ? []
+    : (connectionsQuery.data?.pages.flatMap((page) => page.items) ?? []);
+  const hasChosenConnection = connections.some(
+    (connection) => connection.connection_id === chosenConnection,
+  );
+  const connectionID = hasChosenConnection
+    ? chosenConnection
+    : !connectionsQuery.hasNextPage && connections.length === 1
+      ? connections[0].connection_id
+      : "";
+
+  const repositoriesQuery = useInfiniteQuery({
+    queryKey: [...projectKey, "repositories", connectionID],
+    queryFn: ({ pageParam, signal }) =>
+      readDiscovery(signal, () =>
+        discoverProjectSCMRepositories(
+          projectID,
+          connectionID,
+          pageParam,
+          signal,
+        ),
+      ),
+    initialPageParam: 1,
+    getNextPageParam: (last) => last.next_page,
+    enabled: Boolean(projectID && connectionID),
+    retry: false,
+    gcTime: 0,
+  });
+  const repositoriesDenied = isRepositoryAccessDenied(repositoriesQuery.error);
+  const repositories = repositoriesDenied
+    ? []
+    : Array.from(
+        new Map(
+          repositoriesQuery.data?.pages.flatMap((page) =>
+            page.items.map(
+              (item) => [item.provider_repository_id, item] as const,
+            ),
+          ),
+        ).values(),
+      );
+  const selected =
+    draft?.connectionID === connectionID
+      ? repositories.find(
+          (repository) =>
+            repository.provider_repository_id === draft.repositoryID &&
+            !repository.disabled,
+        )
+      : undefined;
+
+  if (draft && !selected) setDraft(undefined);
+  if (chosenConnection && !hasChosenConnection) setChosenConnection("");
+
+  return {
+    connectionsQuery,
+    connectionsDenied,
+    connections,
+    connectionID,
+    repositoriesQuery,
+    repositoriesDenied,
+    repositories,
+    selected,
+    ref: selected ? (draft?.ref ?? "") : "",
+    chooseConnection: (id: string) => {
+      setChosenConnection(id);
+      setDraft(undefined);
+    },
+    chooseRepository: (id: string) => {
+      const repository = repositories.find(
+        (item) => item.provider_repository_id === id && !item.disabled,
+      );
+      setDraft(
+        repository
+          ? {
+              connectionID,
+              repositoryID: id,
+              ref: repository.default_branch ?? "",
+            }
+          : undefined,
+      );
+    },
+    editRef: (ref: string) => {
+      if (draft) setDraft({ ...draft, ref });
+    },
+    refreshAccess: () => {
+      setDraft(undefined);
+      void client.invalidateQueries({ queryKey: projectKey });
+    },
+  };
+}
+
 export function JobCreatePage() {
+  const auth = useAuth();
+  const identity = JSON.stringify([
+    auth.authStatus,
+    auth.authMode,
+    auth.authMethod,
+    auth.currentUser?.id,
+  ]);
+  return <JobCreateForm key={identity} identity={identity} />;
+}
+
+function JobCreateForm({ identity }: { identity: string }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const [projectID, setProjectID] = useState("");
   const [name, setName] = useState("");
   const [priority, setPriority] = useState("5");
+  const [sourceMode, setSourceMode] = useState<"connected" | "manual">(
+    "connected",
+  );
   const [repositoryURL, setRepositoryURL] = useState("");
-  const [defaultRef, setDefaultRef] = useState("main");
+  const [manualRef, setManualRef] = useState("main");
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pullRequestEnabled, setPullRequestEnabled] = useState(false);
   const [pushBranch, setPushBranch] = useState("main");
@@ -63,16 +229,30 @@ export function JobCreatePage() {
     (hasRequestedProject ? requestedProjectID : "") ||
     projects[0]?.id ||
     "";
+  const connected = useConnectedRepository(
+    sourceMode === "connected" ? selectedProjectID : "",
+    identity,
+  );
+  const defaultRef = sourceMode === "connected" ? connected.ref : manualRef;
 
   const createMutation = useMutation({
     mutationFn: createJob,
     onMutate: () => {
       setErrorMessage(null);
+      return captureAuthCacheSession(queryClient);
     },
-    onSuccess: (job) => {
-      navigate(`/jobs/${job.id}`);
+    onSuccess: (job, _input, isCurrent) => {
+      if (isCurrent?.()) navigate(`/jobs/${job.id}`);
     },
-    onError: (mutationError) => {
+    onError: (mutationError, input, isCurrent) => {
+      if (!isCurrent?.()) return;
+      if (input.scm_repository && isRepositoryAccessDenied(mutationError)) {
+        connected.refreshAccess();
+        setErrorMessage(
+          "Access denied for the selected SCM repository. Project access may have changed, or the repository may be disabled in Coyote CI.",
+        );
+        return;
+      }
       setErrorMessage(`Failed to create job: ${String(mutationError)}`);
     },
   });
@@ -87,15 +267,32 @@ export function JobCreatePage() {
     const trimmedDefaultRef = defaultRef.trim();
     const trimmedPushBranch = pushBranch.trim();
 
-    if (
-      !trimmedProjectID ||
-      !trimmedName ||
-      !trimmedRepositoryURL ||
-      !trimmedDefaultRef
-    ) {
-      setErrorMessage(
-        "Project, name, repository URL, and default ref are required.",
-      );
+    if (!trimmedProjectID || !trimmedName) {
+      setErrorMessage("Project and name are required.");
+      return;
+    }
+
+    let repository: CreateJobRepositorySource;
+    if (sourceMode === "connected") {
+      if (!connected.selected) {
+        setErrorMessage("Select a connected repository.");
+        return;
+      }
+      repository = {
+        scm_repository: {
+          connection_id: connected.connectionID,
+          provider_repository_id: connected.selected.provider_repository_id,
+        },
+      };
+    } else if (trimmedRepositoryURL) {
+      repository = { repository_url: trimmedRepositoryURL };
+    } else {
+      setErrorMessage("Repository URL is required.");
+      return;
+    }
+
+    if (!trimmedDefaultRef) {
+      setErrorMessage("Default ref is required.");
       return;
     }
 
@@ -142,7 +339,7 @@ export function JobCreatePage() {
         project_id: trimmedProjectID,
         name: trimmedName,
         priority: parsedPriority,
-        repository_url: trimmedRepositoryURL,
+        ...repository,
         default_ref: trimmedDefaultRef,
         push_enabled: pushEnabled,
         pull_request_enabled: pullRequestEnabled,
@@ -161,7 +358,7 @@ export function JobCreatePage() {
         project_id: trimmedProjectID,
         name: trimmedName,
         priority: parsedPriority,
-        repository_url: trimmedRepositoryURL,
+        ...repository,
         default_ref: trimmedDefaultRef,
         push_enabled: pushEnabled,
         pull_request_enabled: pullRequestEnabled,
@@ -194,7 +391,10 @@ export function JobCreatePage() {
         <select
           id="job-project-id"
           value={selectedProjectID}
-          onChange={(event) => setProjectID(event.target.value)}
+          onChange={(event) => {
+            setProjectID(event.target.value);
+            setErrorMessage(null);
+          }}
           disabled={createMutation.isPending || projectsLoading}
         >
           <option value="">Select a project</option>
@@ -234,21 +434,66 @@ export function JobCreatePage() {
           Higher priority builds are dispatched first. Default is 5.
         </p>
 
-        <label htmlFor="job-repository-url">Repository URL</label>
-        <input
-          id="job-repository-url"
-          value={repositoryURL}
-          onChange={(event) => setRepositoryURL(event.target.value)}
-          disabled={createMutation.isPending}
-          placeholder="https://github.com/org/repo.git"
-        />
+        <fieldset disabled={createMutation.isPending}>
+          <legend>Repository Source</legend>
+          <label className="radio-label">
+            <input
+              type="radio"
+              name="repository-source"
+              checked={sourceMode === "connected"}
+              onChange={() => {
+                setSourceMode("connected");
+                setErrorMessage(null);
+              }}
+            />
+            Connected source control
+          </label>
+          <label className="radio-label">
+            <input
+              type="radio"
+              name="repository-source"
+              checked={sourceMode === "manual"}
+              onChange={() => {
+                setSourceMode("manual");
+                setErrorMessage(null);
+              }}
+            />
+            Manual URL
+          </label>
+        </fieldset>
+
+        {sourceMode === "connected" ? (
+          <ConnectedRepositoryFields
+            picker={connected}
+            projectID={selectedProjectID}
+            disabled={createMutation.isPending}
+          />
+        ) : (
+          <>
+            <label htmlFor="job-repository-url">Repository URL</label>
+            <input
+              id="job-repository-url"
+              value={repositoryURL}
+              onChange={(event) => setRepositoryURL(event.target.value)}
+              disabled={createMutation.isPending}
+              placeholder="https://github.com/org/repo.git"
+            />
+          </>
+        )}
 
         <label htmlFor="job-default-ref">Default Ref</label>
         <input
           id="job-default-ref"
           value={defaultRef}
-          onChange={(event) => setDefaultRef(event.target.value)}
-          disabled={createMutation.isPending}
+          onChange={(event) => {
+            if (sourceMode === "connected")
+              connected.editRef(event.target.value);
+            else setManualRef(event.target.value);
+          }}
+          disabled={
+            createMutation.isPending ||
+            (sourceMode === "connected" && !connected.selected)
+          }
           placeholder="main"
         />
 

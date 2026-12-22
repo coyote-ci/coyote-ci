@@ -46,6 +46,31 @@ export interface SCMProjectConnectionGrant {
   created_at: string;
 }
 
+export interface ProjectSCMConnection {
+  connection_id: string;
+  display_name: string;
+  provider: string;
+  web_base_url: string;
+}
+
+export interface DiscoveredSCMRepository {
+  connection_id: string;
+  provider_repository_id: string;
+  full_name: string;
+  name: string;
+  owner: string;
+  web_url: string;
+  default_branch?: string | null;
+  private: boolean;
+  archived: boolean;
+  disabled: boolean;
+}
+
+interface SCMDiscoveryPage<Item> {
+  items: Item[];
+  next_page: number | null;
+}
+
 export interface CreateGitHubAppInput {
   app_id: string;
   display_name: string;
@@ -70,6 +95,43 @@ export type RegisterGitHubRepositoryInput = { connection_id: string } & (
 );
 
 const base = "/settings/scm";
+
+async function fetchSCMDiscoveryPage<Item>(
+  path: string,
+  page: number,
+  signal?: AbortSignal,
+) {
+  const { data } = await fetchJSON<DataEnvelope<SCMDiscoveryPage<Item>>>(
+    `${path}?page=${page}`,
+    { signal },
+  );
+  return data;
+}
+
+export function listProjectSCMConnections(
+  projectID: string,
+  page: number,
+  signal?: AbortSignal,
+) {
+  return fetchSCMDiscoveryPage<ProjectSCMConnection>(
+    `/projects/${encodeURIComponent(projectID)}/scm/connections`,
+    page,
+    signal,
+  );
+}
+
+export function discoverProjectSCMRepositories(
+  projectID: string,
+  connectionID: string,
+  page: number,
+  signal?: AbortSignal,
+) {
+  return fetchSCMDiscoveryPage<DiscoveredSCMRepository>(
+    `/projects/${encodeURIComponent(projectID)}/scm/connections/${encodeURIComponent(connectionID)}/repositories`,
+    page,
+    signal,
+  );
+}
 
 function projectGrantsPath(connectionID: string) {
   return `${base}/connections/${encodeURIComponent(connectionID)}/project-grants`;

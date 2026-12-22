@@ -56,6 +56,7 @@ type JobService struct {
 	projects                  repository.ProjectRepository
 	registeredRepositories    repository.SCMRepositoryRegistrationRepository
 	scmAccess                 scmProjectAccessReader
+	scmDiscovery              *SCMAdminService
 	managedImageConfigs       repository.JobManagedImageConfigRepository
 	credentials               repository.SourceCredentialRepository
 	buildService              *buildsvc.BuildService
@@ -67,6 +68,11 @@ func NewJobService(jobRepo repository.JobRepository, buildService *buildsvc.Buil
 
 func (s *JobService) WithProjectRepository(projects repository.ProjectRepository) *JobService {
 	s.projects = projects
+	return s
+}
+
+func (s *JobService) WithSCMDiscovery(discovery *SCMAdminService) *JobService {
+	s.scmDiscovery = discovery
 	return s
 }
 
@@ -123,6 +129,7 @@ type CreateJobInput struct {
 	Priority           *int
 	RepositoryID       string
 	RepositoryURL      string
+	SCMRepository      *SCMJobRepositorySelector
 	DefaultRef         string
 	DefaultCommitSHA   string
 	PushEnabled        *bool
@@ -171,6 +178,16 @@ func (s *JobService) CreateJob(ctx context.Context, input CreateJobInput) (domai
 		return domain.Job{}, err
 	}
 
+	var incarnation string
+	if normalized.SCMRepository != nil {
+		if s.scmDiscovery == nil {
+			return domain.Job{}, errSCMProjectGrantsUnavailable
+		}
+		normalized.RepositoryID, incarnation, err = s.scmDiscovery.ResolveProjectJobRepository(ctx, projectID, *normalized.SCMRepository)
+		if err != nil {
+			return domain.Job{}, err
+		}
+	}
 	repositoryID, repositoryURL, identity, err := s.resolveJobRepositorySource(ctx, projectID, normalized.RepositoryID, normalized.RepositoryURL)
 	if err != nil {
 		return domain.Job{}, err
@@ -256,7 +273,17 @@ func (s *JobService) CreateJob(ctx context.Context, input CreateJobInput) (domai
 	}
 
 	var persistJob func(context.Context, domain.Job, *repository.InitialJobBuildPlan) (domain.Job, domain.Build, error)
-	if identity != nil {
+	if incarnation != "" {
+		writer, ok := s.jobRepo.(interface {
+			CreateFencedSCMJob(context.Context, domain.Job, *repository.InitialJobBuildPlan, domain.RepositoryIdentitySnapshot, string) (domain.Job, domain.Build, error)
+		})
+		if !ok || identity == nil {
+			return domain.Job{}, errors.New("fenced SCM binding writer not configured")
+		}
+		persistJob = func(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan) (domain.Job, domain.Build, error) {
+			return writer.CreateFencedSCMJob(ctx, job, plan, *identity, incarnation)
+		}
+	} else if identity != nil {
 		writer, ok := s.jobRepo.(interface {
 			CreateAuthorizedSCMJob(context.Context, domain.Job, *repository.InitialJobBuildPlan, domain.RepositoryIdentitySnapshot) (domain.Job, domain.Build, error)
 		})

@@ -326,6 +326,8 @@ func main() {
 	artifactHandler.SetJobService(jobService)
 	jobHandler := handler.NewJobHandler(jobService)
 	projectHandler := handler.NewProjectHandler(projectService, jobService)
+	projectHandler.SetSCMDiscovery(scmAdminService)
+	jobService.WithSCMDiscovery(scmAdminService)
 	publicHandler := handler.NewPublicHandler(projectService, buildService, jobService)
 	authMode := auth.ParseMode(cfg.AuthMode)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

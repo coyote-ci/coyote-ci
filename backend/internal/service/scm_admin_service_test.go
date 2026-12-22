@@ -11,10 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 )
 
 func TestSCMProjectGrantServiceValidation(t *testing.T) {
@@ -791,7 +794,172 @@ func TestSCMAdminService_HelperMappingsAndResolutionBranches(t *testing.T) {
 	}
 }
 
-func newSCMRepositoryRegistrationHarness(t *testing.T) (*SCMAdminService, repository.SCMConnectionRepository, repository.SCMRepositoryRegistrationRepository, *fakeSCMGitHubRepositoryResolver) {
+type projectGitHubTestClient struct {
+	list   func(platformgithubapp.InstallationTokenRequest, int, int) ([]platformgithubapp.Repository, bool, error)
+	verify func(platformgithubapp.InstallationTokenRequest, string) (platformgithubapp.Repository, error)
+}
+
+func (c projectGitHubTestClient) ListInstallationRepositories(_ context.Context, req platformgithubapp.InstallationTokenRequest, page, perPage int) ([]platformgithubapp.Repository, bool, error) {
+	return c.list(req, page, perPage)
+}
+
+func (c projectGitHubTestClient) VerifyInstallationRepository(_ context.Context, req platformgithubapp.InstallationTokenRequest, id string) (platformgithubapp.Repository, error) {
+	return c.verify(req, id)
+}
+
+type competingProjectRegistration struct {
+	*repositorymemory.SCMRepositoryRegistrationRepository
+	winnerID string
+}
+
+func (r competingProjectRegistration) CreateProjectRegistration(ctx context.Context, candidate domain.SCMRepositoryRegistration, projectID, incarnation string) (domain.SCMRepositoryRegistration, error) {
+	winner := candidate
+	winner.ID = r.winnerID
+	if _, createErr := r.SCMRepositoryRegistrationRepository.CreateProjectRegistration(ctx, winner, projectID, incarnation); createErr != nil {
+		return domain.SCMRepositoryRegistration{}, createErr
+	}
+	return r.SCMRepositoryRegistrationRepository.CreateProjectRegistration(ctx, candidate, projectID, incarnation)
+}
+
+func TestSCMProjectDiscoveryAndRegistration(t *testing.T) {
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	svc, grants, registrations, _ := newSCMRepositoryRegistrationHarness(t)
+	registrations.WithProjectConnections(grants)
+	connection := createSCMInstallationConnection(t, svc, "Granted", "41").Connection
+	disabled := createSCMInstallationConnection(t, svc, "Disabled", "42").Connection
+	_ = createSCMInstallationConnection(t, svc, "Ungranted", "43")
+	project := uuid.NewString()
+	jobRepo := repositorymemory.NewJobRepository()
+	projects := repositorymemory.NewProjectRepository(jobRepo)
+	if _, projectErr := projects.Create(ctx, domain.Project{ID: project, Slug: project}); projectErr != nil {
+		t.Fatal(projectErr)
+	}
+	grants.WithGrantProjects(projects)
+	svc.WithProjectGrantRepository(grants)
+	grant := func(id string) {
+		t.Helper()
+		if _, _, grantErr := svc.GrantProject(ctx, id, project); grantErr != nil {
+			t.Fatal(grantErr)
+		}
+	}
+	grant(connection.ID)
+	grant(disabled.ID)
+	enabled := false
+	if _, disableErr := svc.SetConnectionEnabled(ctx, disabled.ID, &enabled); disableErr != nil {
+		t.Fatal(disableErr)
+	}
+	items, more, err := svc.ListProjectConnections(ctx, project, 1, 1)
+	if err != nil || more || len(items) != 1 || items[0].ID != connection.ID {
+		t.Fatalf("connections: %+v %v %v", items, more, err)
+	}
+	selector := SCMJobRepositorySelector{ConnectionID: connection.ID, ProviderRepositoryID: "9001"}
+	metadata := platformgithubapp.Repository{ID: "9001", Name: "repo", Owner: "org", FullName: "org/repo", CloneURL: "https://github.com/org/repo.git", WebURL: "https://github.com/org/repo", Private: true}
+	rollGrant := func() {
+		t.Helper()
+		if revokeErr := svc.RevokeProject(ctx, connection.ID, project); revokeErr != nil {
+			t.Fatal(revokeErr)
+		}
+		grant(connection.ID)
+	}
+	var onProvider func()
+	var providerErr error
+	var calls int
+	svc.projectGitHub = projectGitHubTestClient{
+		list: func(req platformgithubapp.InstallationTokenRequest, page, perPage int) ([]platformgithubapp.Repository, bool, error) {
+			calls++
+			if req.InstallationID != "41" || page != 2 || perPage != 3 {
+				t.Fatalf("unexpected discovery request: installation=%s page=%d per_page=%d", req.InstallationID, page, perPage)
+			}
+			if onProvider != nil {
+				onProvider()
+			}
+			return []platformgithubapp.Repository{metadata}, true, providerErr
+		},
+		verify: func(req platformgithubapp.InstallationTokenRequest, id string) (platformgithubapp.Repository, error) {
+			calls++
+			if req.InstallationID != "41" || id != selector.ProviderRepositoryID {
+				t.Fatalf("wrong selected installation or repository: %s %s", req.InstallationID, id)
+			}
+			if onProvider != nil {
+				onProvider()
+			}
+			return metadata, providerErr
+		},
+	}
+	if _, _, denied := svc.ListProjectRepositories(ctx, uuid.NewString(), connection.ID, 2, 3); !errors.Is(denied, repository.ErrSCMProjectAccessDenied) || calls != 0 {
+		t.Fatalf("cross-project discovery called provider or returned %v", denied)
+	}
+	if repos, next, listErr := svc.ListProjectRepositories(ctx, project, connection.ID, 2, 3); listErr != nil || !next || len(repos) != 1 {
+		t.Fatalf("repositories: %+v %v %v", repos, next, listErr)
+	}
+	onProvider = rollGrant
+	if repos, _, listErr := svc.ListProjectRepositories(ctx, project, connection.ID, 2, 3); !errors.Is(listErr, repository.ErrSCMProjectAccessDenied) || repos != nil {
+		t.Fatalf("discovery crossed grant incarnations: %+v %v", repos, listErr)
+	}
+	if _, _, resolveErr := svc.ResolveProjectJobRepository(ctx, project, selector); !errors.Is(resolveErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("registration crossed grant incarnations: %v", resolveErr)
+	}
+	if all, listErr := registrations.List(ctx); listErr != nil || len(all) != 0 {
+		t.Fatalf("revoked request registered %+v: %v", all, listErr)
+	}
+	onProvider = nil
+	metadata.ID = "9002"
+	if _, _, resolveErr := svc.ResolveProjectJobRepository(ctx, project, selector); !errors.Is(resolveErr, ErrSCMGitHubProviderMalformedResponse) {
+		t.Fatalf("wrong metadata ID: %v", resolveErr)
+	}
+	metadata.ID = selector.ProviderRepositoryID
+	buildRepo := repositorymemory.NewBuildRepository()
+	queued := repositorymemory.NewQueuedPlanRepository(buildRepo, repositorymemory.NewExecutionJobRepository(), repositorymemory.NewExecutionJobOutputRepository())
+	jobRepo.WithSCMBindings(grants, registrations, queued)
+	jobs := NewJobService(jobRepo, buildsvc.NewBuildService(buildRepo, nil, nil)).WithProjectRepository(projects).WithSCMDiscovery(svc).WithSCMProjectAccess(grants).WithSCMRepositoryRegistrationRepository(registrations)
+	job, createErr := jobs.CreateJob(ctx, CreateJobInput{ProjectID: project, Name: "Automatic", SCMRepository: &selector, DefaultRef: "main", PipelinePath: "coyote.yaml", Enabled: &enabled})
+	if createErr != nil || job.RepositoryID == nil || job.RepositoryURL != metadata.CloneURL {
+		t.Fatalf("created job: %+v %v", job, createErr)
+	}
+	metadata.CloneURL = "https://github.com/org/renamed.git"
+	beforeHit := calls
+	if reused, _, resolveErr := svc.ResolveProjectJobRepository(ctx, project, selector); resolveErr != nil || reused != *job.RepositoryID || calls != beforeHit+1 {
+		t.Fatalf("registry hit skipped verification or changed ID: %s %v", reused, resolveErr)
+	}
+	registration, readErr := registrations.GetByID(ctx, *job.RepositoryID)
+	if readErr != nil || registration.CloneURL != job.RepositoryURL {
+		t.Fatalf("registry hit overwrote metadata: %+v %v", registration, readErr)
+	}
+	initialJob, initialErr := jobs.CreateJob(ctx, CreateJobInput{ProjectID: project, Name: "With initial build", SCMRepository: &selector, DefaultRef: "main", Enabled: boolPtr(true), PipelineYAML: "version: 1\nsteps:\n  - name: test\n    image: alpine\n    run: echo ok\n"})
+	if initialErr != nil || initialJob.RepositoryID == nil || *initialJob.RepositoryID != registration.ID {
+		t.Fatalf("create selector job and initial plan: %+v %v", initialJob, initialErr)
+	}
+	if run, runErr := jobs.RunJobNow(t.Context(), initialJob.ID, nil); runErr != nil || run.BuildNumber != 2 || run.SCMConnectionID == nil || *run.SCMConnectionID != connection.ID {
+		t.Fatalf("selector job did not retain initial build and SCM binding: %+v %v", run, runErr)
+	}
+	for _, test := range []struct{ upstream, want error }{
+		{platformgithubapp.ErrRepositoryInaccessible, repository.ErrSCMProjectAccessDenied},
+		{platformgithubapp.ErrRateLimited, ErrSCMGitHubRateLimited},
+		{platformgithubapp.ErrProviderUnavailable, ErrSCMGitHubProviderUnavailable},
+	} {
+		providerErr = test.upstream
+		if _, _, resolveErr := svc.ResolveProjectJobRepository(ctx, project, selector); !errors.Is(resolveErr, test.want) {
+			t.Fatalf("verification after discovery: %v, want %v", resolveErr, test.want)
+		}
+	}
+	providerErr = nil
+	registration.Disabled = true
+	if _, updateErr := registrations.Update(ctx, registration); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if _, _, resolveErr := svc.ResolveProjectJobRepository(ctx, project, selector); !errors.Is(resolveErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("disabled registry entry was accepted: %v", resolveErr)
+	}
+	competing := competingProjectRegistration{SCMRepositoryRegistrationRepository: registrations, winnerID: uuid.NewString()}
+	svc.repositories = competing
+	selector.ProviderRepositoryID = "9003"
+	metadata.ID = selector.ProviderRepositoryID
+	if resolved, _, resolveErr := svc.ResolveProjectJobRepository(ctx, project, selector); resolveErr != nil || resolved != competing.winnerID {
+		t.Fatalf("registration race did not reuse winner: got %q, want %q: %v", resolved, competing.winnerID, resolveErr)
+	}
+}
+
+func newSCMRepositoryRegistrationHarness(t *testing.T) (*SCMAdminService, *repositorymemory.SCMConnectionRepository, *repositorymemory.SCMRepositoryRegistrationRepository, *fakeSCMGitHubRepositoryResolver) {
 	t.Helper()
 	connectionRepo := repositorymemory.NewSCMConnectionRepository()
 	repositoryRepo := repositorymemory.NewSCMRepositoryRegistrationRepository()

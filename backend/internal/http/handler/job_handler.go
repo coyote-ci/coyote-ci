@@ -39,14 +39,14 @@ func (h *JobHandler) SetAuthorization(mode auth.Mode, projectRoles auth.ProjectR
 
 // CreateJob godoc
 // @Summary Create job
-// @Description Creates a new job and queues an initial build by default.
+// @Description Creates a new job and queues an initial build by default. Supply exactly one of repository_id, repository_url, or scm_repository.
 // @Tags jobs
 // @Accept json
 // @Produce json
 // @Param request body api.CreateJobRequest true "Job create request"
 // @Success 201 {object} api.JobEnvelope
 // @Failure 400,403 {object} api.ErrorResponse
-// @Failure 500 {object} api.ErrorResponse
+// @Failure 429,500,502,503 {object} api.ErrorResponse
 // @Router /jobs [post]
 func (h *JobHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
 	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
@@ -66,12 +66,17 @@ func (h *JobHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var selector *service.SCMJobRepositorySelector
+	if req.SCMRepository != nil {
+		selector = &service.SCMJobRepositorySelector{ConnectionID: req.SCMRepository.ConnectionID, ProviderRepositoryID: req.SCMRepository.ProviderRepositoryID}
+	}
 	job, err := h.jobService.CreateJob(requestAuditContext(w, r, h.authMode), service.CreateJobInput{
 		ProjectID:          projectID,
 		Name:               req.Name,
 		Priority:           req.Priority,
 		RepositoryID:       req.RepositoryID,
 		RepositoryURL:      req.RepositoryURL,
+		SCMRepository:      selector,
 		DefaultRef:         req.DefaultRef,
 		DefaultCommitSHA:   req.DefaultCommitSHA,
 		PushEnabled:        req.PushEnabled,
@@ -481,7 +486,11 @@ func writeSCMAdmissionError(w http.ResponseWriter, err error) bool {
 }
 
 func (h *JobHandler) writeJobServiceError(w http.ResponseWriter, err error) {
-	if writeSCMAdmissionError(w, err) {
+	if writeSCMAdmissionError(w, err) || writeProjectSCMProviderError(w, err) {
+		return
+	}
+	if errors.Is(err, service.ErrSCMJobRepositorySelectorInvalid) || errors.Is(err, service.ErrSCMJobRepositorySelectorConflict) {
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	if errors.Is(err, service.ErrJobNotFound) {

@@ -57,6 +57,7 @@ Paths below are relative to `/api`. The interactive column is the minimum human 
 | Assign versions or promote channels (`POST /jobs/{jobID}/version-tags`, `/application-releases/{releaseID}/channels/stable`) | Maintainer | `version:assign` for immutable assignment, `channel:promote` for channel assignment/movement or stable promotion; mixed effects require both | No |
 | Inspect application releases (`GET /builds/{buildID}/application-release`, `/application-releases/{releaseID}`) | Viewer | `build:read` + `artifact:read` | No |
 | Create/update a saved job (`POST /jobs`, `PUT /jobs/{jobID}`) | Maintainer | No | No |
+| Discover project SCM connections and installation repositories (`GET /projects/{id}/scm/connections`, `GET /projects/{id}/scm/connections/{connectionID}/repositories`) | Maintainer; only explicitly granted connections | No | No |
 | Administer SCM registrations, connections, or repositories (`/settings/scm/...`); create/delete projects | Global admin; project update is owner or global admin | No | No |
 | Administer identity and credentials | Global admin for user and source credential administration; owner for project membership changes; human manages their own PATs. Service-account and machine credential administration specifically requires an active human OIDC global admin | No, including own PAT management | No |
 
@@ -107,6 +108,25 @@ Proxies, unknown routes, and intermediaries can return other statuses, empty bod
 Pagination and filtering are endpoint-specific. `GET /api/jobs` and `GET /api/builds` accept `limit` and `offset` (default 50, maximum 200); the build list also accepts `project_id` or `project_slug`. Project listing, project-specific job listing, and saved-job build history do not use that pagination contract. The artifact browse and catalog endpoints also accept `limit`, `offset`, `q`, and project and job filters; browse accepts `type`, while catalog accepts `build_id`. Do not assume a total count, continuation token, or global sort order. For build inventory, prefer a known readable project filter and bound the number of pages, since concurrent updates can shift offsets and an unfiltered page can be shortened by authorization. Log sequences are cursors, not collection offsets.
 
 Set both a connect timeout and an overall request deadline. In a library, propagate cancellation to the HTTP request and close the response body or stream. Disconnecting or timing out stops the client's wait; it does not cancel a queued or running build. Treat unknown outcomes on mutations separately from ordinary read retries.
+
+## Select a GitHub App repository for a saved job
+
+Using an interactive project owner or maintainer identity, call `GET /api/projects/{id}/scm/connections` to find enabled GitHub App connections explicitly granted to the project. Then call `GET /api/projects/{id}/scm/connections/{connectionID}/repositories` to browse the installation's repositories. This is installation browsing, not global GitHub search. Both endpoints accept `page` (default `1`) and `per_page` (default `30`, maximum `100`). Follow `data.next_page` until it is `null`; an empty page has `data.items: []`.
+
+In `POST /api/jobs`, select a discovered repository by including:
+
+```json
+{
+	"scm_repository": {
+		"connection_id": "0d318fa0-7de4-4039-a13f-910198b9c433",
+		"provider_repository_id": "123456789"
+	}
+}
+```
+
+Use only one of `scm_repository`, `repository_id`, or `repository_url`. The project's grant and access to the exact GitHub repository are verified on each creation request. Coyote CI creates or reuses the canonical registration and does not accept clone URLs or other repository metadata in the selector. The other job creation fields and response are unchanged.
+
+Invalid paging or selectors return `400`. Inaccessible SCM selections return `403` (`scm_access_denied`). Provider failures are reported without upstream response bodies: `429` (`scm_provider_rate_limited`), `503` (`scm_provider_unavailable`), or `502` (`scm_provider_invalid_response`).
 
 ## Run and inspect an exact revision
 

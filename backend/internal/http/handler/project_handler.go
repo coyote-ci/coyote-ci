@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/api"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
@@ -21,6 +23,7 @@ import (
 type ProjectHandler struct {
 	projects     *service.ProjectService
 	jobs         *service.JobService
+	scmDiscovery projectSCMDiscovery
 	authMode     auth.Mode
 	projectRoles auth.ProjectRoleLookup
 }
@@ -32,6 +35,143 @@ func NewProjectHandler(projects *service.ProjectService, jobs *service.JobServic
 func (h *ProjectHandler) SetAuthorization(mode auth.Mode, projectRoles auth.ProjectRoleLookup) {
 	h.authMode = mode
 	h.projectRoles = projectRoles
+}
+
+type projectSCMDiscovery interface {
+	ListProjectConnections(context.Context, string, int, int) ([]domain.SCMConnection, bool, error)
+	ListProjectRepositories(context.Context, string, string, int, int) ([]githubapp.Repository, bool, error)
+}
+
+func (h *ProjectHandler) SetSCMDiscovery(discovery projectSCMDiscovery) {
+	h.scmDiscovery = discovery
+}
+
+// ListSCMConnections godoc
+// @Summary List a project's granted SCM connections
+// @Tags projects
+// @Produce json
+// @Param id path string true "Project ID"
+// @Param page query int false "Page" default(1) minimum(1)
+// @Param per_page query int false "Page size" default(30) minimum(1) maximum(100)
+// @Success 200 {object} api.SCMDiscoveryConnectionsEnvelope
+// @Failure 400,401,403,500 {object} api.ErrorResponse
+// @Router /projects/{id}/scm/connections [get]
+func (h *ProjectHandler) ListSCMConnections(w http.ResponseWriter, r *http.Request) {
+	projectID, page, perPage, ok := h.projectSCMRequest(w, r)
+	if !ok {
+		return
+	}
+	connections, more, err := h.scmDiscovery.ListProjectConnections(r.Context(), projectID, page, perPage)
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	items := make([]api.SCMDiscoveryConnection, 0, len(connections))
+	for _, connection := range connections {
+		items = append(items, api.SCMDiscoveryConnection{ConnectionID: connection.ID, DisplayName: connection.DisplayName, Provider: string(connection.Provider), WebBaseURL: connection.WebBaseURL})
+	}
+	writeDataJSON(w, http.StatusOK, api.SCMDiscoveryPage[api.SCMDiscoveryConnection]{Items: items, NextPage: scmNextPage(page, more)})
+}
+
+// ListSCMRepositories godoc
+// @Summary List repositories accessible to a project's granted SCM connection
+// @Tags projects
+// @Produce json
+// @Param id path string true "Project ID"
+// @Param connectionID path string true "SCM connection ID"
+// @Param page query int false "Page" default(1) minimum(1)
+// @Param per_page query int false "Page size" default(30) minimum(1) maximum(100)
+// @Success 200 {object} api.SCMDiscoveryRepositoriesEnvelope
+// @Failure 400,401,403,429,500,502,503 {object} api.ErrorResponse
+// @Router /projects/{id}/scm/connections/{connectionID}/repositories [get]
+func (h *ProjectHandler) ListSCMRepositories(w http.ResponseWriter, r *http.Request) {
+	projectID, page, perPage, ok := h.projectSCMRequest(w, r)
+	if !ok {
+		return
+	}
+	connectionID, err := uuid.Parse(chi.URLParam(r, "connectionID"))
+	if err != nil {
+		writeSCMAdmissionError(w, repository.ErrSCMProjectAccessDenied)
+		return
+	}
+	repositories, more, err := h.scmDiscovery.ListProjectRepositories(r.Context(), projectID, connectionID.String(), page, perPage)
+	if err != nil {
+		if !writeSCMAdmissionError(w, err) && !writeProjectSCMProviderError(w, err) {
+			writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		}
+		return
+	}
+	if !authorizeProject(w, r, h.authMode, h.projectRoles, projectID, auth.CanManageProjectJobs, "project owner or maintainer is required") {
+		return
+	}
+	items := make([]api.SCMDiscoveryRepository, 0, len(repositories))
+	for _, item := range repositories {
+		items = append(items, api.SCMDiscoveryRepository{
+			ConnectionID: connectionID.String(), ProviderRepositoryID: item.ID, Owner: item.Owner, Name: item.Name,
+			FullName: item.FullName, WebURL: item.WebURL, DefaultBranch: item.DefaultBranch, Private: item.Private,
+			Archived: item.Archived, Disabled: item.Disabled,
+		})
+	}
+	writeDataJSON(w, http.StatusOK, api.SCMDiscoveryPage[api.SCMDiscoveryRepository]{Items: items, NextPage: scmNextPage(page, more)})
+}
+
+func (h *ProjectHandler) projectSCMRequest(w http.ResponseWriter, r *http.Request) (string, int, int, bool) {
+	if !requireInteractiveAuthorization(w, r, "this operation requires interactive authorization") {
+		return "", 0, 0, false
+	}
+	projectID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeSCMAdmissionError(w, repository.ErrSCMProjectAccessDenied)
+		return "", 0, 0, false
+	}
+	if !authorizeProject(w, r, h.authMode, h.projectRoles, projectID.String(), auth.CanManageProjectJobs, "project owner or maintainer is required") {
+		return "", 0, 0, false
+	}
+	page, validPage := scmPageParam(r, "page", 1, (1<<31)-2)
+	perPage, validSize := scmPageParam(r, "per_page", 30, 100)
+	if !validPage || !validSize {
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", "page must be a positive integer and per_page must be between 1 and 100")
+		return "", 0, 0, false
+	}
+	if h.scmDiscovery == nil {
+		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return "", 0, 0, false
+	}
+	return projectID.String(), page, perPage, true
+}
+
+func scmPageParam(r *http.Request, name string, fallback, maximum int) (int, bool) {
+	values, present := r.URL.Query()[name]
+	if !present {
+		return fallback, true
+	}
+	if len(values) != 1 {
+		return 0, false
+	}
+	value, err := strconv.Atoi(values[0])
+	return value, err == nil && value > 0 && value <= maximum
+}
+
+func scmNextPage(page int, more bool) *int {
+	if !more {
+		return nil
+	}
+	next := page + 1
+	return &next
+}
+
+func writeProjectSCMProviderError(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, service.ErrSCMGitHubRateLimited):
+		writeErrorJSON(w, http.StatusTooManyRequests, "scm_provider_rate_limited", "SCM provider rate limit reached; retry later")
+	case errors.Is(err, service.ErrSCMGitHubProviderUnavailable), errors.Is(err, service.ErrSCMGitHubPrivateKeyResolveFailed), errors.Is(err, context.DeadlineExceeded):
+		writeErrorJSON(w, http.StatusServiceUnavailable, "scm_provider_unavailable", "SCM provider unavailable; retry later")
+	case errors.Is(err, service.ErrSCMGitHubProviderMalformedResponse):
+		writeErrorJSON(w, http.StatusBadGateway, "scm_provider_invalid_response", "SCM provider returned an invalid response")
+	default:
+		return false
+	}
+	return true
 }
 
 // ListProjects godoc

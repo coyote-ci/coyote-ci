@@ -507,6 +507,8 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 					r.Patch("/{id}", projectHandler.UpdateProject)
 					r.Delete("/{id}", projectHandler.DeleteProject)
 					r.Get("/{id}/jobs", projectHandler.ListProjectJobs)
+					r.Get("/{id}/scm/connections", projectHandler.ListSCMConnections)
+					r.Get("/{id}/scm/connections/{connectionID}/repositories", projectHandler.ListSCMRepositories)
 					if cfg.projectMembershipHandler != nil {
 						r.Get("/{id}/members", cfg.projectMembershipHandler.ListProjectMembers)
 						r.Put("/{id}/members/{user_id}", cfg.projectMembershipHandler.UpsertProjectMember)

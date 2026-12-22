@@ -36,6 +36,17 @@ func (r *JobRepository) WithSCMBindings(connections *SCMConnectionRepository, re
 }
 
 func (r *JobRepository) CreateAuthorizedSCMJob(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity domain.RepositoryIdentitySnapshot) (domain.Job, domain.Build, error) {
+	return r.createSCMJob(ctx, job, plan, identity, "")
+}
+
+func (r *JobRepository) CreateFencedSCMJob(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity domain.RepositoryIdentitySnapshot, incarnation string) (domain.Job, domain.Build, error) {
+	if incarnation == "" {
+		return domain.Job{}, domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	return r.createSCMJob(ctx, job, plan, identity, incarnation)
+}
+
+func (r *JobRepository) createSCMJob(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity domain.RepositoryIdentitySnapshot, incarnation string) (domain.Job, domain.Build, error) {
 	if err := repository.ValidateInitialSCMJobBinding(job, plan, &identity); err != nil {
 		return domain.Job{}, domain.Build{}, err
 	}
@@ -44,6 +55,11 @@ func (r *JobRepository) CreateAuthorizedSCMJob(ctx context.Context, job domain.J
 	}
 	var build domain.Build
 	err := r.scmConnections.withSCMProjectAccess(ctx, job.ProjectID, identity, func() error {
+		if incarnation != "" {
+			if _, grantErr := r.scmConnections.projectConnectionIncarnationLocked(ctx, job.ProjectID, identity.SCMConnectionID, incarnation); grantErr != nil {
+				return grantErr
+			}
+		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.scmRegistrations.mu.RLock()

@@ -33,6 +33,13 @@ func normalizeCreateJobInput(input CreateJobInput) (CreateJobInput, error) {
 	if err := validateCreateJobRequiredFields(normalized); err != nil {
 		return CreateJobInput{}, err
 	}
+	if normalized.SCMRepository != nil {
+		selector, err := normalizeSCMJobRepositorySelector(*normalized.SCMRepository)
+		if err != nil {
+			return CreateJobInput{}, err
+		}
+		normalized.SCMRepository = &selector
+	}
 
 	normalized.BranchAllowlist = normalizeBranchAllowlist(normalized.BranchAllowlist)
 	normalized.TagAllowlist = normalizeTagAllowlist(normalized.TagAllowlist)
@@ -48,7 +55,10 @@ func validateCreateJobRequiredFields(input CreateJobInput) error {
 	if input.RepositoryID != "" && input.RepositoryURL != "" {
 		return ErrJobRepositoryAssignmentConflict
 	}
-	if input.RepositoryID == "" && input.RepositoryURL == "" {
+	if input.SCMRepository != nil && (input.RepositoryID != "" || input.RepositoryURL != "") {
+		return ErrSCMJobRepositorySelectorConflict
+	}
+	if input.RepositoryID == "" && input.RepositoryURL == "" && input.SCMRepository == nil {
 		return ErrJobRepositorySourceRequired
 	}
 	if input.DefaultRef == "" && input.DefaultCommitSHA == "" {

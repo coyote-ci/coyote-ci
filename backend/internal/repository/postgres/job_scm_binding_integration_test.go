@@ -44,6 +44,80 @@ func TestSCMJobBindingPostgres(t *testing.T) {
 			t.Fatal(grantErr)
 		}
 	}
+	t.Run("project discovery registration", func(t *testing.T) {
+		grant()
+		firstIncarnation, authErr := connections.AuthorizeProjectConnection(ctx, projectID, connectionID, "")
+		if authErr != nil || firstIncarnation == "" {
+			t.Fatalf("initial grant: %q %v", firstIncarnation, authErr)
+		}
+		if revokeErr := connections.RevokeProjectAudited(audited, projectID, connectionID, now); revokeErr != nil {
+			t.Fatal(revokeErr)
+		}
+		grant()
+		currentIncarnation, authErr := connections.AuthorizeProjectConnection(ctx, projectID, connectionID, "")
+		if authErr != nil || currentIncarnation == firstIncarnation {
+			t.Fatalf("regrant did not rotate: %q %v", currentIncarnation, authErr)
+		}
+		if _, checkErr := connections.AuthorizeProjectConnection(ctx, projectID, connectionID, firstIncarnation); !errors.Is(checkErr, repository.ErrSCMProjectAccessDenied) {
+			t.Fatalf("accepted stale discovery: %v", checkErr)
+		}
+		if list, listErr := connections.ListProjectConnections(ctx, projectID, 2, 0); listErr != nil || len(list) != 1 || list[0].ID != connectionID {
+			t.Fatalf("project connections: %+v %v", list, listErr)
+		}
+		writer := NewAuditedSCMRepositoryRegistrationRepository(db)
+		candidate := domain.SCMRepositoryRegistration{ID: uuid.NewString(), ConnectionID: connectionID, ProviderRepositoryID: "843",
+			Owner: "example", Name: "discovered", FullName: "example/discovered", CloneURL: "https://github.com/example/discovered.git",
+			WebURL: "https://github.com/example/discovered", MetadataRefreshedAt: now, CreatedAt: now, UpdatedAt: now}
+		if _, createErr := writer.CreateProjectRegistration(audited, candidate, projectID, firstIncarnation); !errors.Is(createErr, repository.ErrSCMProjectAccessDenied) {
+			t.Fatalf("stale grant registered repository: %v", createErr)
+		}
+		if _, readErr := writer.GetByID(ctx, candidate.ID); !errors.Is(readErr, repository.ErrSCMRepositoryRegistrationNotFound) {
+			t.Fatalf("stale registration left a row: %v", readErr)
+		}
+		second := candidate
+		second.ID = uuid.NewString()
+		t.Cleanup(func() {
+			_, _ = db.Exec(`DELETE FROM audit_events WHERE target_id IN ($1, $2)`, candidate.ID, second.ID)
+		})
+		start := make(chan struct{})
+		type outcome struct {
+			item    domain.SCMRepositoryRegistration
+			created bool
+			err     error
+		}
+		results := make(chan outcome, 2)
+		for _, input := range []domain.SCMRepositoryRegistration{candidate, second} {
+			go func() {
+				<-start
+				item, createErr := writer.CreateProjectRegistration(audited, input, projectID, currentIncarnation)
+				created := createErr == nil
+				if errors.Is(createErr, repository.ErrSCMRepositoryRegistrationDuplicate) {
+					item, createErr = writer.GetByConnectionIDAndProviderRepositoryID(ctx, input.ConnectionID, input.ProviderRepositoryID)
+				}
+				results <- outcome{item, created, createErr}
+			}()
+		}
+		close(start)
+		left, right := <-results, <-results
+		if left.err != nil || right.err != nil || left.item.ID == "" || left.item.ID != right.item.ID || left.created == right.created {
+			t.Fatalf("registration attempts did not converge: %+v %+v", left, right)
+		}
+		var count int
+		if countErr := db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events WHERE target_id IN ($1, $2)`, candidate.ID, second.ID).Scan(&count); countErr != nil || count != 1 {
+			t.Fatalf("want one create audit event, got %d: %v", count, countErr)
+		}
+		winner := left.item
+		identity := domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: winner.ID, SCMConnectionID: connectionID, ProviderRepositoryID: winner.ProviderRepositoryID}
+		path := "coyote.yaml"
+		job := domain.Job{ID: uuid.NewString(), ProjectID: projectID, RepositoryID: &winner.ID, RepositoryURL: winner.CloneURL,
+			Name: "discovered", TriggerMode: "branches", DefaultRef: "main", PipelinePath: &path, CreatedAt: now, UpdatedAt: now}
+		if _, _, createErr := jobs.CreateFencedSCMJob(audited, job, nil, identity, firstIncarnation); !errors.Is(createErr, repository.ErrSCMProjectAccessDenied) {
+			t.Fatalf("stale grant wrote a job against the registry winner: %v", createErr)
+		}
+		if stored, _, createErr := jobs.CreateFencedSCMJob(audited, job, nil, identity, currentIncarnation); createErr != nil || stored.ID != job.ID {
+			t.Fatalf("current grant did not bind canonical registration: %+v %v", stored, createErr)
+		}
+	})
 	register := func(providerID string, disabled bool) (domain.Job, repository.InitialJobBuildPlan, domain.RepositoryIdentitySnapshot) {
 		t.Helper()
 		registration := domain.SCMRepositoryRegistration{ID: uuid.NewString(), ConnectionID: connectionID, ProviderRepositoryID: providerID,

@@ -11,9 +11,10 @@ import (
 )
 
 type SCMRepositoryRegistrationRepository struct {
-	mu             sync.RWMutex
-	repositories   map[string]domain.SCMRepositoryRegistration
-	identityLookup map[string]string
+	projectConnections *SCMConnectionRepository
+	mu                 sync.RWMutex
+	repositories       map[string]domain.SCMRepositoryRegistration
+	identityLookup     map[string]string
 }
 
 func NewSCMRepositoryRegistrationRepository() *SCMRepositoryRegistrationRepository {
@@ -21,6 +22,24 @@ func NewSCMRepositoryRegistrationRepository() *SCMRepositoryRegistrationReposito
 		repositories:   map[string]domain.SCMRepositoryRegistration{},
 		identityLookup: map[string]string{},
 	}
+}
+
+func (r *SCMRepositoryRegistrationRepository) WithProjectConnections(connections *SCMConnectionRepository) *SCMRepositoryRegistrationRepository {
+	r.projectConnections = connections
+	return r
+}
+
+func (r *SCMRepositoryRegistrationRepository) CreateProjectRegistration(ctx context.Context, registration domain.SCMRepositoryRegistration, projectID, incarnation string) (domain.SCMRepositoryRegistration, error) {
+	connections := r.projectConnections
+	if connections == nil || incarnation == "" {
+		return domain.SCMRepositoryRegistration{}, repository.ErrSCMProjectAccessDenied
+	}
+	connections.mu.RLock()
+	defer connections.mu.RUnlock()
+	if _, err := connections.projectConnectionIncarnationLocked(ctx, projectID, registration.ConnectionID, incarnation); err != nil {
+		return domain.SCMRepositoryRegistration{}, err
+	}
+	return r.Create(ctx, registration)
 }
 
 func (r *SCMRepositoryRegistrationRepository) Create(_ context.Context, registration domain.SCMRepositoryRegistration) (domain.SCMRepositoryRegistration, error) {

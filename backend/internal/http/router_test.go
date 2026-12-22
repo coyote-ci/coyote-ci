@@ -27,6 +27,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
@@ -2178,6 +2179,136 @@ func TestNewRouter_PushEventRoute(t *testing.T) {
 				t.Fatalf("added %d builds and %d queue entries, want %d each", builds-beforeBuilds, queue-beforeQueue, tc.added)
 			}
 		})
+	}
+}
+
+type projectSCMRouteFixture struct {
+	connectionID string
+	page         int
+	perPage      int
+	calls        int
+	err          error
+}
+
+func (fixture *projectSCMRouteFixture) ListProjectConnections(_ context.Context, _ string, page, perPage int) ([]domain.SCMConnection, bool, error) {
+	fixture.page, fixture.perPage = page, perPage
+	fixture.calls++
+	if page > 1 {
+		return nil, false, nil
+	}
+	return []domain.SCMConnection{{ID: fixture.connectionID, Provider: domain.SCMProviderGitHub, DisplayName: "Project GitHub", WebBaseURL: "https://github.com", APIBaseURL: "https://secret-host.test"}}, true, nil
+}
+
+func (fixture *projectSCMRouteFixture) ListProjectRepositories(_ context.Context, _ string, connectionID string, page, perPage int) ([]githubapp.Repository, bool, error) {
+	fixture.page, fixture.perPage = page, perPage
+	fixture.calls++
+	if connectionID != fixture.connectionID {
+		return nil, false, repository.ErrSCMProjectAccessDenied
+	}
+	return []githubapp.Repository{{ID: "843", Owner: "example", Name: "discovered", FullName: "example/discovered", Private: true, CloneURL: "https://secret-clone.test", WebURL: "https://github.com/example/discovered"}}, false, fixture.err
+}
+
+func TestNewRouter_SCMProjectDiscovery(t *testing.T) {
+	ctx := t.Context()
+	buildSvc := buildsvc.NewBuildService(repositorymemory.NewBuildRepository(), nil, nil)
+	jobs := repositorymemory.NewJobRepository()
+	projects := repositorymemory.NewProjectRepository(jobs)
+	users := repositorymemory.NewUserRepository()
+	userService := service.NewUserService(users)
+	memberships := service.NewProjectMembershipService(projects, repositorymemory.NewProjectMembershipRepository(projects, users))
+	jobSvc := service.NewJobService(jobs, buildSvc).WithProjectRepository(projects)
+	projectHandler := handler.NewProjectHandler(service.NewProjectService(projects), jobSvc)
+	projectHandler.SetAuthorization(auth.ModeHeader, memberships)
+	jobHandler := handler.NewJobHandler(jobSvc)
+	jobHandler.SetAuthorization(auth.ModeHeader, memberships)
+	projectID := uuid.NewString()
+	fixture := &projectSCMRouteFixture{connectionID: uuid.NewString()}
+	projectHandler.SetSCMDiscovery(fixture)
+	apiTokens := service.NewAPITokenService(repositorymemory.NewAPITokenRepository(users), users)
+	var maintainerToken string
+	if _, projectErr := projects.Create(ctx, domain.Project{ID: projectID, Name: "SCM", Slug: "scm"}); projectErr != nil {
+		t.Fatal(projectErr)
+	}
+	for _, role := range []string{"owner", "maintainer", "viewer"} {
+		user, userErr := users.Create(ctx, domain.User{ID: uuid.NewString(), Email: role + "@example.com", GlobalRole: domain.GlobalRoleUser})
+		if userErr != nil {
+			t.Fatal(userErr)
+		}
+		if _, grantErr := memberships.UpsertProjectMembership(ctx, service.UpsertProjectMembershipInput{ProjectID: projectID, PrincipalID: user.PrincipalID, Role: role}); grantErr != nil {
+			t.Fatal(grantErr)
+		}
+		if role == "maintainer" {
+			created, tokenErr := apiTokens.CreateAPIToken(ctx, service.CreateAPITokenInput{UserID: user.ID, Name: "SCM test", Scopes: []string{string(domain.APITokenScopeProjectRead)}})
+			if tokenErr != nil {
+				t.Fatal(tokenErr)
+			}
+			maintainerToken = created.PlaintextToken
+		}
+	}
+	router := NewRouter(handler.NewBuildHandler(buildSvc), nil, jobHandler, projectHandler, nil, nil, nil, "", WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeHeader, APITokens: apiTokens}, userService)))
+	list := "/api/projects/" + projectID + "/scm/connections"
+	repos := list + "/" + fixture.connectionID + "/repositories"
+	for _, path := range []string{list, repos} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+maintainerToken)
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != http.StatusForbidden || fixture.calls != 0 {
+			t.Fatalf("maintainer PAT reached discovery: %d calls=%d %s", res.Code, fixture.calls, res.Body.String())
+		}
+	}
+	for _, test := range []struct {
+		method, path, role, body, contains string
+		status, calls, page, perPage       int
+	}{
+		{"GET", list, "owner", "", `"next_page":2`, 200, 1, 1, 30},
+		{"GET", list + "?page=2&per_page=100", "maintainer", "", `"items":[]`, 200, 1, 2, 100},
+		{"GET", repos, "maintainer", "", `"provider_repository_id":"843"`, 200, 1, 1, 30},
+		{"GET", list, "viewer", "", "forbidden", 403, 0, 0, 0},
+		{"GET", repos, "viewer", "", "forbidden", 403, 0, 0, 0},
+		{"GET", strings.Replace(repos, projectID, uuid.NewString(), 1), "maintainer", "", "forbidden", 403, 0, 0, 0},
+		{"GET", strings.Replace(repos, fixture.connectionID, uuid.NewString(), 1), "maintainer", "", "scm_access_denied", 403, 1, 1, 30},
+		{"GET", list + "?page=0", "owner", "", "invalid_request", 400, 0, 0, 0},
+		{"GET", list + "?per_page=101", "owner", "", "invalid_request", 400, 0, 0, 0},
+		{"GET", list + "?page=1&page=2", "owner", "", "invalid_request", 400, 0, 0, 0},
+		{"GET", repos + "?per_page=abc", "owner", "", "invalid_request", 400, 0, 0, 0},
+		{"GET", strings.Replace(repos, fixture.connectionID, "bad-id", 1), "owner", "", "scm_access_denied", 403, 0, 0, 0},
+		{"GET", strings.Replace(list, projectID, "bad-id", 1), "owner", "", "scm_access_denied", 403, 0, 0, 0},
+		{"POST", "/api/jobs", "maintainer", `{"project_id":"` + projectID + `","name":"job","repository_url":"https://github.com/org/repo","scm_repository":{}}`, "scm_repository cannot be combined", 400, 0, 0, 0},
+		{"POST", "/api/jobs", "maintainer", `{"project_id":"` + projectID + `","name":"job","default_ref":"main","pipeline_path":"ci.yml","scm_repository":{}}`, "scm_repository requires", 400, 0, 0, 0},
+	} {
+		fixture.calls = 0
+		req := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))
+		req.Header.Set("X-Coyote-User-Email", test.role+"@example.com")
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != test.status || !strings.Contains(res.Body.String(), test.contains) || fixture.calls != test.calls {
+			t.Fatalf("%s %s as %s: got status=%d calls=%d body=%s", test.method, test.path, test.role, res.Code, fixture.calls, res.Body.String())
+		}
+		if strings.Contains(res.Body.String(), "secret-") || strings.Contains(res.Body.String(), "clone_url") || strings.Contains(res.Body.String(), "api_base_url") {
+			t.Fatalf("discovery leaked internal metadata: %s", res.Body.String())
+		}
+		if test.calls > 0 && (fixture.page != test.page || fixture.perPage != test.perPage) {
+			t.Fatalf("wrong paging: %d %d", fixture.page, fixture.perPage)
+		}
+	}
+	for _, test := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{service.ErrSCMGitHubRateLimited, 429, "scm_provider_rate_limited"},
+		{service.ErrSCMGitHubProviderUnavailable, 503, "scm_provider_unavailable"},
+		{service.ErrSCMGitHubProviderMalformedResponse, 502, "scm_provider_invalid_response"},
+	} {
+		fixture.err = test.err
+		req := httptest.NewRequest(http.MethodGet, repos, nil)
+		req.Header.Set("X-Coyote-User-Email", "owner@example.com")
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != test.status || !strings.Contains(res.Body.String(), test.code) || strings.Contains(res.Body.String(), "discovered") {
+			t.Fatalf("provider failure: %d %s", res.Code, res.Body.String())
+		}
 	}
 }
 

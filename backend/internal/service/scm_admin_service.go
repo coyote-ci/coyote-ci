@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,7 +58,131 @@ type SCMAdminService struct {
 	secrets       scmSecretResolver
 	githubApps    scmGitHubAppClient
 	githubRepos   scmGitHubRepositoryResolver
+	projectGitHub scmProjectGitHubClient
 	now           func() time.Time
+}
+
+type scmProjectGitHubClient interface {
+	ListInstallationRepositories(context.Context, platformgithubapp.InstallationTokenRequest, int, int) ([]platformgithubapp.Repository, bool, error)
+	VerifyInstallationRepository(context.Context, platformgithubapp.InstallationTokenRequest, string) (platformgithubapp.Repository, error)
+}
+
+type SCMJobRepositorySelector struct {
+	ConnectionID         string
+	ProviderRepositoryID string
+}
+
+var ErrSCMJobRepositorySelectorInvalid = errors.New("scm_repository requires a connection UUID and a positive numeric provider_repository_id")
+var ErrSCMJobRepositorySelectorConflict = errors.New("scm_repository cannot be combined with repository_id or repository_url")
+
+func normalizeSCMJobRepositorySelector(selector SCMJobRepositorySelector) (SCMJobRepositorySelector, error) {
+	connection, connErr := parseSCMProjectGrantID(strings.TrimSpace(selector.ConnectionID))
+	providerID := strings.TrimSpace(selector.ProviderRepositoryID)
+	numericID, idErr := strconv.ParseInt(providerID, 10, 64)
+	if connErr != nil || idErr != nil || numericID <= 0 || strconv.FormatInt(numericID, 10) != providerID {
+		return SCMJobRepositorySelector{}, ErrSCMJobRepositorySelectorInvalid
+	}
+	return SCMJobRepositorySelector{ConnectionID: connection, ProviderRepositoryID: providerID}, nil
+}
+
+func (s *SCMAdminService) ListProjectConnections(ctx context.Context, projectID string, page, perPage int) ([]domain.SCMConnection, bool, error) {
+	discovery, ok := s.connections.(repository.SCMProjectDiscoveryRepository)
+	if !ok {
+		return nil, false, errSCMProjectGrantsUnavailable
+	}
+	items, err := discovery.ListProjectConnections(ctx, projectID, perPage+1, int64(page-1)*int64(perPage))
+	return items[:min(len(items), perPage)], len(items) > perPage, err
+}
+
+func (s *SCMAdminService) ListProjectRepositories(ctx context.Context, projectID, connectionID string, page, perPage int) ([]platformgithubapp.Repository, bool, error) {
+	connection, err := parseSCMProjectGrantID(connectionID)
+	if err != nil {
+		return nil, false, repository.ErrSCMProjectAccessDenied
+	}
+	discovery, request, incarnation, err := s.projectInstallation(ctx, projectID, connection)
+	if err != nil {
+		return nil, false, err
+	}
+	items, more, providerErr := s.projectGitHub.ListInstallationRepositories(ctx, request, page, perPage)
+	if _, grantErr := discovery.AuthorizeProjectConnection(ctx, projectID, connection, incarnation); grantErr != nil {
+		return nil, false, grantErr
+	}
+	if providerErr != nil {
+		return nil, false, mapProjectSCMProviderError(providerErr)
+	}
+	return items, more, nil
+}
+
+func (s *SCMAdminService) ResolveProjectJobRepository(ctx context.Context, projectID string, selector SCMJobRepositorySelector) (string, string, error) {
+	discovery, request, incarnation, err := s.projectInstallation(ctx, projectID, selector.ConnectionID)
+	if err != nil {
+		return "", "", err
+	}
+	metadata, providerErr := s.projectGitHub.VerifyInstallationRepository(ctx, request, selector.ProviderRepositoryID)
+	if _, grantErr := discovery.AuthorizeProjectConnection(ctx, projectID, selector.ConnectionID, incarnation); grantErr != nil {
+		return "", "", grantErr
+	}
+	if providerErr != nil {
+		return "", "", mapProjectSCMProviderError(providerErr)
+	}
+	if metadata.ID != selector.ProviderRepositoryID {
+		return "", "", ErrSCMGitHubProviderMalformedResponse
+	}
+	if metadata.Disabled {
+		return "", "", repository.ErrSCMProjectAccessDenied
+	}
+	registration, err := s.repositories.GetByConnectionIDAndProviderRepositoryID(ctx, selector.ConnectionID, selector.ProviderRepositoryID)
+	if errors.Is(err, repository.ErrSCMRepositoryRegistrationNotFound) {
+		writer, ok := s.repositories.(interface {
+			CreateProjectRegistration(context.Context, domain.SCMRepositoryRegistration, string, string) (domain.SCMRepositoryRegistration, error)
+		})
+		if !ok {
+			return "", "", errSCMProjectGrantsUnavailable
+		}
+		now := s.now().UTC()
+		candidate := mapGitHubRepositoryRegistration(uuid.NewString(), selector.ConnectionID, metadata, now, now, now)
+		registration, err = writer.CreateProjectRegistration(ctx, candidate, projectID, incarnation)
+		if errors.Is(err, repository.ErrSCMRepositoryRegistrationDuplicate) {
+			registration, err = s.repositories.GetByConnectionIDAndProviderRepositoryID(ctx, selector.ConnectionID, selector.ProviderRepositoryID)
+		}
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if registration.Disabled || registration.ConnectionID != selector.ConnectionID || registration.ProviderRepositoryID != selector.ProviderRepositoryID {
+		return "", "", repository.ErrSCMProjectAccessDenied
+	}
+	return registration.ID, incarnation, nil
+}
+
+func (s *SCMAdminService) projectInstallation(ctx context.Context, projectID, connectionID string) (repository.SCMProjectDiscoveryRepository, platformgithubapp.InstallationTokenRequest, string, error) {
+	discovery, ok := s.connections.(repository.SCMProjectDiscoveryRepository)
+	if !ok || s.projectGitHub == nil {
+		return nil, platformgithubapp.InstallationTokenRequest{}, "", errSCMProjectGrantsUnavailable
+	}
+	incarnation, err := discovery.AuthorizeProjectConnection(ctx, projectID, connectionID, "")
+	if err != nil {
+		return nil, platformgithubapp.InstallationTokenRequest{}, "", err
+	}
+	if incarnation == "" {
+		return nil, platformgithubapp.InstallationTokenRequest{}, "", repository.ErrSCMProjectAccessDenied
+	}
+	request, _, err := s.resolveGitHubInstallationTokenRequest(ctx, connectionID)
+	if errors.Is(err, repository.ErrSCMConnectionNotFound) || errors.Is(err, ErrSCMConnectionDisabled) || errors.Is(err, ErrSCMGitHubConnectionConfigurationInvalid) {
+		err = repository.ErrSCMProjectAccessDenied
+	}
+	return discovery, request, incarnation, err
+}
+
+func mapProjectSCMProviderError(err error) error {
+	switch {
+	case errors.Is(err, platformgithubapp.ErrRepositoryInaccessible), errors.Is(err, platformgithubapp.ErrInstallationUnavailable), errors.Is(err, platformgithubapp.ErrAuthentication):
+		return repository.ErrSCMProjectAccessDenied
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
+	default:
+		return mapSCMGitHubProviderError(err)
+	}
 }
 
 type CreateGitHubAppInstallationConnectionInput struct {
@@ -144,12 +269,13 @@ func parseSCMProjectGrantID(value string) (string, error) {
 func NewSCMAdminService(connections repository.SCMConnectionRepository, repositories repository.SCMRepositoryRegistrationRepository) *SCMAdminService {
 	githubClient := platformgithubapp.NewClient(nil)
 	return &SCMAdminService{
-		connections:  connections,
-		repositories: repositories,
-		secrets:      platformsecret.NewEnvResolver(),
-		githubApps:   githubClient,
-		githubRepos:  githubClient,
-		now:          time.Now,
+		connections:   connections,
+		repositories:  repositories,
+		secrets:       platformsecret.NewEnvResolver(),
+		githubApps:    githubClient,
+		githubRepos:   githubClient,
+		projectGitHub: githubClient,
+		now:           time.Now,
 	}
 }
 

@@ -86,8 +86,12 @@ func lockSCMAccessParents(ctx context.Context, tx *sql.Tx, projectID string, ide
 	if identity.Validate() != nil {
 		return repository.ErrSCMProjectAccessDenied
 	}
+	return lockEnabledSCMParents(ctx, tx, projectID, identity.SCMConnectionID)
+}
+
+func lockEnabledSCMParents(ctx context.Context, tx *sql.Tx, projectID, connectionID string) error {
 	var enabled bool
-	if lockErr := tx.QueryRowContext(ctx, `SELECT enabled FROM scm_connections WHERE id=$1 FOR SHARE`, identity.SCMConnectionID).Scan(&enabled); lockErr != nil {
+	if lockErr := tx.QueryRowContext(ctx, `SELECT enabled FROM scm_connections WHERE id=$1 FOR SHARE`, connectionID).Scan(&enabled); lockErr != nil {
 		if errors.Is(lockErr, sql.ErrNoRows) {
 			return repository.ErrSCMProjectAccessDenied
 		}
@@ -116,13 +120,47 @@ func lockExecutionGrant(ctx context.Context, tx *sql.Tx, build domain.Build) (do
 }
 
 func lockSCMGrantIncarnation(ctx context.Context, tx *sql.Tx, projectID string, identity domain.RepositoryIdentitySnapshot) (string, error) {
-	if lockErr := lockSCMAccessParents(ctx, tx, projectID, identity); lockErr != nil {
+	if identity.Validate() != nil {
+		return "", repository.ErrSCMProjectAccessDenied
+	}
+	return lockProjectConnectionIncarnation(ctx, tx, projectID, identity.SCMConnectionID, "")
+}
+
+func (r *SCMConnectionRepository) ListProjectConnections(ctx context.Context, projectID string, limit int, offset int64) ([]domain.SCMConnection, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT c.id, c.display_name, c.provider, c.web_base_url
+		FROM scm_project_connection_grants g JOIN scm_connections c ON c.id = g.connection_id
+		WHERE g.project_id = $1 AND c.enabled AND c.provider = 'github'
+		ORDER BY g.connection_id LIMIT $2 OFFSET $3`, projectID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	items := make([]domain.SCMConnection, 0)
+	for rows.Next() {
+		var item domain.SCMConnection
+		if scanErr := rows.Scan(&item.ID, &item.DisplayName, &item.Provider, &item.WebBaseURL); scanErr != nil {
+			return nil, scanErr
+		}
+		item.Enabled = true
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (r *SCMConnectionRepository) AuthorizeProjectConnection(ctx context.Context, projectID, connectionID, expected string) (string, error) {
+	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (string, error) {
+		return lockProjectConnectionIncarnation(ctx, tx, projectID, connectionID, expected)
+	})
+}
+
+func lockProjectConnectionIncarnation(ctx context.Context, tx *sql.Tx, projectID, connectionID, expected string) (string, error) {
+	if lockErr := lockEnabledSCMParents(ctx, tx, projectID, connectionID); lockErr != nil {
 		return "", lockErr
 	}
 	var incarnation string
-	readErr := tx.QueryRowContext(ctx, `SELECT incarnation_id FROM scm_project_connection_grants WHERE project_id=$1 AND connection_id=$2`, projectID, identity.SCMConnectionID).Scan(&incarnation)
-	if errors.Is(readErr, sql.ErrNoRows) {
-		readErr = repository.ErrSCMProjectAccessDenied
+	readErr := tx.QueryRowContext(ctx, `SELECT incarnation_id FROM scm_project_connection_grants WHERE project_id=$1 AND connection_id=$2`, projectID, connectionID).Scan(&incarnation)
+	if errors.Is(readErr, sql.ErrNoRows) || (readErr == nil && (incarnation == "" || (expected != "" && expected != incarnation))) {
+		return "", repository.ErrSCMProjectAccessDenied
 	}
 	return incarnation, readErr
 }

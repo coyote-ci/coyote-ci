@@ -33,27 +33,28 @@ const (
 	AuditAudienceSystem  AuditAudience = "system"
 	AuditAudienceProject AuditAudience = "project"
 
-	AuditTargetPrincipal                AuditTargetKind = "principal"
-	AuditTargetOIDCRegistration         AuditTargetKind = "oidc_registration"
-	AuditTargetCredential               AuditTargetKind = "credential"
-	AuditTargetMembership               AuditTargetKind = "project_membership"
-	AuditTargetProject                  AuditTargetKind = "project"
-	AuditTargetSourceCredential         AuditTargetKind = "source_credential"
-	AuditTargetSCMApp                   AuditTargetKind = "scm_app_registration"
-	AuditTargetSCMConnection            AuditTargetKind = "scm_connection"
-	AuditTargetSCMRepository            AuditTargetKind = "scm_repository"
-	AuditTargetNotificationSubscription AuditTargetKind = "notification_subscription"
-	AuditTargetNotificationTarget       AuditTargetKind = "notification_target"
-	AuditTargetNotificationDefaults     AuditTargetKind = "notification_defaults"
-	AuditTargetSlackWorkspace           AuditTargetKind = "slack_workspace_integration"
-	AuditTargetBuild                    AuditTargetKind = "build"
-	AuditTargetExecutionJob             AuditTargetKind = "execution_job"
-	AuditTargetArtifact                 AuditTargetKind = "artifact"
-	AuditTargetManagedImageVersion      AuditTargetKind = "managed_image_version"
-	AuditTargetApplicationRelease       AuditTargetKind = "application_release"
-	AuditTargetJob                      AuditTargetKind = "job"
-	AuditTargetDirectoryMapping         AuditTargetKind = "directory_mapping"
-	AuditTargetDirectoryEvidence        AuditTargetKind = "directory_evidence"
+	AuditTargetPrincipal                 AuditTargetKind = "principal"
+	AuditTargetOIDCRegistration          AuditTargetKind = "oidc_registration"
+	AuditTargetCredential                AuditTargetKind = "credential"
+	AuditTargetMembership                AuditTargetKind = "project_membership"
+	AuditTargetProject                   AuditTargetKind = "project"
+	AuditTargetSourceCredential          AuditTargetKind = "source_credential"
+	AuditTargetSCMApp                    AuditTargetKind = "scm_app_registration"
+	AuditTargetSCMConnection             AuditTargetKind = "scm_connection"
+	AuditTargetSCMProjectConnectionGrant AuditTargetKind = "scm_project_connection_grant"
+	AuditTargetSCMRepository             AuditTargetKind = "scm_repository"
+	AuditTargetNotificationSubscription  AuditTargetKind = "notification_subscription"
+	AuditTargetNotificationTarget        AuditTargetKind = "notification_target"
+	AuditTargetNotificationDefaults      AuditTargetKind = "notification_defaults"
+	AuditTargetSlackWorkspace            AuditTargetKind = "slack_workspace_integration"
+	AuditTargetBuild                     AuditTargetKind = "build"
+	AuditTargetExecutionJob              AuditTargetKind = "execution_job"
+	AuditTargetArtifact                  AuditTargetKind = "artifact"
+	AuditTargetManagedImageVersion       AuditTargetKind = "managed_image_version"
+	AuditTargetApplicationRelease        AuditTargetKind = "application_release"
+	AuditTargetJob                       AuditTargetKind = "job"
+	AuditTargetDirectoryMapping          AuditTargetKind = "directory_mapping"
+	AuditTargetDirectoryEvidence         AuditTargetKind = "directory_evidence"
 )
 
 type AuditActor struct {
@@ -160,6 +161,8 @@ const (
 	AuditSCMAppCreate                   AuditOperation = "scm_app_registration.create"
 	AuditSCMConnectionCreate            AuditOperation = "scm_connection.create"
 	AuditSCMConnectionChange            AuditOperation = "scm_connection.update"
+	AuditSCMProjectConnectionGrant      AuditOperation = "scm_project_connection_grant.grant"
+	AuditSCMProjectConnectionRevoke     AuditOperation = "scm_project_connection_grant.revoke"
 	AuditSCMRepositoryCreate            AuditOperation = "scm_repository.create"
 	AuditSCMRepositoryRefresh           AuditOperation = "scm_repository.refresh"
 	AuditNotificationSubscriptionCreate AuditOperation = "notification_subscription.create"
@@ -271,6 +274,11 @@ func (event AuditEvent) Validate() error {
 		target = AuditTargetSCMApp
 	case AuditSCMConnectionCreate, AuditSCMConnectionChange:
 		target = AuditTargetSCMConnection
+	case AuditSCMProjectConnectionGrant, AuditSCMProjectConnectionRevoke:
+		target, project = AuditTargetSCMProjectConnectionGrant, true
+		if event.Actor.Origin == AuditOriginLegacy || event.Metadata != nil {
+			return ErrInvalidAuditEvent
+		}
 	case AuditSCMRepositoryCreate, AuditSCMRepositoryRefresh:
 		target = AuditTargetSCMRepository
 	case AuditNotificationSubscriptionCreate, AuditNotificationSubscriptionUpdate, AuditNotificationSubscriptionDelete:
@@ -335,7 +343,7 @@ func (event AuditEvent) validTarget() bool {
 		return validAuditID(event.Target.PrincipalID)
 	case AuditTargetProject:
 		return event.Target.PrincipalID == "" && event.Target.ID == event.ProjectID
-	case AuditTargetOIDCRegistration, AuditTargetDirectoryMapping, AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository,
+	case AuditTargetOIDCRegistration, AuditTargetDirectoryMapping, AuditTargetSourceCredential, AuditTargetSCMApp, AuditTargetSCMConnection, AuditTargetSCMRepository, AuditTargetSCMProjectConnectionGrant,
 		AuditTargetNotificationSubscription, AuditTargetNotificationTarget, AuditTargetNotificationDefaults, AuditTargetSlackWorkspace,
 		AuditTargetBuild, AuditTargetExecutionJob, AuditTargetArtifact, AuditTargetManagedImageVersion, AuditTargetApplicationRelease, AuditTargetJob,
 		AuditTargetApplicationConfiguration:

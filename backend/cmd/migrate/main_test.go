@@ -546,6 +546,53 @@ func seedLegacyAuditServiceAccount(t *testing.T, ctx context.Context, db *sql.DB
 	}
 }
 
+func TestPostgresSCMProjectGrantMigration77(t *testing.T) {
+	db := migrationDatabase(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, online: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, upErr := provider.UpTo(ctx, 76); upErr != nil {
+		t.Fatal(upErr)
+	}
+	const projectID = "00000000-0000-0000-0000-000000000001"
+	const connectionID = "d4077000-0000-4000-8000-000000000001"
+	const registrationID = "d4077000-0000-4000-8000-000000000002"
+	const jobID = "d4077000-0000-4000-8000-000000000003"
+	const cloneURL = "https://github.com/example/grant-test.git"
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO scm_connections (id, provider, display_name, deployment_kind, api_base_url, web_base_url)
+		VALUES ($1, 'github', 'migration test', 'cloud', 'https://api.github.com', 'https://github.com')`, connectionID); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO scm_registered_repositories (id, connection_id, provider_repository_id,
+		owner_name, repository_name, full_name, clone_url, web_url, created_at, updated_at, metadata_refreshed_at)
+		VALUES ($1, $2, '123', 'example', 'grant-test', 'example/grant-test', $3, 'https://github.com/example/grant-test', now(), now(), now())`, registrationID, connectionID, cloneURL); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO jobs (id, project_id, name, repository_id, repository_url, created_at, updated_at)
+		VALUES ($1, $2, 'migration test', $3, $4, now(), now())`, jobID, projectID, registrationID, cloneURL); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	if _, upErr := provider.UpTo(ctx, 77); upErr != nil {
+		t.Fatal(upErr)
+	}
+	var gotProject, gotRegistration, gotConnection, providerID, gotURL string
+	if readErr := db.QueryRowContext(ctx, `SELECT j.project_id, j.repository_id, r.connection_id, r.provider_repository_id, j.repository_url
+		FROM jobs j JOIN scm_registered_repositories r ON j.repository_id = r.id WHERE j.id = $1`, jobID).
+		Scan(&gotProject, &gotRegistration, &gotConnection, &providerID, &gotURL); readErr != nil {
+		t.Fatal(readErr)
+	}
+	if gotProject != projectID || gotRegistration != registrationID || gotConnection != connectionID || providerID != "123" || gotURL != cloneURL {
+		t.Fatalf("existing link changed: %s %s %s %s %s", gotProject, gotRegistration, gotConnection, providerID, gotURL)
+	}
+	var count int
+	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM scm_project_connection_grants`).Scan(&count); readErr != nil || count != 0 {
+		t.Fatalf("migration backfilled grants: %d, %v", count, readErr)
+	}
+}
+
 func TestPostgresAuditLedgerMigration69(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

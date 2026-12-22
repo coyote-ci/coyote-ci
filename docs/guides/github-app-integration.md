@@ -42,6 +42,18 @@ The SCM settings endpoints require a global admin session. Use the UI or inspect
 
 The browser job creation form takes a Git URL, not a repository registration ID. The editor displays an existing registration and supports basic trigger settings, but does not link or replace a registration or expose the full branch/tag allowlists. A URL-only job is not linked for GitHub App routing, even if its URL matches a registered repository.
 
+### Stage project access before enforcement
+
+Project-to-connection grants can be staged now, but this release does not enforce them for jobs or builds. Before upgrading to a release that enforces grants, inventory the project and connection IDs used by saved jobs and queued work. Review each pair explicitly: a grant delegates use of repositories accessible through that installation, including private repositories. Existing bindings do not create grants automatically.
+
+Use an interactive global administrator session (not a PAT or service account) and the Coyote connection and project UUIDs:
+
+- `PUT /api/settings/scm/connections/{connectionID}/project-grants/{projectID}` with no body creates the grant (`201`) or returns the unchanged grant (`200`). A disabled connection can be staged, but remains disabled.
+- `GET /api/settings/scm/connections/{connectionID}/project-grants` returns `data.grants`. Verify every intended pair before enabling enforcement.
+- `DELETE /api/settings/scm/connections/{connectionID}/project-grants/{projectID}` with no body returns `204` even if the grant was already absent, provided both resources still exist. It does not delete jobs, repository registrations, or build history.
+
+Before relying on enforcement, drain or replace old workers and control planes that do not check grants.
+
 Run the following in the developer console of the **signed-in Coyote tab**, on the Coyote origin. Read and fill in the values before running it. It uses the browser's same-origin session cookie and does not ask you to extract it. `GET /api/jobs/resolve?project=migration-demo&name=Route%20Slug%20CI` and `GET /api/jobs/{jobID}` can also be called with a personal token carrying `project:read` and project access. **`PUT /api/jobs/{jobID}` requires interactive authorization; there is no PAT scope or service-account credential for it.** For an agent without that session, give the prepared update to a human operator for review and execution. See [API tokens](../../backend/docs/api-tokens.md) and the [REST contract](../../backend/docs/swagger.yaml).
 
 Start with `mode = 'push'`. Use an existing pilot branch that contains the pipeline, and enter its short name without `refs/heads/`. Change `mode` to `'pr'` and rerun for a separate PR-only experiment. Use `'both'` only when you want both event paths and accept that a single commit can queue two builds. The example changes only the link and the automatic SCM trigger settings, including clearing old branch/tag settings for a reproducible pilot. It does not send `repository_url`, copy the GET response into the PUT, or send pipeline, default ref, priority, enabled state, or artifact settings.

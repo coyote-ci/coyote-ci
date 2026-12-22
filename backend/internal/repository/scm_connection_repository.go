@@ -14,6 +14,13 @@ var ErrSCMGitHubAppRegistrationNotFound = errors.New("github app registration no
 var ErrSCMGitHubAppRegistrationConflict = errors.New("github app registration conflict")
 var ErrSCMGitHubAppInstallationConflict = errors.New("github app installation conflict")
 
+type SCMProjectConnectionGrantRepository interface {
+	ListProjectGrants(ctx context.Context, connectionID string) ([]domain.SCMProjectConnectionGrant, error)
+	HasProjectGrant(ctx context.Context, projectID, connectionID string) (bool, error)
+	GrantProjectAudited(ctx context.Context, grant domain.SCMProjectConnectionGrant) (domain.SCMProjectConnectionGrant, bool, error)
+	RevokeProjectAudited(ctx context.Context, projectID, connectionID string, now time.Time) error
+}
+
 type SCMConnectionRepository interface {
 	CreateGitHubAppRegistration(ctx context.Context, registration domain.GitHubAppRegistration) (domain.GitHubAppRegistration, error)
 	ListGitHubAppRegistrations(ctx context.Context) ([]domain.GitHubAppRegistration, error)

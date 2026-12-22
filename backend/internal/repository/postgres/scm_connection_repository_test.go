@@ -3,15 +3,148 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
+
+func TestSCMProjectGrantsPostgres(t *testing.T) {
+	db, ctx := principalTestDB(t)
+	repo := NewAuditedSCMConnectionRepository(db)
+	actorCtx := domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	connectionID, projectID, otherProjectID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	if _, seedErr := db.ExecContext(ctx, `INSERT INTO scm_connections (id, provider, display_name, deployment_kind, api_base_url, web_base_url, enabled)
+		VALUES ($1, 'github', 'grant test', 'cloud', 'https://api.github.com', 'https://github.com', false);
+	`, connectionID); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	for _, id := range []string{projectID, otherProjectID} {
+		if _, seedErr := db.ExecContext(ctx, `INSERT INTO projects (id, name, slug, description, created_at, updated_at) VALUES ($1, 'grant test', $2, '', now(), now())`, id, id); seedErr != nil {
+			t.Fatal(seedErr)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM audit_events WHERE target_id = $1`, connectionID)
+		_, _ = db.Exec(`DELETE FROM projects WHERE id IN ($1, $2)`, projectID, otherProjectID)
+		_, _ = db.Exec(`DELETE FROM scm_connections WHERE id = $1`, connectionID)
+	})
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	grant := domain.SCMProjectConnectionGrant{ProjectID: projectID, ConnectionID: connectionID, CreatedAt: now}
+	assertGrant := func(project string, want bool) {
+		t.Helper()
+		found, lookupErr := repo.HasProjectGrant(ctx, project, connectionID)
+		if lookupErr != nil || found != want {
+			t.Fatalf("grant exists = %v, %v; want %v", found, lookupErr, want)
+		}
+	}
+	if records, listErr := repo.ListProjectGrants(ctx, connectionID); listErr != nil || len(records) != 0 {
+		t.Fatalf("empty list = %v, %v", records, listErr)
+	}
+	if _, listErr := repo.ListProjectGrants(ctx, uuid.NewString()); !errors.Is(listErr, repository.ErrSCMConnectionNotFound) {
+		t.Fatalf("missing connection: %v", listErr)
+	}
+	if _, _, grantErr := repo.GrantProjectAudited(ctx, grant); !errors.Is(grantErr, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("missing audit actor: %v", grantErr)
+	}
+	assertGrant(projectID, false)
+	type result struct {
+		grant   domain.SCMProjectConnectionGrant
+		created bool
+		err     error
+	}
+	start := make(chan struct{})
+	granted := make(chan result, 2)
+	for _, timestamp := range []time.Time{now, now.Add(time.Second)} {
+		go func() {
+			<-start
+			input := grant
+			input.CreatedAt = timestamp
+			stored, created, grantErr := repo.GrantProjectAudited(actorCtx, input)
+			granted <- result{stored, created, grantErr}
+		}()
+	}
+	close(start)
+	first, second := <-granted, <-granted
+	if first.err != nil || second.err != nil || first.created == second.created || first.grant != second.grant {
+		t.Fatalf("concurrent grants: %+v %+v", first, second)
+	}
+	assertGrant(projectID, true)
+	assertGrant(otherProjectID, false)
+	if records, listErr := repo.ListProjectGrants(ctx, connectionID); listErr != nil || len(records) != 1 || records[0] != first.grant {
+		t.Fatalf("grant list = %v, %v", records, listErr)
+	}
+	var enabled bool
+	if readErr := db.QueryRowContext(ctx, `SELECT enabled FROM scm_connections WHERE id = $1`, connectionID).Scan(&enabled); readErr != nil || enabled {
+		t.Fatalf("disabled connection changed: %v, %v", enabled, readErr)
+	}
+	if revokeErr := repo.RevokeProjectAudited(ctx, projectID, connectionID, now); !errors.Is(revokeErr, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("missing revoke audit actor: %v", revokeErr)
+	}
+	assertGrant(projectID, true)
+	if _, deleteErr := db.ExecContext(ctx, `DELETE FROM scm_connections WHERE id = $1`, connectionID); deleteErr == nil {
+		t.Fatal("connection deletion must be restricted")
+	}
+	start = make(chan struct{})
+	revoked := make(chan error, 2)
+	for range 2 {
+		go func() {
+			<-start
+			revoked <- repo.RevokeProjectAudited(actorCtx, projectID, connectionID, now)
+		}()
+	}
+	close(start)
+	if firstErr, secondErr := <-revoked, <-revoked; firstErr != nil || secondErr != nil {
+		t.Fatalf("concurrent revokes: %v, %v", firstErr, secondErr)
+	}
+	assertGrant(projectID, false)
+	assertResourceAuditHistory(t, ctx, NewAuditEventRepository(db), connectionID, projectID, domain.AuditSCMProjectConnectionGrant, domain.AuditSCMProjectConnectionRevoke)
+	start = make(chan struct{})
+	go func() {
+		<-start
+		stored, created, grantErr := repo.GrantProjectAudited(actorCtx, grant)
+		granted <- result{stored, created, grantErr}
+	}()
+	go func() {
+		<-start
+		revoked <- repo.RevokeProjectAudited(actorCtx, projectID, connectionID, now)
+	}()
+	close(start)
+	if outcome, revokeErr := <-granted, <-revoked; outcome.err != nil || !outcome.created || revokeErr != nil {
+		t.Fatalf("concurrent grant/revoke: %+v, %v", outcome, revokeErr)
+	}
+	found, lookupErr := repo.HasProjectGrant(ctx, projectID, connectionID)
+	if lookupErr != nil {
+		t.Fatal(lookupErr)
+	}
+	operations := []domain.AuditOperation{domain.AuditSCMProjectConnectionGrant, domain.AuditSCMProjectConnectionRevoke, domain.AuditSCMProjectConnectionGrant}
+	if !found {
+		operations = append(operations, domain.AuditSCMProjectConnectionRevoke)
+	}
+	assertResourceAuditHistory(t, ctx, NewAuditEventRepository(db), connectionID, projectID, operations...)
+	if _, _, grantErr := repo.GrantProjectAudited(actorCtx, grant); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	if _, deleteErr := db.ExecContext(ctx, `DELETE FROM projects WHERE id = $1`, projectID); deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	assertGrant(projectID, false)
+	if revokeErr := repo.RevokeProjectAudited(actorCtx, projectID, connectionID, now); !errors.Is(revokeErr, repository.ErrProjectNotFound) {
+		t.Fatalf("missing project: %v", revokeErr)
+	}
+	if _, deleteErr := db.ExecContext(ctx, `DELETE FROM scm_connections WHERE id = $1`, connectionID); deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	if _, _, grantErr := repo.GrantProjectAudited(actorCtx, grant); !errors.Is(grantErr, repository.ErrSCMConnectionNotFound) {
+		t.Fatalf("missing connection: %v", grantErr)
+	}
+}
 
 func TestSCMConnectionRepository_CreateGitHubAppRegistration(t *testing.T) {
 	db, mock, err := sqlmock.New()

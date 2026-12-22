@@ -33,6 +33,7 @@ or the **Audit Log** tab in a project. There is no public, CLI, or export surfac
 | `project.delete` | System | No additional metadata; retains the deleted project ID |
 | `source_credential.create`, `source_credential.update`, `source_credential.delete` | System | No additional metadata |
 | `scm_app_registration.create`, `scm_connection.create`, `scm_connection.update`, `scm_repository.create`, `scm_repository.refresh` | System | No additional metadata; connection enablement and effective operator refresh only |
+| `scm_project_connection_grant.grant`, `scm_project_connection_grant.revoke` | System | No additional metadata; target ID is the connection UUID, with the exact project UUID recorded separately. Idempotent requests make no additional audit entry. |
 | `notification_target.create`, `notification_target.update`, `notification_target.delete`, `notification_defaults.update` | System | No additional metadata; shared targets and instance defaults |
 | `slack_workspace_integration.connect`, `slack_workspace_integration.update`, `slack_workspace_integration.disconnect` | System | No additional metadata; connection or replacement, enablement, and disconnection |
 | `notification_subscription.create`, `notification_subscription.update`, `notification_subscription.delete` | Project | No additional metadata; stored project or job scope |

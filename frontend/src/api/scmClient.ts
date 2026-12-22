@@ -1,5 +1,11 @@
 import type { DataEnvelope } from "../types/build";
-import { BASE, fetchJSON, postJSON, postNoBodyJSON } from "./request";
+import {
+  BASE,
+  deleteNoContent,
+  fetchJSON,
+  postJSON,
+  postNoBodyJSON,
+} from "./request";
 
 export interface GitHubAppRegistration {
   id: string;
@@ -34,6 +40,12 @@ export interface RegisteredRepository {
   disabled: boolean;
 }
 
+export interface SCMProjectConnectionGrant {
+  connection_id: string;
+  project_id: string;
+  created_at: string;
+}
+
 export interface CreateGitHubAppInput {
   app_id: string;
   display_name: string;
@@ -59,6 +71,10 @@ export type RegisterGitHubRepositoryInput = { connection_id: string } & (
 
 const base = "/settings/scm";
 
+function projectGrantsPath(connectionID: string) {
+  return `${base}/connections/${encodeURIComponent(connectionID)}/project-grants`;
+}
+
 export function buildGitHubAppWebhookURL(origin: string, id: string) {
   const api = new URL(BASE, origin);
   return `${api.origin}${api.pathname.replace(/\/$/, "")}/webhooks/github/apps/${encodeURIComponent(id)}`;
@@ -76,6 +92,36 @@ export async function listSCMConnections() {
     DataEnvelope<{ connections: SCMConnection[] }>
   >(`${base}/connections`);
   return data.connections;
+}
+
+export async function listSCMProjectConnectionGrants(
+  connectionID: string,
+  signal?: AbortSignal,
+) {
+  const { data } = await fetchJSON<
+    DataEnvelope<{ grants: SCMProjectConnectionGrant[] }>
+  >(projectGrantsPath(connectionID), { signal });
+  return data.grants;
+}
+
+export async function grantSCMProjectConnection(
+  connectionID: string,
+  projectID: string,
+) {
+  const { data } = await fetchJSON<DataEnvelope<SCMProjectConnectionGrant>>(
+    `${projectGrantsPath(connectionID)}/${encodeURIComponent(projectID)}`,
+    { method: "PUT" },
+  );
+  return data;
+}
+
+export async function revokeSCMProjectConnection(
+  connectionID: string,
+  projectID: string,
+) {
+  await deleteNoContent(
+    `${projectGrantsPath(connectionID)}/${encodeURIComponent(projectID)}`,
+  );
 }
 
 export async function listRegisteredRepositories() {

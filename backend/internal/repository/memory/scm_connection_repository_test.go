@@ -6,9 +6,97 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
+
+func TestSCMProjectGrantsMemory(t *testing.T) {
+	ctx := t.Context()
+	actorCtx := domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
+	projects := NewProjectRepository(NewJobRepository())
+	repo := NewSCMConnectionRepository().WithGrantProjects(projects)
+	now := time.Now().UTC()
+	registration := testGitHubAppRegistration(now, uuid.NewString())
+	if _, seedErr := repo.CreateGitHubAppRegistration(ctx, registration); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	connectionID := uuid.NewString()
+	detail := testGitHubConnectionDetail(now, connectionID, registration, "1234", "example")
+	detail.Connection.Enabled = false
+	if _, seedErr := repo.CreateGitHubAppInstallationConnection(ctx, detail); seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	project, err := projects.Create(ctx, domain.Project{Slug: "grant-project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := domain.SCMProjectConnectionGrant{ProjectID: project.ID, ConnectionID: connectionID, CreatedAt: now}
+	if _, _, grantErr := repo.GrantProjectAudited(ctx, grant); !errors.Is(grantErr, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("missing audit actor: %v", grantErr)
+	}
+	if err = repo.RevokeProjectAudited(actorCtx, project.ID, connectionID, now); err != nil {
+		t.Fatal(err)
+	}
+	outcomes := make(chan bool, 2)
+	for range 2 {
+		go func() {
+			stored, created, grantErr := repo.GrantProjectAudited(actorCtx, grant)
+			if grantErr != nil || stored != grant {
+				t.Errorf("grant = %+v, %v", stored, grantErr)
+			}
+			outcomes <- created
+		}()
+	}
+	if first, second := <-outcomes, <-outcomes; first == second {
+		t.Fatalf("created outcomes = %t, %t", first, second)
+	}
+	changed := grant
+	changed.CreatedAt = now.Add(time.Second)
+	if stored, created, grantErr := repo.GrantProjectAudited(actorCtx, changed); grantErr != nil || created || stored != grant {
+		t.Fatalf("grant replay = %+v, %t, %v", stored, created, grantErr)
+	}
+	if records, listErr := repo.ListProjectGrants(ctx, connectionID); listErr != nil || len(records) != 1 || records[0] != grant {
+		t.Fatalf("grant list = %v, %v", records, listErr)
+	}
+	for _, pair := range []struct {
+		projectID, connectionID string
+		want                    bool
+	}{
+		{project.ID, connectionID, true}, {project.ID, uuid.NewString(), false}, {uuid.NewString(), connectionID, false},
+	} {
+		if found, lookupErr := repo.HasProjectGrant(ctx, pair.projectID, pair.connectionID); lookupErr != nil || found != pair.want {
+			t.Fatalf("exact grant = %t, %v; want %t", found, lookupErr, pair.want)
+		}
+	}
+	if revokeErr := repo.RevokeProjectAudited(ctx, project.ID, connectionID, now); !errors.Is(revokeErr, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("revoke without audit actor: %v", revokeErr)
+	}
+	for range 2 {
+		if revokeErr := repo.RevokeProjectAudited(actorCtx, project.ID, connectionID, now); revokeErr != nil {
+			t.Fatal(revokeErr)
+		}
+	}
+	if len(repo.grantAudit) != 2 || repo.grantAudit[0].Operation != domain.AuditSCMProjectConnectionGrant || repo.grantAudit[1].Operation != domain.AuditSCMProjectConnectionRevoke {
+		t.Fatalf("unexpected audit history: %+v", repo.grantAudit)
+	}
+	if found, lookupErr := repo.HasProjectGrant(ctx, project.ID, connectionID); lookupErr != nil || found {
+		t.Fatalf("revoked grant = %v, %v", found, lookupErr)
+	}
+	if _, _, grantErr := repo.GrantProjectAudited(actorCtx, grant); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	if deleteErr := projects.Delete(ctx, project.ID); deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	if records, listErr := repo.ListProjectGrants(ctx, connectionID); listErr != nil || len(records) != 0 {
+		t.Fatalf("deleted project should not be listed: %v, %v", records, listErr)
+	}
+	if found, lookupErr := repo.HasProjectGrant(ctx, project.ID, connectionID); lookupErr != nil || found {
+		t.Fatalf("deleted project grant = %v, %v", found, lookupErr)
+	}
+}
 
 func TestSCMConnectionRepository_CreateListGetAndSetEnabled(t *testing.T) {
 	repo := NewSCMConnectionRepository()

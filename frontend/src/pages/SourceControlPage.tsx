@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Link,
@@ -7,29 +7,37 @@ import {
   useParams,
   useSearchParams,
 } from "react-router-dom";
-import { useAuth } from "../auth-context";
+import { captureAuthCacheSession, useAuth } from "../auth-context";
 import {
   APIError,
   buildGitHubAppWebhookURL,
   createGitHubApp,
   createGitHubConnection,
+  grantSCMProjectConnection,
   listGitHubApps,
+  listProjects,
   listRegisteredRepositories,
   listSCMConnections,
+  listSCMProjectConnectionGrants,
   refreshRegisteredRepository,
   registerGitHubRepository,
+  revokeSCMProjectConnection,
   setSCMConnectionEnabled,
   testSCMConnection,
+  type SCMConnection,
 } from "../api";
 import {
   GitHubAppForm,
   GitHubConnectionForm,
   GitHubRepositoryForm,
 } from "../components/SourceControlGitHubForms";
+import type { Project } from "../types/project";
 import { githubAppName, scmHost } from "../utils/sourceControl";
 
 const root = "/settings/source-control";
 const queryKey = ["source-control"];
+const connectionsKey = [...queryKey, "connections"];
+const projectsKey = [...queryKey, "projects"];
 const views = ["Integrations", "Connections", "Repositories"] as const;
 type View = Lowercase<(typeof views)[number]>;
 
@@ -51,6 +59,231 @@ function errorHint(error: unknown) {
       return "Check the selected resource and required fields before retrying.";
   }
   return "Check the connection configuration and permissions, then retry.";
+}
+
+function projectAccessError(error: unknown) {
+  if (error instanceof APIError && error.status === 404) {
+    return "The connection or project no longer exists. Check the refreshed list before retrying.";
+  }
+  return errorHint(error);
+}
+
+function ProjectAccess({ connection }: { connection: SCMConnection }) {
+  const client = useQueryClient();
+  const active = useRef(false);
+  const [projectID, setProjectID] = useState("");
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
+  const grants = useQuery({
+    queryKey: [...connectionsKey, connection.id, "project-grants"],
+    queryFn: ({ signal }) =>
+      listSCMProjectConnectionGrants(connection.id, signal),
+    retry: false,
+  });
+  const projects = useQuery({ queryKey: projectsKey, queryFn: listProjects });
+  const { error: grantReadError } = grants;
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (grantReadError instanceof APIError && grantReadError.status === 404) {
+      void client.invalidateQueries({ queryKey: connectionsKey, exact: true });
+      void client.invalidateQueries({ queryKey: projectsKey, exact: true });
+    }
+  }, [client, grantReadError]);
+
+  const directory = projects.data ?? [];
+  const projectByID = new Map(
+    directory.map((project) => [project.id, project]),
+  );
+  const nameCounts = new Map<string, number>();
+  for (const project of directory) {
+    nameCounts.set(project.name, (nameCounts.get(project.name) ?? 0) + 1);
+  }
+  const label = (project: Project) =>
+    (nameCounts.get(project.name) ?? 0) > 1
+      ? `${project.name} (${project.slug})`
+      : project.name;
+  const grantedIDs = new Set(grants.data?.map((grant) => grant.project_id));
+  const eligible = directory.filter((project) => !grantedIDs.has(project.id));
+  const selectedProject = eligible.find((project) => project.id === projectID);
+  const failed = grants.isError ? grants : projects.isError ? projects : null;
+  const loading = grants.isLoading || projects.isLoading;
+  const busy = pending || grants.isFetching || projects.isFetching;
+
+  async function change(
+    targetID: string,
+    projectName: string,
+    action: "grant" | "revoke",
+  ) {
+    const isCurrentSession = captureAuthCacheSession(client);
+    const granting = action === "grant";
+    setPending(true);
+    setNotice(undefined);
+    try {
+      if (granting) {
+        await grantSCMProjectConnection(connection.id, targetID);
+        setProjectID("");
+      } else {
+        await revokeSCMProjectConnection(connection.id, targetID);
+      }
+      setNotice({
+        text: granting
+          ? `Access granted to ${projectName}.`
+          : `Access revoked for ${projectName}.`,
+      });
+    } catch (error) {
+      setNotice({
+        text: `Could not ${granting ? "grant" : "revoke"} project access. ${projectAccessError(error)}`,
+        error: true,
+      });
+      if (
+        active.current &&
+        isCurrentSession() &&
+        error instanceof APIError &&
+        error.status === 404
+      ) {
+        await Promise.all([
+          client.invalidateQueries({ queryKey: connectionsKey, exact: true }),
+          client.invalidateQueries({ queryKey: projectsKey, exact: true }),
+        ]);
+      }
+    } finally {
+      if (isCurrentSession()) {
+        await client.invalidateQueries({
+          queryKey: [...connectionsKey, connection.id, "project-grants"],
+          exact: true,
+        });
+      }
+      setPending(false);
+    }
+  }
+
+  return (
+    <section aria-label="Project access" className="settings-panel">
+      <h3>Project access</h3>
+      <p>
+        These grants delegate access to repositories available through this
+        connection. They do not grant personal GitHub access or configure
+        individual repositories.
+      </p>
+      <p className="subtle-text">
+        Grants are not enforced for jobs or builds yet. Revoking a grant does
+        not stop existing jobs from running.
+      </p>
+      {!connection.enabled && (
+        <p>
+          This connection is disabled. Grants can be staged without enabling it.
+        </p>
+      )}
+      {notice && (
+        <p
+          role={notice.error ? "alert" : "status"}
+          className={notice.error ? "error-text" : undefined}
+        >
+          {notice.text}
+        </p>
+      )}
+      {loading && <p role="status">Loading project access...</p>}
+      {failed && (
+        <div role="alert" className="error-text">
+          <p>
+            Could not load {grants.isError ? "project grants" : "projects"}.{" "}
+            {projectAccessError(failed.error)}
+          </p>
+          <button
+            type="button"
+            onClick={() => void failed.refetch()}
+            disabled={failed.isFetching}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {!loading && !failed && (
+        <>
+          {grants.data?.length ? (
+            <>
+              <ul className="scm-records">
+                {grants.data.map((grant) => {
+                  const project = projectByID.get(grant.project_id);
+                  const name = project ? label(project) : "Unlisted project";
+                  return (
+                    <li key={grant.project_id}>
+                      <strong>{name}</strong>{" "}
+                      {!project && <small>{grant.project_id}</small>}{" "}
+                      <button
+                        type="button"
+                        aria-label={`Revoke access for ${project ? name : grant.project_id}`}
+                        disabled={busy}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              `Revoke access for ${project ? name : `${name} (${grant.project_id})`} to ${connection.display_name}?`,
+                            )
+                          ) {
+                            void change(grant.project_id, name, "revoke");
+                          }
+                        }}
+                      >
+                        Revoke
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              <p>
+                Revoke all project grants before this connection can be deleted.
+              </p>
+            </>
+          ) : (
+            <p>No projects have access.</p>
+          )}
+          {eligible.length ? (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!busy && selectedProject)
+                  void change(
+                    selectedProject.id,
+                    label(selectedProject),
+                    "grant",
+                  );
+              }}
+            >
+              <div className="scm-actions">
+                <label>
+                  Project
+                  <select
+                    value={selectedProject?.id ?? ""}
+                    disabled={busy}
+                    onChange={(event) => setProjectID(event.target.value)}
+                  >
+                    <option value="" disabled>
+                      Select a project
+                    </option>
+                    {eligible.map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {label(project)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button type="submit" disabled={busy || !selectedProject}>
+                  Grant access
+                </button>
+              </div>
+            </form>
+          ) : (
+            <p>No more projects to grant.</p>
+          )}
+        </>
+      )}
+    </section>
+  );
 }
 
 export function SourceControlPage() {
@@ -87,7 +320,7 @@ function SourceControlAdmin({ view }: { view: View }) {
     enabled: view !== "repositories",
   });
   const connections = useQuery({
-    queryKey: [...queryKey, "connections"],
+    queryKey: connectionsKey,
     queryFn: listSCMConnections,
   });
   const repositories = useQuery({
@@ -105,6 +338,7 @@ function SourceControlAdmin({ view }: { view: View }) {
   const allConnections = connections.data ?? [];
   const allApps = apps.data ?? [];
   const connectionByID = new Map(allConnections.map((item) => [item.id, item]));
+  const selectedConnection = connectionByID.get(connection);
   const integrationByID = new Map(allApps.map((item) => [item.id, item]));
   const visibleConnections = allConnections.filter(
     (item) =>
@@ -370,6 +604,11 @@ function SourceControlAdmin({ view }: { view: View }) {
                     <Link to={scope("repositories", "connection", item.id)}>
                       View repositories
                     </Link>
+                    {connection !== item.id && (
+                      <Link to={scope("connections", "connection", item.id)}>
+                        Manage project access
+                      </Link>
+                    )}
                   </div>
                   {!item.enabled && (
                     <p className="subtle-text">
@@ -380,6 +619,13 @@ function SourceControlAdmin({ view }: { view: View }) {
               ))}
             </ul>
           </section>
+          {selectedConnection &&
+            visibleConnections.includes(selectedConnection) && (
+              <ProjectAccess
+                key={selectedConnection.id}
+                connection={selectedConnection}
+              />
+            )}
           <section className="settings-panel">
             <h3>Add GitHub installation connection</h3>
             {allApps.length ? (

@@ -25,6 +25,112 @@ func NewAuditedSCMConnectionRepository(db *sql.DB) *SCMConnectionRepository {
 	return &SCMConnectionRepository{db: db, requireAudit: true}
 }
 
+func (r *SCMConnectionRepository) ListProjectGrants(ctx context.Context, connectionID string) ([]domain.SCMProjectConnectionGrant, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT g.project_id, g.created_at
+		FROM scm_connections c LEFT JOIN scm_project_connection_grants g ON g.connection_id = c.id
+		WHERE c.id = $1 ORDER BY g.project_id`, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	grants := []domain.SCMProjectConnectionGrant{}
+	found := false
+	for rows.Next() {
+		found = true
+		var projectID sql.NullString
+		var createdAt sql.NullTime
+		if scanErr := rows.Scan(&projectID, &createdAt); scanErr != nil {
+			return nil, scanErr
+		}
+		if projectID.Valid {
+			grants = append(grants, domain.SCMProjectConnectionGrant{ProjectID: projectID.String, ConnectionID: connectionID, CreatedAt: createdAt.Time.UTC()})
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, rowsErr
+	}
+	if !found {
+		return nil, repository.ErrSCMConnectionNotFound
+	}
+	return grants, nil
+}
+
+func (r *SCMConnectionRepository) HasProjectGrant(ctx context.Context, projectID, connectionID string) (bool, error) {
+	var found bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scm_project_connection_grants
+		WHERE project_id = $1 AND connection_id = $2)`, projectID, connectionID).Scan(&found)
+	return found, err
+}
+
+type scmProjectGrantResult struct {
+	grant   domain.SCMProjectConnectionGrant
+	created bool
+}
+
+func (r *SCMConnectionRepository) GrantProjectAudited(ctx context.Context, grant domain.SCMProjectConnectionGrant) (domain.SCMProjectConnectionGrant, bool, error) {
+	result, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (scmProjectGrantResult, error) {
+		if lockErr := lockSCMProjectGrantParents(ctx, tx, grant.ProjectID, grant.ConnectionID); lockErr != nil {
+			return scmProjectGrantResult{}, lockErr
+		}
+		created, writeErr := tx.ExecContext(ctx, `INSERT INTO scm_project_connection_grants (project_id, connection_id, created_at)
+			VALUES ($1, $2, $3) ON CONFLICT (project_id, connection_id) DO NOTHING`, grant.ProjectID, grant.ConnectionID, grant.CreatedAt)
+		if writeErr != nil {
+			return scmProjectGrantResult{}, writeErr
+		}
+		count, countErr := created.RowsAffected()
+		if countErr != nil {
+			return scmProjectGrantResult{}, countErr
+		}
+		if readErr := tx.QueryRowContext(ctx, `SELECT created_at FROM scm_project_connection_grants
+			WHERE project_id = $1 AND connection_id = $2`, grant.ProjectID, grant.ConnectionID).Scan(&grant.CreatedAt); readErr != nil {
+			return scmProjectGrantResult{}, readErr
+		}
+		grant.CreatedAt = grant.CreatedAt.UTC()
+		if count != 0 {
+			if auditErr := appendResourceAudit(ctx, tx, domain.AuditTargetSCMProjectConnectionGrant, grant.ConnectionID, grant.ProjectID,
+				domain.AuditSCMProjectConnectionGrant, grant.CreatedAt, domain.AuditAudienceSystem); auditErr != nil {
+				return scmProjectGrantResult{}, auditErr
+			}
+		}
+		return scmProjectGrantResult{grant: grant, created: count != 0}, nil
+	})
+	return result.grant, result.created, err
+}
+
+func (r *SCMConnectionRepository) RevokeProjectAudited(ctx context.Context, projectID, connectionID string, now time.Time) error {
+	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+		if lockErr := lockSCMProjectGrantParents(ctx, tx, projectID, connectionID); lockErr != nil {
+			return struct{}{}, lockErr
+		}
+		deleted, deleteErr := tx.ExecContext(ctx, `DELETE FROM scm_project_connection_grants WHERE project_id = $1 AND connection_id = $2`, projectID, connectionID)
+		if deleteErr != nil {
+			return struct{}{}, deleteErr
+		}
+		count, countErr := deleted.RowsAffected()
+		if countErr != nil || count == 0 {
+			return struct{}{}, countErr
+		}
+		return struct{}{}, appendResourceAudit(ctx, tx, domain.AuditTargetSCMProjectConnectionGrant, connectionID, projectID,
+			domain.AuditSCMProjectConnectionRevoke, now, domain.AuditAudienceSystem)
+	})
+	return err
+}
+
+func lockSCMProjectGrantParents(ctx context.Context, tx *sql.Tx, projectID, connectionID string) error {
+	var present int
+	if lockErr := tx.QueryRowContext(ctx, `SELECT 1 FROM scm_connections WHERE id = $1 FOR UPDATE`, connectionID).Scan(&present); lockErr != nil {
+		if errors.Is(lockErr, sql.ErrNoRows) {
+			return repository.ErrSCMConnectionNotFound
+		}
+		return lockErr
+	}
+	projectErr := tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE`, projectID).Scan(&present)
+	if errors.Is(projectErr, sql.ErrNoRows) {
+		return repository.ErrProjectNotFound
+	}
+	return projectErr
+}
+
 const scmConnectionColumns = `c.id, c.provider, c.display_name, c.deployment_kind, c.api_base_url, c.web_base_url, c.enabled, c.health_status, c.health_summary, c.last_health_checked_at, c.created_at, c.updated_at,
 	ga.id, ga.app_id, ga.display_name, ga.api_base_url, ga.web_base_url, ga.private_key_secret_ref, ga.webhook_secret_ref, ga.created_at, ga.updated_at,
 	gi.connection_id, gi.app_registration_id, gi.installation_id, gi.account_login, gi.account_type, gi.account_id, gi.created_at, gi.updated_at`

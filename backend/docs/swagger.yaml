@@ -2277,6 +2277,35 @@ definitions:
       web_base_url:
         type: string
     type: object
+  api.SCMProjectConnectionGrantEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.SCMProjectConnectionGrantResponse'
+    type: object
+  api.SCMProjectConnectionGrantListEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.SCMProjectConnectionGrantListResponse'
+    type: object
+  api.SCMProjectConnectionGrantListResponse:
+    properties:
+      grants:
+        items:
+          $ref: '#/definitions/api.SCMProjectConnectionGrantResponse'
+        type: array
+    type: object
+  api.SCMProjectConnectionGrantResponse:
+    properties:
+      connection_id:
+        format: uuid
+        type: string
+      created_at:
+        format: date-time
+        type: string
+      project_id:
+        format: uuid
+        type: string
+    type: object
   api.SCMRepositoryRegistrationEnvelope:
     properties:
       data:
@@ -2845,6 +2874,8 @@ definitions:
     - scm_app_registration.create
     - scm_connection.create
     - scm_connection.update
+    - scm_project_connection_grant.grant
+    - scm_project_connection_grant.revoke
     - scm_repository.create
     - scm_repository.refresh
     - notification_subscription.create
@@ -2912,6 +2943,8 @@ definitions:
     - AuditSCMAppCreate
     - AuditSCMConnectionCreate
     - AuditSCMConnectionChange
+    - AuditSCMProjectConnectionGrant
+    - AuditSCMProjectConnectionRevoke
     - AuditSCMRepositoryCreate
     - AuditSCMRepositoryRefresh
     - AuditNotificationSubscriptionCreate
@@ -2972,6 +3005,7 @@ definitions:
     - source_credential
     - scm_app_registration
     - scm_connection
+    - scm_project_connection_grant
     - scm_repository
     - notification_subscription
     - notification_target
@@ -2995,6 +3029,7 @@ definitions:
     - AuditTargetSourceCredential
     - AuditTargetSCMApp
     - AuditTargetSCMConnection
+    - AuditTargetSCMProjectConnectionGrant
     - AuditTargetSCMRepository
     - AuditTargetNotificationSubscription
     - AuditTargetNotificationTarget
@@ -7263,6 +7298,136 @@ paths:
       summary: Update notification defaults
       tags:
       - notifications
+  /settings/scm/connections/{connectionID}/project-grants:
+    get:
+      description: Requires an interactive global administrator.
+      parameters:
+      - description: SCM connection UUID
+        in: path
+        name: connectionID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.SCMProjectConnectionGrantListEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List project grants for an SCM connection
+      tags:
+      - scm
+  /settings/scm/connections/{connectionID}/project-grants/{projectID}:
+    delete:
+      description: Requires an interactive global administrator. No request body.
+        Revoking an absent grant succeeds if both parents exist.
+      parameters:
+      - description: SCM connection UUID
+        in: path
+        name: connectionID
+        required: true
+        type: string
+      - description: Project UUID
+        in: path
+        name: projectID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Revoke a project's grant for an SCM connection
+      tags:
+      - scm
+    put:
+      description: Requires an interactive global administrator. No request body.
+        Replaying a grant preserves its creation time.
+      parameters:
+      - description: SCM connection UUID
+        in: path
+        name: connectionID
+        required: true
+        type: string
+      - description: Project UUID
+        in: path
+        name: projectID
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.SCMProjectConnectionGrantEnvelope'
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/api.SCMProjectConnectionGrantEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Grant a project access to an SCM connection
+      tags:
+      - scm
   /settings/scm/connections/{connectionID}/test:
     post:
       description: Verifies GitHub App installation authentication for one SCM connection

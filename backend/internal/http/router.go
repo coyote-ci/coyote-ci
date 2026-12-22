@@ -31,7 +31,9 @@ func administrationRequestID(next nethttp.Handler) nethttp.Handler {
 			(r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPut || r.Method == nethttp.MethodPatch || r.Method == nethttp.MethodDelete)
 		credentialMutation := (r.URL.Path == "/api/source-credentials" || strings.HasPrefix(r.URL.Path, "/api/source-credentials/")) &&
 			(r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPut || r.Method == nethttp.MethodDelete)
-		scmMutation := strings.HasPrefix(r.URL.Path, "/api/settings/scm/") && (r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPatch)
+		scmMutation := strings.HasPrefix(r.URL.Path, "/api/settings/scm/") && (r.Method == nethttp.MethodPost || r.Method == nethttp.MethodPatch ||
+			(strings.HasPrefix(r.URL.Path, "/api/settings/scm/connections/") && strings.Contains(r.URL.Path, "/project-grants/") &&
+				(r.Method == nethttp.MethodPut || r.Method == nethttp.MethodDelete)))
 		notificationMutation := (strings.HasPrefix(r.URL.Path, "/api/notification-") || r.URL.Path == "/api/settings/notifications/defaults" ||
 			r.URL.Path == "/api/settings/integrations/slack") && r.Method != nethttp.MethodGet
 		executionMutation := r.Method == nethttp.MethodPost && strings.HasPrefix(r.URL.Path, "/api/builds/") &&
@@ -440,6 +442,9 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 						r.Get("/{connectionID}", cfg.scmHandler.GetConnection)
 						r.Patch("/{connectionID}", cfg.scmHandler.PatchConnection)
 						r.Post("/{connectionID}/test", cfg.scmHandler.TestConnection)
+						r.Get("/{connectionID}/project-grants", cfg.scmHandler.ListProjectGrants)
+						r.Put("/{connectionID}/project-grants/{projectID}", cfg.scmHandler.GrantProject)
+						r.Delete("/{connectionID}/project-grants/{projectID}", cfg.scmHandler.RevokeProject)
 					})
 					r.Route("/repositories", func(r chi.Router) {
 						r.Get("/", cfg.scmHandler.ListRegisteredRepositories)

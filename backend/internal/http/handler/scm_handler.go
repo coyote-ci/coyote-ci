@@ -18,6 +18,9 @@ import (
 )
 
 type scmAdminService interface {
+	ListProjectGrants(ctx context.Context, connectionID string) ([]domain.SCMProjectConnectionGrant, error)
+	GrantProject(ctx context.Context, connectionID, projectID string) (domain.SCMProjectConnectionGrant, bool, error)
+	RevokeProject(ctx context.Context, connectionID, projectID string) error
 	ListConnections(ctx context.Context) ([]domain.SCMConnectionDetail, error)
 	GetConnection(ctx context.Context, id string) (domain.SCMConnectionDetail, error)
 	ListGitHubAppRegistrations(ctx context.Context) ([]domain.GitHubAppRegistration, error)
@@ -314,6 +317,94 @@ func (h *SCMHandler) GetRegisteredRepository(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeDataJSON(w, http.StatusOK, toSCMRepositoryRegistrationResponse(repositoryRegistration))
+}
+
+// ListProjectGrants godoc
+// @Summary List project grants for an SCM connection
+// @Description Requires an interactive global administrator.
+// @Tags scm
+// @Produce json
+// @Param connectionID path string true "SCM connection UUID"
+// @Success 200 {object} api.SCMProjectConnectionGrantListEnvelope
+// @Failure 400,401,403,404,500 {object} api.ErrorResponse
+// @Router /settings/scm/connections/{connectionID}/project-grants [get]
+func (h *SCMHandler) ListProjectGrants(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeAdmin(w, r) {
+		return
+	}
+	grants, err := h.admin.ListProjectGrants(r.Context(), chi.URLParam(r, "connectionID"))
+	if err != nil {
+		h.writeProjectGrantError(w, err)
+		return
+	}
+	response := api.SCMProjectConnectionGrantListResponse{Grants: make([]api.SCMProjectConnectionGrantResponse, 0, len(grants))}
+	for _, grant := range grants {
+		response.Grants = append(response.Grants, toSCMProjectGrantResponse(grant))
+	}
+	writeDataJSON(w, http.StatusOK, response)
+}
+
+// GrantProject godoc
+// @Summary Grant a project access to an SCM connection
+// @Description Requires an interactive global administrator. No request body. Replaying a grant preserves its creation time.
+// @Tags scm
+// @Produce json
+// @Param connectionID path string true "SCM connection UUID"
+// @Param projectID path string true "Project UUID"
+// @Success 200 {object} api.SCMProjectConnectionGrantEnvelope
+// @Success 201 {object} api.SCMProjectConnectionGrantEnvelope
+// @Failure 400,401,403,404,500 {object} api.ErrorResponse
+// @Router /settings/scm/connections/{connectionID}/project-grants/{projectID} [put]
+func (h *SCMHandler) GrantProject(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeAdmin(w, r) {
+		return
+	}
+	grant, created, err := h.admin.GrantProject(requestAuditContext(w, r, h.authMode), chi.URLParam(r, "connectionID"), chi.URLParam(r, "projectID"))
+	if err != nil {
+		h.writeProjectGrantError(w, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeDataJSON(w, status, toSCMProjectGrantResponse(grant))
+}
+
+// RevokeProject godoc
+// @Summary Revoke a project's grant for an SCM connection
+// @Description Requires an interactive global administrator. No request body. Revoking an absent grant succeeds if both parents exist.
+// @Tags scm
+// @Produce json
+// @Param connectionID path string true "SCM connection UUID"
+// @Param projectID path string true "Project UUID"
+// @Success 204 "No Content"
+// @Failure 400,401,403,404,500 {object} api.ErrorResponse
+// @Router /settings/scm/connections/{connectionID}/project-grants/{projectID} [delete]
+func (h *SCMHandler) RevokeProject(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeAdmin(w, r) {
+		return
+	}
+	if err := h.admin.RevokeProject(requestAuditContext(w, r, h.authMode), chi.URLParam(r, "connectionID"), chi.URLParam(r, "projectID")); err != nil {
+		h.writeProjectGrantError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func toSCMProjectGrantResponse(grant domain.SCMProjectConnectionGrant) api.SCMProjectConnectionGrantResponse {
+	return api.SCMProjectConnectionGrantResponse{ProjectID: grant.ProjectID, ConnectionID: grant.ConnectionID, CreatedAt: grant.CreatedAt.UTC().Format(time.RFC3339Nano)}
+}
+
+func (h *SCMHandler) writeProjectGrantError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, service.ErrSCMProjectGrantInvalidID):
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, repository.ErrProjectNotFound):
+		writeErrorJSON(w, http.StatusNotFound, "not_found", err.Error())
+	default:
+		h.writeError(w, err)
+	}
 }
 
 func (h *SCMHandler) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {

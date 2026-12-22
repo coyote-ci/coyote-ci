@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -17,6 +18,11 @@ type SCMConnectionRepository struct {
 	githubAppInstallations     map[string]domain.GitHubAppInstallation
 	registrationIndexByAppHost map[string]string
 	installationIndex          map[string]string
+	projectGrants              map[[2]string]domain.SCMProjectConnectionGrant
+	grantAudit                 []domain.AuditEvent
+	grantProjects              interface {
+		GetByID(context.Context, string) (domain.Project, error)
+	}
 }
 
 func NewSCMConnectionRepository() *SCMConnectionRepository {
@@ -26,7 +32,114 @@ func NewSCMConnectionRepository() *SCMConnectionRepository {
 		githubAppInstallations:     map[string]domain.GitHubAppInstallation{},
 		registrationIndexByAppHost: map[string]string{},
 		installationIndex:          map[string]string{},
+		projectGrants:              map[[2]string]domain.SCMProjectConnectionGrant{},
 	}
+}
+
+func (r *SCMConnectionRepository) WithGrantProjects(projects interface {
+	GetByID(context.Context, string) (domain.Project, error)
+}) *SCMConnectionRepository {
+	r.grantProjects = projects
+	return r
+}
+
+func (r *SCMConnectionRepository) ListProjectGrants(ctx context.Context, connectionID string) ([]domain.SCMProjectConnectionGrant, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, found := r.connections[connectionID]; !found {
+		return nil, repository.ErrSCMConnectionNotFound
+	}
+	grants := []domain.SCMProjectConnectionGrant{}
+	for _, grant := range r.projectGrants {
+		if grant.ConnectionID != connectionID {
+			continue
+		}
+		if projectErr := r.checkGrantProject(ctx, grant.ProjectID); errors.Is(projectErr, repository.ErrProjectNotFound) {
+			continue
+		} else if projectErr != nil {
+			return nil, projectErr
+		}
+		grants = append(grants, grant)
+	}
+	sort.Slice(grants, func(left, right int) bool { return grants[left].ProjectID < grants[right].ProjectID })
+	return grants, nil
+}
+
+func (r *SCMConnectionRepository) HasProjectGrant(ctx context.Context, projectID, connectionID string) (bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, found := r.projectGrants[[2]string{projectID, connectionID}]; !found {
+		return false, nil
+	}
+	err := r.checkGrantProject(ctx, projectID)
+	if errors.Is(err, repository.ErrProjectNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (r *SCMConnectionRepository) GrantProjectAudited(ctx context.Context, grant domain.SCMProjectConnectionGrant) (domain.SCMProjectConnectionGrant, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.checkGrantParents(ctx, grant.ProjectID, grant.ConnectionID); err != nil {
+		return domain.SCMProjectConnectionGrant{}, false, err
+	}
+	key := [2]string{grant.ProjectID, grant.ConnectionID}
+	if current, found := r.projectGrants[key]; found {
+		return current, false, nil
+	}
+	grant.CreatedAt = grant.CreatedAt.UTC()
+	if err := r.recordGrantAudit(ctx, grant.ProjectID, grant.ConnectionID, domain.AuditSCMProjectConnectionGrant, grant.CreatedAt); err != nil {
+		return domain.SCMProjectConnectionGrant{}, false, err
+	}
+	r.projectGrants[key] = grant
+	return grant, true, nil
+}
+
+func (r *SCMConnectionRepository) RevokeProjectAudited(ctx context.Context, projectID, connectionID string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.checkGrantParents(ctx, projectID, connectionID); err != nil {
+		return err
+	}
+	key := [2]string{projectID, connectionID}
+	if _, found := r.projectGrants[key]; !found {
+		return nil
+	}
+	if err := r.recordGrantAudit(ctx, projectID, connectionID, domain.AuditSCMProjectConnectionRevoke, now); err != nil {
+		return err
+	}
+	delete(r.projectGrants, key)
+	return nil
+}
+
+func (r *SCMConnectionRepository) checkGrantParents(ctx context.Context, projectID, connectionID string) error {
+	if _, found := r.connections[connectionID]; !found {
+		return repository.ErrSCMConnectionNotFound
+	}
+	return r.checkGrantProject(ctx, projectID)
+}
+
+func (r *SCMConnectionRepository) checkGrantProject(ctx context.Context, projectID string) error {
+	if r.grantProjects == nil {
+		return repository.ErrProjectNotFound
+	}
+	_, err := r.grantProjects.GetByID(ctx, projectID)
+	return err
+}
+
+func (r *SCMConnectionRepository) recordGrantAudit(ctx context.Context, projectID, connectionID string, operation domain.AuditOperation, now time.Time) error {
+	actor, found := domain.AuditActorFromContext(ctx)
+	if !found {
+		return domain.ErrInvalidAuditEvent
+	}
+	event := domain.NewAuditEvent(actor, domain.AuditTarget{Kind: domain.AuditTargetSCMProjectConnectionGrant, ID: connectionID}, operation, now)
+	event.ProjectID = projectID
+	if err := event.Validate(); err != nil {
+		return err
+	}
+	r.grantAudit = append(r.grantAudit, event)
+	return nil
 }
 
 func (r *SCMConnectionRepository) CreateGitHubAppRegistration(_ context.Context, registration domain.GitHubAppRegistration) (domain.GitHubAppRegistration, error) {

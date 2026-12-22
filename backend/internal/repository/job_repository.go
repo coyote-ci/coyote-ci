@@ -14,6 +14,66 @@ type InitialJobBuildPlan struct {
 	Outputs []domain.ExecutionJobOutput
 }
 
+type SCMJobBindingChange struct {
+	ProjectID            string
+	PreviousRepositoryID string
+	Target               *domain.RepositoryIdentitySnapshot
+}
+
+func (change *SCMJobBindingChange) Validate(current, next domain.Job) error {
+	if next.ID != current.ID || next.ProjectID != current.ProjectID {
+		return ErrSCMBindingChanged
+	}
+	previousID, nextID := jobRepositoryID(current), jobRepositoryID(next)
+	if change != nil && (change.ProjectID != current.ProjectID || change.PreviousRepositoryID != previousID) {
+		return ErrSCMBindingChanged
+	}
+	if change != nil && change.Target != nil && (nextID == "" || change.Target.RegisteredRepositoryID != nextID) {
+		return ErrSCMProjectAccessDenied
+	}
+	if previousID != nextID && nextID != "" && (change == nil || change.Target == nil) {
+		return ErrSCMProjectAccessDenied
+	}
+	if previousID == nextID && nextID != "" && next.RepositoryURL != current.RepositoryURL {
+		return ErrSCMBindingChanged
+	}
+	return nil
+}
+
+func ValidateInitialSCMJobBinding(job domain.Job, plan *InitialJobBuildPlan, identity *domain.RepositoryIdentitySnapshot) error {
+	if job.Enabled != (plan != nil) || (plan != nil && (plan.Build.JobID == nil || *plan.Build.JobID != job.ID || plan.Build.ProjectID != job.ProjectID)) {
+		return domain.ErrInvalidAuditEvent
+	}
+	if identity == nil {
+		if jobRepositoryID(job) != "" || (plan != nil && (plan.Build.RegisteredRepositoryID != nil || plan.Build.SCMConnectionID != nil || plan.Build.ProviderRepositoryID != nil)) {
+			return ErrSCMProjectAccessDenied
+		}
+		return nil
+	}
+	if jobRepositoryID(job) != identity.RegisteredRepositoryID || identity.Validate() != nil {
+		return ErrSCMProjectAccessDenied
+	}
+	if plan != nil {
+		build := plan.Build
+		if build.RegisteredRepositoryID == nil || *build.RegisteredRepositoryID != identity.RegisteredRepositoryID ||
+			build.SCMConnectionID == nil || *build.SCMConnectionID != identity.SCMConnectionID ||
+			build.ProviderRepositoryID == nil || *build.ProviderRepositoryID != identity.ProviderRepositoryID {
+			return ErrSCMProjectAccessDenied
+		}
+		if build.RepoURL == nil || *build.RepoURL != job.RepositoryURL {
+			return ErrSCMBindingChanged
+		}
+	}
+	return nil
+}
+
+func jobRepositoryID(job domain.Job) string {
+	if job.RepositoryID == nil {
+		return ""
+	}
+	return *job.RepositoryID
+}
+
 var ErrJobNotFound = errors.New("job not found")
 
 type JobRepository interface {

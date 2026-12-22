@@ -389,12 +389,14 @@ func TestAuditJobAdmissionAndUpdatePostgres(t *testing.T) {
 	configs := NewJobManagedImageConfigRepository(db)
 	credentials := NewSourceCredentialRepository(db)
 	registrations := NewSCMRepositoryRegistrationRepository(db)
+	connections := NewSCMConnectionRepository(db)
 	jobService := service.NewJobService(jobs, nil).WithSCMRepositoryRegistrationRepository(registrations).
+		WithSCMProjectAccess(connections).
 		WithManagedImageConfigRepository(configs, credentials)
 	audited := domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
 	now := time.Now().UTC()
 	detail, registration := auditSCMFixture(t, db, now)
-	connections := NewSCMConnectionRepository(db)
+	detail.Connection.Enabled = true
 	if _, appErr := connections.CreateGitHubAppRegistration(ctx, *detail.GitHubAppRegistration); appErr != nil {
 		t.Fatal(appErr)
 	}
@@ -404,6 +406,12 @@ func TestAuditJobAdmissionAndUpdatePostgres(t *testing.T) {
 	if _, registrationErr := registrations.Create(ctx, registration); registrationErr != nil {
 		t.Fatal(registrationErr)
 	}
+	if _, _, grantErr := connections.GrantProjectAudited(audited, domain.SCMProjectConnectionGrant{ProjectID: release.ProjectID, ConnectionID: detail.Connection.ID, CreatedAt: now}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM scm_project_connection_grants WHERE project_id=$1 AND connection_id=$2`, release.ProjectID, detail.Connection.ID)
+	})
 	credential := domain.SourceCredential{ID: uuid.NewString(), Name: uuid.NewString(), Kind: domain.SourceCredentialKindHTTPSToken,
 		SecretRef: "env:TEST_SECRET", CreatedAt: now, UpdatedAt: now}
 	imageName, pipelinePath := "image", "coyote.yaml"

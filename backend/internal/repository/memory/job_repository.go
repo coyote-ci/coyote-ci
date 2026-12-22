@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -13,12 +14,107 @@ import (
 )
 
 type JobRepository struct {
-	mu   sync.RWMutex
-	jobs map[string]domain.Job
+	mu               sync.RWMutex
+	jobs             map[string]domain.Job
+	scmConnections   *SCMConnectionRepository
+	scmRegistrations *SCMRepositoryRegistrationRepository
+	initialBuilds    *QueuedPlanRepository
 }
 
 func NewJobRepository() *JobRepository {
 	return &JobRepository{jobs: map[string]domain.Job{}}
+}
+
+func (r *JobRepository) WithSCMBindings(connections *SCMConnectionRepository, registrations *SCMRepositoryRegistrationRepository, builds *QueuedPlanRepository) *JobRepository {
+	r.scmConnections = connections
+	r.scmRegistrations = registrations
+	r.initialBuilds = builds
+	return r
+}
+
+func (r *JobRepository) CreateAuthorizedSCMJob(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity domain.RepositoryIdentitySnapshot) (domain.Job, domain.Build, error) {
+	if err := repository.ValidateInitialSCMJobBinding(job, plan, &identity); err != nil {
+		return domain.Job{}, domain.Build{}, err
+	}
+	if r.scmConnections == nil || r.scmRegistrations == nil || (plan != nil && r.initialBuilds == nil) {
+		return domain.Job{}, domain.Build{}, errors.New("SCM binding writer not configured")
+	}
+	var build domain.Build
+	err := r.scmConnections.withSCMProjectAccess(ctx, job.ProjectID, identity, func() error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.scmRegistrations.mu.RLock()
+		defer r.scmRegistrations.mu.RUnlock()
+		if registrationErr := r.validateSCMRepositoryLocked(job.RepositoryURL, identity); registrationErr != nil {
+			return registrationErr
+		}
+		if _, exists := r.jobs[job.ID]; job.ID == "" || exists {
+			return errors.New("invalid job in initial execution plan")
+		}
+		if plan != nil {
+			var planErr error
+			build, planErr = r.initialBuilds.CreateQueuedPlan(ctx, plan.Build, plan.Steps, plan.Jobs, plan.Outputs)
+			if planErr != nil {
+				return planErr
+			}
+		}
+		job.ArtifactTriggers = domain.NormalizeJobArtifactTriggers(job.ArtifactTriggers)
+		r.jobs[job.ID] = job
+		return nil
+	})
+	if err != nil {
+		return domain.Job{}, domain.Build{}, err
+	}
+	return job, build, nil
+}
+
+func (r *JobRepository) validateSCMRepositoryLocked(cloneURL string, identity domain.RepositoryIdentitySnapshot) error {
+	registration, found := r.scmRegistrations.repositories[identity.RegisteredRepositoryID]
+	if !found || registration.Disabled || registration.ConnectionID != identity.SCMConnectionID || registration.ProviderRepositoryID != identity.ProviderRepositoryID {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	if cloneURL != registration.CloneURL {
+		return repository.ErrSCMBindingChanged
+	}
+	return nil
+}
+
+func (r *JobRepository) UpdateWithSCMBinding(ctx context.Context, id string, change *repository.SCMJobBindingChange, patch func(domain.Job) (domain.Job, error)) (domain.Job, error) {
+	var updated domain.Job
+	persist := func() error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		current, found := r.jobs[id]
+		if !found {
+			return repository.ErrJobNotFound
+		}
+		next, err := patch(current)
+		if err != nil {
+			return err
+		}
+		if bindingErr := change.Validate(current, next); bindingErr != nil {
+			return bindingErr
+		}
+		if change != nil && change.Target != nil {
+			r.scmRegistrations.mu.RLock()
+			defer r.scmRegistrations.mu.RUnlock()
+			if registrationErr := r.validateSCMRepositoryLocked(next.RepositoryURL, *change.Target); registrationErr != nil {
+				return registrationErr
+			}
+		}
+		next.ArtifactTriggers = domain.NormalizeJobArtifactTriggers(next.ArtifactTriggers)
+		r.jobs[id], updated = next, next
+		return nil
+	}
+	if change == nil || change.Target == nil {
+		err := persist()
+		return updated, err
+	}
+	if r.scmConnections == nil || r.scmRegistrations == nil {
+		return domain.Job{}, errors.New("SCM binding writer not configured")
+	}
+	err := r.scmConnections.withSCMProjectAccess(ctx, change.ProjectID, *change.Target, persist)
+	return updated, err
 }
 
 func (r *JobRepository) Create(_ context.Context, job domain.Job) (domain.Job, error) {

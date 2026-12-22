@@ -287,6 +287,7 @@ func main() {
 	jobService := service.NewJobService(jobRepo, buildService).
 		WithProjectRepository(projectRepo).
 		WithSCMRepositoryRegistrationRepository(scmRepositoryRegistrationRepo).
+		WithSCMProjectAccess(scmConnectionRepo).
 		WithManagedImageConfigRepository(jobManagedImageConfigRepo, sourceCredentialRepo).
 		WithArtifactTriggerDeliveryRepository(artifactTriggerDeliveryRepo)
 	sourceCredentialService := service.NewSourceCredentialService(sourceCredentialRepo)

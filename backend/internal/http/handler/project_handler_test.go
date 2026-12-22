@@ -78,13 +78,13 @@ func TestProjectHandler_CreateListGetUpdateDeleteAndJobs(t *testing.T) {
 		t.Fatalf("create registered repository failed: %v", err)
 	}
 
-	_, err = jobService.CreateJob(context.Background(), service.CreateJobInput{
-		ProjectID:    projectID,
-		Name:         "backend-ci",
-		RepositoryID: registration.ID,
-		DefaultRef:   "main",
-		PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: go test ./...\n",
-		Enabled:      boolPtr(false),
+	_, err = jobRepo.Create(t.Context(), domain.Job{
+		ProjectID:     projectID,
+		Name:          "backend-ci",
+		RepositoryID:  &registration.ID,
+		RepositoryURL: registration.CloneURL,
+		DefaultRef:    "main",
+		PipelineYAML:  "version: 1\nsteps:\n  - name: test\n    run: go test ./...\n",
 	})
 	if err != nil {
 		t.Fatalf("create job failed: %v", err)

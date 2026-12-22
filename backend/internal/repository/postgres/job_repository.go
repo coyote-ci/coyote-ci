@@ -72,13 +72,33 @@ func insertJob(ctx context.Context, db projectQuerier, job domain.Job) (domain.J
 }
 
 func (r *JobRepository) CreateAudited(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan) (domain.Job, domain.Build, error) {
+	return r.createAudited(ctx, job, plan, nil)
+}
+
+func (r *JobRepository) CreateAuthorizedSCMJob(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity domain.RepositoryIdentitySnapshot) (domain.Job, domain.Build, error) {
+	return r.createAudited(ctx, job, plan, &identity)
+}
+
+func (r *JobRepository) createAudited(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity *domain.RepositoryIdentitySnapshot) (domain.Job, domain.Build, error) {
 	type result struct {
 		job   domain.Job
 		build domain.Build
 	}
 	created, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (result, error) {
-		if job.Enabled != (plan != nil) || (plan != nil && (plan.Build.JobID == nil || *plan.Build.JobID != job.ID || plan.Build.ProjectID != job.ProjectID)) {
-			return result{}, domain.ErrInvalidAuditEvent
+		if identityErr := repository.ValidateInitialSCMJobBinding(job, plan, identity); identityErr != nil {
+			return result{}, identityErr
+		}
+		if identity != nil {
+			if grantErr := lockSCMProjectAccess(ctx, tx, job.ProjectID, *identity); grantErr != nil {
+				return result{}, grantErr
+			}
+			cloneURL, authzErr := lockAuthorizedSCMRepository(ctx, tx, *identity)
+			if authzErr != nil {
+				return result{}, authzErr
+			}
+			if job.RepositoryURL != cloneURL {
+				return result{}, repository.ErrSCMBindingChanged
+			}
 		}
 		stored, err := insertJob(ctx, tx, job)
 		if err != nil {
@@ -487,8 +507,13 @@ func (r *JobRepository) Update(ctx context.Context, job domain.Job) (domain.Job,
 	return updateJob(ctx, r.db, job)
 }
 
-func (r *JobRepository) UpdateAudited(ctx context.Context, id string, patch func(domain.Job) (domain.Job, error)) (domain.Job, error) {
+func (r *JobRepository) UpdateAudited(ctx context.Context, id string, change *repository.SCMJobBindingChange, patch func(domain.Job) (domain.Job, error)) (domain.Job, error) {
 	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.Job, error) {
+		if change != nil && change.Target != nil {
+			if grantErr := lockSCMProjectAccess(ctx, tx, change.ProjectID, *change.Target); grantErr != nil {
+				return domain.Job{}, grantErr
+			}
+		}
 		current, err := getJobByID(ctx, tx, id, true)
 		if err != nil {
 			return domain.Job{}, err
@@ -503,8 +528,17 @@ func (r *JobRepository) UpdateAudited(ctx context.Context, id string, patch func
 		if patchErr != nil {
 			return domain.Job{}, patchErr
 		}
-		if next.ID != current.ID || next.ProjectID != current.ProjectID {
-			return domain.Job{}, domain.ErrInvalidAuditEvent
+		if bindingErr := change.Validate(current, next); bindingErr != nil {
+			return domain.Job{}, bindingErr
+		}
+		if change != nil && change.Target != nil {
+			cloneURL, authzErr := lockAuthorizedSCMRepository(ctx, tx, *change.Target)
+			if authzErr != nil {
+				return domain.Job{}, authzErr
+			}
+			if next.RepositoryURL != cloneURL {
+				return domain.Job{}, repository.ErrSCMBindingChanged
+			}
 		}
 		configChanged := !sameJobManagedImageConfig(current.ManagedImageConfig, next.ManagedImageConfig)
 		if !configChanged && sameJobDefinition(current, next) {

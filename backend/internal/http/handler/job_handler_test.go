@@ -317,17 +317,36 @@ func TestJobHandler_CreateAndUpdateArtifactTriggers(t *testing.T) {
 }
 
 func TestJobHandler_RegisteredRepositoryAssignmentAndResponses(t *testing.T) {
-	ctx := context.Background()
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
 	buildRepo := repositorymemory.NewBuildRepository()
 	jobRepo := repositorymemory.NewJobRepository()
 	registeredRepo := repositorymemory.NewSCMRepositoryRegistrationRepository()
+	projects := repositorymemory.NewProjectRepository(jobRepo)
+	projectID := uuid.NewString()
+	if _, projectErr := projects.Create(ctx, domain.Project{ID: projectID, Slug: "project-1"}); projectErr != nil {
+		t.Fatal(projectErr)
+	}
+	connections := repositorymemory.NewSCMConnectionRepository().WithGrantProjects(projects)
+	admin := service.NewSCMAdminService(connections, registeredRepo)
+	app, err := admin.CreateGitHubAppRegistration(ctx, service.CreateGitHubAppRegistrationInput{AppID: "12345", PrivateKeySecretRef: "test-key", WebhookSecretRef: "test-hook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, err := admin.CreateGitHubAppInstallationConnection(ctx, service.CreateGitHubAppInstallationConnectionInput{
+		AppRegistrationID: app.ID, DisplayName: "test connection", Enabled: boolPtr(true),
+		InstallationID: "123", AccountLogin: "example", AccountType: "Organization", TargetID: "456",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobRepo.WithSCMBindings(connections, registeredRepo, nil)
 	buildSvc := buildsvc.NewBuildService(buildRepo, nil, nil)
-	jobSvc := service.NewJobService(jobRepo, buildSvc).WithSCMRepositoryRegistrationRepository(registeredRepo)
+	jobSvc := service.NewJobService(jobRepo, buildSvc).WithSCMRepositoryRegistrationRepository(registeredRepo).WithSCMProjectAccess(connections)
 	h := NewJobHandler(jobSvc)
 
 	registration, err := registeredRepo.Create(ctx, domain.SCMRepositoryRegistration{
-		ID:                   "repo-1",
-		ConnectionID:         "connection-1",
+		ID:                   "00000000-0000-4000-8000-000000000001",
+		ConnectionID:         connection.Connection.ID,
 		ProviderRepositoryID: "1001",
 		Owner:                "octo",
 		Name:                 "widgets",
@@ -342,14 +361,28 @@ func TestJobHandler_RegisteredRepositoryAssignmentAndResponses(t *testing.T) {
 		t.Fatalf("create registered repository failed: %v", err)
 	}
 
-	missingRepositoryReq := httptest.NewRequest(http.MethodPost, "/jobs", bytes.NewBufferString(`{"project_id":"project-1","name":"missing-repository","repository_id":"missing","default_ref":"main","pipeline_yaml":"version: 1\nsteps:\n  - name: test\n    run: go test ./...\n","enabled":false}`))
+	missingRepositoryReq := httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(`{"project_id":"`+projectID+`","name":"missing-repository","repository_id":"`+uuid.NewString()+`","default_ref":"main","pipeline_yaml":"version: 1\nsteps:\n  - name: test\n    run: go test ./...\n","enabled":false}`))
 	missingRepositoryRes := httptest.NewRecorder()
 	h.CreateJob(missingRepositoryRes, missingRepositoryReq)
-	if missingRepositoryRes.Code != http.StatusNotFound {
-		t.Fatalf("expected missing repository status %d, got %d body=%s", http.StatusNotFound, missingRepositoryRes.Code, missingRepositoryRes.Body.String())
+	if missingRepositoryRes.Code != http.StatusForbidden {
+		t.Fatalf("expected sanitized missing repository denial, got %d body=%s", missingRepositoryRes.Code, missingRepositoryRes.Body.String())
 	}
 
-	createBody := `{"project_id":"project-1","name":"backend-ci","repository_id":"repo-1","default_ref":"main","pipeline_yaml":"version: 1\nsteps:\n  - name: test\n    run: go test ./...\n","enabled":false}`
+	createBody := `{"project_id":"` + projectID + `","name":"backend-ci","repository_id":"` + registration.ID + `","default_ref":"main","pipeline_yaml":"version: 1\nsteps:\n  - name: test\n    run: go test ./...\n","enabled":false}`
+	roles := service.NewProjectMembershipService(projects, repositorymemory.NewProjectMembershipRepository(projects, nil))
+	for _, mode := range []auth.Mode{auth.ModeDisabled, auth.ModeOIDC} {
+		h.SetAuthorization(mode, roles)
+		adminCtx := auth.WithAuthMethod(withTestUser(ctx, domain.User{ID: uuid.NewString(), GlobalRole: domain.GlobalRoleAdmin}), auth.MethodOIDC)
+		denied := httptest.NewRecorder()
+		h.CreateJob(denied, httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(createBody)).WithContext(adminCtx))
+		if denied.Code != missingRepositoryRes.Code || denied.Body.String() != missingRepositoryRes.Body.String() {
+			t.Fatalf("mode %v exposed whether repository exists: %d %s", mode, denied.Code, denied.Body)
+		}
+	}
+	h.SetAuthorization(auth.ModeDisabled, nil)
+	if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: projectID, ConnectionID: connection.Connection.ID, CreatedAt: time.Now()}); grantErr != nil {
+		t.Fatal(grantErr)
+	}
 	createReq := httptest.NewRequest(http.MethodPost, "/jobs", bytes.NewBufferString(createBody))
 	createRes := httptest.NewRecorder()
 	h.CreateJob(createRes, createReq)
@@ -435,7 +468,7 @@ func TestJobHandler_RegisteredRepositoryAssignmentAndResponses(t *testing.T) {
 		t.Fatalf("expected replace-with-url conflict status %d, got %d body=%s", http.StatusBadRequest, replaceRes.Code, replaceRes.Body.String())
 	}
 
-	restoreReq := addURLParam(httptest.NewRequest(http.MethodPut, "/jobs/"+jobID, bytes.NewBufferString(`{"repository_id":"repo-1"}`)), "jobID", jobID)
+	restoreReq := addURLParam(httptest.NewRequest(http.MethodPut, "/jobs/"+jobID, strings.NewReader(`{"repository_id":"`+registration.ID+`"}`)), "jobID", jobID)
 	restoreRes := httptest.NewRecorder()
 	h.UpdateJob(restoreRes, restoreReq)
 	if restoreRes.Code != http.StatusOK {
@@ -458,7 +491,7 @@ func TestJobHandler_RegisteredRepositoryAssignmentAndResponses(t *testing.T) {
 	}
 
 	unmappedJob, err := jobSvc.CreateJob(ctx, service.CreateJobInput{
-		ProjectID:     "project-1",
+		ProjectID:     projectID,
 		Name:          "manual-job",
 		RepositoryURL: "https://github.com/example/original.git",
 		DefaultRef:    "main",

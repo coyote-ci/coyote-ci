@@ -111,11 +111,9 @@ func TestEventHandler_IngestGitHubWebhook_IdempotentDuplicateNoSecondBuild(t *te
 	if err != nil {
 		t.Fatalf("create job failed: %v", err)
 	}
-	input.Name = "staging"
-	input.RepositoryID = "repo-1"
-	input.RepositoryURL = ""
-	input.PushEnabled = boolPtr(false)
-	if _, createErr := jobSvc.CreateJob(t.Context(), input); createErr != nil {
+	staging := job
+	staging.ID, staging.Name, staging.RepositoryID, staging.PushEnabled = "", "staging", strPtr("repo-1"), false
+	if _, createErr := jobRepo.Create(t.Context(), staging); createErr != nil {
 		t.Fatal(createErr)
 	}
 	baseline, err := buildRepo.List(t.Context())
@@ -154,7 +152,8 @@ func TestEventHandler_IngestGitHubWebhook_IdempotentDuplicateNoSecondBuild(t *te
 	if data := deliver("before-binding", map[string]string{"outcome": "no_eligible_jobs", "eligible_jobs": "0", "matched_jobs": "0", "created_builds": "0"}); data["matched_jobs"] != float64(0) || data["created_builds"] != float64(0) {
 		t.Fatalf("URL-only job or push-disabled sibling matched: %v", data)
 	}
-	if _, updateErr := jobSvc.UpdateJob(t.Context(), job.ID, service.UpdateJobInput{RepositoryIDSet: true, RepositoryID: strPtr("repo-1")}); updateErr != nil {
+	job.RepositoryID = strPtr("repo-1")
+	if _, updateErr := jobRepo.Update(t.Context(), job); updateErr != nil {
 		t.Fatal(updateErr)
 	}
 	if data := deliver("delivery-1", map[string]string{"outcome": "builds_queued", "eligible_jobs": "1", "matched_jobs": "1", "created_builds": "1"}); data["matched_jobs"] != float64(1) || data["created_builds"] != float64(1) {
@@ -210,15 +209,16 @@ func TestEventHandler_IngestGitHubWebhook_PullRequestQueuesEnabledJobAndDeduplic
 	webhookSvc := webhooksvc.NewDeliveryIngressService(deliveryRepo, jobSvc)
 	h := newTestGitHubEventHandler(jobSvc, webhookSvc, observability.NewNoopWebhookIngressMetrics(), "secret")
 
-	_, err := jobSvc.CreateJob(context.Background(), service.CreateJobInput{
+	_, err := jobRepo.Create(t.Context(), domain.Job{
 		ProjectID:          "project-1",
 		Name:               "pull-request-ci",
-		RepositoryID:       "repo-1",
+		RepositoryID:       strPtr("repo-1"),
+		RepositoryURL:      "https://github.com/example/backend.git",
 		DefaultRef:         "main",
-		PullRequestEnabled: boolPtr(true),
+		PullRequestEnabled: true,
 		PushBranch:         strPtr("main"),
 		PipelineYAML:       "version: 1\nsteps:\n  - name: test\n    run: go test ./...\n",
-		Enabled:            boolPtr(true),
+		Enabled:            true,
 	})
 	if err != nil {
 		t.Fatalf("create pull-request job failed: %v", err)
@@ -254,8 +254,8 @@ func TestEventHandler_IngestGitHubWebhook_PullRequestQueuesEnabledJobAndDeduplic
 	if listErr != nil {
 		t.Fatalf("list builds failed: %v", listErr)
 	}
-	if len(builds) != 2 {
-		t.Fatalf("expected one initial build plus one queued pull-request build, got %d", len(builds))
+	if len(builds) != 1 {
+		t.Fatalf("expected one queued pull-request build, got %d", len(builds))
 	}
 	build := builds[0]
 	if build.CommitSHA == nil || *build.CommitSHA != "head-sha" || build.SourceSHA == nil || *build.SourceSHA != "head-sha" {

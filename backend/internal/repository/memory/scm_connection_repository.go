@@ -78,6 +78,23 @@ func (r *SCMConnectionRepository) HasProjectGrant(ctx context.Context, projectID
 	return err == nil, err
 }
 
+func (r *SCMConnectionRepository) withSCMProjectAccess(ctx context.Context, projectID string, identity domain.RepositoryIdentitySnapshot, persist func() error) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if identity.Validate() != nil || !r.connections[identity.SCMConnectionID].Enabled {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	if _, granted := r.projectGrants[[2]string{projectID, identity.SCMConnectionID}]; !granted {
+		return repository.ErrSCMProjectAccessDenied
+	}
+	if err := r.checkGrantProject(ctx, projectID); errors.Is(err, repository.ErrProjectNotFound) {
+		return repository.ErrSCMProjectAccessDenied
+	} else if err != nil {
+		return err
+	}
+	return persist()
+}
+
 func (r *SCMConnectionRepository) GrantProjectAudited(ctx context.Context, grant domain.SCMProjectConnectionGrant) (domain.SCMProjectConnectionGrant, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

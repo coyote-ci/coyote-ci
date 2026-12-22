@@ -296,16 +296,35 @@ func TestJobService_CreateJobDisabledSkipsInitialBuild(t *testing.T) {
 }
 
 func TestJobService_CreateAndUpdateWithRegisteredRepository(t *testing.T) {
-	ctx := context.Background()
+	ctx := domain.WithAuditActor(t.Context(), domain.AuditActor{Origin: domain.AuditOriginAuthDisabled, RequestID: uuid.NewString()})
 	jobRepo := memory.NewJobRepository()
 	buildRepo := memory.NewBuildRepository()
 	registeredRepo := memory.NewSCMRepositoryRegistrationRepository()
+	projects := memory.NewProjectRepository(jobRepo)
+	projectID, otherProjectID := uuid.NewString(), uuid.NewString()
+	for _, id := range []string{projectID, otherProjectID} {
+		if _, projectErr := projects.Create(ctx, domain.Project{ID: id, Slug: id}); projectErr != nil {
+			t.Fatal(projectErr)
+		}
+	}
+	connections := memory.NewSCMConnectionRepository().WithGrantProjects(projects)
+	admin := NewSCMAdminService(connections, registeredRepo)
+	first := createSCMInstallationConnection(t, admin, "first", "100")
+	second := createSCMInstallationConnection(t, admin, "second", "200")
+	queued := memory.NewQueuedPlanRepository(buildRepo, memory.NewExecutionJobRepository(), memory.NewExecutionJobOutputRepository())
+	jobRepo.WithSCMBindings(connections, registeredRepo, queued)
 	buildService := buildsvc.NewBuildService(buildRepo, nil, nil)
-	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo)
+	jobService := NewJobService(jobRepo, buildService).WithSCMRepositoryRegistrationRepository(registeredRepo).WithSCMProjectAccess(connections)
+	grant := func(connectionID string) {
+		t.Helper()
+		if _, _, grantErr := connections.GrantProjectAudited(ctx, domain.SCMProjectConnectionGrant{ProjectID: projectID, ConnectionID: connectionID, CreatedAt: time.Now().UTC()}); grantErr != nil {
+			t.Fatal(grantErr)
+		}
+	}
 
 	active, createErr := registeredRepo.Create(ctx, domain.SCMRepositoryRegistration{
-		ID:                   "repo-1",
-		ConnectionID:         "connection-1",
+		ID:                   uuid.NewString(),
+		ConnectionID:         first.Connection.ID,
 		ProviderRepositoryID: "1001",
 		Owner:                "octo",
 		Name:                 "widgets",
@@ -319,9 +338,9 @@ func TestJobService_CreateAndUpdateWithRegisteredRepository(t *testing.T) {
 	if createErr != nil {
 		t.Fatalf("create registered repository failed: %v", createErr)
 	}
-	_, createErr = registeredRepo.Create(ctx, domain.SCMRepositoryRegistration{
-		ID:                   "repo-disabled",
-		ConnectionID:         "connection-1",
+	disabled, createErr := registeredRepo.Create(ctx, domain.SCMRepositoryRegistration{
+		ID:                   uuid.NewString(),
+		ConnectionID:         first.Connection.ID,
 		ProviderRepositoryID: "1002",
 		Owner:                "octo",
 		Name:                 "disabled",
@@ -336,9 +355,25 @@ func TestJobService_CreateAndUpdateWithRegisteredRepository(t *testing.T) {
 	if createErr != nil {
 		t.Fatalf("create disabled registered repository failed: %v", createErr)
 	}
+	createBinding := CreateJobInput{ProjectID: projectID, Name: "grant-required", RepositoryID: active.ID, DefaultRef: "main", Enabled: boolPtr(false), PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: echo ok\n"}
+	if _, denied := jobService.CreateJob(ctx, createBinding); !errors.Is(denied, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("disabled job without grant: %v", denied)
+	}
+	grant(first.Connection.ID)
+	otherProject := createBinding
+	otherProject.ProjectID, otherProject.Enabled, otherProject.PipelineYAML = otherProjectID, boolPtr(true), ""
+	otherProject.PipelinePath = ".coyote/pipeline.yml"
+	if _, denied := jobService.CreateJob(ctx, otherProject); !errors.Is(denied, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("grant from another project must not reach repository planning: %v", denied)
+	}
+	initial := createBinding
+	initial.Enabled = boolPtr(true)
+	if _, initialErr := jobService.CreateJob(ctx, initial); initialErr != nil {
+		t.Fatalf("create registered job and initial plan: %v", initialErr)
+	}
 
 	mappedJob, err := jobService.CreateJob(ctx, CreateJobInput{
-		ProjectID:    "project-1",
+		ProjectID:    projectID,
 		Name:         "backend-ci",
 		RepositoryID: active.ID,
 		DefaultRef:   "main",
@@ -398,7 +433,7 @@ func TestJobService_CreateAndUpdateWithRegisteredRepository(t *testing.T) {
 	}
 
 	unmappedJob, err := jobService.CreateJob(ctx, CreateJobInput{
-		ProjectID:     "project-1",
+		ProjectID:     projectID,
 		Name:          "manual-job",
 		RepositoryURL: "https://github.com/example/original.git",
 		DefaultRef:    "main",
@@ -418,7 +453,7 @@ func TestJobService_CreateAndUpdateWithRegisteredRepository(t *testing.T) {
 	}
 
 	jobForSet, err := jobService.CreateJob(ctx, CreateJobInput{
-		ProjectID:     "project-1",
+		ProjectID:     projectID,
 		Name:          "set-job",
 		RepositoryURL: "https://github.com/example/before-set.git",
 		DefaultRef:    "main",
@@ -455,41 +490,76 @@ func TestJobService_CreateAndUpdateWithRegisteredRepository(t *testing.T) {
 	}
 
 	_, createJobErr := jobService.CreateJob(ctx, CreateJobInput{
-		ProjectID:    "project-1",
+		ProjectID:    projectID,
 		Name:         "disabled-repo-job",
-		RepositoryID: "repo-disabled",
+		RepositoryID: disabled.ID,
 		DefaultRef:   "main",
 		PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: go test ./...\n",
 		Enabled:      boolPtr(false),
 	})
-	if !errors.Is(createJobErr, ErrJobRegisteredRepositoryDisabled) {
+	if !errors.Is(createJobErr, repository.ErrSCMProjectAccessDenied) {
 		t.Fatalf("expected disabled repository error, got %v", createJobErr)
 	}
 
 	_, createJobErr = jobService.CreateJob(ctx, CreateJobInput{
-		ProjectID:    "project-1",
+		ProjectID:    projectID,
 		Name:         "missing-repo-job",
-		RepositoryID: "missing",
+		RepositoryID: uuid.NewString(),
 		DefaultRef:   "main",
 		PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: go test ./...\n",
 		Enabled:      boolPtr(false),
 	})
-	if !errors.Is(createJobErr, repository.ErrSCMRepositoryRegistrationNotFound) {
+	if !errors.Is(createJobErr, repository.ErrSCMProjectAccessDenied) {
 		t.Fatalf("expected missing repository error, got %v", createJobErr)
 	}
 
 	withoutRepositoryStore := NewJobService(memory.NewJobRepository(), buildsvc.NewBuildService(memory.NewBuildRepository(), nil, nil))
 	_, createJobErr = withoutRepositoryStore.CreateJob(ctx, CreateJobInput{
-		ProjectID:    "project-1",
+		ProjectID:    projectID,
 		Name:         "unconfigured-repo-store-job",
 		RepositoryID: active.ID,
 		DefaultRef:   "main",
 		PipelineYAML: "version: 1\nsteps:\n  - name: test\n    run: go test ./...\n",
 		Enabled:      boolPtr(false),
 	})
-	if !errors.Is(createJobErr, repository.ErrSCMRepositoryRegistrationNotFound) {
+	if createJobErr == nil || errors.Is(createJobErr, repository.ErrSCMProjectAccessDenied) {
 		t.Fatalf("expected missing repository store error, got %v", createJobErr)
 	}
+	register := func(connectionID, providerID string) string {
+		t.Helper()
+		value := active
+		value.ID, value.ConnectionID, value.ProviderRepositoryID = uuid.NewString(), connectionID, providerID
+		if _, registerErr := registeredRepo.Create(ctx, value); registerErr != nil {
+			t.Fatal(registerErr)
+		}
+		return value.ID
+	}
+	sameConnection := register(first.Connection.ID, "1003")
+	differentConnection := register(second.Connection.ID, "2001")
+	relink := func(target string, want error) {
+		t.Helper()
+		if _, relinkErr := jobService.UpdateJob(ctx, jobForSet.ID, UpdateJobInput{RepositoryIDSet: true, RepositoryID: &target}); !errors.Is(relinkErr, want) {
+			t.Fatalf("relink to %s: got %v, want %v", target, relinkErr, want)
+		}
+	}
+	relink(sameConnection, nil)
+	relink(differentConnection, repository.ErrSCMProjectAccessDenied)
+	grant(second.Connection.ID)
+	relink(differentConnection, nil)
+	if revokeErr := connections.RevokeProjectAudited(ctx, projectID, second.Connection.ID, time.Now()); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	relink(differentConnection, nil)
+	if _, editErr := jobService.UpdateJob(ctx, jobForSet.ID, UpdateJobInput{Name: strPtr("still-editable")}); editErr != nil {
+		t.Fatal(editErr)
+	}
+	if _, unlinkErr := jobService.UpdateJob(ctx, jobForSet.ID, UpdateJobInput{RepositoryIDSet: true, RepositoryURL: &manualURL}); unlinkErr != nil {
+		t.Fatal(unlinkErr)
+	}
+	if _, disableErr := connections.SetEnabled(ctx, first.Connection.ID, false, time.Now()); disableErr != nil {
+		t.Fatal(disableErr)
+	}
+	relink(sameConnection, repository.ErrSCMProjectAccessDenied)
 }
 
 func TestJobService_GetRegisteredRepositoriesByIDs(t *testing.T) {

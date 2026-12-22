@@ -40,6 +40,11 @@ func SameExecutionSCMIdentity(first, second domain.Build) bool {
 	return first.ProjectID == second.ProjectID && firstIdentity == secondIdentity && firstRequired == secondRequired && firstErr == secondErr
 }
 
+type SCMProjectDiscoveryRepository interface {
+	AuthorizeProjectConnection(ctx context.Context, projectID, connectionID, expected string) (string, error)
+	ListProjectConnections(ctx context.Context, projectID string, limit int, offset int64) ([]domain.SCMConnection, error)
+}
+
 type SCMProjectConnectionGrantRepository interface {
 	ListProjectGrants(ctx context.Context, connectionID string) ([]domain.SCMProjectConnectionGrant, error)
 	HasProjectGrant(ctx context.Context, projectID, connectionID string) (bool, error)

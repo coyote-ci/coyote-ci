@@ -72,11 +72,18 @@ func insertJob(ctx context.Context, db projectQuerier, job domain.Job) (domain.J
 }
 
 func (r *JobRepository) CreateAudited(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan) (domain.Job, domain.Build, error) {
-	return r.createAudited(ctx, job, plan, nil)
+	return r.createAudited(ctx, job, plan, nil, "")
 }
 
 func (r *JobRepository) CreateAuthorizedSCMJob(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity domain.RepositoryIdentitySnapshot) (domain.Job, domain.Build, error) {
-	return r.createAudited(ctx, job, plan, &identity)
+	return r.createAudited(ctx, job, plan, &identity, "")
+}
+
+func (r *JobRepository) CreateFencedSCMJob(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity domain.RepositoryIdentitySnapshot, incarnation string) (domain.Job, domain.Build, error) {
+	if incarnation == "" {
+		return domain.Job{}, domain.Build{}, repository.ErrSCMProjectAccessDenied
+	}
+	return r.createAudited(ctx, job, plan, &identity, incarnation)
 }
 
 func (r *JobRepository) CreateAuthorizedSCMJobBuild(ctx context.Context, admission repository.SCMJobBuildAdmission, plan repository.InitialJobBuildPlan) (domain.Build, error) {
@@ -117,7 +124,7 @@ func lockSCMJobBuildBinding(ctx context.Context, tx *sql.Tx, admission repositor
 	return nil
 }
 
-func (r *JobRepository) createAudited(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity *domain.RepositoryIdentitySnapshot) (domain.Job, domain.Build, error) {
+func (r *JobRepository) createAudited(ctx context.Context, job domain.Job, plan *repository.InitialJobBuildPlan, identity *domain.RepositoryIdentitySnapshot, incarnation string) (domain.Job, domain.Build, error) {
 	type result struct {
 		job   domain.Job
 		build domain.Build
@@ -127,7 +134,13 @@ func (r *JobRepository) createAudited(ctx context.Context, job domain.Job, plan 
 			return result{}, identityErr
 		}
 		if identity != nil {
-			if grantErr := lockSCMProjectAccess(ctx, tx, job.ProjectID, *identity); grantErr != nil {
+			var grantErr error
+			if incarnation == "" {
+				grantErr = lockSCMProjectAccess(ctx, tx, job.ProjectID, *identity)
+			} else {
+				_, grantErr = lockProjectConnectionIncarnation(ctx, tx, job.ProjectID, identity.SCMConnectionID, incarnation)
+			}
+			if grantErr != nil {
 				return result{}, grantErr
 			}
 			cloneURL, authzErr := lockAuthorizedSCMRepository(ctx, tx, *identity)

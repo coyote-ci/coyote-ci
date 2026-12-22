@@ -1104,6 +1104,100 @@ func probeBaseURL(serverURL string, apiBaseURL string) string {
 	return serverURL + apiBaseURL
 }
 
+func TestSCMInstallationRepositoryDiscoveryAndVerification(t *testing.T) {
+	privateKey, _ := testRSAPrivateKeyPEM(t)
+	ctx := context.Background()
+	input := InstallationTokenRequest{AppRegistrationID: "app", AppID: "123", InstallationID: "42", APIBaseURL: "https://example.test/api/v3", PrivateKeyPEM: privateKey}
+	const repoJSON = `{"id":9007199254740993,"owner":{"login":"org"},"name":"repo","full_name":"org/repo","clone_url":"https://example.test/org/repo.git","html_url":"https://example.test/org/repo","private":true}`
+	var exchanges int
+	var listStatus int
+	var listBody string
+	var rejectScope bool
+	var cachedUnauthorized bool
+	client := NewClient(nil)
+	client.httpClient = stubHTTPDoer(func(req *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, repoJSON
+		switch req.URL.Path {
+		case "/api/v3/app/installations/42/access_tokens":
+			exchanges++
+			var scope struct {
+				IDs []int64 `json:"repository_ids"`
+			}
+			if decodeErr := json.NewDecoder(req.Body).Decode(&scope); decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
+			token := "list-token"
+			if exchanges > 2 {
+				if len(scope.IDs) != 1 || scope.IDs[0] != 9007199254740993 {
+					t.Fatalf("expected exact repository scope, got %v", scope.IDs)
+				}
+				token = "scoped-token"
+				if rejectScope {
+					status, body = http.StatusUnprocessableEntity, `{"message":"Repository not in installation"}`
+					break
+				}
+			} else if len(scope.IDs) != 0 {
+				t.Fatalf("list token is unexpectedly scoped: %v", scope.IDs)
+			}
+			status, body = http.StatusCreated, `{"token":"`+token+`","expires_at":"2099-01-01T00:00:00Z"}`
+		case "/api/v3/installation/repositories":
+			if req.URL.RawQuery != "page=2&per_page=1" || req.Header.Get("Authorization") != "Bearer list-token" {
+				t.Fatalf("unexpected list request: %s", req.URL)
+			}
+			body = `{"total_count":3,"repositories":[` + repoJSON + `]}`
+			if cachedUnauthorized {
+				cachedUnauthorized = false
+				status = http.StatusUnauthorized
+			} else if listStatus != 0 {
+				status, body = listStatus, `{"message":"sensitive upstream message"}`
+			} else if listBody != "" {
+				body = listBody
+			}
+		case "/api/v3/repositories/9007199254740993":
+			if rejectScope || req.Header.Get("Authorization") != "Bearer scoped-token" {
+				t.Fatal("exact lookup did not use the freshly scoped token")
+			}
+		default:
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for attempt := range 2 {
+		cachedUnauthorized = attempt == 1
+		items, more, err := client.ListInstallationRepositories(ctx, input, 2, 1)
+		if err != nil || !more || len(items) != 1 || !items[0].Private || items[0].ID != "9007199254740993" {
+			t.Fatalf("list: %+v %v %v", items, more, err)
+		}
+	}
+	listStatus = http.StatusTooManyRequests
+	if _, _, listErr := client.ListInstallationRepositories(ctx, input, 2, 1); !errors.Is(listErr, ErrRateLimited) {
+		t.Fatalf("rate limit: %v", listErr)
+	}
+	listStatus = 0
+	for _, malformed := range []string{`{"repositories":[]}`, `{"total_count":2,"repositories":[{}]}`} {
+		listBody = malformed
+		if items, more, listErr := client.ListInstallationRepositories(ctx, input, 2, 1); !errors.Is(listErr, ErrMalformedResponse) || items != nil || more {
+			t.Fatalf("malformed page: %+v %v %v", items, more, listErr)
+		}
+	}
+	listBody = `{"total_count":2,"repositories":[` + repoJSON + `]}`
+	if items, more, listErr := client.ListInstallationRepositories(ctx, input, 2, 1); listErr != nil || len(items) != 1 || more {
+		t.Fatalf("last page: %+v %v %v", items, more, listErr)
+	}
+	for range 2 {
+		if repo, verifyErr := client.VerifyInstallationRepository(ctx, input, "9007199254740993"); verifyErr != nil || repo.ID != "9007199254740993" {
+			t.Fatalf("verify: %+v %v", repo, verifyErr)
+		}
+	}
+	if exchanges != 4 {
+		t.Fatalf("want two list exchanges and one fresh exchange per verification; got %d", exchanges)
+	}
+	rejectScope = true
+	if _, verifyErr := client.VerifyInstallationRepository(ctx, input, "9007199254740993"); !errors.Is(verifyErr, ErrRepositoryInaccessible) || exchanges != 5 {
+		t.Fatalf("expected rejected scoped token with no fallback, got %v after %d exchanges", verifyErr, exchanges)
+	}
+}
+
 type stubHTTPDoer func(req *http.Request) (*http.Response, error)
 
 func (f stubHTTPDoer) Do(req *http.Request) (*http.Response, error) {

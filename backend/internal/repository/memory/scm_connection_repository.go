@@ -82,6 +82,45 @@ func (r *SCMConnectionRepository) HasProjectGrant(ctx context.Context, projectID
 	return err == nil, err
 }
 
+func (r *SCMConnectionRepository) ListProjectConnections(ctx context.Context, projectID string, limit int, offset int64) ([]domain.SCMConnection, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	items := make([]domain.SCMConnection, 0)
+	if err := r.checkGrantProject(ctx, projectID); errors.Is(err, repository.ErrProjectNotFound) {
+		return items, nil
+	} else if err != nil {
+		return nil, err
+	}
+	for key := range r.projectGrants {
+		connection := r.connections[key[1]]
+		if key[0] == projectID && connection.Enabled && connection.Provider == domain.SCMProviderGitHub {
+			items = append(items, connection)
+		}
+	}
+	sort.Slice(items, func(left, right int) bool { return items[left].ID < items[right].ID })
+	start := min(int64(len(items)), offset)
+	return items[start:min(int64(len(items)), start+int64(limit))], nil
+}
+
+func (r *SCMConnectionRepository) AuthorizeProjectConnection(ctx context.Context, projectID, connectionID, expected string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.projectConnectionIncarnationLocked(ctx, projectID, connectionID, expected)
+}
+
+func (r *SCMConnectionRepository) projectConnectionIncarnationLocked(ctx context.Context, projectID, connectionID, expected string) (string, error) {
+	incarnation := r.grantIncarnations[[2]string{projectID, connectionID}]
+	if !r.connections[connectionID].Enabled || incarnation == "" || (expected != "" && expected != incarnation) {
+		return "", repository.ErrSCMProjectAccessDenied
+	}
+	if err := r.checkGrantProject(ctx, projectID); errors.Is(err, repository.ErrProjectNotFound) {
+		return "", repository.ErrSCMProjectAccessDenied
+	} else if err != nil {
+		return "", err
+	}
+	return incarnation, nil
+}
+
 func (r *SCMConnectionRepository) withSCMProjectAccess(ctx context.Context, projectID string, identity domain.RepositoryIdentitySnapshot, persist func() error) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

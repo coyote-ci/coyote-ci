@@ -54,6 +54,7 @@ type Repository struct {
 	CloneURL      string
 	WebURL        string
 	DefaultBranch *string
+	Private       bool
 	Archived      bool
 	Disabled      bool
 }
@@ -80,6 +81,7 @@ type repositoryResponse struct {
 	CloneURL      string      `json:"clone_url"`
 	HTMLURL       string      `json:"html_url"`
 	DefaultBranch string      `json:"default_branch"`
+	Private       bool        `json:"private"`
 	Archived      bool        `json:"archived"`
 	Disabled      bool        `json:"disabled"`
 	Owner         struct {
@@ -325,6 +327,9 @@ func (c *Client) exchangeInstallationToken(ctx context.Context, input Installati
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusCreated {
+		if len(repositoryIDs) != 0 && resp.StatusCode == http.StatusUnprocessableEntity {
+			return InstallationToken{}, classifyGitHubRepositoryResponse(resp)
+		}
 		return InstallationToken{}, classifyGitHubResponse(resp)
 	}
 	var payload struct {
@@ -430,7 +435,7 @@ func classifyGitHubRepositoryResponse(resp *http.Response) error {
 	if resp.StatusCode == http.StatusUnauthorized {
 		return ErrAuthentication
 	}
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnprocessableEntity {
 		return ErrRepositoryInaccessible
 	}
 	if resp.StatusCode >= http.StatusInternalServerError {
@@ -479,6 +484,69 @@ func installationIDString(value int64) string {
 
 func decodeGitHubJSON(body io.Reader, maxBytes int64, target any) error {
 	return json.NewDecoder(io.LimitReader(body, maxBytes)).Decode(target)
+}
+
+func (c *Client) VerifyInstallationRepository(ctx context.Context, input InstallationTokenRequest, repositoryID string) (Repository, error) {
+	input.RepositoryIDs = []string{repositoryID}
+	token, err := c.exchangeInstallationToken(ctx, input)
+	if err != nil {
+		return Repository{}, err
+	}
+	return c.GetRepositoryByIDWithToken(ctx, input.APIBaseURL, token, repositoryID)
+}
+
+func (c *Client) ListInstallationRepositories(ctx context.Context, input InstallationTokenRequest, page, perPage int) ([]Repository, bool, error) {
+	token, fromCache, err := c.getInstallationToken(ctx, input)
+	if err != nil {
+		return nil, false, err
+	}
+	items, more, err := c.listInstallationRepositories(ctx, input.APIBaseURL, token, page, perPage)
+	if err == ErrAuthentication && fromCache {
+		c.invalidateCachedToken(input, token)
+		refreshed, refreshErr := c.GetInstallationToken(ctx, input)
+		if refreshErr != nil {
+			return nil, false, refreshErr
+		}
+		return c.listInstallationRepositories(ctx, input.APIBaseURL, refreshed, page, perPage)
+	}
+	return items, more, err
+}
+
+func (c *Client) listInstallationRepositories(ctx context.Context, apiBaseURL string, token InstallationToken, page, perPage int) ([]Repository, bool, error) {
+	query := url.Values{"page": {strconv.Itoa(page)}, "per_page": {strconv.Itoa(perPage)}}
+	endpoint := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/") + "/installation/repositories?" + query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	setGitHubHeaders(req, token.Value)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return nil, false, ErrProviderUnavailable
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, classifyGitHubRepositoryResponse(resp)
+	}
+	var payload struct {
+		TotalCount   *int64               `json:"total_count"`
+		Repositories []repositoryResponse `json:"repositories"`
+	}
+	if decodeErr := decodeGitHubJSON(resp.Body, 4<<20, &payload); decodeErr != nil || payload.TotalCount == nil || *payload.TotalCount < 0 || payload.Repositories == nil || len(payload.Repositories) > perPage {
+		return nil, false, ErrMalformedResponse
+	}
+	items := make([]Repository, 0, len(payload.Repositories))
+	for _, raw := range payload.Repositories {
+		item, mapErr := mapRepositoryResponse(raw)
+		if mapErr != nil {
+			return nil, false, mapErr
+		}
+		items = append(items, item)
+	}
+	return items, len(items) != 0 && int64(page)*int64(perPage) < *payload.TotalCount, nil
 }
 
 func (c *Client) GetRepositoryByIDWithToken(ctx context.Context, apiBaseURL string, token InstallationToken, repositoryID string) (Repository, error) {
@@ -537,6 +605,7 @@ func mapRepositoryResponse(payload repositoryResponse) (Repository, error) {
 		CloneURL:      cloneURL,
 		WebURL:        webURL,
 		DefaultBranch: defaultBranch,
+		Private:       payload.Private,
 		Archived:      payload.Archived,
 		Disabled:      payload.Disabled,
 	}, nil

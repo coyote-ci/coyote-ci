@@ -1,5 +1,43 @@
 package api
 
+type SCMJobRepositorySelector struct {
+	ConnectionID         string `json:"connection_id" binding:"required"`
+	ProviderRepositoryID string `json:"provider_repository_id" binding:"required"`
+}
+
+type SCMDiscoveryConnection struct {
+	ConnectionID string `json:"connection_id"`
+	DisplayName  string `json:"display_name"`
+	Provider     string `json:"provider"`
+	WebBaseURL   string `json:"web_base_url"`
+}
+
+type SCMDiscoveryRepository struct {
+	ConnectionID         string  `json:"connection_id"`
+	ProviderRepositoryID string  `json:"provider_repository_id"`
+	Owner                string  `json:"owner"`
+	Name                 string  `json:"name"`
+	FullName             string  `json:"full_name"`
+	WebURL               string  `json:"web_url"`
+	DefaultBranch        *string `json:"default_branch"`
+	Private              bool    `json:"private"`
+	Archived             bool    `json:"archived"`
+	Disabled             bool    `json:"disabled"`
+}
+
+type SCMDiscoveryPage[T any] struct {
+	Items    []T  `json:"items"`
+	NextPage *int `json:"next_page"`
+}
+
+type SCMDiscoveryConnectionsEnvelope struct {
+	Data SCMDiscoveryPage[SCMDiscoveryConnection] `json:"data"`
+}
+
+type SCMDiscoveryRepositoriesEnvelope struct {
+	Data SCMDiscoveryPage[SCMDiscoveryRepository] `json:"data"`
+}
+
 type SCMProjectConnectionGrantResponse struct {
 	ProjectID    string `json:"project_id" format:"uuid"`
 	ConnectionID string `json:"connection_id" format:"uuid"`

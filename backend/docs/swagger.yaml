@@ -1078,6 +1078,8 @@ definitions:
         type: string
       repository_url:
         type: string
+      scm_repository:
+        $ref: '#/definitions/api.SCMJobRepositorySelector'
       tag_allowlist:
         items:
           type: string
@@ -2276,6 +2278,78 @@ definitions:
         type: string
       web_base_url:
         type: string
+    type: object
+  api.SCMDiscoveryConnection:
+    properties:
+      connection_id:
+        type: string
+      display_name:
+        type: string
+      provider:
+        type: string
+      web_base_url:
+        type: string
+    type: object
+  api.SCMDiscoveryConnectionsEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.SCMDiscoveryPage-api_SCMDiscoveryConnection'
+    type: object
+  api.SCMDiscoveryPage-api_SCMDiscoveryConnection:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/api.SCMDiscoveryConnection'
+        type: array
+      next_page:
+        type: integer
+    type: object
+  api.SCMDiscoveryPage-api_SCMDiscoveryRepository:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/api.SCMDiscoveryRepository'
+        type: array
+      next_page:
+        type: integer
+    type: object
+  api.SCMDiscoveryRepositoriesEnvelope:
+    properties:
+      data:
+        $ref: '#/definitions/api.SCMDiscoveryPage-api_SCMDiscoveryRepository'
+    type: object
+  api.SCMDiscoveryRepository:
+    properties:
+      archived:
+        type: boolean
+      connection_id:
+        type: string
+      default_branch:
+        type: string
+      disabled:
+        type: boolean
+      full_name:
+        type: string
+      name:
+        type: string
+      owner:
+        type: string
+      private:
+        type: boolean
+      provider_repository_id:
+        type: string
+      web_url:
+        type: string
+    type: object
+  api.SCMJobRepositorySelector:
+    properties:
+      connection_id:
+        type: string
+      provider_repository_id:
+        type: string
+    required:
+    - connection_id
+    - provider_repository_id
     type: object
   api.SCMProjectConnectionGrantEnvelope:
     properties:
@@ -5579,7 +5653,8 @@ paths:
     post:
       consumes:
       - application/json
-      description: Creates a new job and queues an initial build by default.
+      description: Creates a new job and queues an initial build by default. Supply
+        exactly one of repository_id, repository_url, or scm_repository.
       parameters:
       - description: Job create request
         in: body
@@ -5602,8 +5677,20 @@ paths:
           description: Forbidden
           schema:
             $ref: '#/definitions/api.ErrorResponse'
+        "429":
+          description: Too Many Requests
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
         "500":
           description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
           schema:
             $ref: '#/definitions/api.ErrorResponse'
       summary: Create job
@@ -6903,6 +6990,117 @@ paths:
       summary: Add or replace project member
       tags:
       - project-memberships
+  /projects/{id}/scm/connections:
+    get:
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - default: 1
+        description: Page
+        in: query
+        minimum: 1
+        name: page
+        type: integer
+      - default: 30
+        description: Page size
+        in: query
+        maximum: 100
+        minimum: 1
+        name: per_page
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.SCMDiscoveryConnectionsEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List a project's granted SCM connections
+      tags:
+      - projects
+  /projects/{id}/scm/connections/{connectionID}/repositories:
+    get:
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: SCM connection ID
+        in: path
+        name: connectionID
+        required: true
+        type: string
+      - default: 1
+        description: Page
+        in: query
+        minimum: 1
+        name: page
+        type: integer
+      - default: 30
+        description: Page size
+        in: query
+        maximum: 100
+        minimum: 1
+        name: per_page
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.SCMDiscoveryRepositoriesEnvelope'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "429":
+          description: Too Many Requests
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: List repositories accessible to a project's granted SCM connection
+      tags:
+      - projects
   /public/projects:
     get:
       description: Lists projects explicitly marked public.

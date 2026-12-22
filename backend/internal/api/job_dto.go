@@ -12,6 +12,7 @@ type CreateJobRequest struct {
 	Priority           *int                                `json:"priority,omitempty"`
 	RepositoryID       string                              `json:"repository_id,omitempty"`
 	RepositoryURL      string                              `json:"repository_url,omitempty"`
+	SCMRepository      *SCMJobRepositorySelector           `json:"scm_repository,omitempty"`
 	DefaultRef         string                              `json:"default_ref,omitempty"`
 	DefaultCommitSHA   string                              `json:"default_commit_sha,omitempty"`
 	PushEnabled        *bool                               `json:"push_enabled,omitempty"`

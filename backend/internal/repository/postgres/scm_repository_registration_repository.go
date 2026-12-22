@@ -30,7 +30,23 @@ func (r *SCMRepositoryRegistrationRepository) Create(ctx context.Context, regist
 	if !r.requireAudit {
 		return insertSCMRepository(ctx, r.db, registration)
 	}
+	return r.createAudited(ctx, registration, "", "")
+}
+
+func (r *SCMRepositoryRegistrationRepository) CreateProjectRegistration(ctx context.Context, registration domain.SCMRepositoryRegistration, projectID, incarnation string) (domain.SCMRepositoryRegistration, error) {
+	if incarnation == "" {
+		return domain.SCMRepositoryRegistration{}, repository.ErrSCMProjectAccessDenied
+	}
+	return r.createAudited(ctx, registration, projectID, incarnation)
+}
+
+func (r *SCMRepositoryRegistrationRepository) createAudited(ctx context.Context, registration domain.SCMRepositoryRegistration, projectID, incarnation string) (domain.SCMRepositoryRegistration, error) {
 	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.SCMRepositoryRegistration, error) {
+		if incarnation != "" {
+			if _, grantErr := lockProjectConnectionIncarnation(ctx, tx, projectID, registration.ConnectionID, incarnation); grantErr != nil {
+				return domain.SCMRepositoryRegistration{}, grantErr
+			}
+		}
 		created, err := insertSCMRepository(ctx, tx, registration)
 		if err != nil {
 			return domain.SCMRepositoryRegistration{}, err
@@ -282,7 +298,7 @@ func isSCMRepositoryRegistrationUniqueViolation(err error, constraint string) bo
 	if !errors.As(err, &pgErr) {
 		return false
 	}
-	return pgErr.Code == "23505" && pgErr.ConstraintName == constraint
+	return pgErr.Code == "23505" && (pgErr.ConstraintName == constraint || pgErr.ConstraintName == constraint[:min(len(constraint), 63)])
 }
 
 func uniqueSCMRepositoryRegistrationIDs(ids []string) []string {

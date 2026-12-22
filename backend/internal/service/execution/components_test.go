@@ -15,12 +15,21 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 )
 
+type executionContextBuildRepository struct {
+	*memoryrepo.BuildRepository
+	build domain.Build
+}
+
+func (repo executionContextBuildRepository) GetByID(context.Context, string) (domain.Build, error) {
+	return repo.build, nil
+}
+
 func TestStepExecutionContextBuilder_BindsPersistedJobAsExecutionPlan(t *testing.T) {
 	ctx := context.Background()
 	buildRepo := memoryrepo.NewBuildRepository()
 	executionJobRepo := memoryrepo.NewExecutionJobRepository()
 
-	build, createErr := buildRepo.CreateQueuedBuild(ctx, domain.Build{ID: "build-1"}, []domain.BuildStep{{
+	build, createErr := buildRepo.CreateQueuedBuild(ctx, domain.Build{ID: "build-1", ProjectID: "owning-project"}, []domain.BuildStep{{
 		ID:        "step-1",
 		StepIndex: 0,
 		Name:      "test",
@@ -30,6 +39,9 @@ func TestStepExecutionContextBuilder_BindsPersistedJobAsExecutionPlan(t *testing
 	if createErr != nil {
 		t.Fatalf("create queued build: %v", createErr)
 	}
+	registration, connection, provider := "registered", "connection", "123"
+	build.SourceMode = domain.BuildSourceRegisteredSCM
+	build.RegisteredRepositoryID, build.SCMConnectionID, build.ProviderRepositoryID = &registration, &connection, &provider
 
 	claimToken := "claim-token"
 	timeoutSeconds := 90
@@ -59,7 +71,7 @@ func TestStepExecutionContextBuilder_BindsPersistedJobAsExecutionPlan(t *testing
 
 	logSink := &recordingLogSink{}
 	builder := NewStepExecutionContextBuilder(StepExecutionContextBuilderDeps{
-		BuildRepo:        buildRepo,
+		BuildRepo:        executionContextBuildRepository{BuildRepository: buildRepo, build: build},
 		ExecutionJobRepo: executionJobRepo,
 		ResolveExecutionImage: func(domain.Build) string {
 			return "fallback:latest"
@@ -95,6 +107,10 @@ func TestStepExecutionContextBuilder_BindsPersistedJobAsExecutionPlan(t *testing
 	}
 	if executionContext.BuildSource.Ref != "main" || executionContext.BuildSource.CommitSHA != "abc123" || !executionContext.BuildSource.HasSource {
 		t.Fatalf("expected source from persisted job, got %+v", executionContext.BuildSource)
+	}
+	if executionContext.BuildSource.ProjectID != build.ProjectID || executionContext.BuildSource.RepositoryIdentity == nil ||
+		*executionContext.BuildSource.RepositoryIdentity != (domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: registration, SCMConnectionID: connection, ProviderRepositoryID: provider}) {
+		t.Fatalf("expected SCM authorization identity from persisted build, got %+v", executionContext.BuildSource)
 	}
 	if executionContext.Step == nil || executionContext.Step.ID != "step-1" {
 		t.Fatalf("expected selected step, got %+v", executionContext.Step)
@@ -351,7 +367,7 @@ func TestExecutionLogManager_PersistRunnerChunk_NoAppenderAndApplyBufferedErrors
 func TestSourceSpecFromBuild_PrefersSnapshotAndFallsBackToLegacyFields(t *testing.T) {
 	sourceRef := " main "
 	sourceCommit := " abc123 "
-	fromSource := sourceSpecFromBuild(domain.Build{Source: &domain.SourceSpec{
+	fromSource := SourceSpecFromBuild(domain.Build{Source: &domain.SourceSpec{
 		RepositoryURL: " https://github.com/acme/repo.git ",
 		Ref:           &sourceRef,
 		CommitSHA:     &sourceCommit,
@@ -363,12 +379,12 @@ func TestSourceSpecFromBuild_PrefersSnapshotAndFallsBackToLegacyFields(t *testin
 	legacyRepo := " https://github.com/acme/legacy.git "
 	legacyRef := " release "
 	legacyCommit := " def456 "
-	fromLegacy := sourceSpecFromBuild(domain.Build{RepoURL: &legacyRepo, Ref: &legacyRef, CommitSHA: &legacyCommit})
+	fromLegacy := SourceSpecFromBuild(domain.Build{RepoURL: &legacyRepo, Ref: &legacyRef, CommitSHA: &legacyCommit})
 	if !fromLegacy.HasSource || fromLegacy.RepositoryURL != "https://github.com/acme/legacy.git" || fromLegacy.Ref != "release" || fromLegacy.CommitSHA != "def456" {
 		t.Fatalf("unexpected legacy source result: %+v", fromLegacy)
 	}
 
-	withoutSource := sourceSpecFromBuild(domain.Build{})
+	withoutSource := SourceSpecFromBuild(domain.Build{})
 	if withoutSource.HasSource || withoutSource.RepositoryURL != "" || withoutSource.Ref != "" || withoutSource.CommitSHA != "" {
 		t.Fatalf("unexpected empty source result: %+v", withoutSource)
 	}

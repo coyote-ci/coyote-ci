@@ -60,6 +60,48 @@ func (fixture executionGrantFixture) revoke() error {
 	return fixture.connections.RevokeProjectAudited(fixture.ctx, fixture.project, fixture.connection, time.Now().UTC())
 }
 
+func TestSCMRuntimeAuthorizationIncarnationPostgres(t *testing.T) {
+	fixture := newExecutionGrantFixture(t)
+	build, _, _ := fixture.work(t, domain.BuildStatusQueued, domain.BuildSourceRegisteredSCM, 1)
+	identity, _, err := repository.ExecutionSCMIdentity(build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incarnation, err := fixture.connections.AuthorizeSCMRuntime(fixture.ctx, build.ProjectID, identity, "")
+	if err != nil || incarnation == "" {
+		t.Fatalf("initial authorization: %q, %v", incarnation, err)
+	}
+	if revokeErr := fixture.revoke(); revokeErr != nil {
+		t.Fatal(revokeErr)
+	}
+	if _, deniedErr := fixture.connections.AuthorizeSCMRuntime(fixture.ctx, build.ProjectID, identity, incarnation); !errors.Is(deniedErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("revoked authorization: %v", deniedErr)
+	}
+	fixture.grant(t)
+	if _, deniedErr := fixture.connections.AuthorizeSCMRuntime(fixture.ctx, build.ProjectID, identity, incarnation); !errors.Is(deniedErr, repository.ErrSCMProjectAccessDenied) {
+		t.Fatalf("replaced authorization: %v", deniedErr)
+	}
+	if current, currentErr := fixture.connections.AuthorizeSCMRuntime(fixture.ctx, build.ProjectID, identity, ""); currentErr != nil || current == "" || current == incarnation {
+		t.Fatalf("replacement authorization: %q, %v", current, currentErr)
+	}
+	assertDenied := func(projectID string, snapshot domain.RepositoryIdentitySnapshot) {
+		t.Helper()
+		if _, deniedErr := fixture.connections.AuthorizeSCMRuntime(fixture.ctx, projectID, snapshot, ""); !errors.Is(deniedErr, repository.ErrSCMProjectAccessDenied) {
+			t.Fatalf("expected denial, got %v", deniedErr)
+		}
+	}
+	assertDenied(uuid.NewString(), identity)
+	assertDenied(build.ProjectID, domain.RepositoryIdentitySnapshot{})
+	mismatch := identity
+	mismatch.ProviderRepositoryID = "other"
+	assertDenied(build.ProjectID, mismatch)
+	fixture.exec(t, `UPDATE scm_registered_repositories SET disabled=true WHERE id=$1`, identity.RegisteredRepositoryID)
+	assertDenied(build.ProjectID, identity)
+	fixture.exec(t, `UPDATE scm_registered_repositories SET disabled=false WHERE id=$1`, identity.RegisteredRepositoryID)
+	fixture.exec(t, `UPDATE scm_connections SET enabled=false WHERE id=$1`, identity.SCMConnectionID)
+	assertDenied(build.ProjectID, identity)
+}
+
 func (fixture executionGrantFixture) work(t *testing.T, status domain.BuildStatus, mode domain.BuildSourceMode, priority int) (domain.Build, string, string) {
 	t.Helper()
 	buildID, stepID, jobID := uuid.NewString(), uuid.NewString(), uuid.NewString()

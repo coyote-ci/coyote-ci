@@ -24,6 +24,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	repositorymemory "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	repositorypostgres "github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	dockerrunner "github.com/coyote-ci/coyote-ci/backend/internal/runner/docker"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner/inprocess"
@@ -415,7 +416,7 @@ func TestDefaultWorkerID_FallsBackWhenHostnameFails(t *testing.T) {
 }
 
 func TestNewRepositoryAwareCheckoutResolver(t *testing.T) {
-	resolver, err := newRepositoryAwareCheckoutResolver(repositorymemory.NewSCMConnectionRepository(), repositorymemory.NewSCMRepositoryRegistrationRepository())
+	resolver, err := newRepositoryAwareCheckoutResolver(repositorypostgres.NewSCMConnectionRepository(nil), repositorymemory.NewSCMRepositoryRegistrationRepository())
 	if err != nil || resolver == nil {
 		t.Fatalf("expected configured checkout resolver, resolver=%v err=%v", resolver, err)
 	}

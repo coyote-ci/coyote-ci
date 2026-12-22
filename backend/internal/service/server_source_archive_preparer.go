@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 	"github.com/coyote-ci/coyote-ci/backend/internal/source"
 	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
@@ -27,6 +28,10 @@ func NewServerSourceArchivePreparer(resolver source.WorkspaceSourceResolver, che
 }
 
 func (p *ServerSourceArchivePreparer) OpenSourceArchive(ctx context.Context, build domain.Build, job domain.ExecutionJob, spec domain.ExecutionJobSpec) (WorkspacePreparePayload, error) {
+	identity, registered, err := repository.ExecutionSCMIdentity(build)
+	if err != nil {
+		return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, err)
+	}
 	checkoutRoot, err := os.MkdirTemp("", "coyote-source-prepare-*")
 	if err != nil {
 		return WorkspacePreparePayload{}, err
@@ -37,23 +42,14 @@ func (p *ServerSourceArchivePreparer) OpenSourceArchive(ctx context.Context, bui
 	if repositoryURL == "" {
 		repositoryURL = strings.TrimSpace(job.Source.RepositoryURL)
 	}
-	if repositoryURL == "" {
-		if mkdirErr := os.MkdirAll(workspacePath, 0o755); mkdirErr != nil {
-			return WorkspacePreparePayload{}, mkdirErr
-		}
-		archive, publication, archiveErr := workspace.ArchiveDirectory(ctx, workspacePath)
-		if archiveErr != nil {
-			return WorkspacePreparePayload{}, archiveErr
-		}
-		return WorkspacePreparePayload{Archive: archive, Publication: publication}, nil
-	}
 	workspaceSpec := source.WorkspaceSourceSpec{RepositoryURL: repositoryURL, Ref: optionalSourceRef(spec.Source, job.Source), CommitSHA: optionalSourceCommit(spec.Source, job.Source)}
 	var resolvedCommit string
-	if build.RegisteredRepositoryID != nil && build.SCMConnectionID != nil && build.ProviderRepositoryID != nil {
+	var authorizeHandoff func(context.Context) error
+	if registered {
 		if p.checkout == nil {
 			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, buildsvc.ErrRepositoryCheckoutConnectionInvalid)
 		}
-		checkout, checkoutErr := p.checkout.Resolve(ctx, domain.RepositoryIdentitySnapshot{RegisteredRepositoryID: *build.RegisteredRepositoryID, SCMConnectionID: *build.SCMConnectionID, ProviderRepositoryID: *build.ProviderRepositoryID})
+		checkout, checkoutErr := p.checkout.Resolve(ctx, build.ProjectID, identity)
 		if checkoutErr != nil {
 			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, checkoutErr)
 		}
@@ -73,6 +69,11 @@ func (p *ServerSourceArchivePreparer) OpenSourceArchive(ctx context.Context, bui
 		if credentialErr != nil {
 			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, credentialErr)
 		}
+		authorizeHandoff = checkout.AuthorizeSourceHandoff
+	} else if repositoryURL == "" {
+		if mkdirErr := os.MkdirAll(workspacePath, 0o755); mkdirErr != nil {
+			return WorkspacePreparePayload{}, mkdirErr
+		}
 	} else if cloneErr := p.resolver.CloneIntoWorkspace(ctx, workspacePath, repositoryURL); cloneErr != nil {
 		return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, cloneErr)
 	} else {
@@ -82,12 +83,18 @@ func (p *ServerSourceArchivePreparer) OpenSourceArchive(ctx context.Context, bui
 		}
 		resolvedCommit = checkoutCommit
 	}
-	if expected := optionalSourceCommit(spec.Source, job.Source); expected != "" && strings.TrimSpace(resolvedCommit) != expected {
+	if expected := workspaceSpec.CommitSHA; (registered || repositoryURL != "") && expected != "" && strings.TrimSpace(resolvedCommit) != expected {
 		return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, fmt.Errorf("%w: pinned commit mismatch", ErrWorkspacePrepareInvalidInput))
 	}
 	archive, publication, archiveErr := workspace.ArchiveDirectory(ctx, workspacePath)
 	if archiveErr != nil {
 		return WorkspacePreparePayload{}, archiveErr
+	}
+	if authorizeHandoff != nil {
+		if handoffErr := authorizeHandoff(ctx); handoffErr != nil {
+			_ = archive.Close()
+			return WorkspacePreparePayload{}, errors.Join(ErrWorkspacePrepareSourceCheckout, handoffErr)
+		}
 	}
 	return WorkspacePreparePayload{Archive: archive, Publication: publication}, nil
 }

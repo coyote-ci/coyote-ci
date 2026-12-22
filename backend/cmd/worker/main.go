@@ -60,6 +60,7 @@ type workerStatusProvider interface {
 }
 
 type checkoutResolverConnectionRepository interface {
+	repository.SCMRuntimeAuthorizer
 	GetByID(context.Context, string) (domain.SCMConnectionDetail, error)
 }
 

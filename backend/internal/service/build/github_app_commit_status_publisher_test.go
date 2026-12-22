@@ -15,9 +15,20 @@ import (
 )
 
 type publisherConnectionRepoFake struct {
-	detail domain.SCMConnectionDetail
-	err    error
-	calls  int
+	detail     domain.SCMConnectionDetail
+	err        error
+	handoffErr error
+	calls      int
+}
+
+func (f *publisherConnectionRepoFake) AuthorizeSCMRuntime(_ context.Context, projectID string, _ domain.RepositoryIdentitySnapshot, expected string) (string, error) {
+	if projectID != "project-1" {
+		return "", repository.ErrSCMProjectAccessDenied
+	}
+	if expected != "" && f.handoffErr != nil {
+		return "", f.handoffErr
+	}
+	return "test-incarnation", nil
 }
 
 func (f *publisherConnectionRepoFake) GetByID(_ context.Context, _ string) (domain.SCMConnectionDetail, error) {
@@ -96,8 +107,8 @@ func TestGitHubAppCommitStatusPublisher_PublishesUsingSnapshottedConnectionAndCu
 		t.Fatalf("expected one installation token request, got %d", len(githubApps.requests))
 	}
 	request := githubApps.requests[0]
-	if request.AppRegistrationID != "app-registration-1" || request.AppID != "app-1" || request.InstallationID != "installation-1" || request.APIBaseURL != server.URL || request.PrivateKeyPEM != "private-key-1" {
-		t.Fatalf("token exchange did not use the snapshotted connection credentials: %+v", request)
+	if request.AppRegistrationID != "app-registration-1" || request.AppID != "app-1" || request.InstallationID != "installation-1" || request.APIBaseURL != server.URL || request.PrivateKeyPEM != "private-key-1" || len(request.RepositoryIDs) != 1 || request.RepositoryIDs[0] != "repository-1" {
+		t.Fatal("token exchange did not use the snapshotted repository and connection")
 	}
 }
 
@@ -167,7 +178,7 @@ func TestGitHubAppCommitStatusPublisher_RejectsInvalidIdentityBeforeProviderCall
 	}
 }
 
-func TestGitHubAppCommitStatusPublisher_AllowsDisabledOrArchivedRegistrationAndClassifiesTokenErrors(t *testing.T) {
+func TestGitHubAppCommitStatusPublisher_AllowsArchivedRegistrationAndClassifiesTokenErrors(t *testing.T) {
 	for _, test := range []struct {
 		name          string
 		registration  func(*domain.SCMRepositoryRegistration)
@@ -176,7 +187,6 @@ func TestGitHubAppCommitStatusPublisher_AllowsDisabledOrArchivedRegistrationAndC
 		wantReason    string
 		wantRetryable bool
 	}{
-		{name: "disabled registration", registration: func(r *domain.SCMRepositoryRegistration) { r.Disabled = true }, wantHTTPCalls: 1},
 		{name: "archived registration", registration: func(r *domain.SCMRepositoryRegistration) { r.Archived = true }, wantHTTPCalls: 1},
 		{name: "authentication", githubAppsErr: platformgithubapp.ErrAuthentication, wantReason: "github_status_app_authentication_failed"},
 		{name: "installation unavailable", githubAppsErr: platformgithubapp.ErrInstallationUnavailable, wantReason: "github_status_installation_unavailable"},
@@ -273,6 +283,32 @@ func TestClassifyGitHubAppTokenErrorPreservesContextAndTimeoutErrors(t *testing.
 	}
 }
 
+func TestGitHubAppCommitStatusPublisher_DoesNotPostAfterHandoffFailure(t *testing.T) {
+	storageErr := errors.New("database unavailable")
+	for _, test := range []struct {
+		name      string
+		err       error
+		retryable bool
+	}{
+		{name: "policy denial", err: repository.ErrSCMProjectAccessDenied},
+		{name: "storage failure", err: storageErr, retryable: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			publisher, _, connections, _, tokens := newPublisherHarness("https://api.example.test")
+			connections.handoffErr = test.err
+			httpCalls := 0
+			publisher.httpClient = NewGitHubCommitStatusClient("https://api.example.test", &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				httpCalls++
+				return nil, errors.New("unexpected status POST")
+			})}, "")
+			err := publisher.PublishCommitStatus(context.Background(), publisherRequest("registration-1", "connection-1", "repository-1"))
+			if !errors.Is(err, test.err) || classifySCMStatusDeliveryFailure(err).retryable != test.retryable || httpCalls != 0 || len(tokens.requests) != 1 {
+				t.Fatalf("publish err=%v, POST calls=%d, token calls=%d", err, httpCalls, len(tokens.requests))
+			}
+		})
+	}
+}
+
 func newPublisherHarness(apiBaseURL string) (*GitHubAppCommitStatusPublisher, *publisherRegistrationRepoFake, *publisherConnectionRepoFake, *publisherSecretResolverFake, *publisherGitHubAppClientFake) {
 	now := time.Now().UTC()
 	registrationRepo := &publisherRegistrationRepoFake{registration: domain.SCMRepositoryRegistration{ID: "registration-1", ConnectionID: "connection-1", ProviderRepositoryID: "repository-1", Owner: "octo", Name: "repo"}}
@@ -284,11 +320,15 @@ func newPublisherHarness(apiBaseURL string) (*GitHubAppCommitStatusPublisher, *p
 }
 
 func publisherRequest(registrationID string, connectionID string, providerRepositoryID string) SCMCommitStatusPublishRequest {
-	return SCMCommitStatusPublishRequest{RegisteredRepositoryID: &registrationID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID, CommitSHA: "deadbeef", Context: "coyote/build", State: domain.SCMCommitStatusStateSuccess, Description: "Coyote build succeeded"}
+	return SCMCommitStatusPublishRequest{ProjectID: "project-1", RegisteredRepositoryID: &registrationID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID, CommitSHA: "deadbeef", Context: "coyote/build", State: domain.SCMCommitStatusStateSuccess, Description: "Coyote build succeeded"}
 }
 
 type publisherConnectionMapFake struct {
 	details map[string]domain.SCMConnectionDetail
+}
+
+func (f *publisherConnectionMapFake) AuthorizeSCMRuntime(context.Context, string, domain.RepositoryIdentitySnapshot, string) (string, error) {
+	return "test-incarnation", nil
 }
 
 func (f *publisherConnectionMapFake) GetByID(_ context.Context, id string) (domain.SCMConnectionDetail, error) {

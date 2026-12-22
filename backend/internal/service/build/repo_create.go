@@ -195,7 +195,7 @@ func (s *BuildService) fetchRepositoryForBuildCreation(ctx context.Context, inpu
 	if s.repositoryCheckout == nil {
 		return "", "", ErrRepositoryCheckoutConnectionInvalid
 	}
-	checkout, err := s.repositoryCheckout.Resolve(ctx, *input.RepositoryIdentity)
+	checkout, err := s.repositoryCheckout.Resolve(ctx, input.ProjectID, *input.RepositoryIdentity)
 	if err != nil {
 		return "", "", err
 	}

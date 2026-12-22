@@ -16,6 +16,10 @@ var ErrSCMGitHubAppRegistrationNotFound = errors.New("github app registration no
 var ErrSCMGitHubAppRegistrationConflict = errors.New("github app registration conflict")
 var ErrSCMGitHubAppInstallationConflict = errors.New("github app installation conflict")
 
+type SCMRuntimeAuthorizer interface {
+	AuthorizeSCMRuntime(ctx context.Context, projectID string, identity domain.RepositoryIdentitySnapshot, expectedIncarnation string) (string, error)
+}
+
 func ExecutionSCMIdentity(build domain.Build) (domain.RepositoryIdentitySnapshot, bool, error) {
 	if !HasSCMBuildIdentity(build) {
 		return domain.RepositoryIdentitySnapshot{}, false, nil

@@ -16,6 +16,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	postgresrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
@@ -272,7 +273,7 @@ func TestConfigureSCMStatusRuntime(t *testing.T) {
 		PublicURL:                  "https://ci.example.com",
 		SCMStatusRecoveryInterval:  time.Second,
 		SCMStatusRecoveryBatchSize: 5,
-	}, memoryrepo.NewBuildRepository(), &stubProjectRepository{project: domain.Project{ID: "project-1", Slug: "payments"}}, memoryrepo.NewSCMStatusDeliveryRepository(), memoryrepo.NewSCMConnectionRepository(), memoryrepo.NewSCMRepositoryRegistrationRepository())
+	}, memoryrepo.NewBuildRepository(), &stubProjectRepository{project: domain.Project{ID: "project-1", Slug: "payments"}}, memoryrepo.NewSCMStatusDeliveryRepository(), postgresrepo.NewSCMConnectionRepository(nil), memoryrepo.NewSCMRepositoryRegistrationRepository())
 	if enabledErr != nil {
 		t.Fatalf("enabled runtime should not error: %v", enabledErr)
 	}
@@ -294,7 +295,7 @@ func TestConfigureSCMStatusRuntime(t *testing.T) {
 	_, invalidErr := configureSCMStatusRuntime(config.Config{
 		SCMStatusRecoveryInterval:  0,
 		SCMStatusRecoveryBatchSize: 0,
-	}, memoryrepo.NewBuildRepository(), &stubProjectRepository{project: domain.Project{ID: "project-1", Slug: "payments"}}, memoryrepo.NewSCMStatusDeliveryRepository(), memoryrepo.NewSCMConnectionRepository(), memoryrepo.NewSCMRepositoryRegistrationRepository())
+	}, memoryrepo.NewBuildRepository(), &stubProjectRepository{project: domain.Project{ID: "project-1", Slug: "payments"}}, memoryrepo.NewSCMStatusDeliveryRepository(), postgresrepo.NewSCMConnectionRepository(nil), memoryrepo.NewSCMRepositoryRegistrationRepository())
 	if invalidErr == nil {
 		t.Fatal("expected invalid recovery configuration to error")
 	}
@@ -319,7 +320,7 @@ func TestConfigureSCMStatusRuntime(t *testing.T) {
 		}
 		for _, test := range cases {
 			t.Run(test.name, func(t *testing.T) {
-				if _, err := configureSCMStatusRuntime(cfg, test.buildRepo, test.projectRepo, test.deliveryRepo, memoryrepo.NewSCMConnectionRepository(), memoryrepo.NewSCMRepositoryRegistrationRepository()); err == nil {
+				if _, err := configureSCMStatusRuntime(cfg, test.buildRepo, test.projectRepo, test.deliveryRepo, postgresrepo.NewSCMConnectionRepository(nil), memoryrepo.NewSCMRepositoryRegistrationRepository()); err == nil {
 					t.Fatal("expected configureSCMStatusRuntime to return dependency error")
 				}
 			})
@@ -353,7 +354,7 @@ func TestDefaultServerNotificationClaimOwner(t *testing.T) {
 }
 
 func TestNewRepositoryAwareCheckoutResolver(t *testing.T) {
-	resolver, err := newRepositoryAwareCheckoutResolver(memoryrepo.NewSCMConnectionRepository(), memoryrepo.NewSCMRepositoryRegistrationRepository())
+	resolver, err := newRepositoryAwareCheckoutResolver(postgresrepo.NewSCMConnectionRepository(nil), memoryrepo.NewSCMRepositoryRegistrationRepository())
 	if err != nil || resolver == nil {
 		t.Fatalf("expected configured checkout resolver, resolver=%v err=%v", resolver, err)
 	}

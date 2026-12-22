@@ -7,35 +7,36 @@ import (
 )
 
 func TestSourceSpecFromBuild_PreservesCompleteRepositoryIdentity(t *testing.T) {
-	registeredRepositoryID := " repository-a "
-	connectionID := " connection-a "
-	providerRepositoryID := " 100 "
+	registeredRepositoryID := "repository-a"
+	connectionID := "connection-a"
+	providerRepositoryID := "100"
 	repositoryURL := " https://github.com/acme/repository.git "
 	ref := " main "
 	build := domain.Build{
+		ProjectID:              "project-a",
 		Source:                 domain.NewSourceSpec(repositoryURL, ref, ""),
 		RegisteredRepositoryID: &registeredRepositoryID,
 		SCMConnectionID:        &connectionID,
 		ProviderRepositoryID:   &providerRepositoryID,
 	}
 
-	spec := sourceSpecFromBuild(build)
-	if !spec.HasSource || spec.RepositoryURL != "https://github.com/acme/repository.git" || spec.Ref != "main" {
+	spec := SourceSpecFromBuild(build)
+	if !spec.HasSource || spec.ProjectID != build.ProjectID || spec.RepositoryURL != "https://github.com/acme/repository.git" || spec.Ref != "main" {
 		t.Fatalf("unexpected source spec: %+v", spec)
 	}
 	if spec.RepositoryIdentity == nil || spec.RepositoryIdentity.RegisteredRepositoryID != "repository-a" || spec.RepositoryIdentity.SCMConnectionID != "connection-a" || spec.RepositoryIdentity.ProviderRepositoryID != "100" {
-		t.Fatalf("expected trimmed repository identity, got %+v", spec.RepositoryIdentity)
+		t.Fatalf("expected persisted repository identity, got %+v", spec.RepositoryIdentity)
 	}
 }
 
-func TestSourceSpecFromBuild_OmitsPartialRepositoryIdentity(t *testing.T) {
+func TestSourceSpecFromBuild_DoesNotTreatPartialRepositoryIdentityAsURLOnly(t *testing.T) {
 	repositoryURL := "https://github.com/acme/repository.git"
 	registeredRepositoryID := "repository-a"
 	build := domain.Build{RepoURL: &repositoryURL, RegisteredRepositoryID: &registeredRepositoryID}
 
-	spec := sourceSpecFromBuild(build)
-	if !spec.HasSource || spec.RepositoryIdentity != nil {
-		t.Fatalf("expected source without incomplete identity, got %+v", spec)
+	spec := SourceSpecFromBuild(build)
+	if !spec.HasSource || spec.RepositoryIdentity == nil || spec.RepositoryIdentity.Validate() == nil {
+		t.Fatalf("expected incomplete registered source, got %+v", spec)
 	}
 }
 
@@ -45,9 +46,9 @@ func TestSourceSpecFromBuild_PreservesIdentityWithoutSourceSpec(t *testing.T) {
 	registeredRepositoryID := "repository-a"
 	connectionID := "connection-a"
 	providerRepositoryID := "100"
-	build := domain.Build{RepoURL: &repositoryURL, Ref: &ref, RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}
+	build := domain.Build{ProjectID: "project-a", RepoURL: &repositoryURL, Ref: &ref, RegisteredRepositoryID: &registeredRepositoryID, SCMConnectionID: &connectionID, ProviderRepositoryID: &providerRepositoryID}
 
-	spec := sourceSpecFromBuild(build)
+	spec := SourceSpecFromBuild(build)
 	if !spec.HasSource || spec.RepositoryIdentity == nil || spec.RepositoryIdentity.ProviderRepositoryID != "100" {
 		t.Fatalf("expected legacy source fields and complete identity, got %+v", spec)
 	}

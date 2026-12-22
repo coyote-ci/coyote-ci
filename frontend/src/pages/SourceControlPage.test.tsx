@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -12,6 +13,7 @@ import type {
   GitHubAppRegistration,
   RegisteredRepository,
   SCMConnection,
+  SCMProjectConnectionGrant,
 } from "../api";
 import { AuthContext, type AuthContextValue } from "../auth-context";
 import { appRoutes } from "../routes/router";
@@ -23,6 +25,32 @@ vi.mock("../theme-context", async (importOriginal) => ({
 
 const root = "/settings/source-control";
 const api = "/api/settings/scm";
+const cloudGrants = `${api}/connections/conn-cloud/project-grants`;
+const privateGrants = `${api}/connections/conn-private/project-grants`;
+const cloudPath = `${root}/connections?connection=conn-cloud`;
+const privatePath = `${root}/connections?connection=conn-private`;
+const platform = { id: "project-platform", name: "Platform", slug: "platform" };
+const web = { id: "project-web", name: "Product", slug: "web" };
+const mobile = { id: "project-mobile", name: "Product", slug: "mobile" };
+
+function makeGrant(
+  connectionID: string,
+  projectID: string,
+): SCMProjectConnectionGrant {
+  return {
+    connection_id: connectionID,
+    project_id: projectID,
+    created_at: "2026-01-01T00:00:00Z",
+  };
+}
+
+function deferredResponse() {
+  let resolve!: (value: Response) => void;
+  const promise = new Promise<Response>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
 const admin: AuthContextValue = {
   currentUser: {
     id: "admin",
@@ -103,13 +131,17 @@ function show(path = root, auth = admin) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
-    <AuthContext.Provider value={auth}>
-      <QueryClientProvider client={client}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>
-    </AuthContext.Provider>,
-  );
+  return {
+    router,
+    client,
+    ...render(
+      <AuthContext.Provider value={auth}>
+        <QueryClientProvider client={client}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </AuthContext.Provider>,
+    ),
+  };
 }
 
 function setField(name: string, value: string) {
@@ -120,9 +152,15 @@ describe("Source Control administration", () => {
   let apps: GitHubAppRegistration[];
   let connections: SCMConnection[];
   let repositories: RegisteredRepository[];
+  let projects: (typeof platform)[];
+  let grants: SCMProjectConnectionGrant[];
   let requests: { path: string; method: string; body: unknown }[];
   let rejectOperation:
-    ((method: string, path: string) => Response | undefined) | undefined;
+    | ((
+        method: string,
+        path: string,
+      ) => Response | Promise<Response> | undefined)
+    | undefined;
 
   beforeEach(() => {
     apps = [cloudApp, privateApp];
@@ -134,6 +172,8 @@ describe("Source Control administration", () => {
       makeRepository("repo-cloud", "conn-cloud"),
       makeRepository("repo-private", "conn-private"),
     ];
+    projects = [platform, web, mobile];
+    grants = [makeGrant("conn-cloud", platform.id)];
     requests = [];
     rejectOperation = undefined;
     vi.stubGlobal(
@@ -152,6 +192,36 @@ describe("Source Control administration", () => {
           return response({ connections });
         if (method === "GET" && path === `${api}/repositories`)
           return response({ repositories });
+        if (method === "GET" && path === "/api/projects")
+          return response({ projects });
+        const grantRoute = path.match(
+          /\/connections\/([^/]+)\/project-grants(?:\/([^/]+))?$/,
+        );
+        if (grantRoute) {
+          const connectionID = decodeURIComponent(grantRoute[1]);
+          if (method === "GET")
+            return response({
+              grants: grants.filter(
+                (grant) => grant.connection_id === connectionID,
+              ),
+            });
+          const projectID = decodeURIComponent(grantRoute[2]);
+          const existing = grants.find(
+            (grant) =>
+              grant.connection_id === connectionID &&
+              grant.project_id === projectID,
+          );
+          if (method === "PUT") {
+            if (existing) return response(existing, 200);
+            const grant = makeGrant(connectionID, projectID);
+            grants.push(grant);
+            return response(grant, 201);
+          }
+          if (method === "DELETE") {
+            grants = grants.filter((grant) => grant !== existing);
+            return new Response(null, { status: 204 });
+          }
+        }
         if (
           method === "POST" &&
           path === `${api}/connections/github-app-installations` &&
@@ -172,12 +242,342 @@ describe("Source Control administration", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
   function writes() {
     return requests.filter(({ method }) => method !== "GET");
   }
+
+  function projectAccess() {
+    return within(screen.getByRole("region", { name: "Project access" }));
+  }
+
+  async function pickProject(id: string) {
+    const picker = await projectAccess().findByRole("combobox", {
+      name: "Project",
+    });
+    await waitFor(() => expect(picker).toBeEnabled());
+    fireEvent.change(picker, { target: { value: id } });
+  }
+
+  it("loads access only for the selected connection and uses project names and disambiguating slugs", async () => {
+    show(`${root}/connections`);
+    const links = await screen.findAllByRole("link", {
+      name: "Manage project access",
+    });
+    expect(links).toHaveLength(2);
+    expect(requests.map(({ path }) => path)).not.toContain("/api/projects");
+    expect(requests.some(({ path }) => path.includes("project-grants"))).toBe(
+      false,
+    );
+    fireEvent.click(links[0]);
+    const panel = within(
+      await screen.findByRole("region", { name: "Project access" }),
+    );
+    expect(await panel.findByText("Platform")).toBeVisible();
+    expect(panel.getByRole("option", { name: "Product (web)" })).toBeVisible();
+    expect(
+      panel.getByRole("option", { name: "Product (mobile)" }),
+    ).toBeVisible();
+    expect(
+      panel.queryByRole("option", { name: "Platform" }),
+    ).not.toBeInTheDocument();
+    expect(
+      panel.getByText(/before this connection can be deleted/),
+    ).toBeVisible();
+    expect(
+      panel.queryByRole("button", { name: /delete/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      panel.getByText(/do not grant personal GitHub access/),
+    ).toBeVisible();
+    expect(
+      panel.getByText(/does not stop existing jobs from running/),
+    ).toBeVisible();
+    expect(
+      requests.filter(({ path }) => path.includes("project-grants")),
+    ).toEqual([{ path: cloudGrants, method: "GET", body: undefined }]);
+  });
+
+  it("blocks direct access to a selected connection before any requests for a non-admin", async () => {
+    show(cloudPath, { ...admin, isGlobalAdmin: false });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Global administrator access is required",
+    );
+    expect(requests).toEqual([]);
+  });
+
+  it.each([cloudGrants, "/api/projects"])(
+    "shows loading, safe read failure and retry for %s",
+    async (failedPath) => {
+      const delayed = deferredResponse();
+      rejectOperation = (method, path) =>
+        method === "GET" && path === failedPath ? delayed.promise : undefined;
+      show(cloudPath);
+      await waitFor(() =>
+        expect(projectAccess().getByRole("status")).toHaveTextContent(
+          "Loading project access",
+        ),
+      );
+      await act(async () =>
+        delayed.resolve(response("private response detail", 403)),
+      );
+      const alert = await projectAccess().findByRole("alert");
+      expect(alert).toHaveTextContent("Sign in with a global administrator");
+      expect(alert).not.toHaveTextContent("private response detail");
+      expect(
+        projectAccess().queryByText("No projects have access."),
+      ).not.toBeInTheDocument();
+      rejectOperation = undefined;
+      fireEvent.click(projectAccess().getByRole("button", { name: "Retry" }));
+      expect(await projectAccess().findByText("Platform")).toBeVisible();
+      expect(writes()).toEqual([]);
+    },
+  );
+
+  it.each([201, 200])(
+    "stages a disabled connection grant via bodyless PUT (%s)",
+    async (status) => {
+      projects = [platform];
+      show(privatePath);
+      expect(
+        await within(
+          await screen.findByRole("region", { name: "Project access" }),
+        ).findByText("No projects have access."),
+      ).toBeVisible();
+      expect(
+        projectAccess().getByText(/staged without enabling/),
+      ).toBeVisible();
+      await pickProject(platform.id);
+      const delayed = deferredResponse();
+      rejectOperation = (method) =>
+        method === "PUT" ? delayed.promise : undefined;
+      fireEvent.click(
+        projectAccess().getByRole("button", { name: "Grant access" }),
+      );
+      expect(
+        projectAccess().getByRole("button", { name: "Grant access" }),
+      ).toBeDisabled();
+      expect(projectAccess().getByRole("combobox")).toBeDisabled();
+      expect(
+        projectAccess().getByText("No projects have access."),
+      ).toBeVisible();
+      const grant = makeGrant("conn-private", platform.id);
+      grants.push(grant);
+      await act(async () => delayed.resolve(response(grant, status)));
+      expect(
+        await projectAccess().findByText("No more projects to grant."),
+      ).toBeVisible();
+      expect(projectAccess().getByRole("status")).toHaveTextContent(
+        "Access granted to Platform",
+      );
+      expect(
+        screen.getByRole("button", { name: "Enable connection" }),
+      ).toBeVisible();
+      expect(writes()).toEqual([
+        {
+          path: `${privateGrants}/${platform.id}`,
+          method: "PUT",
+          body: undefined,
+        },
+      ]);
+    },
+  );
+
+  it.each([false, true])(
+    "confirms revocation and accepts an already-absent grant: %s",
+    async (alreadyAbsent) => {
+      const confirm = vi
+        .spyOn(window, "confirm")
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(true);
+      show(cloudPath);
+      const revoke = await within(
+        await screen.findByRole("region", { name: "Project access" }),
+      ).findByRole("button", { name: "Revoke access for Platform" });
+      fireEvent.click(revoke);
+      expect(confirm).toHaveBeenLastCalledWith(
+        "Revoke access for Platform to Cloud connection?",
+      );
+      expect(writes()).toEqual([]);
+      if (alreadyAbsent) grants = [];
+      fireEvent.click(revoke);
+      expect(
+        await projectAccess().findByText("No projects have access."),
+      ).toBeVisible();
+      expect(
+        projectAccess().getByRole("option", { name: "Platform" }),
+      ).toBeVisible();
+      expect(
+        projectAccess().queryByText(/before this connection can be deleted/),
+      ).not.toBeInTheDocument();
+      expect(projectAccess().getByRole("status")).toHaveTextContent(
+        "Access revoked for Platform",
+      );
+      expect(writes()).toEqual([
+        {
+          path: `${cloudGrants}/${platform.id}`,
+          method: "DELETE",
+          body: undefined,
+        },
+      ]);
+    },
+  );
+
+  it.each([401, 403, 500])(
+    "shows safe write guidance on HTTP %s and reconciles the grant list",
+    async (status) => {
+      show(cloudPath);
+      await screen.findByRole("region", { name: "Project access" });
+      await pickProject(web.id);
+      rejectOperation = (method) =>
+        method === "PUT"
+          ? response("private response detail", status)
+          : undefined;
+      fireEvent.click(
+        projectAccess().getByRole("button", { name: "Grant access" }),
+      );
+      const error = await projectAccess().findByRole("alert");
+      expect(error).toHaveTextContent(
+        status === 500
+          ? "Check the connection configuration"
+          : "Sign in with a global administrator",
+      );
+      expect(error).not.toHaveTextContent("private response detail");
+      await waitFor(() =>
+        expect(
+          projectAccess().getByRole("button", { name: "Grant access" }),
+        ).toBeEnabled(),
+      );
+      expect(requests.filter(({ path }) => path === cloudGrants)).toHaveLength(
+        2,
+      );
+    },
+  );
+
+  it("refreshes the grants and both parent resources when a selected project disappears", async () => {
+    show(cloudPath);
+    await screen.findByRole("region", { name: "Project access" });
+    await pickProject(web.id);
+    projects = [platform, mobile];
+    rejectOperation = (method) =>
+      method === "PUT" ? response("internal details", 404) : undefined;
+    fireEvent.click(
+      projectAccess().getByRole("button", { name: "Grant access" }),
+    );
+    expect(await projectAccess().findByRole("alert")).toHaveTextContent(
+      "The connection or project no longer exists",
+    );
+    await waitFor(() =>
+      expect(
+        projectAccess().queryByRole("option", { name: "Product (web)" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(projectAccess().getByRole("combobox")).toHaveValue("");
+    expect(
+      projectAccess().getByRole("button", { name: "Grant access" }),
+    ).toBeDisabled();
+    for (const resource of [
+      cloudGrants,
+      "/api/projects",
+      `${api}/connections`,
+    ]) {
+      await waitFor(() =>
+        expect(requests.filter(({ path }) => path === resource)).toHaveLength(
+          2,
+        ),
+      );
+    }
+  });
+
+  it("reconciles a selected connection removed before its grant read completes", async () => {
+    const delayed = deferredResponse();
+    rejectOperation = (method, path) =>
+      method === "GET" && path === cloudGrants ? delayed.promise : undefined;
+    show(cloudPath);
+    await waitFor(() =>
+      expect(requests.some(({ path }) => path === cloudGrants)).toBe(true),
+    );
+    connections = connections.filter(({ id }) => id !== "conn-cloud");
+    await act(async () => delayed.resolve(response("missing connection", 404)));
+    expect(
+      await screen.findByText(
+        "No installation connections for this selection.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "Project access" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("ignores a grant read that completes after switching connections", async () => {
+    const delayed = deferredResponse();
+    rejectOperation = (method, path) =>
+      method === "GET" && path === cloudGrants ? delayed.promise : undefined;
+    const { router } = show(cloudPath);
+    await waitFor(() =>
+      expect(requests.some(({ path }) => path === cloudGrants)).toBe(true),
+    );
+    await act(async () => router.navigate(privatePath));
+    await pickProject(platform.id);
+    await act(async () => delayed.resolve(response({ grants })));
+    expect(projectAccess().getByText("No projects have access.")).toBeVisible();
+    expect(projectAccess().getByRole("combobox")).toHaveValue(platform.id);
+    expect(projectAccess().queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each([201, 404])(
+    "isolates pending writes and stale HTTP %s results after switching connections",
+    async (status) => {
+      const delayed = deferredResponse();
+      rejectOperation = (method, path) =>
+        method === "PUT" && path.startsWith(cloudGrants)
+          ? delayed.promise
+          : undefined;
+      const { router, client } = show(cloudPath);
+      await screen.findByRole("region", { name: "Project access" });
+      await pickProject(web.id);
+      fireEvent.click(
+        projectAccess().getByRole("button", { name: "Grant access" }),
+      );
+      await act(async () => router.navigate(privatePath));
+      await pickProject(mobile.id);
+      const grant = makeGrant("conn-cloud", web.id);
+      if (status === 201) grants.push(grant);
+      await act(async () =>
+        delayed.resolve(
+          response(status === 201 ? grant : "stale parent", status),
+        ),
+      );
+      await waitFor(() =>
+        expect(
+          client.getQueryState([
+            "source-control",
+            "connections",
+            "conn-cloud",
+            "project-grants",
+          ])?.isInvalidated,
+        ).toBe(true),
+      );
+      expect(
+        projectAccess().getByText("No projects have access."),
+      ).toBeVisible();
+      expect(projectAccess().getByRole("combobox")).toHaveValue(mobile.id);
+      expect(
+        projectAccess().getByRole("button", { name: "Grant access" }),
+      ).toBeEnabled();
+      expect(projectAccess().queryByRole("alert")).not.toBeInTheDocument();
+      expect(projectAccess().queryByRole("status")).not.toBeInTheDocument();
+      expect(
+        requests.filter(({ path }) => path === privateGrants),
+      ).toHaveLength(1);
+      expect(
+        requests.filter(({ path }) => path === `${api}/connections`),
+      ).toHaveLength(1);
+    },
+  );
 
   it.each(["integrations", "connections", "repositories"])(
     "blocks non-admin access to %s before making any requests",

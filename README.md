@@ -30,13 +30,13 @@ Download the exact file a build produced. Give it an immutable package version, 
 
 Start with [choosing and verifying a deployment](docs/deployment.md). Use packaged Docker Compose to evaluate Coyote locally or run an authenticated installation on a dedicated host. Choose Helm if you operate Kubernetes and want independently scalable execution. Neither topology is automatically highly available, and Kubernetes is not required.
 
-For a Helm upgrade that requires downtime and stopped database consumers, follow the [coordinated maintenance runbook](deploy/docs/coordinated-maintenance.md).
+For upgrades, use the selected release's [migration contract](deploy/docs/database-migrations.md) and your site owner's maintenance procedure.
 
 <a id="try-coyote-on-one-host"></a>
 
 ## Quickstart: Docker Compose on one host
 
-Follow the [packaged Compose evaluation](deploy/docs/single-host-compose.md#first-installation) to install the pinned **0.0.35** release without a checkout, prove a saved build and check persistence. This evaluation has bundled PostgreSQL and disabled authentication on loopback. Do not share, proxy or tunnel its port. Use the [authenticated Compose instructions](deploy/docs/single-host-compose.md#authenticated-deployment) for a shared site.
+Start at the [Docker Compose installation page](https://coyote-ci.com/docs/install/docker-compose/) for the pinned installer and public deployment guide. Evaluation uses bundled PostgreSQL and disabled authentication on loopback; do not share, proxy, or tunnel its port. Use the authenticated instructions in the same guide for a shared site.
 
 ## Run your first pipeline
 

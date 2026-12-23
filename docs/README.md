@@ -5,7 +5,7 @@
 | To do this | Start here |
 | --- | --- |
 | Choose a topology, select a release and verify an installation | [Deployment chooser and acceptance checklist](deployment.md) |
-| Install an authenticated shared site | [Docker Compose](../deploy/docs/single-host-compose.md#authenticated-deployment), [Helm](../deploy/helm/README.md#install-a-published-release), [authentication configuration](guides/authentication.md) |
+| Install an authenticated shared site | [Docker Compose](https://coyote-ci.com/docs/install/docker-compose/), [Kubernetes](https://github.com/coyote-ci/deployment-examples/tree/main/kubernetes), [authentication configuration](guides/authentication.md) |
 | Provision administrators and users, grant access, or rotate credentials | [Identity administration](guides/identity-administration.md) |
 | Scale execution or understand recovery limits | [Production architecture and recovery](../deploy/docs/production-architecture.md) |
 | Install and configure the CLI | [CLI installation](guides/cli-installation.md) |

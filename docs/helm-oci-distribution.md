@@ -33,28 +33,11 @@ application release; the source chart's development version is not modified.
 
 ## Publishing
 
-Use the completed Build's publication command with GCS, the currently supported
-backend for public CLI archives:
-
-```sh
-coyote release publish-coyote --build BUILD_ID \
-  --release-source gs://BUCKET/PREFIX --public-cli-archives \
-  --helm-repository oci://REGISTRY/charts/coyote-ci \
-  --immutable-chart-tags-confirmed
-```
-
-The command validates the exact build artifact, pushes only an absent version,
-pulls it back and compares archive bytes. Docker Buildx resolves the OCI descriptor
-as JSON, then Helm pulls by digest and the bytes are checked again before that
-digest is recorded. Both Helm and Docker require chart-registry pull credentials.
-An identical version is an idempotent retry; different bytes fail. Only explicit
-`manifest unknown` or Helm 4's exact `<reference>: not found` response permits a
-push. Authentication and ambiguous lookup failures fail closed.
-The flag acknowledges operator-verified immutable-tag policy; it does not configure
-or inspect registry policy. Writer credentials, retention and pull access must
-already be provisioned. No channel is promoted by default.
-
-See [release guarantees, compatibility and prerequisites](releases.md). Historical packages are not inputs to a new product publication.
+Follow [Publish a Completed Build](releases.md#publish-a-completed-build) to
+publish the chart as part of the standalone product distribution. The publisher
+verifies the build's chart by digest before recording it in the immutable V3
+manifest. Do not push the chart separately or use historical packages as inputs
+to a new product publication.
 
 ## OCI Installation
 

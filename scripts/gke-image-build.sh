@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-image="${GKE_WORKER_IMAGE:-us-central1-docker.pkg.dev/bryanchoate/coyote-ci/coyote-worker:gke-smoke}"
+image="${GKE_WORKER_IMAGE:?set GKE_WORKER_IMAGE to the destination image}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 require_command() {

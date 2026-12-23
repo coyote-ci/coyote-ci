@@ -17,6 +17,24 @@ fi
 EOF
 chmod +x "$temp_dir/bin/docker"
 
+expect_missing_destination() {
+  local script="$1" variable="$2" output
+  if output="$(env -u "$variable" PATH="$temp_dir/bin:$PATH" DOCKER_LOG="$log" bash "$repo_root/scripts/$script" 2>&1)"; then
+    echo "missing $variable was accepted" >&2
+    exit 1
+  fi
+  [[ "$output" == *"set $variable to the destination"* && ! -e "$log" ]]
+}
+
+expect_missing_destination gke-control-plane-image-build.sh ARTIFACT_REGISTRY_REPOSITORY
+expect_missing_destination gke-image-build.sh GKE_WORKER_IMAGE
+
+worker_image=example.invalid/coyote-ci/coyote-worker:test
+PATH="$temp_dir/bin:$PATH" DOCKER_LOG="$log" GKE_WORKER_IMAGE="$worker_image" \
+  bash "$repo_root/scripts/gke-image-build.sh" >/dev/null
+grep -qF -- "--tag $worker_image" "$log"
+grep -qxF "buildx imagetools inspect $worker_image" "$log"
+
 output="$(PATH="$temp_dir/bin:$PATH" \
   DOCKER_LOG="$log" \
   ARTIFACT_REGISTRY_REPOSITORY=example.invalid/coyote-ci \
@@ -42,4 +60,4 @@ for variable in COYOTE_SERVER_IMAGE COYOTE_MIGRATE_IMAGE COYOTE_MCP_IMAGE COYOTE
   }
 done
 
-echo "GKE control-plane image build test passed"
+echo "GKE worker and control-plane image destination tests passed"

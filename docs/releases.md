@@ -197,11 +197,8 @@ for the exact version, manifest compatibility target, and topology-specific
 acceptance. The [native-auth cutover at schema 76](../deploy/docs/native-authentication.md#upgrade-a-pre-cutover-installation)
 is historical guidance, not the current publication target.
 
-`scripts/deploy-coyote.sh --build` is legacy first-party operational tooling
-pending the #845 cutover. It publishes the build and then enters the hosted
-deployment workflow. Its deployment `--dry-run` does **not** prevent publication.
-Use the standalone publisher above instead; selecting an already-published
-version for deployment does not publish it again.
+Use the standalone publisher above. The portable deployment wrapper accepts
+an already-published version and an explicit site target; it does not publish releases.
 
 After the published release passes a clean quickstart installation, update the [README quickstart](../README.md#try-coyote-on-one-host) in one change: pin the release version, its public manifest link, and the installer commit recorded in that manifest. Until acceptance passes, keep the previous pins.
 

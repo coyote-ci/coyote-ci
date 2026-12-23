@@ -31,15 +31,15 @@ require_command ruby
 require_command go
 
 control_values="$repo_root/deploy/helm/examples/gke-staging-control-plane-values.yaml"
-production_control_values="$repo_root/deploy/helm/examples/gke-production-control-plane-values.yaml"
-production_worker_values="$repo_root/deploy/helm/examples/gke-production-unified-worker-values.yaml"
+worker_values="$repo_root/deploy/helm/examples/gke-staging-unified-worker-values.yaml"
+shared_namespace_args=(--values "$control_values" --values "$worker_values" --set executionNamespace=coyote-ci,allowSharedExecutionNamespace=true)
 
-helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$production_control_values" --values "$production_worker_values" >"$temp_dir/production-worker.yaml"
-if grep -q CLOUD_BUILD_MACHINE_TYPE "$temp_dir/production-worker.yaml"; then
+helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci "${shared_namespace_args[@]}" >"$temp_dir/shared-namespace-worker.yaml"
+if grep -q CLOUD_BUILD_MACHINE_TYPE "$temp_dir/shared-namespace-worker.yaml"; then
   echo "unset Cloud Build machine type must not be rendered" >&2
   exit 1
 fi
-helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$production_control_values" --values "$production_worker_values" --set-string cloudBuild.machineType=E2_HIGHCPU_8 >"$temp_dir/machine-type.yaml"
+helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci "${shared_namespace_args[@]}" --set-string cloudBuild.machineType=E2_HIGHCPU_8 >"$temp_dir/machine-type.yaml"
 ruby -ryaml - "$temp_dir/machine-type.yaml" <<'RUBY'
 matches = []
 YAML.load_stream(File.read(ARGV.fetch(0))).compact.each do |doc|
@@ -52,13 +52,13 @@ YAML.load_stream(File.read(ARGV.fetch(0))).compact.each do |doc|
 end
 abort "unexpected Cloud Build machine type placement: #{matches.inspect}" unless matches == [["coyote-kubernetes-worker", "worker", "E2_HIGHCPU_8"]]
 RUBY
-ruby -ryaml - "$temp_dir/production-worker.yaml" <<'RUBY'
+ruby -ryaml - "$temp_dir/shared-namespace-worker.yaml" <<'RUBY'
 documents = YAML.load_stream(File.read(ARGV.fetch(0))).compact
 identities = documents.map { |document| [document["kind"], document.dig("metadata", "namespace"), document.dig("metadata", "name")] }
 abort "shared-namespace worker must not render duplicate resources" unless identities.uniq == identities
-worker = documents.find { |document| document.dig("metadata", "name") == "coyote-kubernetes-worker" && document["kind"] == "Deployment" } or abort "production worker deployment is missing"
+worker = documents.find { |document| document.dig("metadata", "name") == "coyote-kubernetes-worker" && document["kind"] == "Deployment" } or abort "shared-namespace worker deployment is missing"
 helper_image = worker.dig("spec", "template", "spec", "containers")&.find { |container| container["name"] == "worker" }&.fetch("env")&.find { |env| env["name"] == "WORKER_KUBERNETES_HELPER_IMAGE" }&.fetch("value")
-abort "production helper image must use the worker image by default" unless helper_image == worker.dig("spec", "template", "spec", "containers")&.find { |container| container["name"] == "worker" }&.fetch("image")
+abort "helper image must use the worker image by default" unless helper_image == worker.dig("spec", "template", "spec", "containers")&.find { |container| container["name"] == "worker" }&.fetch("image")
 RUBY
 
 cat >"$temp_dir/shared-namespace-without-opt-in.yaml" <<'EOF'
@@ -294,7 +294,7 @@ abort "MCP must be disabled by default" if control.any? { |doc| doc["kind"] == "
 gke = render(root, gke: true)
 gateway_name = "coyote-temporary-public"
 legacy_hostname = "staging.example.invalid"
-hostnames = ["coyote-ci.bryanchoate.com", "ci.coyote-ci.com"]
+hostnames = ["old-ci.example.invalid", "ci.example.invalid"]
 legacy_gateway = resource(gke, "Gateway", gateway_name)
 listeners = legacy_gateway.dig("spec", "listeners")
 expected_listeners = [["http", "HTTP", 80], ["https", "HTTPS", 443]].map do |name, protocol, port|
@@ -333,7 +333,7 @@ expected_gateway = legacy_gateway.merge("spec" => legacy_gateway.fetch("spec").m
   end
 end
 
-["", "https://ci.coyote-ci.com", "ci.coyote-ci.com/path", "*.coyote-ci.com", "-ci.coyote-ci.com", "136.82.20.177", "#{'a' * 64}.example.invalid"].each do |invalid|
+["", "https://ci.example.invalid", "ci.example.invalid/path", "*.example.invalid", "-ci.example.invalid", "192.0.2.1", "#{'a' * 64}.example.invalid"].each do |invalid|
   render(root, gke: true, overrides: {"gateway" => {"hostnames" => [invalid]}}, failure: "hostnames")
 end
 render(root, gke: true, overrides: {"gateway" => {"hostnames" => [hostnames.first, hostnames.first]}}, failure: "hostnames")

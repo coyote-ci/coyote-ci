@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+registry="${ARTIFACT_REGISTRY_REPOSITORY:?set ARTIFACT_REGISTRY_REPOSITORY to the destination registry repository}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-registry="${ARTIFACT_REGISTRY_REPOSITORY:-us-central1-docker.pkg.dev/bryanchoate/coyote-ci}"
 tag="${GKE_CONTROL_PLANE_TAG:-$(git -C "$repo_root" rev-parse --short HEAD)}"
 server_image="${COYOTE_SERVER_IMAGE:-$registry/coyote-server:$tag}"
 frontend_image="${COYOTE_FRONTEND_IMAGE:-$registry/coyote-frontend:$tag}"

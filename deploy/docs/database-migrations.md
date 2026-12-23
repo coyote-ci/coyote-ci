@@ -1,4 +1,4 @@
-# Database Migrations Runbook
+# Database Migration Reference
 
 This repository uses Goose for PostgreSQL schema migrations.
 
@@ -12,7 +12,7 @@ This repository uses Goose for PostgreSQL schema migrations.
 
 ## Core commands
 
-For migration 64, apply the schema update before rolling out the new server and worker. The new binaries query `build_jobs.diagnostic_json`; the previous binaries use explicit column lists and can continue running against schema 64, ignoring the nullable column. Attempts completed by an old worker during the rollout can lack typed diagnostics, and that worker still uses its previous timeout classification. When rolling back application binaries, leave migration 64 applied; its down migration drops stored diagnostics. Use the migration image that includes version 64 against the upgraded database.
+Migration 64 introduced `build_jobs.diagnostic_json`; previous binaries ignore the nullable column and old workers may omit typed diagnostics. Its down migration drops stored diagnostics.
 
 From repository root:
 
@@ -74,7 +74,7 @@ The V3 manifest format and publication immutability contract are unchanged.
 - Do not depend on app startup auto-migration.
 - Avoid concurrent first-start migration races.
 
-Schema 67 is forward-only. On an existing database, schedule downtime and drain and stop old writers before applying it, including when starting from schema 65 (which also needs migration 66). Take and verify a coordinated backup of PostgreSQL and authoritative blob stores before acknowledging maintenance. Helm uses `migration.maintenanceAcknowledged=true`; the Compose migrator uses `MIGRATION_MAINTENANCE_ACKNOWLEDGED=true`. Online-upgrade approval alone is not sufficient. Fresh installs do not require acknowledgment. On failure keep writers stopped, inspect the migration logs and Goose history, and retry only after correcting the cause. Recover an incompatible upgrade by restoring the coordinated backup to a stopped installation with the matching release, not by trying to reverse migration 67 or deleting ledger rows.
+Schema 67 is forward-only and historically required maintenance on an existing database, including when starting from schema 65. Helm uses `migration.maintenanceAcknowledged`; Compose uses `MIGRATION_MAINTENANCE_ACKNOWLEDGED`. Online approval alone does not permit a maintenance-only change. Fresh installs do not require acknowledgment. See [deployment-examples](https://github.com/coyote-ci/deployment-examples) and your site procedures for release-specific maintenance and coordinated restoration.
 
 ## Recommended sequences
 
@@ -92,9 +92,7 @@ Schema 67 is forward-only. On an existing database, schedule downtime and drain 
 
 ### Production / persistent deployment
 
-1. Run migrations once in a controlled deploy step.
-2. Verify migration status.
-3. Roll out backend and worker instances.
+Product workloads do not apply migrations on startup. They require the selected release's schema; the site owner coordinates quiescence, migration and rollout.
 
 ### Kubernetes deployment contract
 
@@ -107,12 +105,7 @@ and database-secret access. Database/network/image access are external prerequis
 
 ### Automatic Helm lifecycle
 
-Use `helm upgrade --install ... --wait --timeout 15m` as shown in the
-[Helm guide](../helm/README.md#migrate-and-install). For first native install or
-schema-76 cutover, hold runtime replicas at zero until the hook succeeds and
-the [recovery operator initializes the descriptor](native-authentication.md#kubernetes-and-helm).
-Initialized installations can use the desired replica counts directly.
-Blocking `pre-install,pre-upgrade` hooks create the migrator ServiceAccount,
+The chart's blocking `pre-install,pre-upgrade` hooks create the migrator ServiceAccount,
 optional SecretProviderClass, then Job. Deployments remain ordinary resources.
 There is no second worker release, manual migration phase, or application startup
 migrator. Never bypass hooks with `--no-hooks`.
@@ -152,25 +145,7 @@ infer legacy actor kind or calling credentials, and defaults legacy rows to
 system-only unless the recorded operation is an unambiguous successful
 service-account viewer grant or removal.
 
-On existing installations, schedule maintenance, drain traffic and stop old
-database consumers, and verify the coordinated database and blob-store backup
-before applying the pinned schema-69 migrator. Use
-`migration.maintenanceAcknowledged=true` in Helm or
-`MIGRATION_MAINTENANCE_ACKNOWLEDGED=true` in Compose; online approval alone is
-insufficient. Fresh databases do not need acknowledgment. New writers require
-schema 69, and older audit writers cannot supply its required fields. Confirm
-Goose recorded version 69 before starting only matching API and worker
-binaries. Do not mix versions. Use a forward fix on failure; migration 69 is
-not reversible. Restoring a verified pre-upgrade backup requires stopping the
-installation and restoring the matching binaries and blob data together.
-
-Before reopening ingress, configure the same `SESSION_SECRET` or
-`SESSION_SECRET_FILE` value on every API replica that serves audit reads. Check
-that an interactive administrator can read the system ledger and that a project
-owner's feed is scoped to that project. Trusted-header mode can operate without
-the key, but authorized audit reads return `503` until it is configured. See the
-[audit event catalog](../../backend/docs/audit-events.md) for historical limits
-and the effect of key rotation.
+Migration 69 is irreversible and maintenance-only on an existing database; older audit writers cannot supply the new required fields. For audit reads, all API replicas need the same `SESSION_SECRET` or `SESSION_SECRET_FILE`. Trusted-header auth can operate without it, but authorized audit reads return `503`. See the [audit event catalog](../../backend/docs/audit-events.md) for historical limits and key rotation behavior.
 
 ### Migration 68: durable human authentication cutover
 
@@ -182,9 +157,7 @@ Private email and Slack plans carry the recipient's authentication generation un
 
 Immediately before calling the external provider, dispatch checks that the persisted human is active and the exact claim is still sending and unexpired. This check is an authorization snapshot, not an external cancellation guarantee: a send authorized before disable commits may start or complete afterward. No database lock is held during the provider call. Late results cannot change a suppressed row, and recovery cannot claim it again.
 
-On existing installations, schedule maintenance, drain authenticated traffic including open log streams, and stop old API/MCP processes and any other identity writers. Verify a coordinated backup, then acknowledge maintenance and run the pinned schema-68 migrator. Online approval alone does not permit this cutover. Start only schema-68-aware replicas. Require users to sign in again; the provider may reuse its own SSO session. Before reopening normal access, verify expected administrator identities and their verified provider accounts against preauthorized emails, then have the intended administrators complete and verify their first login. Test a trusted-header installation through its trusted proxy and confirm existing PAT and machine consumers still work.
-
-Do not roll back merely by restarting older readers or writers. Prefer a forward fix. If recovery requires restoring the pre-upgrade database and matching binaries, stop the installation first and account for discarded bindings and writes; rotate the Coyote session signing secret before serving OIDC traffic so old cookies cannot regain authority. A provider's SSO session is independent of the Coyote cookie.
+Online approval alone does not permit this cutover. The provider's SSO session is independent of a Coyote cookie. Restoring pre-upgrade data without rotating Coyote signing material can give old cookies authority again.
 
 ### Migration 65: shared principal maintenance cutover
 
@@ -193,37 +166,7 @@ Old server, MCP, and worker binaries are incompatible with schema 65; new
 binaries must not serve against an earlier schema. Use a maintenance window,
 not `migration.onlineUpgradeApproved`.
 
-1. Block external ingress and new triggers. Stop new claims and drain in-flight
-   builds, execution workloads, workspace helpers, and background tasks. Keep
-   internal completion paths available until the drain is done.
-2. Stop every old server, MCP, worker, and external consumer of the database,
-   including workers in the Helm execution namespace. Pause autoscalers and
-   reconcilers that could restart them. Confirm consumers have exited before
-   migrating. Scaling down in the same Helm upgrade is too late: the blocking
-   pre-upgrade hook runs first.
-3. Check actual Goose migration history; do not assume version 64 is applied.
-   Secure a verified, restorable database backup and matching artifact/workspace
-   storage snapshot. Retain the session signing configuration and exact old
-   application images. Record the pre-cutover user IDs, roles, memberships,
-   timestamps, and attribution for comparison without exposing credentials.
-4. Apply the pinned migration image targeting 65. For Helm, set
-   `migration.maintenanceAcknowledged: true`. To inspect migrated data before
-   starting new consumers, keep their desired replicas at zero during this
-   upgrade, then use an already-current upgrade to restore replica counts. For
-   Compose, run the one-shot migrator while consumers are stopped.
-5. Verify Goose history, one active human principal per existing user with
-   unchanged ID, role and timestamps, complete membership parity, validated
-   foreign keys, and unchanged token and attribution rows. Keep ingress closed.
-6. Start only the new server, MCP, and compatible workers. Smoke-test existing
-   sessions and PATs, admin/viewer and cross-project authorization, artifact
-   reads, and an execution through completion. Reopen ingress, resume triggers,
-   and restore autoscaling and reconciliation once checks pass.
-
-Goose applies 65 transactionally; failure rolls back that migration, not
-earlier successful migrations in the same run. Verify actual schema history
-before choosing recovery. `Down` is intentionally unsupported. After commit,
-use a forward fix or restore the verified database and matching storage backup
-with compatible binaries. Helm rollback alone does not restore the schema.
+The transactional migration preserves identity IDs, roles, membership, PATs and attribution. A failure rolls back migration 65, not prior successful migrations. `Down` is intentionally unsupported.
 
 ### Migration 66: service accounts and administrative audit
 
@@ -237,58 +180,16 @@ even if online approval is set. Fresh installs do not require that approval.
 The release declares `schema_target: "66"`; `maintenance: active` still refers
 to release support, not migration approval.
 
-1. Block external ingress, new triggers and claims. Drain active workloads and
-   background tasks, keeping internal completion paths available until drained.
-2. Stop every database consumer and confirm it has exited. Pause autoscalers
-   and reconcilers that could restart consumers. Scaling down in the same Helm
-   upgrade is too late: the blocking pre-upgrade hook runs first.
-3. Check Goose history and record the schema-65 baseline and pinned images.
-   With writers quiesced, take the final verified, restorable database backup
-   and matching artifact/workspace storage snapshot. Retain the session signing
-   configuration.
-4. Apply the pinned migrator targeting 66 with maintenance acknowledged.
-   For Helm, keep desired replicas at zero to inspect migrated data before
-   restarting consumers. For Compose, use the one-shot migrator while stopped.
-   Verify Goose history, validated human and service-account pairing and role
-   constraints, and exact human principal, membership, PAT, and attribution
-   parity without disclosing secrets. Verify the new tables are initially empty.
-5. Start the compatible consumers and retire older API and admin writers
-   before provisioning service accounts. Verify existing session and PAT reads
-   (including artifact retrieval) and session-only administration before
-   reopening ingress and restoring triggers and reconciliation. There is no
-   machine authentication in this release.
-
-Goose applies 66 in one transaction. A failure rolls back this migration; check
-the actual history before retrying. `Down` is intentionally unsupported. After
-commit, use a forward fix or restore the verified database and matching storage
-backup with compatible images;
-Helm rollback alone does not restore schema or recover subsequent writes.
+Goose applies 66 in one transaction; its `Down` is intentionally unsupported. Schema 66 introduced service-account administration, not machine authentication.
 
 ### Failure and retry
 
-1. Inspect the failed release and retained Job before changing anything:
-
-   ```bash
-   helm status coyote-ci -n "$COYOTE_NAMESPACE"
-   kubectl -n "$COYOTE_NAMESPACE" get jobs -l app.kubernetes.io/instance=coyote-ci,app.kubernetes.io/name=coyote-migrate
-   kubectl -n "$COYOTE_NAMESPACE" describe job "$MIGRATION_JOB"
-   kubectl -n "$COYOTE_NAMESPACE" logs job/"$MIGRATION_JOB" -c migrate
-   ```
-
-2. Resolve missing Secret/IAM/network/image prerequisites, lock contention, or SQL
-   failure. Do not expose the DSN in diagnostic output. Capture Job status/logs
-   before deletion. Failed Jobs are retained and have no automatic retry.
-3. Wait until the old Job has a terminal Complete/Failed condition and no migration
-   process remains. A Helm timeout does not cancel its Job. The chart refuses to
-   replace hook identities while an earlier release Job is nonterminal. If Helm
-   metadata remains pending after an interrupted operation, resolve it through the
-   documented Helm recovery process before retrying; do not delete release metadata
-   or hook identities while work may still be running.
-4. Repeat the same Helm command with the same immutable release/image. Goose skips
-   successful migrations; an individual transactional failure rolls back that
-   migration, not earlier successes. Nontransactional SQL requires separate recovery.
-   A same-revision retry may replace its old terminal Job; new revisions retain old
-   Jobs. Archive and prune evidence deliberately.
+Failed Jobs are retained without automatic retry, and a Helm timeout does not
+cancel the Job. The chart refuses to replace hook identities while a previous
+Job is nonterminal. A same-revision retry may replace its terminal Job; newer
+revisions retain older Jobs. Goose skips successful migrations and rolls back
+only the failed transaction, not earlier migrations or nontransactional SQL.
+Use the site's recovery procedure without exposing the DSN.
 
 `migration.activeDeadlineSeconds` defaults to 600, minimum 60. The runner deadline
 is 30 seconds shorter, including bounded lock acquisition (about 120 seconds).
@@ -296,10 +197,8 @@ Set Helm's timeout above the Job deadline plus workload startup time; increase
 both deliberately for reviewed long migrations. Avoid `--atomic` and
 `--cleanup-on-fail`; a failed Helm operation does not imply database rollback.
 
-Helm uninstall does not clean up hook resources. Preserve audit evidence, then
-remove obsolete Jobs and unused migration identities only when no attempt runs.
-Serialize deploy operations even across separate Helm releases sharing a database;
-the advisory lock protects SQL, not application rollout ordering.
+Helm uninstall does not clean up hook resources. The advisory lock protects SQL,
+not rollout ordering across separate Helm releases sharing a database.
 
 ### Rollback
 

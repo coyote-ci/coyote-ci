@@ -10,7 +10,7 @@ Configure the server's authoritative revision store for predecessor reads and pu
 
 Current Kubernetes workload identity verification assumes the Coyote server can verify identities against the relevant Kubernetes cluster. Multi-cluster identity routing is a future concern and is not part of this slice.
 
-For a server outside the execution cluster, see the [external verifier guide](gke-autopilot-smoke.md). Verifier credentials belong to the server, not the build container.
+For a server outside the execution cluster, see the [external verifier guide](https://github.com/coyote-ci/deployment-examples/blob/main/kubernetes/external-workspace-verifier.md). Verifier credentials belong to the server, not the build container.
 
 ## Retry and Failure Boundaries
 

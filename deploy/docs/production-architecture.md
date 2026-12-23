@@ -1,6 +1,6 @@
-# Production architecture and recovery
+# Runtime architecture and persistence
 
-Choose [Kubernetes](../helm/README.md) when execution capacity needs to grow independently of the web application. Choose [single-host Compose](single-host-compose.md) for a smaller installation on a dedicated trusted Docker host. Start with **one API server** in either case. A second worker adds execution capacity; it does not make the database or API highly available.
+The generic [Helm chart](../helm/README.md) and [Compose distribution](../../docker-compose.prod.yml) separate execution capacity from the web application. A second worker does not make the database or API highly available. See [deployment-examples](https://github.com/coyote-ci/deployment-examples) for topology selection and installation.
 
 ```mermaid
 flowchart TB
@@ -60,4 +60,4 @@ Helm's worker resources, node selector, affinity and tolerations apply to **cont
 | Database or blob store unavailable | Claims, renewals and completion depend on PostgreSQL; an external Job may continue during DB loss. Blob failures can block publish, restore or download even when DB readiness is green. Availability and recovery time depend on the operator's infrastructure. |
 | MCP or cache unavailable | Loss of MCP removes its client access path, not the execution plane. MCP failover is not certified. Cache loss should cause cold builds; a green build alone does not prove cache writes succeeded. |
 
-For backup, identity, upgrades and outage checks see [production operations](operations.md). Neither topology promises exactly-once side effects, zero data loss, cross-region failover or uninterrupted upgrades.
+Neither distribution promises exactly-once side effects, zero data loss, cross-region failover or uninterrupted upgrades. See the [runtime diagnostics reference](operations.md) for product signals.

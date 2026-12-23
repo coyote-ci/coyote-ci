@@ -1,6 +1,6 @@
 # Coyote CI on GCP Cloud SQL (PostgreSQL)
 
-This guide shows one deployment profile for running Coyote CI against externally managed PostgreSQL on GCP Cloud SQL.
+This reference describes the product's connection contract for Cloud SQL. The [public GKE deployment example](https://github.com/coyote-ci/deployment-examples/tree/main/kubernetes/gke) owns platform setup.
 
 Coyote runtime requirements stay the same across providers:
 
@@ -39,24 +39,14 @@ Notes:
 
 ## Recommended connection approach: Cloud SQL Auth Proxy
 
-Use the Cloud SQL Auth Proxy sidecar/process and connect locally from Coyote containers/processes.
-
-1. Start Cloud SQL Auth Proxy with IAM credentials for your Cloud SQL instance.
-2. Bind proxy to `127.0.0.1:5432` (or another local port).
-3. Point `DATABASE_URL` host/port to that local proxy endpoint.
-
-Why this is preferred:
-
-- Keeps app runtime config simple (`DATABASE_URL`).
-- Avoids embedding provider-specific socket logic in application code.
-- Works well with local Docker, VM, or service-based deployments.
+When using the optional Helm `cloudSql` sidecar, `DATABASE_URL` targets its local proxy host and port. The chart has no Cloud SQL dependency when that option is off. IAM, network access and the proxy's upstream connection are site prerequisites; Coyote itself uses ordinary PostgreSQL transport.
 
 ## Alternative: private IP direct connection
 
 If your deployment runs in the same VPC and network policy allows it, you can connect to Cloud SQL private IP directly.
 
 - Set `DATABASE_URL` host to the private IP / DNS endpoint.
-- Use `sslmode=require` (or stricter) according to your network and cert posture.
+- Prefer `sslmode=verify-full` with a trusted CA and the database certificate's DNS name.
 - Keep credentials in secret storage, not committed files.
 
 ## Secrets handling expectations
@@ -70,19 +60,7 @@ If your deployment runs in the same VPC and network policy allows it, you can co
 - Run Goose migrations from `backend/db/migrations` before starting backend/worker.
 - Migration history is tracked by Goose in the target database.
 
-Recommended operator sequence (current repo model):
-
-1. Bring up Cloud SQL and confirm connectivity from your runtime network.
-2. Run migrations once in a controlled job/process.
-3. Start Coyote backend.
-4. Start Coyote worker(s).
-
-Avoid multi-replica first-start races:
-
-- Do not have multiple backend/worker replicas all attempt first-time schema setup concurrently.
-- Use a single migration step in CI/CD or release automation, then roll out app replicas.
-- If rollout and migration are coupled, gate app startup on migration success.
-- For a Helm-managed GKE installation the chart's blocking migration hook owns this step. Configure database access for the hook as well as runtime consumers; do not run a second manual migrator. Follow the [migration runbook](database-migrations.md) for quiescence, compatibility approval and failure recovery.
+The chart's blocking hook owns migrations for Helm installations; it requires DB access independently of the runtime consumers. Do not run a second manual migrator. See the [migration contract](database-migrations.md).
 
 ## Operations notes
 

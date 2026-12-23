@@ -87,9 +87,9 @@ creation. See the [authorization matrix and cutover guide](docs/api-tokens.md).
 
 For operator procedures, start with [authentication configuration](../docs/guides/authentication.md) and [identity administration](../docs/guides/identity-administration.md). The sections below describe the current backend contract.
 
-`AUTH_MODE=disabled` provides a synthetic admin for local evaluation only. `header` accepts identity from a trusted authenticating proxy; it must strip incoming identity headers and set `X-Coyote-User-Email` and `X-Coyote-User-Name` itself. `oidc` uses `/auth/login`, qualified `/auth/callback/<id>` paths and a signed HTTP-only session in application mode. The dedicated local password is usable only in deployment or recovery mode; Coyote does not provide general password login. See the [installation guide](../deploy/docs/single-host-compose.md#authenticated-deployment) for proxy boundaries, secrets and callbacks.
+`AUTH_MODE=disabled` provides a synthetic admin for local evaluation only. `header` accepts identity from a trusted authenticating proxy; it must strip incoming identity headers and set `X-Coyote-User-Email` and `X-Coyote-User-Name` itself. `oidc` uses `/auth/login`, qualified `/auth/callback/<id>` paths and a signed HTTP-only session in application mode. The dedicated local password is usable only in deployment or recovery mode; Coyote does not provide general password login. See the [authentication guide](../docs/guides/authentication.md) for proxy boundaries, secrets and callbacks.
 
-Native startup requires schema 76, canonical HTTPS, a shared signing secret and an accepted recovery descriptor. Only the eligible application-managed catalog can serve ordinary native OAuth. Push and GitHub webhook ingress use their own secret/signature checks, not a browser session.
+Native startup requires the schema matching the selected release, canonical HTTPS, a shared signing secret and an accepted recovery descriptor. Only the eligible application-managed catalog can serve ordinary native OAuth. Push and GitHub webhook ingress use their own secret/signature checks, not a browser session.
 
 See [OIDC provider registration](docs/oidc-provider-registration.md) for optional Workspace first-binding restrictions and the directory identity boundary.
 

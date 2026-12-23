@@ -1,6 +1,6 @@
 # Configure authentication
 
-Use [authenticated Compose](../../deploy/docs/single-host-compose.md#authenticated-deployment) or [Helm](../../deploy/helm/README.md#install-a-published-release) and check the exact release before applying these schema-76 instructions. Coyote has no general local password accounts.
+For installation, use the [public deployment guides](https://github.com/coyote-ci/deployment-examples). Verify product behavior against the exact release you selected. Coyote has no general local password accounts.
 
 | Server mode | Where identity comes from | Use |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Give each catalog registration a stable ID and an exact `/auth/callback/<id>` pa
 ## Trust an authenticating proxy
 
 - Require HTTPS and verified identity at the proxy. Use the same canonical public origin as in native mode. Strip all client-supplied instances of `X-Coyote-User-Email` and `X-Coyote-User-Name`, then set them exclusively from the verified identity. Replace forwarded headers too. Coyote resolves the asserted email against its local profile; it does not provision a user from a header.
-- Permit backend access only from the trusted proxy path, never from clients or build workloads. Remove direct frontend/backend listeners reachable by clients and restrict access to the private service networks. The packaged [header overlay](../../deploy/docs/single-host-compose.md#configure-identity-and-ingress) removes the frontend host publication; it is not itself an authenticating proxy. Implement sign-in, session handling and sign-out at the proxy.
+- Permit backend access only from the trusted proxy path, never from clients or build workloads. Remove direct frontend/backend listeners reachable by clients and restrict access to the private service networks. The packaged [header overlay](../../deploy/compose/header.yml) removes the frontend host publication; it is not itself an authenticating proxy. Implement sign-in, session handling and sign-out at the proxy.
 - Check that an anonymous request carrying identity headers is still denied, and that supplying them in an authenticated request cannot change the observed identity. Verify there is no reachable bypass on another listener or hostname. If allowing bearer or webhook routes through the proxy, keep them explicitly routed and subject to their own application authentication; never fabricate human headers for them.
 
 ## Sessions and sign-out

@@ -1,4 +1,4 @@
-.PHONY: swagger swagger-check backend-format-check backend-vet backend-lint backend-architecture backend-unit-test backend-docs-test backend-test frontend-lint frontend-test frontend-build pre-push-check check-go-version install-hooks db-migrate-create db-migrate-up db-migrate-down-one db-migrate-status cli-build cli-snapshot cli-validate-release-matrix release-publish-test release-resolve kind-up kind-load kind-smoke kind-workspace-smoke kind-reliability-smoke kind-down gke-image-build gke-control-plane-image-build gke-control-plane-image-build-test helm-schema-test helm-package-validate
+.PHONY: swagger swagger-check backend-format-check backend-vet backend-lint backend-architecture backend-unit-test backend-docs-test backend-test frontend-lint frontend-test frontend-build pre-push-check check-go-version install-hooks db-migrate-create db-migrate-up db-migrate-down-one db-migrate-status cli-build cli-snapshot cli-validate-release-matrix release-publish-test release-resolve helm-schema-test helm-package-validate
 
 CLI_VERSION ?= dev
 CLI_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -66,33 +66,6 @@ release-resolve:
 
 cli-snapshot:
 	go run github.com/goreleaser/goreleaser/v2@v2.12.7 release --config .goreleaser.yml --snapshot --clean --skip=publish
-
-kind-up:
-	bash ./scripts/kind-up.sh
-
-kind-load:
-	bash ./scripts/kind-load.sh
-
-kind-smoke:
-	bash ./scripts/kind-smoke.sh
-
-kind-workspace-smoke:
-	bash ./scripts/kind-workspace-smoke.sh
-
-kind-reliability-smoke:
-	bash ./scripts/kind-reliability-smoke.sh
-
-kind-down:
-	bash ./scripts/kind-down.sh
-
-gke-image-build:
-	bash ./scripts/gke-image-build.sh
-
-gke-control-plane-image-build:
-	bash ./scripts/gke-control-plane-image-build.sh
-
-gke-control-plane-image-build-test:
-	bash ./scripts/test-gke-control-plane-image-build.sh
 
 helm-schema-test:
 	bash ./scripts/helm-schema-test.sh

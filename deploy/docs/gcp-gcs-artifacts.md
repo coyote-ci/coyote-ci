@@ -1,6 +1,6 @@
 # Coyote CI Artifact Blobs on GCS
 
-This document describes a GCP deployment profile for storing Coyote artifact blobs in Google Cloud Storage (GCS).
+This reference describes the native Google Cloud Storage (GCS) adapter. For deployment examples and provider setup, see [deployment-examples](https://github.com/coyote-ci/deployment-examples).
 
 Product-level model:
 
@@ -20,7 +20,7 @@ Set these for both backend and worker:
 
 ```bash
 ARTIFACT_STORAGE_PROVIDER=gcs
-ARTIFACT_GCS_BUCKET=coyote-artifacts-prod
+ARTIFACT_GCS_BUCKET=example-private-artifacts
 ARTIFACT_GCS_PREFIX=coyote-ci
 ARTIFACT_STORAGE_STRICT=true
 ```

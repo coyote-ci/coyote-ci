@@ -28,15 +28,7 @@ Only copy the template on first setup. Compose uses the root `.env` for interpol
 
 Backend sources are mounted into the `server` container. Air rebuilds and restarts `./cmd/server`; inspect `docker compose logs -f server` for compiler errors. Frontend sources are mounted separately from container `node_modules`; Vite updates the open page. The browser uses `/api`; Vite proxies `/api` and `/auth` to `http://server:8080`. Worker sources are **not** mounted: after a change run `docker compose up -d --no-deps --build worker`.
 
-With the stack ready and in default local auth mode, run:
-
-```bash
-bash scripts/dev-smoke.sh
-```
-
-The build wait defaults to 120 seconds. For a slow image pull or a busy worker, run `COYOTE_SMOKE_BUILD_TIMEOUT_SECONDS=300 bash scripts/dev-smoke.sh`.
-
-This needs Bash, curl, jq, Git, Docker Compose and standard shell utilities. It creates a unique project, saved inline job and local Git origin; the Docker step uses public `alpine:3.20`. It checks persisted logs and compares the downloaded `proof.txt` byte for byte. Open the reported build in the UI to inspect its log and artifacts. No external fixture repository is used. Application records remain for inspection; the temporary Git origins live in the service containers and disappear when they are recreated. Re-run the script for a fresh fixture.
+Live development smoke and deployed fixture checks are maintained in [deployment-examples](https://github.com/coyote-ci/deployment-examples). They are optional and are not dependencies of the local product test gates below.
 
 ## Host tools and gates
 
@@ -61,7 +53,7 @@ To run native processes instead of their Compose counterparts, start only `docke
 
 In the development stack's disabled auth mode, the sample `POST /api/dev/notifications/sample-build` exercises the real SMTP sender. Check the message in Mailpit at `http://localhost:8025` or inspect `/api/v1/messages` there. Set `EMAIL_NOTIFICATIONS_ENABLED`, `EMAIL_NOTIFICATION_RECIPIENTS`, `SMTP_HOST`, `SMTP_PORT` and `SMTP_FROM_ADDRESS`; optional SMTP credentials are not needed for local Mailpit. To check a real terminal event, configure a target and subscription for your fixture project and run a failing job. See [notification settings](../guides/builds-and-notifications.md) and [REST contracts](../../backend/docs/swagger.yaml).
 
-For repeatable build/queue examples use the [fixture runner](../../scripts/run-fixtures.sh) with the public `coyote-ci/coyote-ci-fixtures` repository. Success, intentional failure, long logs and artifact collection use different repository pipeline paths. The optional `real-network` group needs external registries and package hosts. For cache investigation run the same cache job twice; compare lookup, restore and save messages, not just elapsed time. Point all clients at the local fixture instance, not a shared server.
+For live build and queue examples, see the public [acceptance fixture harness](https://github.com/coyote-ci/deployment-examples/tree/main/acceptance) and follow its isolation requirements.
 
 ## Optional MCP smoke check
 
@@ -72,7 +64,7 @@ For a private Kubernetes MCP Service, check for a port conflict first and bind a
 ## Stop and troubleshoot
 
 - **Normal shutdown:** `docker compose down`. Restart with `docker compose up -d`. Named volumes retain PostgreSQL data and filesystem artifacts. Add a new numbered migration for schema changes; see [migration conventions](../../deploy/docs/database-migrations.md).
-- **Destructive reset:** only for a disposable project, `docker compose down -v` removes its named volumes, including database and artifact bytes. It does not remove host bind directories. The smoke script never resets application data.
+- **Destructive reset:** only for a disposable project, `docker compose down -v` removes its named volumes, including database and artifact bytes. It does not remove host bind directories.
 - **Container or port conflict:** don't remove someone else's stack. Fixed names, ports and `/tmp/coyote-builds` collide even under a different project name; use a dedicated machine/daemon for independent acceptance.
 - **401 or proxy failure:** check `docker compose logs server frontend` and the effective auth mode (`docker compose exec server printenv AUTH_MODE`). The template expects `disabled`; a shell export can override it. Don't disable auth on a shared installation. A transient 502 before Air finishes is expected.
 - **Build won't execute:** inspect `docker compose logs worker migrate` and `docker compose exec worker docker version` (both client and server). Check Docker Desktop file sharing/socket access. Host and worker must see the same absolute `/tmp/coyote-builds` bind: sibling step containers are created by the host daemon.

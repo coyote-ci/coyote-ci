@@ -20,7 +20,7 @@ To install a CLI from a published release without an existing binary, see
 
 ## One Build, One Publication
 
-After the published release passes a clean quickstart installation, update the [README quickstart](../README.md#try-coyote-on-one-host) in one change: pin the release version, its public manifest link, and the installer commit recorded in that manifest. Until acceptance passes, keep the previous pins.
+### Build and Package
 
 Run the repository pipeline from a pinned source commit with its Build-owned
 `COYOTE_APPLICATION_VERSION`. It builds all five images for `linux/amd64` and
@@ -62,27 +62,42 @@ workspace/module/build-cache data. This is not a live Pod peak measurement: help
 volumes, temporary compilation files, and workspace publication overhead still
 need headroom within the admitted Pod storage budget.
 
-After that build and its generic application release are complete, use the
-existing CLI from an authorized publication environment:
+### Publish a Completed Build
+
+Wait for the Build to have status `success` and its matching generic application
+release to have status `complete`. Use the Build ID, not a manually chosen
+version: the publisher derives the version and source commit from the Build.
+From an authorized publication environment, run:
 
 ```sh
-coyote release publish-coyote --build BUILD_ID \
-  --release-source ./release-store \
-  --helm-repository oci://REGISTRY/charts/coyote-ci \
-  --immutable-chart-tags-confirmed
+coyote --server "$COYOTE_API_URL" --output json release publish-coyote \
+  --build "$BUILD_ID" \
+  --release-source "$RELEASE_STORE" \
+  --helm-repository "$HELM_REPOSITORY" \
+  --immutable-chart-tags-confirmed \
+  --public-cli-archives
 ```
 
-This command does not promote a channel by default. `--channel latest` or
-`--channel stable` explicitly opts into the existing post-publication channel
-operation; no promotion is needed to publish a manifest.
+Set `COYOTE_API_URL` to the producing instance's base URL (without `/api`),
+`RELEASE_STORE` to `gs://BUCKET[/PREFIX]`, and `HELM_REPOSITORY` to an OCI
+repository ending in `/coyote-ci` (for example, `oci://REGISTRY/charts/coyote-ci`).
+See [Publication Prerequisites](#publication-prerequisites) for credentials and
+registry policy. The command needs no Kubernetes access, site values, or
+deployment tooling. Record the returned `release` and `manifest_digest`.
+
+No channel moves by default. `--channel latest` advances the pointer only if the
+release is newer; `--channel stable` explicitly selects this release. Both run
+only after the manifest succeeds. To promote an already published version
+separately, use `coyote release promote-channel --release "$VERSION" --release-source "$RELEASE_STORE" --channel stable`
+(or explicitly select `latest` with that command). Promotion does not deploy.
 
 `--public-cli-archives` requires a release store that supports immutable public
 archive publication. GCS is currently the only such backend; use
-`--release-source gs://BUCKET[/PREFIX]` for official distribution.
-The build-publication path of `scripts/deploy-coyote.sh`
-passes this option; deploying an already published version does not publish
-anything. Without the option, CLI URLs still point to the publishing instance's
-artifact API, including when the release store is GCS.
+it with this flag for a distribution that must be consumable without the
+producing instance or Coyote API credentials. Without the flag, CLI URLs still
+point to that instance's authenticated artifact API, even when the manifest is
+stored in GCS. Public consumption also requires read access to the manifest,
+chart, and images at their recorded locations.
 
 Public mode verifies all six staged platform archives before the first upload.
 Only those six files are copied to `releases/<version>/cli/<filename>` within
@@ -95,13 +110,6 @@ or an identical retry. A failure can leave public archives without a manifest.
 Retry the same verified build; conflicting bytes stop publication and are never
 overwritten or deleted. The manifest follows all six verifications, then any
 explicitly requested channel promotion.
-
-For a public release, read `cli_artifacts[platform].url` from its V3 manifest.
-The immutable HTTPS URL, filename, byte count and SHA-256 can be consumed without
-Coyote credentials. Verify the count and hash before extraction. **0.0.34 is
-the exception:** its original manifest retains private URLs; the six verified
-archives were mirrored without rebuilding or rewriting that manifest. Use the
-recorded filename under `https://storage.googleapis.com/bryanchoate-coyote-ci-releases/releases/0.0.34/cli/` only for that version. Verify the original manifest SHA-256 (`7eec7bb245e817ad565cee910c6bc5c4b6f8cfec2908735df37b67d888a3c8c1`), then its platform-specific archive size and hash before extraction. Never apply this fallback to another release.
 
 Publication guarantees:
 
@@ -145,30 +153,57 @@ binfmt registration for both architectures, shared Docker authentication, source
 archive access and Artifact Registry writer/reader IAM. These assumptions require
 an approved real-registry end-to-end run; local tests use fake cloud responses.
 
-The publisher needs a Coyote API context/token with build and artifact read
-access, release-store access, authenticated Helm and Docker with Buildx, and a
-Docker host able to execute both Linux architectures. Helm and Docker must both
-have pull access to the chart registry; Helm-only login is insufficient for the
-descriptor lookup. Chart tag immutability and retention
-are operator-enforced prerequisites, explicitly acknowledged by the flag; the
-generic Helm path does not change or inspect registry policy. Keep artifacts,
-images, chart versions and API download URLs available for the release lifetime.
-By default, CLI URLs use the publishing instance's authenticated Coyote
-artifact-download endpoints. Only an explicit public archive publication, with
-public read access configured on the GCS prefix, produces public archive URLs.
-The existing manifest URLs are immutable; see the documented `0.0.34` mirror
-exception above.
+The publisher needs a Coyote API token with project viewer access and both
+`build:read` and `artifact:read`. GCS publication uses Application Default
+Credentials or workload identity with `storage.objects.create` and
+`storage.objects.get` on the release prefix; replacing a channel pointer also
+requires `storage.objects.delete`. Configure the intended public read policy
+before publishing. The publisher does not grant access.
 
-The current [compatibility declaration](../release/compatibility.json) targets
-Goose schema 76. The matching migration image must report `76` from `target`.
-Native cutover uses the matching server, migrator and deployment assets and
-requires an explicit operator initialization after migration, before listeners
-start. Older servers must not serve against schema 76. See the
-[native cutover and restore runbook](../deploy/docs/native-authentication.md#upgrade-a-pre-cutover-installation).
-The target does not certify online-safe DDL, publish a release, or authorize
-deployment.
+Helm needs push and pull access to the chart repository. Docker with Buildx
+needs chart descriptor access and pull access to the migration image, and its
+host must be able to run both `linux/amd64` and `linux/arm64` containers. Helm-only
+login is insufficient. Verify the registry enforces immutable chart version tags
+before supplying `--immutable-chart-tags-confirmed`: the flag acknowledges that
+policy but does not check or configure it. Retain the manifest, chart, images,
+and the archives at their recorded URLs for the release lifetime.
+
+The [committed compatibility declaration](../release/compatibility.json) must
+match the Goose target bundled at that Build's source commit and the `target`
+reported by both platforms of the digest-pinned migration image. The published
+manifest records the verified target. A target does not certify online-safe DDL
+or authorize deployment.
 
 Recovery of a pending [generic application release](../backend/docs/application-releases.md) can reconcile immutable output versions. It does not replay artifact channel movements, publish Coyote, promote a product channel or deploy a release.
+
+### Verify and Consume a Published Release
+
+Retrieve `releases/<version>.json` for the exact published version and compare
+its SHA-256 with the digest reported by the publisher. Use the manifest's
+digest-pinned component images and OCI chart. For the selected CLI platform,
+download `cli_artifacts[platform].url` and verify the recorded byte count and
+SHA-256 before extraction. For a public distribution, verify retrieval without
+Coyote credentials or a product checkout. See the [CLI installation guide](guides/cli-installation.md)
+and the [published Helm release walkthrough](../deploy/helm/README.md#install-a-published-release).
+
+**0.0.34 is the exception:** its original manifest retains private URLs; the six verified
+archives were mirrored without rebuilding or rewriting that manifest. Use the
+recorded filename under `https://storage.googleapis.com/bryanchoate-coyote-ci-releases/releases/0.0.34/cli/` only for that version. Verify the original manifest SHA-256 (`7eec7bb245e817ad565cee910c6bc5c4b6f8cfec2908735df37b67d888a3c8c1`), then its platform-specific archive size and hash before extraction. Never apply this fallback to another release.
+
+### Deploy a Selected Published Release
+
+Deployment is a separate operation. Follow [Select a release](deployment.md#select-a-release)
+for the exact version, manifest compatibility target, and topology-specific
+acceptance. The [native-auth cutover at schema 76](../deploy/docs/native-authentication.md#upgrade-a-pre-cutover-installation)
+is historical guidance, not the current publication target.
+
+`scripts/deploy-coyote.sh --build` is legacy first-party operational tooling
+pending the #845 cutover. It publishes the build and then enters the hosted
+deployment workflow. Its deployment `--dry-run` does **not** prevent publication.
+Use the standalone publisher above instead; selecting an already-published
+version for deployment does not publish it again.
+
+After the published release passes a clean quickstart installation, update the [README quickstart](../README.md#try-coyote-on-one-host) in one change: pin the release version, its public manifest link, and the installer commit recorded in that manifest. Until acceptance passes, keep the previous pins.
 
 ## V3 application release manifest
 
@@ -298,11 +333,7 @@ These checks do not publish to a registry or promote channels. Registry auth,
 Cloud Build execution, index metadata visibility, immutable-tag conflicts and
 Helm push/pull behavior still require an explicitly authorized integration run.
 
-Before retrying a failed release, use a commit containing the fixes and check
-version reservations and existing immutable outputs; a failed Build's captured
-pipeline is not updated by editing the repository. Verify public API access and
-load-balancer backend health, not just Pod readiness. For a public HTTP 503,
-correlate Gateway/NEG events and load-balancer `statusDetails` with Pod eviction
-and application logs. Node scale-down and backend convergence can interrupt a
-single-replica API even after its replacement Pod becomes ready. Infrastructure
-changes or workload restarts require separate approval.
+For a failed Build, check version reservations and existing immutable outputs
+before starting a new Build from a commit containing the fixes. Editing the
+repository does not update the pipeline captured by the failed Build. For a
+failed publication of a completed Build, retry that same Build instead.

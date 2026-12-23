@@ -23,7 +23,16 @@ For shared sites, choose an [authentication mode and provider](guides/authentica
 2. Keep the digest-pinned server, frontend, worker, migrate and MCP images from that manifest together. For Compose, download the installer from the documented immutable source commit; it obtains the matching overlays and writes `release.env`. For Helm, use the manifest's OCI chart digest and the release overlay from `coyote release resolve`. Use the overlay last, as in the [Helm walkthrough](../deploy/helm/README.md#get-the-release-without-a-checkout). A CLI archive checksum, chart digest and image index digest identify different assets.
 3. Use the manifest's migration image and target. Before upgrading an existing DB, check the [migration runbook](../deploy/docs/database-migrations.md) and release notes; readiness is not an upgrade or rollback plan. The CLI is optional for Compose and used by the Helm walkthrough. Follow [CLI installation](guides/cli-installation.md) for platform and archive checks, then [check CLI/server compatibility](guides/cli-installation.md#check-cli-and-server-compatibility) against the actual instance.
 
-The current [Compose](../deploy/docs/single-host-compose.md#first-installation) and [Helm](../deploy/helm/README.md#get-the-release-without-a-checkout) guides describe [schema 76](../release/compatibility.json). Use them only with a matching published release and topology-specific acceptance. The historical 0.0.35 evidence below does not verify native recovery or schema 76. Do not reuse old deployment provider values or assume a previous server can run against the migrated database.
+Deployment consumes a selected published release; it does not publish one. For
+release producers, see [Publish a Completed Build](releases.md#publish-a-completed-build).
+Use the [Compose](../deploy/docs/single-host-compose.md#first-installation) or
+[Helm](../deploy/helm/README.md#get-the-release-without-a-checkout) guide that
+matches the selected release and verify its topology-specific acceptance. Use
+the selected manifest, not the declaration on the current source branch, for
+the migration target. The historical 0.0.35 evidence below predates the
+[schema 76 native-auth cutover](../deploy/docs/native-authentication.md#upgrade-a-pre-cutover-installation)
+and does not verify native recovery. Do not reuse old deployment provider values
+or assume a previous server can run against a migrated database.
 
 ## Installation acceptance
 

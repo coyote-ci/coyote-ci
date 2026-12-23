@@ -16,7 +16,8 @@ jq -n --arg server "$SERVER_IMAGE" --arg migrate "$MIGRATE_IMAGE" --arg pin "$pi
 ' > "$fixture/manifest.json"
 cp "$fixture/manifest.json" "$fixture/good-manifest.json"
 sed '/^images:$/,/^secrets:$/ { /^secrets:$/!d; }' "$root/deploy/helm/examples/generic-values.yaml" > "$fixture/site.yaml"
-cp "$root/deploy/helm/gke-values.yaml" "$fixture/gke.yaml"
+sed '/^images:$/,/^serviceAccounts:$/ { /^serviceAccounts:$/!d; }' \
+  "$root/deploy/helm/examples/gke-staging-control-plane-values.yaml" > "$fixture/gke.yaml"
 export SITE_FILE="$fixture/site.yaml"
 
 cat > "$fixture/bin/coyote" <<'EOF'

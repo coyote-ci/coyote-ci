@@ -1,4 +1,4 @@
-.PHONY: swagger swagger-check backend-format-check backend-vet backend-lint backend-architecture backend-unit-test backend-docs-test backend-test frontend-lint frontend-test frontend-build pre-push-check check-go-version install-hooks db-migrate-create db-migrate-up db-migrate-down-one db-migrate-status cli-build cli-snapshot cli-validate-release-matrix release-publish-test release-resolve kind-up kind-load kind-smoke kind-workspace-smoke kind-reliability-smoke kind-down gke-image-build gke-control-plane-image-build gke-control-plane-image-build-test gke-public-e2e-smoke helm-schema-test helm-package-validate
+.PHONY: swagger swagger-check backend-format-check backend-vet backend-lint backend-architecture backend-unit-test backend-docs-test backend-test frontend-lint frontend-test frontend-build pre-push-check check-go-version install-hooks db-migrate-create db-migrate-up db-migrate-down-one db-migrate-status cli-build cli-snapshot cli-validate-release-matrix release-publish-test release-resolve kind-up kind-load kind-smoke kind-workspace-smoke kind-reliability-smoke kind-down gke-image-build gke-control-plane-image-build gke-control-plane-image-build-test helm-schema-test helm-package-validate
 
 CLI_VERSION ?= dev
 CLI_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -93,9 +93,6 @@ gke-control-plane-image-build:
 
 gke-control-plane-image-build-test:
 	bash ./scripts/test-gke-control-plane-image-build.sh
-
-gke-public-e2e-smoke:
-	bash ./scripts/gke-public-e2e-smoke.sh
 
 helm-schema-test:
 	bash ./scripts/helm-schema-test.sh

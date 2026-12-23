@@ -14,7 +14,6 @@ coyote_sha256() {
 resolve_release_snapshot() {
   local version="$1" source="$2"
   local cli=("$COYOTE_CLI")
-  if (($# == 3)); then cli+=(--server "$3"); fi
   log 'Fetching immutable product release manifest'
   local snapshot="$WORK_DIR/release-store"
   mkdir -p "$snapshot/releases" || return

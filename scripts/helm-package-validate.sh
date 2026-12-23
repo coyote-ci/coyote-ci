@@ -92,8 +92,10 @@ render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/g
 render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/generic-control-plane-values.yaml" "$control_archive" portable-control --is-upgrade
 render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/generic-values.yaml" "$control_archive" portable-control
 render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/generic-values.yaml" "$control_archive" portable-control --is-upgrade
-for profile in staging production; do
-  render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/gke-$profile-control-plane-values.yaml" "$control_archive" coyote-ci --values "$repo_root/deploy/helm/examples/gke-$profile-unified-worker-values.yaml"
-done
+gke_control_values="$repo_root/deploy/helm/examples/gke-staging-control-plane-values.yaml"
+gke_worker_values="$repo_root/deploy/helm/examples/gke-staging-unified-worker-values.yaml"
+render_and_compare coyote-ci "$control_chart" "$gke_control_values" "$control_archive" coyote-ci --values "$gke_worker_values"
+render_and_compare coyote-ci "$control_chart" "$gke_control_values" "$control_archive" coyote-ci --values "$gke_worker_values" \
+  --set executionNamespace=coyote-ci,allowSharedExecutionNamespace=true
 
 echo "Unified Helm package validation passed: coyote-ci $control_version"

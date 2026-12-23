@@ -7,9 +7,8 @@ provision a database, identity provider, cloud infrastructure, or credentials.
 - `coyote-ci` owns the control plane, optional MCP, automatic migration hooks,
   and optional Kubernetes worker in one release. Worker resources live in
   `executionNamespace`; release metadata stays in the control-plane namespace.
-- GKE uses the same chart and one `coyote-ci` release. The maintained environment
-  settings are in [`gke-values.yaml`](gke-values.yaml); images come from a resolved
-  release overlay. Recovery evidence and historical packages are archived outside Git.
+- GKE uses the same chart and one `coyote-ci` release. Supply complete site-owned
+  values and a resolved immutable release overlay.
 
 ## Install a published release
 
@@ -310,8 +309,9 @@ helm lint --strict deploy/helm/coyote-ci \
   --values deploy/helm/examples/gke-staging-unified-worker-values.yaml
 helm lint --strict deploy/helm/coyote-ci \
   --namespace coyote-ci \
-  --values deploy/helm/examples/gke-production-control-plane-values.yaml \
-  --values deploy/helm/examples/gke-production-unified-worker-values.yaml
+  --values deploy/helm/examples/gke-staging-control-plane-values.yaml \
+  --values deploy/helm/examples/gke-staging-unified-worker-values.yaml \
+  --set executionNamespace=coyote-ci,allowSharedExecutionNamespace=true
 make helm-package-validate
 ```
 
@@ -479,15 +479,17 @@ The [0.0.44 hostname change](../docs/production-hostname-migration.md) is histor
 For current installs and upgrades, provision the local descriptor Secret,
 retain any exact provider and directory pins, and follow the [schema-76 native
 cutover](../docs/native-authentication.md#upgrade-a-pre-cutover-installation)
-before starting application replicas. The maintained GKE overlay starts in
-deployment mode; supply the correct epoch and verified catalog when moving to
+before starting application replicas. Start new site values in deployment mode;
+supply the correct epoch and verified catalog when moving to
 application mode.
 
 For an existing GKE installation, the [deployment wrapper](../../scripts/deploy-coyote.sh)
 can preview an already-published release with a complete replacement site file:
 
 ```sh
-./scripts/deploy-coyote.sh --version 0.0.86 --values /protected/site-values.yaml --dry-run
+bash scripts/deploy-coyote.sh --version "$VERSION" --release-source "$RELEASE_STORE" \
+  --kube-context "$CONTEXT" --namespace "$NAMESPACE" --helm-release "$RELEASE" \
+  --values /protected/site-values.yaml --dry-run
 ```
 
 ### Run a headless administrative operation
@@ -534,14 +536,13 @@ Confirm the UID is gone and reconcile the durable accepted recovery generation a
 
 ### Replacement values and maintenance
 
-`--values FILE` skips fetching live Helm values. The wrapper snapshots the file
+The wrapper requires `--values FILE` and snapshots the file
 privately and uses it for both the server-side dry run and the upgrade. Values
 apply in this order: target chart defaults, replacement site file, immutable
 release overlay, and invocation-specific migration approvals (both default to
-false). Keep credentials out of values files; use Secret references. Without
-`--values`, the wrapper continues to use the current computed Helm values.
-`--version` reads the release store and does not require the Coyote API or a
-Coyote token. `--build` publishes and requires both, even with `--dry-run`.
+false). Keep credentials out of values files; use Secret references. The wrapper
+never reads live values as deployment inputs. It does not publish releases or
+require a Coyote API token.
 
 To inspect an underlying Helm dry-run or upgrade failure, pass
 `--diagnostics-dir /protected/new-directory`. The path must not exist, and its
@@ -562,15 +563,15 @@ pending-migration approval. Quiesce existing workloads before the maintenance
 upgrade, acknowledge maintenance explicitly, and follow the native runbook
 before starting servers or changing policy mode.
 
-Use the maintained environment values and the resolved immutable image overlay:
+Use your complete site values and the resolved immutable image overlay:
 
 ```sh
 helm lint --strict deploy/helm/coyote-ci --namespace coyote-ci \
-  --values deploy/helm/gke-values.yaml --values coyote-release-images.yaml
+  --values "$SITE_VALUES" --values coyote-release-images.yaml
 helm template coyote-ci deploy/helm/coyote-ci --namespace coyote-ci \
-  --values deploy/helm/gke-values.yaml --values coyote-release-images.yaml
+  --values "$SITE_VALUES" --values coyote-release-images.yaml
 helm upgrade --install coyote-ci deploy/helm/coyote-ci --namespace coyote-ci \
-  --values deploy/helm/gke-values.yaml --values coyote-release-images.yaml \
+  --values "$SITE_VALUES" --values coyote-release-images.yaml \
   --wait --timeout 15m
 helm status coyote-ci --namespace coyote-ci
 helm history coyote-ci --namespace coyote-ci
@@ -579,8 +580,8 @@ helm history coyote-ci --namespace coyote-ci
 Review migration compatibility and approvals as described above before an upgrade.
 Use complete desired values, not `--reuse-values`. GKE prerequisites are managed
 outside Helm; disabling an integration does not migrate its data or cloud resources.
-The checked-in resource names, including the TokenReview override and execution
-namespace, are current identities and must not be casually renamed.
+Keep the existing site's resource identities, including any TokenReview override
+and execution namespace, when upgrading.
 
 ## Optional MCP deployment
 
@@ -594,7 +595,7 @@ For maintainers building a GKE candidate rather than installing a published
 release, build the dedicated image first:
 
 ```sh
-make gke-control-plane-image-build
+ARTIFACT_REGISTRY_REPOSITORY="$REGISTRY_REPOSITORY" make gke-control-plane-image-build
 # Export the emitted digest-pinned COYOTE_MCP_IMAGE value.
 ```
 

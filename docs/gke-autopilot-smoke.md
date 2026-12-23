@@ -5,6 +5,8 @@ The Helm-managed server uses in-cluster credentials and does not need this kubec
 
 An external Compose server can opt in using the site overlay below. Its supporting files are
 `deploy/kubernetes/gke/workspace-verifier.yaml` and `scripts/gke-verifier-kubeconfig.sh`.
+This reference manifest and helper are matched to the `coyote-ci` namespace. A site
+using another namespace must supply its own matching RBAC and kubeconfig.
 These are not a second GKE deployment workflow. Do not remove or rotate an external
 consumer's credentials as part of Helm operations.
 
@@ -52,7 +54,7 @@ services:
 ```
 
 ```sh
-curl -i -X POST https://ci.coyote-ci.com/api/internal/workspace-helper/capabilities
+curl -i -X POST "${COYOTE_SERVER_URL:?set your server URL}/api/internal/workspace-helper/capabilities"
 ```
 
 After enablement, the endpoint must no longer return `404`; `400`, `401`, or `403`

@@ -32,4 +32,6 @@ Clone your fork or the upstream repository, then create a focused `feature/<topi
 
 Run `make install-hooks` once per clone. Before requesting review, run the focused tests for your change and `make pre-push-check`. Cover at least 80% of new or materially changed executable application code (patch coverage, not whole-project coverage). Include the commands and results in the PR and identify anything not tested.
 
+Use the [repository ownership policy](docs/ai-context/repository-boundaries.md) when adding validation. Run `make helm-package-validate` for static Helm schema and package checks and `bash scripts/test-prod-compose.sh` for static Compose distribution checks. Neither requires platform deployment examples or a running installation. The separate `bash scripts/test-compose-installer.sh` harness preserves offline installer and walkthrough checks until they move with the installer.
+
 Update affected documentation and examples in the same PR when changing user-facing behavior, CLI commands, API contracts, configuration, or deployment workflows. For database changes add a new numbered migration; never rewrite applied migrations. See the [migration guide](deploy/docs/database-migrations.md).

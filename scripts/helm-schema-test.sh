@@ -30,8 +30,8 @@ require_command helm
 require_command ruby
 require_command go
 
-control_values="$repo_root/deploy/helm/examples/gke-staging-control-plane-values.yaml"
-worker_values="$repo_root/deploy/helm/examples/gke-staging-unified-worker-values.yaml"
+control_values="$repo_root/scripts/testdata/helm/cloud-control-values.yaml"
+worker_values="$repo_root/scripts/testdata/helm/cloud-worker-values.yaml"
 shared_namespace_args=(--values "$control_values" --values "$worker_values" --set executionNamespace=coyote-ci,allowSharedExecutionNamespace=true)
 
 helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci "${shared_namespace_args[@]}" >"$temp_dir/shared-namespace-worker.yaml"
@@ -242,14 +242,15 @@ images:
 EOF
 helm template coyote-ci "$repo_root/deploy/helm/coyote-ci" --namespace coyote-ci --values "$control_values" --values "$temp_dir/release-overlay.yaml" >/dev/null
 
-ruby -ryaml -rjson -ropen3 - "$repo_root" <<'RUBY'
+ruby -ryaml -rjson -ropen3 - "$repo_root" "$control_values" <<'RUBY'
 root = ARGV.fetch(0)
+CLOUD_VALUES = ARGV.fetch(1)
 
 def render(root, overrides: {}, failure: nil, gke: false, release: "portable", namespace: nil, upgrade: false)
   namespace ||= gke ? "coyote-ci" : "portable-control"
-  example = gke ? "gke-staging-control-plane" : "generic-control-plane"
+  values = gke ? CLOUD_VALUES : "#{root}/deploy/helm/examples/generic-control-plane-values.yaml"
   output, error, result = Open3.capture3("helm", "template", release, "#{root}/deploy/helm/coyote-ci",
-    "--namespace", namespace, "--values", "#{root}/deploy/helm/examples/#{example}-values.yaml",
+    "--namespace", namespace, "--values", values,
     "--values", "-", *(upgrade ? ["--is-upgrade"] : []), stdin_data: JSON.generate({"namespace" => namespace}.merge(overrides)))
   if failure
     abort "expected failure containing #{failure.inspect}: #{error}" if result.success? || !error.include?(failure)

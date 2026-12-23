@@ -1,0 +1,21 @@
+images:
+  worker: example.invalid/coyote-worker@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+serviceAccounts:
+  worker: {name: coyote-kubernetes-worker, gsaEmail: test-worker@fixture-project.iam.gserviceaccount.com}
+worker:
+  enabled: true
+  name: coyote-kubernetes-worker
+  configMapName: test-worker-config
+  databaseSecretProviderClass: test-worker-database-secrets
+  replicas: 1
+  replicasManagedExternally: true
+  maxInFlightJobs: 4
+  secrets: {project: fixture-project, databaseUrl: test-database-url}
+cloudBuild:
+  enabled: true
+  project: fixture-project
+  location: us-central1
+  runtimeServiceAccount: test-cloud-build@fixture-project.iam.gserviceaccount.com
+  artifactRegistryRepository: us-central1-docker.pkg.dev/fixture-project/test-images
+  source: {bucket: test-sources, prefix: test-sources}
+  

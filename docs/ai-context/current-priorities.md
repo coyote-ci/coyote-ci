@@ -50,6 +50,8 @@ Near-term priorities include:
 
 ## Current development style
 
+Follow the permanent [repository boundaries](repository-boundaries.md): keep native integrations and self-contained product validation here, and place deployment engineering with its deployment owner.
+
 Prefer:
 
 - small PR-sized changes

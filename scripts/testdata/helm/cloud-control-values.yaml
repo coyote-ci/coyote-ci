@@ -1,0 +1,47 @@
+namespace: coyote-ci
+compatibility:
+  schema_target: "123"
+gke:
+  enabled: true
+  secretManagerCSI: {enabled: true}
+  workloadIdentity: {enabled: true}
+executionNamespace: test-execution
+rbac:
+  tokenReviewNameOverride: test-server-tokenreview
+images:
+  server: example.invalid/coyote-server@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  frontend: example.invalid/coyote-frontend@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  migrate: example.invalid/coyote-migrate@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+serviceAccounts:
+  server: {name: coyote-server, gsaEmail: test-server@fixture-project.iam.gserviceaccount.com}
+  migrate: {name: coyote-migrate, gsaEmail: test-migrate@fixture-project.iam.gserviceaccount.com}
+cloudSql: {enabled: true, connectionName: "fixture-project:us-central1:test-postgres"}
+secrets:
+  project: fixture-project
+  databaseUrl: test-database-url
+  workspaceHelperCapability: test-workspace-capability
+  session: test-session
+storage:
+  provider: gcs
+  project: fixture-project
+  artifacts: {bucket: test-artifacts, prefix: builds}
+  cache: {bucket: test-cache, prefix: cache}
+  workspaceRevisions: {bucket: test-revisions, prefix: revisions}
+auth:
+  publicURL: https://staging.example.invalid
+  localRecoverySecret: {name: test-local-recovery, key: recovery.yaml}
+applicationConfiguration:
+  mode: deployment
+  epoch: "1"
+server:
+  replicas: 1
+  replicasManagedExternally: true
+frontend:
+  replicas: 1
+  replicasManagedExternally: true
+gateway:
+  enabled: true
+  hostname: staging.example.invalid
+  addressName: test-gateway-address
+  certificateMap: test-certificate-map
+  

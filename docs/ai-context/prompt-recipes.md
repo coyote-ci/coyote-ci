@@ -5,6 +5,8 @@ These prompts are intentionally short. They are meant to help future assistants 
 Treat source code, migrations, tests, and recent diffs as authoritative.
 When a local `.codegraph/` index exists, query CodeGraph before broad grep/find/read sweeps. For frontend/backend contract questions, check `backend/docs/swagger.yaml`, `backend/docs/swagger.json`, and existing frontend API client/types before opening backend handlers.
 
+Apply the permanent [repository boundaries](repository-boundaries.md) in both discovery and implementation. When introducing or relocating scripts, workflows, infrastructure configuration, deployment tests, or documentation, identify the owning repository and verify that product build, test, packaging, and publication do not depend on a deployment repository.
+
 ## Discovery / PR slice planning
 
 "Follow the repo AI workflow. This is discovery only; do not edit files.
@@ -14,7 +16,7 @@ Task: [feature, bug, or PR slice]
 Read the smallest relevant docs under `docs/ai-context/` first, then query CodeGraph before broad scans. Include full repo-relative paths for any files identified. Open only enough source to confirm the slice.
 
 Return:
-1. Scope summary: what is included and explicitly not included.
+1. Scope summary: what is included, explicitly excluded, and owned by each affected repository.
 2. Context used: AI-context docs read, CodeGraph queries used, and any Swagger/OpenAPI or frontend API client/type files checked.
 3. Smallest relevant file set: backend, frontend, tests, migrations, docs, and config files with full repo-relative paths.
 4. Proposed implementation approach: short steps, existing repo patterns to follow, and package/layer boundaries to preserve.
@@ -33,6 +35,7 @@ Approved plan:
 
 Rules:
 - Preserve existing package/layer boundaries.
+- Preserve repository ownership and dependency direction; keep product validation self-contained.
 - Keep the change PR-sized.
 - Do not include deferred or broader options unless explicitly requested.
 - Add or update focused tests for changed behavior.

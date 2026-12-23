@@ -4,7 +4,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 helm_bin="${HELM_BIN:-helm}"
 control_chart="${CONTROL_CHART_DIR:-$repo_root/deploy/helm/coyote-ci}"
-control_values="${CONTROL_VALUES_FILE:-$repo_root/deploy/helm/examples/gke-staging-control-plane-values.yaml}"
+fixture_dir="$repo_root/scripts/testdata/helm"
+control_values="${CONTROL_VALUES_FILE:-$fixture_dir/cloud-control-values.yaml}"
 package_dir="$(mktemp -d)"
 
 cleanup() {
@@ -92,10 +93,8 @@ render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/g
 render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/generic-control-plane-values.yaml" "$control_archive" portable-control --is-upgrade
 render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/generic-values.yaml" "$control_archive" portable-control
 render_and_compare coyote-ci "$control_chart" "$repo_root/deploy/helm/examples/generic-values.yaml" "$control_archive" portable-control --is-upgrade
-gke_control_values="$repo_root/deploy/helm/examples/gke-staging-control-plane-values.yaml"
-gke_worker_values="$repo_root/deploy/helm/examples/gke-staging-unified-worker-values.yaml"
-render_and_compare coyote-ci "$control_chart" "$gke_control_values" "$control_archive" coyote-ci --values "$gke_worker_values"
-render_and_compare coyote-ci "$control_chart" "$gke_control_values" "$control_archive" coyote-ci --values "$gke_worker_values" \
+render_and_compare coyote-ci "$control_chart" "$fixture_dir/cloud-control-values.yaml" "$control_archive" coyote-ci --values "$fixture_dir/cloud-worker-values.yaml"
+render_and_compare coyote-ci "$control_chart" "$fixture_dir/cloud-control-values.yaml" "$control_archive" coyote-ci --values "$fixture_dir/cloud-worker-values.yaml" \
   --set executionNamespace=coyote-ci,allowSharedExecutionNamespace=true
 
 echo "Unified Helm package validation passed: coyote-ci $control_version"

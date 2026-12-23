@@ -2,7 +2,6 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-validator="$repo_root/scripts/helm-package-validate.sh"
 temp_dir="$(mktemp -d)"
 
 cleanup() {
@@ -19,6 +18,13 @@ expect_failure() {
   fi
 }
 
+distribution="$temp_dir/distribution"
+mkdir -p "$distribution/scripts/testdata" "$distribution/deploy/helm/examples"
+cp "$repo_root/scripts/helm-package-validate.sh" "$distribution/scripts/"
+cp -R "$repo_root/scripts/testdata/helm" "$distribution/scripts/testdata/"
+cp -R "$repo_root/deploy/helm/coyote-ci" "$distribution/deploy/helm/"
+cp "$repo_root/deploy/helm/examples/"generic{,-control-plane}-values.yaml "$distribution/deploy/helm/examples/"
+validator="$distribution/scripts/helm-package-validate.sh"
 bash "$validator"
 
 invalid_chart="$temp_dir/invalid-chart"

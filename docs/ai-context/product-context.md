@@ -6,6 +6,8 @@ The core product idea is that CI execution and artifact storage should be tightl
 
 ## Product principles
 
+The [repository boundaries](repository-boundaries.md) define ownership of product engineering and deployment engineering. Hosted environments consume the same product distributions as other installations.
+
 - Make builds easy to understand.
 - Treat artifacts as first-class citizens, not afterthoughts.
 - Keep provenance and source links visible.

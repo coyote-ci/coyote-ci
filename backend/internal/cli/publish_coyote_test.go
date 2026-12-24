@@ -61,7 +61,6 @@ func TestReleasePublishCoyote(t *testing.T) {
 	}
 	artifactBytes["cli-checksums"] = []byte(checksums.String())
 	artifactBytes["cli-metadata"] = []byte(`{"version":"0.0.41","commit":"` + strings.Repeat("e", 40) + `"}`)
-	artifactBytes["compatibility"] = []byte(`{"schema_target":"57","upgrade_from":">=0.0.11 <0.0.41","maintenance":"active"}`)
 	artifactBytes["schema-target"] = []byte("57\n")
 	var chart bytes.Buffer
 	compressed := gzip.NewWriter(&chart)

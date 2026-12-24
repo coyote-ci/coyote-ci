@@ -124,8 +124,8 @@ Publication guarantees:
 - All five component versions equal the application version. Assembly, component
   and CLI provenance identify that actual Coyote Build and its pinned source.
   External Cloud Build execution IDs remain in the image-build records.
-- Compatibility comes from `release/compatibility.json`. Its canonical Goose
-  target must match the source-produced target and `target` run against both
+- The build records the canonical Goose target in `schema-target.txt`. It must
+  match `target` run against both
   platforms of the exact digest-pinned migration image. These checks use no
   database credentials, no container network, and a read-only root filesystem.
 - Chart name/version/appVersion are verified before publication. Helm pulls the
@@ -168,11 +168,18 @@ before supplying `--immutable-chart-tags-confirmed`: the flag acknowledges that
 policy but does not check or configure it. Retain the manifest, chart, images,
 and the archives at their recorded URLs for the release lifetime.
 
-The [committed compatibility declaration](../release/compatibility.json) must
-match the Goose target bundled at that Build's source commit and the `target`
-reported by both platforms of the digest-pinned migration image. The published
-manifest records the verified target. A target does not certify online-safe DDL
-or authorize deployment.
+The build derives the target from Goose; adding a migration requires no separate
+release declaration. A verified target does not certify online-safe DDL or
+authorize deployment.
+
+For the first build using this artifact contract, verify the completed Build's
+source commit is the approved revision. From a clean checkout at that exact
+commit, run `make cli-build` and use the resulting CLI for the normal publication
+command with that Build ID. For the first-party wrapper, prepend the absolute
+path of the built CLI's directory to `PATH` for that invocation. Complete the public Compose installer
+update before publishing a manifest without `maintenance`, and use an updated
+resolver for deployment. No additional publication or deployment arguments are
+required.
 
 Recovery of a pending [generic application release](../backend/docs/application-releases.md) can reconcile immutable output versions. It does not replay artifact channel movements, publish Coyote, promote a product channel or deploy a release.
 
@@ -232,8 +239,8 @@ migrations. New releases omit `compatibility.upgrade_from`. The updated CLI
 still validates a legacy range and passes it to older digest-pinned charts.
 Older CLIs require the range; update the publisher and resolver before using
 a release without it. Do not rewrite an existing manifest or replace its chart.
-`maintenance` is one of `active`, `maintenance`, or `end-of-life`. It is not a
-downtime authorization flag.
+New manifests omit `maintenance`. Readers accept the historical values `active`,
+`maintenance`, or `end-of-life`; none authorizes downtime.
 
 V3 Helm image overlays carry `compatibility.schema_target`. The updated chart
 accepts forward upgrades without a source-version range; downgrades remain

@@ -41,10 +41,10 @@ func (p policy) check(applied []int64) error {
 		}
 		appliedVersions[version] = true
 	}
-	if p.guard && current > 0 && !p.maintenance {
-		for _, version := range []int64{66, 67, 68, 69} {
+	if p.guard && current > 0 {
+		for _, version := range []int64{66, 67, 68, 69, 76} {
 			if p.versions[version] && !appliedVersions[version] {
-				return fmt.Errorf("migration %d requires an acknowledged maintenance window on an existing database", version)
+				return fmt.Errorf("migration %d is an unsupported historical transition on an existing database; use a fresh installation", version)
 			}
 		}
 	}
@@ -211,7 +211,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	defer func() { _ = db.Close() }()
 	p := policy{guard: os.Getenv("MIGRATION_GUARD_UPGRADE") == "true", online: os.Getenv("MIGRATION_ONLINE_APPROVED") == "true", maintenance: os.Getenv("MIGRATION_MAINTENANCE_ACKNOWLEDGED") == "true"}
 	if p.guard && (command != "up" || *expected == "") {
-		return errors.New("helm migrations require up and an explicit schema target")
+		return errors.New("packaged migrations require up and an explicit schema target")
 	}
 	provider, err := newProvider(db, os.DirFS(*directory), *expected, p)
 	if err != nil {

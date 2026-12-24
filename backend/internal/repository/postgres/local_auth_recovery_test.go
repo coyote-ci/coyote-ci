@@ -76,37 +76,34 @@ func assertLocalRecoveryCount(t *testing.T, db *sql.DB, ctx context.Context, que
 }
 
 func TestLocalAuthRecoveryInitializePostgres(t *testing.T) {
-	for _, upgrade := range []bool{false, true} {
-		name := "fresh"
-		if upgrade {
-			name = "upgrade"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, scenario := range []string{"fresh", "human history"} {
+		t.Run(scenario, func(t *testing.T) {
 			db, replica, ctx := localRecoveryTestDB(t)
 			repo, other := NewLocalAuthRecoveryRepository(db), NewLocalAuthRecoveryRepository(replica)
 			identity := domain.LocalRecoveryDescriptorIdentity{AdministratorID: uuid.New(), Generation: 1, Fingerprint: [32]byte{1}}
 			actor := localRecoveryAuditActor()
-			wantPrincipals := 1
-			if upgrade {
+			if scenario == "human history" {
 				existing := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
 				if _, bindErr := db.ExecContext(ctx, `UPDATE users SET oidc_issuer='https://external.example', oidc_subject='external' WHERE id=$1`, existing.ID); bindErr != nil {
 					t.Fatal(bindErr)
 				}
 				collision := identity
 				collision.AdministratorID = uuid.MustParse(existing.ID)
-				if initErr := repo.Initialize(ctx, collision, true, actor); !errors.Is(initErr, domain.ErrLocalRecoveryState) {
-					t.Fatalf("upgrade reused an existing identity: %v", initErr)
+				if initErr := repo.Initialize(ctx, collision, actor); !errors.Is(initErr, domain.ErrLocalRecoveryState) {
+					t.Fatalf("initialization reused an existing identity: %v", initErr)
 				}
-				wantPrincipals++
+				if initErr := repo.Initialize(ctx, identity, actor); !errors.Is(initErr, domain.ErrLocalRecoveryState) {
+					t.Fatalf("initialization accepted human history: %v", initErr)
+				}
+				assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM local_auth_recovery`, 0)
+				assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM users WHERE oidc_subject='external'`, 1)
+				return
 			}
-			if initErr := repo.Initialize(ctx, identity, !upgrade, actor); !errors.Is(initErr, domain.ErrLocalRecoveryState) {
-				t.Fatalf("wrong initialization intent: %v", initErr)
-			}
-			if initErr := repo.Initialize(ctx, identity, upgrade, domain.AuditActor{}); !errors.Is(initErr, domain.ErrInvalidAuditEvent) {
+			if initErr := repo.Initialize(ctx, identity, domain.AuditActor{}); !errors.Is(initErr, domain.ErrInvalidAuditEvent) {
 				t.Fatalf("invalid audit did not fail initialization: %v", initErr)
 			}
 			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM local_auth_recovery`, 0)
-			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM principals WHERE kind='human'`, wantPrincipals-1)
+			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM principals WHERE kind='human'`, 0)
 
 			holder, err := db.BeginTx(ctx, nil)
 			if err != nil {
@@ -124,9 +121,9 @@ func TestLocalAuthRecoveryInitializePostgres(t *testing.T) {
 				t.Fatal(readErr)
 			}
 			first, second := make(chan error, 1), make(chan error, 1)
-			go func() { first <- other.Initialize(ctx, identity, upgrade, actor) }()
+			go func() { first <- other.Initialize(ctx, identity, actor) }()
 			waitForAdministratorLock(t, ctx, db, waiterPID, blockerPID, false)
-			go func() { second <- repo.Initialize(ctx, identity, upgrade, localRecoveryAuditActor()) }()
+			go func() { second <- repo.Initialize(ctx, identity, localRecoveryAuditActor()) }()
 			awaitCatalogDBLock(t, ctx, db, "ExclusiveLock", false)
 			if releaseErr := holder.Rollback(); releaseErr != nil {
 				t.Fatal(releaseErr)
@@ -137,12 +134,11 @@ func TestLocalAuthRecoveryInitializePostgres(t *testing.T) {
 			if validateErr := other.ValidateDescriptor(ctx, identity); validateErr != nil {
 				t.Fatal(validateErr)
 			}
-			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM principals WHERE kind='human'`, wantPrincipals)
+			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM principals WHERE kind='human'`, 1)
 			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation='local_auth_recovery.initialize'`, 1)
-			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM users WHERE oidc_subject='external'`, wantPrincipals-1)
 			conflict := identity
 			conflict.Fingerprint[0]++
-			if initErr := repo.Initialize(ctx, conflict, upgrade, actor); !errors.Is(initErr, domain.ErrLocalRecoveryState) {
+			if initErr := repo.Initialize(ctx, conflict, actor); !errors.Is(initErr, domain.ErrLocalRecoveryState) {
 				t.Fatalf("conflicting initialization: %v", initErr)
 			}
 		})
@@ -157,7 +153,7 @@ func TestLocalAuthRecoveryGenerationPostgres(t *testing.T) {
 	if applyErr := repo.ApplyGeneration(ctx, initial, actor); !errors.Is(applyErr, domain.ErrLocalRecoveryNotInitialized) {
 		t.Fatalf("reset before initialization: %v", applyErr)
 	}
-	if initErr := repo.Initialize(ctx, initial, false, actor); initErr != nil {
+	if initErr := repo.Initialize(ctx, initial, actor); initErr != nil {
 		t.Fatal(initErr)
 	}
 	next := initial
@@ -210,7 +206,7 @@ func TestLocalAuthRecoveryCatalogPublicationPostgres(t *testing.T) {
 	mounted := config.LocalAuthRecovery{AdministratorID: uuid.New(), Generation: 1, Username: "recovery", PasswordHash: "test descriptor"}
 	descriptor := domain.LocalRecoveryDescriptorIdentity{AdministratorID: mounted.AdministratorID, Generation: mounted.Generation, Fingerprint: mounted.Fingerprint()}
 	recovery := NewLocalAuthRecoveryRepository(db)
-	if initErr := recovery.Initialize(ctx, descriptor, false, localRecoveryAuditActor()); initErr != nil {
+	if initErr := recovery.Initialize(ctx, descriptor, localRecoveryAuditActor()); initErr != nil {
 		t.Fatal(initErr)
 	}
 	identity, err := recovery.CompleteLogin(ctx, descriptor, domain.AuditRequestID(ctx))
@@ -633,7 +629,7 @@ func TestLocalAuthRecoveryExactProviderBindingsPostgres(t *testing.T) {
 	ctx = domain.WithAuditRequestID(ctx, uuid.NewString())
 	descriptor := domain.LocalRecoveryDescriptorIdentity{AdministratorID: uuid.New(), Generation: 1, Fingerprint: [32]byte{1}}
 	recovery := NewLocalAuthRecoveryRepository(db)
-	if initErr := recovery.Initialize(ctx, descriptor, false, localRecoveryAuditActor()); initErr != nil {
+	if initErr := recovery.Initialize(ctx, descriptor, localRecoveryAuditActor()); initErr != nil {
 		t.Fatal(initErr)
 	}
 	identity, err := recovery.CompleteLogin(ctx, descriptor, domain.AuditRequestID(ctx))
@@ -850,7 +846,7 @@ func TestLocalAuthRecoveryBrowserPostgres(t *testing.T) {
 	}
 	descriptor := config.LocalAuthRecovery{AdministratorID: uuid.New(), Generation: 1, Username: "recovery", PasswordHash: hash}
 	identity := domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID, Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
-	if initErr := NewLocalAuthRecoveryRepository(db).Initialize(ctx, identity, false, localRecoveryAuditActor()); initErr != nil {
+	if initErr := NewLocalAuthRecoveryRepository(db).Initialize(ctx, identity, localRecoveryAuditActor()); initErr != nil {
 		t.Fatal(initErr)
 	}
 	newReplicaRouter := func(conn *sql.DB, mounted config.LocalAuthRecovery) (http.Handler, *auth.CookieSessionManager) {
@@ -1031,7 +1027,7 @@ func TestLocalAuthRecoveryThrottlePostgres(t *testing.T) {
 	defer cancel()
 	descriptor := config.LocalAuthRecovery{AdministratorID: uuid.New(), Generation: 1, Username: "recovery", PasswordHash: "test-hash"}
 	identity := domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID, Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
-	if initErr := NewLocalAuthRecoveryRepository(db).Initialize(ctx, identity, false, localRecoveryAuditActor()); initErr != nil {
+	if initErr := NewLocalAuthRecoveryRepository(db).Initialize(ctx, identity, localRecoveryAuditActor()); initErr != nil {
 		t.Fatal(initErr)
 	}
 	started, release := make(chan struct{}, 2), make(chan struct{})
@@ -1092,7 +1088,7 @@ func TestLocalAuthRecoveryRestrictedWritesPostgres(t *testing.T) {
 	db, replica, ctx := localRecoveryTestDB(t)
 	descriptor := domain.LocalRecoveryDescriptorIdentity{AdministratorID: uuid.New(), Generation: 1, Fingerprint: [32]byte{1}}
 	recovery := NewLocalAuthRecoveryRepository(db)
-	if initErr := recovery.Initialize(ctx, descriptor, false, localRecoveryAuditActor()); initErr != nil {
+	if initErr := recovery.Initialize(ctx, descriptor, localRecoveryAuditActor()); initErr != nil {
 		t.Fatal(initErr)
 	}
 	identity, err := recovery.CompleteLogin(ctx, descriptor, uuid.NewString())
@@ -1151,7 +1147,7 @@ func TestLocalAuthRecoveryRotationDuringLoginPostgres(t *testing.T) {
 	other := NewLocalAuthRecoveryRepository(replica)
 	descriptor := config.LocalAuthRecovery{AdministratorID: uuid.New(), Generation: 1, Username: "recovery", PasswordHash: "old-test-hash"}
 	initial := domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID, Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
-	if initErr := repo.Initialize(ctx, initial, false, localRecoveryAuditActor()); initErr != nil {
+	if initErr := repo.Initialize(ctx, initial, localRecoveryAuditActor()); initErr != nil {
 		t.Fatal(initErr)
 	}
 	started, release := make(chan struct{}), make(chan struct{})
@@ -1202,7 +1198,7 @@ func TestLocalAuthRecoveryAdministratorProtectionPostgres(t *testing.T) {
 	db, _, ctx := localRecoveryTestDB(t)
 	actor := localRecoveryAuditActor()
 	identity := domain.LocalRecoveryDescriptorIdentity{AdministratorID: uuid.New(), Generation: 1, Fingerprint: [32]byte{1}}
-	if initErr := NewLocalAuthRecoveryRepository(db).Initialize(ctx, identity, false, actor); initErr != nil {
+	if initErr := NewLocalAuthRecoveryRepository(db).Initialize(ctx, identity, actor); initErr != nil {
 		t.Fatal(initErr)
 	}
 	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM principals WHERE kind='human' AND global_role='admin' AND id NOT IN (SELECT user_id FROM local_auth_recovery)`, 0)

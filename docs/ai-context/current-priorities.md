@@ -4,6 +4,20 @@ This file captures current product and engineering priorities for AI assistants 
 
 It should be updated after meaningful PRs or roadmap changes.
 
+### Pre-MVP engineering policy
+
+Prefer deleting obsolete code, configuration, tooling and abstractions over rehabilitating them. Do not retain historical pre-MVP compatibility solely because it existed. Accept breaking changes when they materially simplify architecture or maintenance, while preserving meaningful product capabilities, security guarantees, relevant regression coverage and a straightforward user and operator experience.
+
+Treat first-party hosted application state as disposable. Clean installation from an independently published release may replace historical migration or recovery workflows.
+
+When the choice is between preserving an obsolete pre-MVP workflow and removing it in favor of clean reinstallation, default to removal unless there is a concrete current requirement to retain it.
+
+Do not automatically replace retired workflows or build for hypothetical requirements.
+
+Never compromise shared infrastructure, unrelated resources or immutable official releases. This policy does not authorize production mutations or destructive actions.
+
+**MVP pre-flight gate:** Review and replace this temporary policy before declaring MVP. Record supported compatibility, upgrade, recovery and data-retention commitments, and update agent guidance before launch. Explicitly include this policy transition in the eventual MVP pre-flight checklist.
+
 ## Current focus
 
 Current work is focused on making Coyote CI easier to inspect, operate, and reason about.

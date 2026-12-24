@@ -20,12 +20,6 @@
       }
     },
     "release": {"type": "object", "properties": {"version": {"type": "string"}, "channel": {"type": "string", "enum": ["", "latest", "stable"]}, "manifestDigest": {"type": "string", "pattern": "^(|sha256:[a-f0-9]{64})$"}}},
-    "operator": {"type": "object", "additionalProperties": false, "required": ["databaseCASecret"], "properties": {"databaseCASecret": {"$ref": "#/definitions/secretRef"}}},
-    "operatorInvocation": {"type": "object", "additionalProperties": false, "required": ["name", "operation", "siteValues"], "properties": {
-      "name": {"type": "string", "pattern": "^coyote-operator-[a-f0-9]{24}$"},
-      "operation": {"enum": ["initialize", "initialize-upgrade", "apply-generation"]},
-      "siteValues": {"type": "string", "minLength": 1}
-    }},
     "serviceAccounts": {"type": "object", "required": ["server", "migrate", "mcp"], "properties": {"server": {"$ref": "#/definitions/account"}, "migrate": {"$ref": "#/definitions/account"}, "mcp": {"$ref": "#/definitions/account"}}},
     "cloudSql": {"type": "object", "required": ["enabled", "connectionName"], "properties": {"enabled": {"type": "boolean"}, "connectionName": {"type": "string"}}},
     "secrets": {

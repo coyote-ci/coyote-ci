@@ -74,7 +74,13 @@ The V3 manifest format and publication immutability contract are unchanged.
 - Do not depend on app startup auto-migration.
 - Avoid concurrent first-start migration races.
 
-Schema 67 is forward-only and historically required maintenance on an existing database, including when starting from schema 65. Helm uses `migration.maintenanceAcknowledged`; Compose uses `MIGRATION_MAINTENANCE_ACKNOWLEDGED`. Online approval alone does not permit a maintenance-only change. Fresh installs do not require acknowledgment. See [deployment-examples](https://github.com/coyote-ci/deployment-examples) and your site procedures for release-specific maintenance and coordinated restoration.
+Packaged Helm and Compose upgrades reject existing databases with pending
+migrations 66–69 or 76 before applying any migrations, regardless of approval.
+Fresh installations run the full migration history. Use a separately authorized
+fresh installation rather than bypassing the guard for a retired transition.
+For otherwise supported offline upgrades, Helm uses
+`migration.maintenanceAcknowledged` and Compose uses
+`MIGRATION_MAINTENANCE_ACKNOWLEDGED` after quiescing database consumers.
 
 ## Recommended sequences
 
@@ -116,14 +122,13 @@ pending changes on an existing database need either known source and target
 versions with `migration.onlineUpgradeApproved: true`, or
 `migration.maintenanceAcknowledged: true` after quiescing consumers. If needed,
 assert a verified legacy source via `migration.sourceVersion`; do not guess it.
-Partially completed first installs also require explicit maintenance acknowledgment
-when they leave applied migrations but no application history.
+Partially completed first installs with applied migrations are not treated as
+empty databases and cannot bypass the retired-transition guard.
 
 Online approval requires release-specific backward-compatibility testing. A
 forward version change does not certify the SQL. For breaking
 changes, drain work and stop every database consumer before invoking Helm; zero
-replicas in the same upgrade take effect only after its pre-upgrade hook. V3
-`compatibility.maintenance` describes support lifecycle, not downtime permission.
+replicas in the same upgrade take effect only after its pre-upgrade hook.
 
 ### Migration 70: Directory reconciliation evidence
 
@@ -131,8 +136,7 @@ Migration 70 adds directory registration pins, mapping rules, and per-human
 reconciliation evidence. Existing identities, tokens, manual grants, and audit
 rows are not rewritten. The ledger constraint change takes a short exclusive
 table lock but does not scan or backfill existing audit rows. Follow the
-deployment's normal upgrade approval; an upgrade starting below 69 still has to
-meet the earlier maintenance requirements. Migration 70 is forward-only. See
+deployment's normal upgrade approval for supported upgrades. Migration 70 is forward-only. See
 [Google Workspace directory reconciliation](google-workspace-directory.md) for
 enabling the background server process after migration.
 
@@ -145,7 +149,10 @@ infer legacy actor kind or calling credentials, and defaults legacy rows to
 system-only unless the recorded operation is an unambiguous successful
 service-account viewer grant or removal.
 
-Migration 69 is irreversible and maintenance-only on an existing database; older audit writers cannot supply the new required fields. For audit reads, all API replicas need the same `SESSION_SECRET` or `SESSION_SECRET_FILE`. Trusted-header auth can operate without it, but authorized audit reads return `503`. See the [audit event catalog](../../backend/docs/audit-events.md) for historical limits and key rotation behavior.
+Migration 69 is irreversible. For audit reads, all API replicas need the same
+`SESSION_SECRET` or `SESSION_SECRET_FILE`. Trusted-header auth can operate without
+it, but authorized audit reads return `503`. See the [audit event catalog](../../backend/docs/audit-events.md)
+for historical limits and key rotation behavior.
 
 ### Migration 68: durable human authentication cutover
 
@@ -157,7 +164,8 @@ Private email and Slack plans carry the recipient's authentication generation un
 
 Immediately before calling the external provider, dispatch checks that the persisted human is active and the exact claim is still sending and unexpired. This check is an authorization snapshot, not an external cancellation guarantee: a send authorized before disable commits may start or complete afterward. No database lock is held during the provider call. Late results cannot change a suppressed row, and recovery cannot claim it again.
 
-Online approval alone does not permit this cutover. The provider's SSO session is independent of a Coyote cookie. Restoring pre-upgrade data without rotating Coyote signing material can give old cookies authority again.
+The provider's SSO session is independent of a Coyote cookie. Restoring old data
+without rotating Coyote signing material can give old cookies authority again.
 
 ### Migration 65: shared principal maintenance cutover
 
@@ -174,11 +182,8 @@ Schema 66 extends the principal kind constraint, adds a stored generated key
 and paired service-account profile, and creates the administrative audit table.
 It does not backfill or change human identities, roles, memberships, PATs, or
 historical attribution. Adding the generated key can rewrite and exclusively
-lock `principals`; schedule maintenance. On an existing database the guarded
-Helm migrator requires `migration.maintenanceAcknowledged: true` to apply 66,
-even if online approval is set. Fresh installs do not require that approval.
-The release declares `schema_target: "66"`; `maintenance: active` still refers
-to release support, not migration approval.
+lock `principals`. The packaged upgrade guard no longer permits this transition
+on an existing database.
 
 Goose applies 66 in one transaction; its `Down` is intentionally unsupported. Schema 66 introduced service-account administration, not machine authentication.
 

@@ -201,8 +201,9 @@ recorded filename under `https://storage.googleapis.com/bryanchoate-coyote-ci-re
 
 Deployment is a separate operation. Follow [Select a release](deployment.md#select-a-release)
 for the exact version, manifest compatibility target, and topology-specific
-acceptance. The [native-auth cutover at schema 76](../deploy/docs/native-authentication.md#upgrade-a-pre-cutover-installation)
-is historical guidance, not the current publication target.
+acceptance. Review the [migration policy](../deploy/docs/database-migrations.md#automatic-helm-lifecycle)
+for supported upgrades and the [native command contract](../deploy/docs/native-authentication.md#run-the-operator-commands)
+for recovery initialization.
 
 Use the standalone publisher above. The portable deployment wrapper accepts
 an already-published version and an explicit site target; it does not publish releases.

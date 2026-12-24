@@ -104,7 +104,7 @@ func (repo *LocalAuthRecoveryRepository) AuthenticateSession(ctx context.Context
 		identity.UserID, identity.AuthGeneration, identity.CredentialGeneration, descriptor.Fingerprint[:]))
 }
 
-func (repo *LocalAuthRecoveryRepository) Initialize(ctx context.Context, descriptor domain.LocalRecoveryDescriptorIdentity, upgrade bool, actor domain.AuditActor) error {
+func (repo *LocalAuthRecoveryRepository) Initialize(ctx context.Context, descriptor domain.LocalRecoveryDescriptorIdentity, actor domain.AuditActor) error {
 	if descriptor.AdministratorID == uuid.Nil || descriptor.Generation <= 0 {
 		return domain.ErrLocalRecoveryState
 	}
@@ -126,7 +126,7 @@ func (repo *LocalAuthRecoveryRepository) Initialize(ctx context.Context, descrip
 			EXISTS (SELECT FROM principals WHERE id=$1) OR EXISTS (SELECT FROM local_auth_recovery)`, descriptor.AdministratorID).Scan(&hasHistory, &occupied); readErr != nil {
 			return readErr
 		}
-		if occupied || hasHistory != upgrade {
+		if occupied || hasHistory {
 			return domain.ErrLocalRecoveryState
 		}
 		now := time.Now().UTC()

@@ -167,9 +167,6 @@ annotations:
   restartPolicy: Always
   args:
     - --health-check
-    {{- if .operator }}
-    - --http-address=127.0.0.1
-    {{- end }}
     - {{ printf "--address=%s" $proxy.address | quote }}
     - {{ printf "--port=%v" $proxy.port | quote }}
     - {{ .root.Values.cloudSql.connectionName | quote }}
@@ -184,8 +181,5 @@ annotations:
     allowPrivilegeEscalation: false
     capabilities: {drop: ["ALL"]}
     seccompProfile: {type: RuntimeDefault}
-    {{- if .operator }}
-    readOnlyRootFilesystem: true
-    {{- end }}
   resources: {{- toYaml $proxy.resources | nindent 4 }}
 {{- end -}}

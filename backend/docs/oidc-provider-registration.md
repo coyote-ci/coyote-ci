@@ -1,6 +1,6 @@
 # OAuth provider registration
 
-At schema 76, native sign-in uses only the eligible, application-managed OAuth catalog. Configure Google, a standards-compatible OIDC provider, or GitHub.com in **Auth Providers** or through the [administrative API](../../docs/guides/rest-api.md#manage-authentication-providers). There is no deployment provider registry, native email bootstrap or fallback OAuth provider. See [native authentication operations](../../deploy/docs/native-authentication.md) for first installation, upgrade and recovery.
+Ordinary native sign-in uses only the eligible, application-managed OAuth catalog. Configure Google, a standards-compatible OIDC provider, or GitHub.com in **Auth Providers** or through the [administrative API](../../docs/guides/rest-api.md#manage-authentication-providers). There is no deployment provider registry, native email bootstrap or fallback OAuth provider. See [native authentication operations](../../deploy/docs/native-authentication.md) for first installation and recovery.
 
 ## Register a provider
 

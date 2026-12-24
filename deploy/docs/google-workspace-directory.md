@@ -7,7 +7,7 @@ changes a global role, project ownership, or human lifecycle.
 
 ## Prerequisites
 
-1. Apply schema 76 and publish an eligible [Google OAuth registration](../../backend/docs/oidc-provider-registration.md#register-a-provider)
+1. Apply the selected release's migrations and publish an eligible [Google OAuth registration](../../backend/docs/oidc-provider-registration.md#register-a-provider)
    with exact issuer `https://accounts.google.com`, a stable registration ID,
    signed hosted domain and immutable Workspace customer ID (`C...`, not a
    domain or `my_customer`). Select that registration on all servers with

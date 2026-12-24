@@ -6,6 +6,8 @@ Coyote CI is a greenfield CI control plane and artifact repository. Agents shoul
 
 For detailed coding conventions, use `.github/copilot-instructions.md` as the source of truth.
 
+Follow the [Coyote CI pre-MVP engineering policy](docs/ai-context/current-priorities.md#pre-mvp-engineering-policy) within this repository's ownership boundaries. Do not treat it as authorization for live or destructive operations.
+
 ## Non-negotiables
 
 - Keep handlers thin.

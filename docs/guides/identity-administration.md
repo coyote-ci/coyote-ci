@@ -1,6 +1,6 @@
 # Administer identities and credentials
 
-Use this guide after configuring an [authenticated deployment](authentication.md). These procedures describe schema 76. Check the [release and schema](../deployment.md#select-a-release) before applying them to a published version.
+Use this guide after configuring an [authenticated deployment](authentication.md). For older published versions, use the documentation that matches the [selected release](../deployment.md#select-a-release).
 
 ## Establish and verify administrators
 

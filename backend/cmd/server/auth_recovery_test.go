@@ -351,7 +351,7 @@ func TestAuthRecoveryServerDispatch(t *testing.T) {
 		{name: "offline usage", args: []string{"auth-recovery", "initialize", "bad-option"}, want: errAuthRecoveryUsage.Error()},
 		{name: "offline terminal required", args: []string{"auth-recovery", "hash", "--output", output}, want: errAuthRecoveryTerminal.Error()},
 		{name: "initialize requires descriptor", args: []string{"auth-recovery", "initialize"}, want: "invalid local authentication recovery descriptor"},
-		{name: "upgrade requires descriptor", args: []string{"auth-recovery", "initialize", "--upgrade"}, want: "invalid local authentication recovery descriptor"},
+		{name: "retired upgrade option", args: []string{"auth-recovery", "initialize", "--upgrade"}, want: errAuthRecoveryUsage.Error()},
 		{name: "generation requires descriptor", args: []string{"auth-recovery", "apply-generation"}, want: "invalid local authentication recovery descriptor"},
 		{name: "ordinary startup", want: "invalid execution profile catalog"},
 		{name: "unknown auth mode", want: "AUTH_MODE must be", env: []string{"AUTH_MODE=" + retiredValue}},

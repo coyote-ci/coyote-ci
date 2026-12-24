@@ -64,7 +64,9 @@ coyote release resolve \
 
 For a first installation, start with `deploy/helm/examples/generic-values.yaml`:
 external PostgreSQL, OIDC, native Secrets, and filesystem storage work without
-GCP dependencies. Replace placeholder images and configuration with real values.
+GCP dependencies. Replace site configuration placeholders with real values. Use
+the resolved release overlay for pinned product images and the Goose schema target;
+do not set the target in site values.
 Provision the execution namespace and namespace-local Secrets first; the chart
 does not create or delete namespaces. Worker database references live under
 `worker.secrets.existingSecrets.databaseUrl`.

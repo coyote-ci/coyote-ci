@@ -1,6 +1,6 @@
 # Application configuration operations
 
-Schema 76 makes the application-owned OAuth catalog the only ordinary native login source. The policy below describes generic application configuration consumers; native authentication has the stricter rules in [Authentication catalog and recovery](#authentication-catalog-and-recovery). Slack, SCM and notification configuration is not migrated.
+The application-owned OAuth catalog is the only ordinary native login source. The policy below describes generic application configuration consumers; native authentication has the stricter rules in [Authentication catalog and recovery](#authentication-catalog-and-recovery).
 
 ## Policy and recovery
 
@@ -24,7 +24,7 @@ Epoch advancement and coordinated rollout are deployment responsibilities. Postg
 
 ## Authentication catalog and recovery
 
-Follow the [native authentication runbook](native-authentication.md) for first installation, upgrade and recovery. Native startup at schema 76 requires a mounted local recovery descriptor in every mode, plus PostgreSQL, a canonical HTTPS origin and shared browser signing material. Deployment and recovery accept only restricted local sign-in. Application mode accepts only the eligible catalog, with no fallback and no local sign-in. Publishing a verified catalog does not switch the deployment mode.
+Follow the [native authentication runbook](native-authentication.md) for first installation and recovery. Native startup requires a mounted local recovery descriptor in every mode, plus PostgreSQL, a canonical HTTPS origin and shared browser signing material. Deployment and recovery accept only restricted local sign-in. Application mode accepts only the eligible catalog, with no fallback and no local sign-in. Publishing a verified catalog does not switch the deployment mode.
 
 The local password does not depend on an IdP or the application configuration keyring. Catalog verification, publication and ordinary OAuth do require a usable keyring. Keep descriptor, signing and keyring Secrets separate. During an outage, drain stale replicas, advance the policy epoch and use restricted recovery to prove and publish a complete replacement. Then explicitly switch to application mode at the same new epoch. The [provider reference](../../backend/docs/oidc-provider-registration.md) describes candidate proof and binding, and the [REST guide](../../docs/guides/rest-api.md#manage-authentication-providers) describes the typed API.
 

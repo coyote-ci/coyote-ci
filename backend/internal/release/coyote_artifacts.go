@@ -32,8 +32,8 @@ func coyoteCLIFilename(platform string) string {
 }
 
 func VerifyCoyoteArtifacts(input CoyoteReleaseInput, artifacts map[string]CoyoteArtifact) (CoyoteReleaseInput, error) {
-	if len(artifacts) != len(CoyoteCLIPlatforms)+5 {
-		return input, errors.New("release requires six CLI archives, checksums, CLI metadata, chart, compatibility and schema target")
+	if len(artifacts) != len(CoyoteCLIPlatforms)+4 {
+		return input, errors.New("release requires six CLI archives, checksums, CLI metadata, chart and schema target")
 	}
 	for name, artifact := range artifacts {
 		checksum, size, readErr := artifactChecksum(artifact.Path)
@@ -83,28 +83,13 @@ func VerifyCoyoteArtifacts(input CoyoteReleaseInput, artifacts map[string]Coyote
 	if parseErr := json.Unmarshal(metadata, &identity); parseErr != nil || identity.Version != input.ApplicationVersion || identity.Commit != input.SourceCommit {
 		return input, errors.New("CLI metadata does not match the release version and source commit")
 	}
-	compatibility, err := read("compatibility")
-	if err != nil {
-		return input, err
-	}
-	input.Compatibility = &Compatibility{}
-	decoder := json.NewDecoder(strings.NewReader(string(compatibility)))
-	decoder.DisallowUnknownFields()
-	if decodeErr := decoder.Decode(input.Compatibility); decodeErr != nil {
-		return input, decodeErr
-	}
-	if decodeErr := decoder.Decode(new(any)); decodeErr != io.EOF {
-		return input, errors.New("unexpected trailing compatibility data")
-	}
-	if compatibilityErr := validateCompatibility(input.Compatibility); compatibilityErr != nil {
-		return input, compatibilityErr
-	}
 	schema, err := read("schema-target")
 	if err != nil {
 		return input, err
 	}
-	if strings.TrimSpace(string(schema)) != input.Compatibility.SchemaTarget {
-		return input, errors.New("compatibility schema_target differs from bundled Goose target")
+	input.Compatibility = &Compatibility{SchemaTarget: strings.TrimSpace(string(schema))}
+	if compatibilityErr := validateCompatibility(input.Compatibility); compatibilityErr != nil {
+		return input, compatibilityErr
 	}
 	if cliErr := validateCLIArtifacts(input.CLIArtifacts); cliErr != nil {
 		return input, cliErr

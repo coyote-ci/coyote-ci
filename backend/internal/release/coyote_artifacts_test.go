@@ -36,7 +36,6 @@ func coyoteArtifactFixture(t *testing.T, input CoyoteReleaseInput) map[string]Co
 	}
 	write("cli-checksums", []byte(checksums.String()))
 	write("cli-metadata", fmt.Appendf(nil, `{"version":%q,"commit":%q}`, input.ApplicationVersion, input.SourceCommit))
-	write("compatibility", []byte(`{"schema_target":"57","maintenance":"active"}`))
 	write("schema-target", []byte("57\n"))
 	var buffer bytes.Buffer
 	compressed := gzip.NewWriter(&buffer)
@@ -65,7 +64,7 @@ func TestVerifyCoyoteArtifacts(t *testing.T) {
 	if err != nil || len(verified.CLIArtifacts) != 6 || verified.Compatibility.SchemaTarget != "57" {
 		t.Fatalf("verified=%+v error=%v", verified, err)
 	}
-	for _, mutation := range []string{"missing", "size", "checksum", "build", "unreadable", "cli-checksums", "cli-metadata", "compatibility", "schema-target", "helm-chart", "unknown-compatibility", "trailing-compatibility", "noncanonical-target", "missing-platform", "oversized-metadata"} {
+	for _, mutation := range []string{"missing", "size", "checksum", "build", "unreadable", "cli-checksums", "cli-metadata", "schema-target", "helm-chart", "noncanonical-target", "missing-platform", "oversized-metadata"} {
 		t.Run(mutation, func(t *testing.T) {
 			values := coyoteArtifactFixture(t, input)
 			name := mutation
@@ -91,15 +90,9 @@ func TestVerifyCoyoteArtifacts(t *testing.T) {
 				delete(values, "cli-linux-amd64")
 			default:
 				switch mutation {
-				case "unknown-compatibility":
-					name = "compatibility"
-					contents = []byte(`{"unknown":true}`)
-				case "trailing-compatibility":
-					name = "compatibility"
-					contents = []byte(`{} {}`)
 				case "noncanonical-target":
-					name = "compatibility"
-					contents = []byte(`{"schema_target":"057"}`)
+					name = "schema-target"
+					contents = []byte("057\n")
 				case "oversized-metadata":
 					name = "cli-metadata"
 					contents = bytes.Repeat([]byte("x"), 1024*1024+1)
@@ -124,7 +117,7 @@ func TestVerifyCoyoteArtifacts(t *testing.T) {
 
 func TestVerifyCoyoteMigrationTarget(t *testing.T) {
 	directory := t.TempDir()
-	script := "#!/bin/sh\ncase \"$*\" in *'--network none --read-only --cap-drop ALL --platform linux/'*'@sha256:'*' target') ;; *) exit 2;; esac\nif [ \"$MIGRATION_TEST_TARGET\" = failed ]; then exit 1; fi\nprintf '%s\\n' \"$MIGRATION_TEST_TARGET\"\n"
+	script := "#!/bin/sh\ncase \"$*\" in *'--network none --read-only --cap-drop ALL --platform linux/'*'@sha256:'*' target') ;; *) exit 2;; esac\ncase \"$*\" in *\"--platform linux/$MISMATCH_ARCH \"*) echo 58; exit 0;; esac\nif [ \"$MIGRATION_TEST_TARGET\" = failed ]; then exit 1; fi\nprintf '%s\\n' \"$MIGRATION_TEST_TARGET\"\n"
 	if err := os.WriteFile(filepath.Join(directory, "docker"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +127,15 @@ func TestVerifyCoyoteMigrationTarget(t *testing.T) {
 			t.Setenv("MIGRATION_TEST_TARGET", target)
 			if err := VerifyCoyoteMigrationTarget(t.Context(), validCoyoteReleaseInput()); (err == nil) != (target == "57") {
 				t.Fatalf("target=%s error=%v", target, err)
+			}
+		})
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run("mismatch "+arch, func(t *testing.T) {
+			t.Setenv("MIGRATION_TEST_TARGET", "57")
+			t.Setenv("MISMATCH_ARCH", arch)
+			if verifyErr := VerifyCoyoteMigrationTarget(t.Context(), validCoyoteReleaseInput()); verifyErr == nil || !strings.Contains(verifyErr.Error(), "linux/"+arch) {
+				t.Fatalf("expected mismatch for %s, got %v", arch, verifyErr)
 			}
 		})
 	}

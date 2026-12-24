@@ -39,21 +39,21 @@ func configureNativeAuthentication(ctx context.Context, cfg config.Config, db *s
 	identity := domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID,
 		Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
 	if validateErr := recoveryRepo.ValidateDescriptor(ctx, identity); validateErr != nil {
-		return nativeAuthentication{}, errors.New("local authentication recovery is not initialized or does not match the mounted descriptor; verify schema 76 and accepted generation")
+		return nativeAuthentication{}, errors.New("local authentication recovery is not initialized or does not match the mounted descriptor; verify migrations for this release and the accepted descriptor generation")
 	}
 	configured := nativeAuthentication{disableOrdinaryOIDC: !policy.AllowsApplication()}
 	if policy.AllowsLocalRecovery() {
 		configured.recovery = service.NewLocalAuthRecovery(recoveryRepo, descriptor, auth.VerifyRecoveryPassword)
 	}
 	if cleanupErr := cleanOIDCLoginRequests(ctx, attempts); cleanupErr != nil {
-		return nativeAuthentication{}, errors.New("could not verify OIDC login request storage; verify database schema 76 and availability")
+		return nativeAuthentication{}, errors.New("could not verify OIDC login request storage; verify database availability and migrations for this release")
 	}
-	configured.login, configured.providers = configureCutoverAuthProviderRuntime(cfg, policy, users, userService, attempts,
+	configured.login, configured.providers = configureAuthProviderRuntime(cfg, policy, users, userService, attempts,
 		postgres.NewAuthProviderCatalogRepository(db, users))
 	return configured, nil
 }
 
-func configureCutoverAuthProviderRuntime(cfg config.Config, policy config.ApplicationConfigurationPolicy, users *postgres.UserRepository,
+func configureAuthProviderRuntime(cfg config.Config, policy config.ApplicationConfigurationPolicy, users *postgres.UserRepository,
 	userService *service.UserService, attempts auth.OIDCLoginStore, store *postgres.AuthProviderCatalogRepository) (*auth.OIDCLoginFlow, *service.AuthProviderAdministration) {
 	userService.WithRecoveryOIDCRegistrationPins(users.ListOIDCRegistrationPins)
 	outbound := auth.OIDCOutboundPolicy{}

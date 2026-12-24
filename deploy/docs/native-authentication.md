@@ -18,11 +18,18 @@ Native mode (`AUTH_MODE=oidc`) requires the matched schema, a canonical HTTPS `C
 
 ## Run the operator commands
 
-`server auth-recovery initialize`, `server auth-recovery initialize --upgrade`, and `server auth-recovery apply-generation` use the descriptor and PostgreSQL configuration (`DATABASE_URL_FILE` preferred) after migration. They do not start a listener, apply migrations, or use the session secret, keyring or IdP. `--upgrade` applies only to explicit initialization on an existing installation with human history. An exact repeat is idempotent; another identity, generation rollback, or different contents at the same generation are rejected. Local recovery is for restricted administration, not builds or general password login.
+`server auth-recovery initialize` and `server auth-recovery apply-generation` use the descriptor and PostgreSQL configuration (`DATABASE_URL_FILE` preferred) after migration. They do not start a listener, apply migrations, or use the session secret, keyring or IdP. Initialize before the first listener starts; initialization refuses databases with human history unless the descriptor was already initialized and matches exactly. An exact repeat is idempotent; another identity, generation rollback, or different contents at the same generation are rejected. Local recovery is for restricted administration, not builds or general password login.
 
 ### Kubernetes and Helm
 
-The [chart reference](../helm/README.md#native-authentication-secrets) describes the Secret mounts and operator template. For an installed release, follow its matching operator procedure; do not combine a different release's chart and server image or start the native listener before initialization.
+Use a site-owned one-off workload with the selected release's digest-pinned
+server image and `/app/server auth-recovery initialize` (or `apply-generation`
+for rotation). Mount the database URL and recovery descriptor read-only and set
+`DATABASE_URL_FILE` and `COYOTE_LOCAL_AUTH_RECOVERY_FILE` to those paths. Preserve
+the database network and TLS trust requirements. Do not mount the keyring or
+session secret or expose a port. Confirm successful exit before starting the
+native listener. See the [chart reference](../helm/README.md#native-authentication-secrets)
+for runtime Secret mounts.
 
 ### Single-host Compose
 
@@ -42,10 +49,6 @@ An external PostgreSQL connection must retain the approved network and any trust
 ## Fresh installation
 
 The migrator must reach the release target and a descriptor must be initialized before the native listener starts. Publishing a catalog does not switch modes. All serving replicas must use the same policy and publication epoch before ordinary OAuth is exposed.
-
-## Upgrade a pre-cutover installation
-
-For schema-76 cutover history, use the [release-specific reference](coordinated-maintenance.md#example-schema-76-authentication-cutover). Explicit upgrade initialization preserves existing external identities and history; the new recovery principal must use a separate UUID. An image rollback is not a schema rollback.
 
 ## Onboard an exact external administrator
 

@@ -68,8 +68,8 @@ render_and_compare() {
   local source_render="$package_dir/$chart_name-source.yaml"
   local package_render="$package_dir/$chart_name-package.yaml"
 
-  "$helm_bin" template "$chart_name" "$chart_dir" --namespace "$namespace" --values "$values_file" "$@" | normalize_manifest >"$source_render"
-  "$helm_bin" template "$chart_name" "$archive" --namespace "$namespace" --values "$values_file" "$@" | normalize_manifest >"$package_render"
+  "$helm_bin" template "$chart_name" "$chart_dir" --namespace "$namespace" --values "$values_file" --set-string compatibility.schema_target=123 "$@" | normalize_manifest >"$source_render"
+  "$helm_bin" template "$chart_name" "$archive" --namespace "$namespace" --values "$values_file" --set-string compatibility.schema_target=123 "$@" | normalize_manifest >"$package_render"
   diff -u "$source_render" "$package_render"
 }
 

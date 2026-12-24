@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	errAuthRecoveryUsage            = errors.New("usage: server auth-recovery {hash --output <new-file>|initialize [--upgrade]|apply-generation}")
+	errAuthRecoveryUsage            = errors.New("usage: server auth-recovery {hash --output <new-file>|initialize|apply-generation}")
 	errAuthRecoveryTerminal         = errors.New("recovery password input requires a working interactive terminal")
 	errAuthRecoveryInput            = errors.New("invalid or interrupted recovery password input")
 	errAuthRecoveryMismatch         = errors.New("recovery passwords do not match")
@@ -37,9 +37,8 @@ func dispatchAuthRecoveryCommand(ctx context.Context, args []string, promptPassw
 		return runAuthRecoveryCommand(args, promptPassword)
 	}
 	initialize := len(args) == 1 && args[0] == "initialize"
-	upgrade := len(args) == 2 && args[0] == "initialize" && args[1] == "--upgrade"
 	apply := len(args) == 1 && args[0] == "apply-generation"
-	if !initialize && !upgrade && !apply {
+	if !initialize && !apply {
 		return errAuthRecoveryUsage
 	}
 	descriptor, err := config.LoadMountedLocalAuthRecovery()
@@ -70,7 +69,7 @@ func dispatchAuthRecoveryCommand(ctx context.Context, args []string, promptPassw
 	if apply {
 		err = repo.ApplyGeneration(ctx, identity, actor)
 	} else {
-		err = repo.Initialize(ctx, identity, upgrade, actor)
+		err = repo.Initialize(ctx, identity, actor)
 	}
 	if err == nil || errors.Is(err, domain.ErrLocalRecoveryState) || errors.Is(err, domain.ErrLocalRecoveryNotInitialized) {
 		return err

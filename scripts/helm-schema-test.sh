@@ -251,7 +251,7 @@ def render(root, overrides: {}, failure: nil, gke: false, release: "portable", n
   values = gke ? CLOUD_VALUES : "#{root}/deploy/helm/examples/generic-control-plane-values.yaml"
   output, error, result = Open3.capture3("helm", "template", release, "#{root}/deploy/helm/coyote-ci",
     "--namespace", namespace, "--values", values,
-    "--values", "-", *(upgrade ? ["--is-upgrade"] : []), stdin_data: JSON.generate({"namespace" => namespace}.merge(overrides)))
+    "--values", "-", *(upgrade ? ["--is-upgrade"] : []), stdin_data: JSON.generate({"namespace" => namespace, "compatibility" => {"schema_target" => "123"}}.merge(overrides) { |key, base, override| key == "compatibility" ? base.merge(override) : override }))
   if failure
     abort "expected failure containing #{failure.inspect}: #{error}" if result.success? || !error.include?(failure)
     return
@@ -476,7 +476,7 @@ root = ARGV.fetch(0)
 def unified(root, overrides = {}, failure: nil, upgrade: false)
   output, error, result = Open3.capture3("helm", "template", "portable", "#{root}/deploy/helm/coyote-ci",
     "--namespace", "portable-control", "--values", "#{root}/deploy/helm/examples/generic-values.yaml",
-    "--values", "-", *(upgrade ? ["--is-upgrade"] : []), stdin_data: JSON.generate(overrides))
+    "--values", "-", *(upgrade ? ["--is-upgrade"] : []), stdin_data: JSON.generate({"compatibility" => {"schema_target" => "123"}}.merge(overrides) { |key, base, override| key == "compatibility" ? base.merge(override) : override }))
   if failure
     abort "expected #{failure.inspect}: #{error}" if result.success? || !error.include?(failure)
     return

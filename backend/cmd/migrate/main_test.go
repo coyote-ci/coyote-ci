@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -66,6 +67,21 @@ func TestPolicy(t *testing.T) {
 				t.Fatalf("check = %v, want error %v", err, test.wantError)
 			}
 		})
+	}
+}
+
+func TestRetiredTransitions(t *testing.T) {
+	for _, version := range []int64{66, 67, 68, 69, 76} {
+		p := policy{target: 80, versions: map[int64]bool{version - 1: true, version: true, 80: true}, guard: true, online: true, maintenance: true}
+		if checkErr := p.check([]int64{0, version - 1}); checkErr == nil || !strings.Contains(checkErr.Error(), fmt.Sprintf("migration %d is an unsupported historical transition", version)) {
+			t.Errorf("pending %d: %v", version, checkErr)
+		}
+		if checkErr := p.check([]int64{0, version - 1, version}); checkErr != nil {
+			t.Errorf("already applied %d: %v", version, checkErr)
+		}
+		if checkErr := p.check(nil); checkErr != nil {
+			t.Errorf("fresh install with %d: %v", version, checkErr)
+		}
 	}
 }
 
@@ -136,6 +152,46 @@ func migrationDatabase(t *testing.T) *sql.DB {
 		_ = admin.Close()
 	})
 	return db
+}
+
+func TestPostgresRetiredTransitionsDoNotWrite(t *testing.T) {
+	for _, version := range []int64{66, 67, 68, 69, 76} {
+		t.Run(strconv.FormatInt(version, 10), func(t *testing.T) {
+			db := migrationDatabase(t)
+			ctx := t.Context()
+			files := fstest.MapFS{"00001_initial.sql": {Data: []byte("-- +goose Up\nSELECT 1;\n")}}
+			initial, err := newProvider(db, files, "1", policy{guard: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if upErr := migrate(ctx, initial, "up", io.Discard); upErr != nil {
+				t.Fatal(upErr)
+			}
+			files[fmt.Sprintf("%05d_retired.sql", version)] = &fstest.MapFile{Data: []byte("-- +goose Up\nCREATE TABLE retired_write (id integer);\n")}
+			blocked, err := newProvider(db, files, strconv.FormatInt(version, 10), policy{guard: true, online: true, maintenance: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if upErr := migrate(ctx, blocked, "up", io.Discard); upErr == nil || !strings.Contains(upErr.Error(), "unsupported historical transition") {
+				t.Fatalf("expected retired transition refusal, got %v", upErr)
+			}
+			var unchanged bool
+			if queryErr := db.QueryRowContext(ctx, `SELECT to_regclass('retired_write') IS NULL AND NOT EXISTS (SELECT FROM goose_db_version WHERE version_id > 1)`).Scan(&unchanged); queryErr != nil || !unchanged {
+				t.Fatalf("guard changed database: %v", queryErr)
+			}
+		})
+	}
+}
+
+func TestPostgresPackagedFreshInstall(t *testing.T) {
+	db := migrationDatabase(t)
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upErr := migrate(t.Context(), provider, "up", io.Discard); upErr != nil {
+		t.Fatal(upErr)
+	}
 }
 
 func TestPostgresMigrationLifecycle(t *testing.T) {
@@ -233,7 +289,7 @@ func TestPostgresPrincipalMigration65(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	db := migrationDatabase(t)
-	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +512,7 @@ func TestPostgresMachineCredentialMigration67(t *testing.T) {
 					seedLegacyAuditServiceAccount(t, ctx, db, human, account, project)
 					before = snapshot()
 				}
-				if _, refusal := provider.UpTo(ctx, 67); refusal == nil || !strings.Contains(refusal.Error(), fmt.Sprintf("migration %d requires an acknowledged maintenance window", source+1)) {
+				if _, refusal := provider.UpTo(ctx, 67); refusal == nil || !strings.Contains(refusal.Error(), fmt.Sprintf("migration %d is an unsupported historical transition", source+1)) {
 					t.Fatalf("unexpected online upgrade result: %v", refusal)
 				}
 				var version int64
@@ -466,7 +522,7 @@ func TestPostgresMachineCredentialMigration67(t *testing.T) {
 				if source == 66 && snapshot() != before {
 					t.Fatal("maintenance refusal changed schema-66 account, grant, audit, or PAT rows")
 				}
-				provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+				provider, err = newProvider(db, files, "", policy{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -696,10 +752,10 @@ func TestPostgresAuditLedgerMigration69(t *testing.T) {
 		return data
 	}
 	before := snapshot("")
-	if _, refusal := provider.UpTo(ctx, 69); refusal == nil || !strings.Contains(refusal.Error(), "69 requires an acknowledged maintenance window") {
+	if _, refusal := provider.UpTo(ctx, 69); refusal == nil || !strings.Contains(refusal.Error(), "69 is an unsupported historical transition") {
 		t.Fatalf("unexpected online upgrade result: %v", refusal)
 	}
-	provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+	provider, err = newProvider(db, files, "", policy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -728,7 +784,7 @@ func TestPostgresDirectoryReconciliationMigration70(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -780,7 +836,7 @@ func TestPostgresApplicationConfigurationMigration73(t *testing.T) {
 			db := migrationDatabase(t)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -834,7 +890,7 @@ func TestPostgresAuthProviderRecoveryMigration74(t *testing.T) {
 			db := migrationDatabase(t)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -888,7 +944,7 @@ func TestPostgresAuthProviderVerificationMigration75(t *testing.T) {
 			db := migrationDatabase(t)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -935,7 +991,7 @@ func TestPostgresLocalAuthRecoveryMigration76(t *testing.T) {
 			db := migrationDatabase(t)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+			provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -998,7 +1054,7 @@ func TestPostgresOIDCLoginPreservationMigration72(t *testing.T) {
 	db := migrationDatabase(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{guard: true, maintenance: true})
+	provider, err := newProvider(db, os.DirFS("../../db/migrations"), "", policy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1125,10 +1181,10 @@ func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
 		return data
 	}
 	before := snapshot()
-	if _, upErr := provider.UpTo(ctx, 68); upErr == nil || !strings.Contains(upErr.Error(), "68 requires an acknowledged maintenance window") {
+	if _, upErr := provider.UpTo(ctx, 68); upErr == nil || !strings.Contains(upErr.Error(), "68 is an unsupported historical transition") {
 		t.Fatalf("expected maintenance refusal: %v", upErr)
 	}
-	provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+	provider, err = newProvider(db, files, "", policy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1194,10 +1250,10 @@ func TestPostgresServiceAccountMigration66(t *testing.T) {
 				if _, upErr := provider.UpTo(ctx, 65); upErr != nil {
 					t.Fatal(upErr)
 				}
-				if _, upErr := provider.UpTo(ctx, 66); upErr == nil || !strings.Contains(upErr.Error(), "66 requires an acknowledged maintenance window") {
+				if _, upErr := provider.UpTo(ctx, 66); upErr == nil || !strings.Contains(upErr.Error(), "66 is an unsupported historical transition") {
 					t.Fatalf("expected maintenance refusal despite online approval: %v", upErr)
 				}
-				provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+				provider, err = newProvider(db, files, "", policy{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1227,7 +1283,7 @@ func TestPostgresServiceAccountMigration66(t *testing.T) {
 				'principals_service_account_role_check', 'service_accounts_id_fkey') AND convalidated)=3`).Scan(&ready); queryErr != nil || !ready {
 				t.Fatalf("schema 66 not installed: %v", queryErr)
 			}
-			provider, err = newProvider(db, files, "", policy{guard: true, maintenance: true})
+			provider, err = newProvider(db, files, "", policy{})
 			if err != nil {
 				t.Fatal(err)
 			}

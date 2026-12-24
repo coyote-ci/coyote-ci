@@ -21,7 +21,6 @@ pipeline:
       - cli-checksums
       - cli-metadata
       - helm-chart
-      - compatibility
       - schema-target
 steps:
   - name: Backend Format Check
@@ -176,7 +175,7 @@ steps:
       platforms: [linux/amd64, linux/arm64]
     timeout_seconds: 900
 
-  - name: Release Compatibility
+  - name: Release Schema Target
     depends_on: [Backend Test]
     run: |
       set -eu
@@ -184,18 +183,10 @@ steps:
       case "$target" in
         ''|0*|*[!0-9]*) echo "Invalid schema target: $target" >&2; exit 1 ;;
       esac
-      perl -MJSON::PP -0777 -e '
-        my ($target) = @ARGV;
-        my $declared = encode_json(decode_json(scalar <STDIN>)->{schema_target});
-        die "update release/compatibility.json: schema_target is $declared, bundled Goose target is $target\n"
-          unless $declared eq encode_json($target);
-      ' "$target" < release/compatibility.json
       mkdir -p release/dist
       printf '%s\n' "$target" > release/dist/schema-target.txt
-      cp release/compatibility.json release/dist/compatibility.json
     timeout_seconds: 300
     artifacts:
-      - {name: compatibility, path: release/dist/compatibility.json}
       - {name: schema-target, path: release/dist/schema-target.txt}
 
   - name: Helm Package
@@ -204,7 +195,7 @@ steps:
     run: |
       set -e
       mkdir -p release/dist
-      helm lint deploy/helm/coyote-ci --values deploy/helm/examples/generic-values.yaml
+      helm lint deploy/helm/coyote-ci --values deploy/helm/examples/generic-values.yaml --set-string compatibility.schema_target=123
       helm package deploy/helm/coyote-ci --version "$COYOTE_APPLICATION_VERSION" --app-version "$COYOTE_APPLICATION_VERSION" --destination release/dist
       mv "release/dist/coyote-ci-$COYOTE_APPLICATION_VERSION.tgz" release/dist/coyote-ci.tgz
     timeout_seconds: 300
@@ -221,5 +212,4 @@ artifacts:
   - {name: cli-checksums, path: dist/checksums.txt}
   - {name: cli-metadata, path: dist/metadata.json}
   - {name: helm-chart, path: release/dist/coyote-ci.tgz}
-  - {name: compatibility, path: release/dist/compatibility.json}
   - {name: schema-target, path: release/dist/schema-target.txt}

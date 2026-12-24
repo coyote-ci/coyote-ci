@@ -71,7 +71,7 @@ func TestLoadAndResolve_RepositoryPipeline(t *testing.T) {
 		"CLI Packages":          {"node-000", "node-003", "node-004"},
 		"Coyote MCP Image":      {"node-000", "node-003", "node-004"},
 		"Coyote Migrate Image":  {"node-000", "node-003", "node-004"},
-		"Release Compatibility": {"node-004"},
+		"Release Schema Target": {"node-004"},
 		"Helm Package":          {"node-000"},
 	}
 	if len(resolved.Steps) != len(wantDependencies) {
@@ -118,7 +118,7 @@ func TestLoadAndResolve_RepositoryPipeline(t *testing.T) {
 		t.Fatalf("unexpected dependency cache policy: %+v", dependenciesCache)
 	}
 	serverImage := byName["Coyote Server Image"]
-	if len(resolved.Release.Images) != 5 || len(resolved.Release.Artifacts) != 11 {
+	if len(resolved.Release.Images) != 5 || len(resolved.Release.Artifacts) != 10 {
 		t.Fatalf("release outputs: %+v", resolved.Release)
 	}
 	for _, name := range resolved.Release.Images {
@@ -257,21 +257,55 @@ func TestRepositorySchemaTargetPackaging(t *testing.T) {
 	}
 	var packaging StepDef
 	for _, step := range parsed.Steps {
-		if step.Name == "Release Compatibility" {
+		if step.Name == "Release Schema Target" {
 			packaging = step
 		}
 	}
 	if packaging.Run == "" {
 		t.Fatal("missing schema target packaging command")
 	}
+	t.Run("new Goose migration", func(t *testing.T) {
+		root := t.TempDir()
+		module, pathErr := filepath.Abs(filepath.Join("..", ".."))
+		if pathErr != nil {
+			t.Fatal(pathErr)
+		}
+		build := exec.Command("go", "build", "-o", filepath.Join(root, "migrate"), "./cmd/migrate")
+		build.Dir = module
+		if output, buildErr := build.CombinedOutput(); buildErr != nil {
+			t.Fatalf("build migrator: %v: %s", buildErr, output)
+		}
+		migrations := filepath.Join(root, "backend", "db", "migrations")
+		if mkdirErr := os.MkdirAll(migrations, 0o755); mkdirErr != nil {
+			t.Fatal(mkdirErr)
+		}
+		shim := "#!/bin/sh\ntest \"$*\" = 'run ./cmd/migrate -dir=db/migrations target' || exit 2\nexec ../migrate -dir=db/migrations target\n"
+		if writeErr := os.WriteFile(filepath.Join(root, "go"), []byte(shim), 0o700); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		for _, version := range []string{"79", "80"} {
+			if writeErr := os.WriteFile(filepath.Join(migrations, "000"+version+"_fixture.sql"), []byte("-- +goose Up\nSELECT 1;\n"), 0o600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			command := exec.Command("sh", "-c", packaging.Run)
+			command.Dir = root
+			command.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"), "MIGRATION_SCHEMA_TARGET=", "MIGRATION_GUARD_UPGRADE=false", "DATABASE_URL=")
+			if output, runErr := command.CombinedOutput(); runErr != nil {
+				t.Fatalf("package target %s: %v: %s", version, runErr, output)
+			}
+			got, readErr := os.ReadFile(filepath.Join(root, "release", "dist", "schema-target.txt"))
+			if readErr != nil || string(got) != version+"\n" {
+				t.Fatalf("schema target = %q, error %v; want %s", got, readErr, version)
+			}
+		}
+	})
 	for _, test := range []struct {
 		name   string
 		output string
 		exit   string
 		valid  bool
 	}{
-		{name: "matching", output: "60\n", exit: "0", valid: true},
-		{name: "mismatch", output: "62\n", exit: "0"},
+		{name: "derived", output: "62\n", exit: "0", valid: true},
 		{name: "go failure", output: "60\n", exit: "1"},
 		{name: "empty", exit: "0"},
 		{name: "invalid", output: "not a target\n", exit: "0"},
@@ -289,10 +323,6 @@ func TestRepositorySchemaTargetPackaging(t *testing.T) {
 					t.Fatal(mkdirErr)
 				}
 			}
-			compatibility := []byte(`{"schema_target":"60","upgrade_from":">=0.0.11 <0.0.12","maintenance":"active"}`)
-			if writeErr := os.WriteFile(filepath.Join(root, "release", "compatibility.json"), compatibility, 0o600); writeErr != nil {
-				t.Fatal(writeErr)
-			}
 			fakeGo := "#!/bin/sh\n" +
 				"test \"$PWD\" = \"$PACKAGING_ROOT/backend\" || exit 2\n" +
 				"test \"$*\" = 'run ./cmd/migrate -dir=db/migrations target' || exit 2\n" +
@@ -309,9 +339,6 @@ func TestRepositorySchemaTargetPackaging(t *testing.T) {
 				if runErr == nil {
 					t.Fatalf("invalid target succeeded: %s", output)
 				}
-				if test.name == "mismatch" && !strings.Contains(string(output), `update release/compatibility.json: schema_target is "60", bundled Goose target is 62`) {
-					t.Fatalf("missing mismatch diagnostic: %s", output)
-				}
 				for _, name := range []string{"schema-target.txt", "compatibility.json"} {
 					if _, statErr := os.Stat(filepath.Join(root, "release", "dist", name)); !os.IsNotExist(statErr) {
 						t.Fatalf("failed packaging produced %s: %v", name, statErr)
@@ -322,11 +349,9 @@ func TestRepositorySchemaTargetPackaging(t *testing.T) {
 			if runErr != nil {
 				t.Fatalf("packaging failed: %v\n%s", runErr, output)
 			}
-			for name, want := range map[string]string{"schema-target.txt": test.output, "compatibility.json": string(compatibility)} {
-				got, artifactErr := os.ReadFile(filepath.Join(root, "release", "dist", name))
-				if artifactErr != nil || string(got) != want {
-					t.Fatalf("%s = %q, error %v; want %q", name, got, artifactErr, want)
-				}
+			got, artifactErr := os.ReadFile(filepath.Join(root, "release", "dist", "schema-target.txt"))
+			if artifactErr != nil || string(got) != test.output {
+				t.Fatalf("schema target = %q, error %v; want %q", got, artifactErr, test.output)
 			}
 		})
 	}

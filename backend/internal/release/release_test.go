@@ -185,6 +185,7 @@ func TestV3ManifestValidation(t *testing.T) {
 		{"empty upgrade range", func(m *Manifest) { m.Compatibility.UpgradeFrom = ">=3.0.0 <3.0.0" }},
 		{"descending upgrade range", func(m *Manifest) { m.Compatibility.UpgradeFrom = ">=4.0.0 <3.0.0" }},
 		{"invalid goose target", func(m *Manifest) { m.Compatibility.SchemaTarget = "00057" }},
+		{"missing goose target", func(m *Manifest) { m.Compatibility.SchemaTarget = "" }},
 		{"invalid maintenance state", func(m *Manifest) { m.Compatibility.Maintenance = "unsupported" }},
 	}
 	for _, tc := range tests {
@@ -539,6 +540,26 @@ func TestV3ManifestResolutionWithoutPredecessorOrGitHistory(t *testing.T) {
 	for _, field := range []string{"schema_target: \"" + manifest.Compatibility.SchemaTarget + "\"", "upgrade_from: \"" + string(manifest.Compatibility.UpgradeFrom) + "\""} {
 		if !strings.Contains(output.String(), field) {
 			t.Fatalf("missing compatibility field %s in overlay:\n%s", field, output.String())
+		}
+	}
+}
+
+func TestOptionalMaintenance(t *testing.T) {
+	manifest := validV3Manifest()
+	manifest.Compatibility.Maintenance = ""
+	encoded, err := json.Marshal(manifest)
+	if err != nil || bytes.Contains(encoded, []byte(`"maintenance"`)) {
+		t.Fatalf("expected omitted maintenance: %s (%v)", encoded, err)
+	}
+	for _, value := range []string{"", `"active"`, `"maintenance"`, `"end-of-life"`, `""`, `null`, `123`, `"unknown"`} {
+		input := encoded
+		if value != "" {
+			input = bytes.Replace(encoded, []byte(`"compatibility":{`), []byte(`"compatibility":{"maintenance":`+value+`,`), 1)
+		}
+		_, decodeErr := ParseManifest(input)
+		wantValid := value == "" || value == `"active"` || value == `"maintenance"` || value == `"end-of-life"`
+		if (decodeErr == nil) != wantValid {
+			t.Errorf("maintenance %q: %v; want valid=%v", value, decodeErr, wantValid)
 		}
 	}
 }

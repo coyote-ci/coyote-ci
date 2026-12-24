@@ -111,7 +111,7 @@ func (legacy *legacyUpgradeRange) UnmarshalJSON(data []byte) error {
 type Compatibility struct {
 	SchemaTarget string             `json:"schema_target"`
 	UpgradeFrom  legacyUpgradeRange `json:"upgrade_from,omitempty"`
-	Maintenance  string             `json:"maintenance"`
+	Maintenance  string             `json:"maintenance,omitempty"`
 }
 
 type Deployment struct {
@@ -366,6 +366,12 @@ func validateV3CompatibilityFields(raw json.RawMessage) error {
 	fields, fieldsErr := decodeJSONObject(raw, "compatibility")
 	if fieldsErr != nil {
 		return fieldsErr
+	}
+	if rawMaintenance, present := fields["maintenance"]; present {
+		var maintenance string
+		if decodeErr := json.Unmarshal(rawMaintenance, &maintenance); decodeErr != nil || maintenance == "" {
+			return errors.New("compatibility maintenance must be omitted or a historical support status")
+		}
 	}
 	return validateJSONFields(fields, "compatibility", "schema_target", "upgrade_from", "maintenance")
 }
@@ -623,7 +629,7 @@ func validateCompatibility(compatibility *Compatibility) error {
 		}
 	}
 	switch compatibility.Maintenance {
-	case "active", "maintenance", "end-of-life":
+	case "", "active", "maintenance", "end-of-life":
 		return nil
 	default:
 		return fmt.Errorf("unsupported compatibility maintenance state %q", compatibility.Maintenance)

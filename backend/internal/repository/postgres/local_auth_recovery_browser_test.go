@@ -39,7 +39,7 @@ func TestLocalAuthRecoveryStrictRelayChromePostgres(t *testing.T) {
 	mounted := config.LocalAuthRecovery{AdministratorID: uuid.New(), Generation: 1, Username: "recovery", PasswordHash: hash}
 	recoveryRepo := NewLocalAuthRecoveryRepository(db)
 	if initErr := recoveryRepo.Initialize(ctx, domain.LocalRecoveryDescriptorIdentity{AdministratorID: mounted.AdministratorID,
-		Generation: mounted.Generation, Fingerprint: mounted.Fingerprint()}, false, localRecoveryAuditActor()); initErr != nil {
+		Generation: mounted.Generation, Fingerprint: mounted.Fingerprint()}, localRecoveryAuditActor()); initErr != nil {
 		t.Fatal(initErr)
 	}
 	target := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)

@@ -52,9 +52,8 @@ The migration hook must succeed before ordinary resources are created or updated
 
 `auth.localRecoverySecret` and `applicationConfiguration.keyringSecret` are distinct native Kubernetes Secret references mounted only on the server. A usable keyring is required for application login, not local recovery. Credentials belong in the [application catalog](../../backend/docs/oidc-provider-registration.md), not Helm values. See [native authentication](../docs/native-authentication.md) for modes and the operator interface.
 
-### Run a headless administrative operation
-
-Renderer v1 is a schema-76 chart contract, not a Helm hook or general upgrade mechanism. With the exact release overlay, `helm template` and API capability `operator-render.coyote-ci.com/v1`, `templates/operator-pod.yaml` renders a standalone Pod for `operatorInvocation.operation` (`initialize`, `initialize-upgrade`, or `apply-generation`). The invocation carries a unique `name` and `siteValues`; site values cannot override the release server image or packaged proxy image. The Pod mounts only the database and recovery descriptor, and optionally `operator.databaseCASecret` as `PGSSLROOTCERT`. It neither starts the listener nor migrates the database. Releases without that renderer must use a supported, release-specific procedure for the [native command](../docs/native-authentication.md#run-the-operator-commands).
+For DB-only recovery operations, use the selected release's server image and
+follow the [native command contract](../docs/native-authentication.md#run-the-operator-commands).
 
 ## Optional MCP deployment
 

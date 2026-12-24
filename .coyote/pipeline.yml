@@ -195,7 +195,7 @@ steps:
     run: |
       set -e
       mkdir -p release/dist
-      helm lint deploy/helm/coyote-ci --values deploy/helm/examples/generic-values.yaml
+      helm lint deploy/helm/coyote-ci --values deploy/helm/examples/generic-values.yaml --set-string compatibility.schema_target=123
       helm package deploy/helm/coyote-ci --version "$COYOTE_APPLICATION_VERSION" --app-version "$COYOTE_APPLICATION_VERSION" --destination release/dist
       mv "release/dist/coyote-ci-$COYOTE_APPLICATION_VERSION.tgz" release/dist/coyote-ci.tgz
     timeout_seconds: 300

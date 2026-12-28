@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -14,7 +15,50 @@ import (
 	"github.com/google/uuid"
 )
 
+func verificationLifecycle(ctx context.Context, actor *domain.AuthProviderAdministrator) (json.RawMessage, domain.InstallationIntent, error) {
+	lifecycle, managed := domain.NativeAuthLifecycleFromContext(ctx)
+	if !managed {
+		return nil, "", nil
+	}
+	intent := lifecycle.Policy.Intent
+	if !lifecycle.Allows(intent) {
+		return nil, "", domain.ErrApplicationConfigurationConflict
+	}
+	credentialClass := "oidc"
+	if intent == domain.InstallationIntentRecovery {
+		credentialClass = "local_recovery"
+	}
+	if actor != nil {
+		identity, recovery := domain.LocalRecoveryIdentityFromContext(ctx)
+		if (intent == domain.InstallationIntentRecovery) != recovery ||
+			(recovery && (actor.RecoveryGeneration <= 0 || identity.CredentialGeneration != actor.RecoveryGeneration ||
+				identity.AuthGeneration != actor.Generation || identity.UserID != actor.ID)) || (!recovery && actor.RecoveryGeneration != 0) {
+			return nil, "", domain.ErrApplicationConfigurationConflict
+		}
+	}
+	stamp, err := json.Marshal(struct {
+		Version int
+		Mode    domain.InstallationLifecycleMode
+		Epoch   int64
+		Intent  domain.InstallationIntent
+		Class   string
+	}{1, lifecycle.Policy.Mode, lifecycle.Policy.Epoch, intent, credentialClass})
+	return stamp, intent, err
+}
+
+func verificationMutationError(err error) error {
+	if errors.Is(err, ErrInstallationConflict) {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	return safeApplicationConfigurationError(err)
+}
+
 func (repo *AuthProviderCatalogRepository) CreateVerification(ctx context.Context, verification domain.AuthProviderVerification) error {
+	stamp, intent, err := verificationLifecycle(ctx, &verification.Administrator)
+	if err != nil {
+		return err
+	}
+	verification.Spec.Lifecycle = stamp
 	spec, err := json.Marshal(verification.Spec)
 	if err != nil {
 		return domain.ErrApplicationConfigurationInvalid
@@ -24,6 +68,9 @@ func (repo *AuthProviderCatalogRepository) CreateVerification(ctx context.Contex
 		return domain.ErrApplicationConfigurationInvalid
 	}
 	_, err = auditTransaction(ctx, repo.db, func(tx *sql.Tx) (struct{}, error) {
+		if fenceErr := fenceNativeAuth(ctx, tx, intent, true); fenceErr != nil {
+			return struct{}{}, fenceErr
+		}
 		if verification.Administrator.RecoveryGeneration > 0 {
 			if lockErr := lockHumanAdministratorSet(ctx, tx); lockErr != nil {
 				return struct{}{}, lockErr
@@ -60,7 +107,7 @@ func (repo *AuthProviderCatalogRepository) CreateVerification(ctx context.Contex
 		}
 		return struct{}{}, verificationWriteResult(result)
 	})
-	return safeApplicationConfigurationError(err)
+	return verificationMutationError(err)
 }
 
 func (repo *AuthProviderCatalogRepository) GetVerification(ctx context.Context, id uuid.UUID, actor domain.AuthProviderAdministrator) (domain.AuthProviderVerification, error) {
@@ -72,14 +119,19 @@ type authProviderVerificationQueryer interface {
 }
 
 func readAuthProviderVerification(ctx context.Context, db authProviderVerificationQueryer, id uuid.UUID, actor domain.AuthProviderAdministrator, lock bool) (domain.AuthProviderVerification, error) {
+	stamp, _, err := verificationLifecycle(ctx, &actor)
+	if err != nil {
+		return domain.AuthProviderVerification{}, err
+	}
 	verification := domain.AuthProviderVerification{ID: id, Administrator: actor}
 	var revision, spec, replacements, results []byte
 	query := `SELECT expected_revision, effective_revision, operation, replacements, results, expires_at, clock_timestamp()
-		FROM auth_provider_verifications WHERE id=$1 AND administrator_id=$2 AND auth_generation=$3`
+		FROM auth_provider_verifications WHERE id=$1 AND administrator_id=$2 AND auth_generation=$3
+		AND operation->'Lifecycle' IS NOT DISTINCT FROM $4::jsonb`
 	if lock {
 		query += ` FOR UPDATE`
 	}
-	err := db.QueryRowContext(ctx, query, id, actor.ID, actor.Generation).Scan(&verification.ExpectedRevision, &revision, &spec,
+	err = db.QueryRowContext(ctx, query, id, actor.ID, actor.Generation, stamp).Scan(&verification.ExpectedRevision, &revision, &spec,
 		&replacements, &results, &verification.ExpiresAt, &verification.ObservedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.AuthProviderVerification{}, domain.ErrApplicationConfigurationNotFound
@@ -96,32 +148,44 @@ func readAuthProviderVerification(ctx context.Context, db authProviderVerificati
 }
 
 func (repo *AuthProviderCatalogRepository) CreateVerificationAttempt(ctx context.Context, id uuid.UUID, actor domain.AuthProviderAdministrator, attempt domain.AuthProviderVerificationAttempt) error {
+	stamp, intent, err := verificationLifecycle(ctx, &actor)
+	if err != nil {
+		return err
+	}
 	key := attempt.Correlation
-	result, err := repo.db.ExecContext(ctx, `INSERT INTO oidc_login_requests
+	result, err := nativeAuthWrite(ctx, repo.db, intent, func(query nativeAuthWriter) (sql.Result, error) {
+		return query.ExecContext(ctx, `INSERT INTO oidc_login_requests
 		(state_digest,browser_digest,verification_id,candidate_registration_id,callback_uri,revision,nonce,pkce_verifier,candidate_endpoints,expires_at)
 		SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,LEAST(expires_at,clock_timestamp() + INTERVAL '10 minutes')
 		FROM auth_provider_verifications WHERE id=$9 AND administrator_id=$10 AND auth_generation=$11
 		AND effective_revision=$5 AND expires_at > clock_timestamp() AND operation->'Callbacks'->>$3=$4
 		AND COALESCE((operation->>'RecoveryGeneration')::bigint,0)=$12
+		AND operation->'Lifecycle' IS NOT DISTINCT FROM $13::jsonb
 		ON CONFLICT (verification_id,candidate_registration_id) WHERE verification_id IS NOT NULL DO UPDATE SET
 		state_digest=EXCLUDED.state_digest,browser_digest=EXCLUDED.browser_digest,nonce=EXCLUDED.nonce,
 		pkce_verifier=EXCLUDED.pkce_verifier,candidate_endpoints=EXCLUDED.candidate_endpoints,expires_at=EXCLUDED.expires_at`,
-		key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:],
-		attempt.Secrets.Nonce, attempt.Secrets.Verifier, attempt.Endpoints[:], id, actor.ID, actor.Generation, actor.RecoveryGeneration)
+			key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:],
+			attempt.Secrets.Nonce, attempt.Secrets.Verifier, attempt.Endpoints[:], id, actor.ID, actor.Generation, actor.RecoveryGeneration, stamp)
+	})
 	if err != nil {
-		return safeApplicationConfigurationError(err)
+		return verificationMutationError(err)
 	}
 	return verificationWriteResult(result)
 }
 
 func (repo *AuthProviderCatalogRepository) CheckVerificationAttempt(ctx context.Context, id uuid.UUID, key domain.OIDCLoginCorrelation) error {
+	stamp, _, err := verificationLifecycle(ctx, nil)
+	if err != nil {
+		return err
+	}
 	var found bool
-	err := repo.db.QueryRowContext(ctx, `SELECT EXISTS (
+	err = repo.db.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM oidc_login_requests attempt JOIN auth_provider_verifications op ON op.id=attempt.verification_id
 		WHERE op.id=$1 AND attempt.state_digest=$2 AND attempt.browser_digest=$3
 		AND attempt.candidate_registration_id=$4 AND attempt.callback_uri=$5 AND attempt.revision=op.effective_revision
-		AND attempt.expires_at > clock_timestamp() AND op.expires_at > clock_timestamp())`,
-		id, key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI).Scan(&found)
+		AND attempt.expires_at > clock_timestamp() AND op.expires_at > clock_timestamp()
+		AND op.operation->'Lifecycle' IS NOT DISTINCT FROM $6::jsonb)`,
+		id, key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, stamp).Scan(&found)
 	if err != nil {
 		return safeApplicationConfigurationError(err)
 	}
@@ -132,28 +196,44 @@ func (repo *AuthProviderCatalogRepository) CheckVerificationAttempt(ctx context.
 }
 
 func (repo *AuthProviderCatalogRepository) ClaimVerificationAttempt(ctx context.Context, id uuid.UUID, actor domain.AuthProviderAdministrator, key domain.OIDCLoginCorrelation) (domain.AuthProviderVerificationAttempt, error) {
-	attempt := domain.AuthProviderVerificationAttempt{Correlation: key}
-	var endpoints []byte
-	err := repo.db.QueryRowContext(ctx, `DELETE FROM oidc_login_requests attempt USING auth_provider_verifications op
+	stamp, intent, err := verificationLifecycle(ctx, &actor)
+	if err != nil {
+		return domain.AuthProviderVerificationAttempt{}, err
+	}
+	return nativeAuthWrite(ctx, repo.db, intent, func(query nativeAuthWriter) (domain.AuthProviderVerificationAttempt, error) {
+		attempt := domain.AuthProviderVerificationAttempt{Correlation: key, Lifecycle: stamp}
+		var endpoints []byte
+		readErr := query.QueryRowContext(ctx, `DELETE FROM oidc_login_requests attempt USING auth_provider_verifications op
 		WHERE attempt.verification_id=op.id AND op.id=$1 AND op.administrator_id=$2 AND op.auth_generation=$3
 		AND attempt.state_digest=$4 AND attempt.browser_digest=$5 AND attempt.candidate_registration_id=$6
 		AND attempt.callback_uri=$7 AND attempt.revision=$8 AND op.effective_revision=$8
 		AND COALESCE((op.operation->>'RecoveryGeneration')::bigint,0)=$9
+		AND op.operation->'Lifecycle' IS NOT DISTINCT FROM $10::jsonb
 		AND attempt.expires_at > clock_timestamp() AND op.expires_at > clock_timestamp()
 		RETURNING attempt.nonce,attempt.pkce_verifier,attempt.candidate_endpoints,attempt.expires_at`, id, actor.ID, actor.Generation,
-		key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:], actor.RecoveryGeneration).Scan(&attempt.Secrets.Nonce, &attempt.Secrets.Verifier, &endpoints, &attempt.ExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.AuthProviderVerificationAttempt{}, domain.ErrApplicationConfigurationConflict
-	}
-	if err != nil || len(endpoints) != 32 {
-		return domain.AuthProviderVerificationAttempt{}, domain.ErrApplicationConfigurationPersistence
-	}
-	copy(attempt.Endpoints[:], endpoints)
-	return attempt, nil
+			key.StateDigest[:], key.BrowserDigest[:], key.RegistrationID, key.CallbackURI, key.Revision[:], actor.RecoveryGeneration, stamp).
+			Scan(&attempt.Secrets.Nonce, &attempt.Secrets.Verifier, &endpoints, &attempt.ExpiresAt)
+		if errors.Is(readErr, sql.ErrNoRows) {
+			return domain.AuthProviderVerificationAttempt{}, domain.ErrApplicationConfigurationConflict
+		}
+		if readErr != nil || len(endpoints) != 32 {
+			return domain.AuthProviderVerificationAttempt{}, domain.ErrApplicationConfigurationPersistence
+		}
+		copy(attempt.Endpoints[:], endpoints)
+		return attempt, nil
+	})
 }
 
 func (repo *AuthProviderCatalogRepository) RecordVerificationResult(ctx context.Context, id uuid.UUID, actor domain.AuthProviderAdministrator, attempt domain.AuthProviderVerificationAttempt, success, matched bool) error {
-	result, err := repo.db.ExecContext(ctx, `UPDATE auth_provider_verifications SET results=CASE
+	stamp, intent, err := verificationLifecycle(ctx, &actor)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(attempt.Lifecycle, stamp) {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	result, err := nativeAuthWrite(ctx, repo.db, intent, func(query nativeAuthWriter) (sql.Result, error) {
+		return query.ExecContext(ctx, `UPDATE auth_provider_verifications SET results=CASE
 		WHEN (results->$4->>'expires_at')::timestamptz > clock_timestamp()
 			AND NOT (results->$4->>'failed')::boolean
 			AND results->$4->>'endpoints' <> ''
@@ -163,10 +243,12 @@ func (repo *AuthProviderCatalogRepository) RecordVerificationResult(ctx context.
 			'failed',NOT $6::boolean,'endpoints',CASE WHEN $6 THEN $8::text ELSE '' END))
 		END
 		WHERE id=$1 AND administrator_id=$2 AND auth_generation=$3 AND expires_at > clock_timestamp()
-		AND operation->'Callbacks' ? $4 AND $7 > clock_timestamp() AND COALESCE((operation->>'RecoveryGeneration')::bigint,0)=$9`,
-		id, actor.ID, actor.Generation, attempt.Correlation.RegistrationID, matched, success, attempt.ExpiresAt, hex.EncodeToString(attempt.Endpoints[:]), actor.RecoveryGeneration)
+		AND operation->'Callbacks' ? $4 AND $7 > clock_timestamp() AND COALESCE((operation->>'RecoveryGeneration')::bigint,0)=$9
+		AND operation->'Lifecycle' IS NOT DISTINCT FROM $10::jsonb`,
+			id, actor.ID, actor.Generation, attempt.Correlation.RegistrationID, matched, success, attempt.ExpiresAt, hex.EncodeToString(attempt.Endpoints[:]), actor.RecoveryGeneration, stamp)
+	})
 	if err != nil {
-		return safeApplicationConfigurationError(err)
+		return verificationMutationError(err)
 	}
 	return verificationWriteResult(result)
 }

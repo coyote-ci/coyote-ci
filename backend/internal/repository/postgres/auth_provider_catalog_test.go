@@ -37,7 +37,12 @@ func (repo *AuthProviderCatalogRepository) publishForTest(ctx context.Context, p
 
 func newCatalogDBFixture(t *testing.T) catalogDBFixture {
 	t.Helper()
-	db, otherDB, ctx := authCatalogTestDB(t, "00076")
+	return newCatalogDBFixtureAt(t, "00076")
+}
+
+func newCatalogDBFixtureAt(t *testing.T, version string) catalogDBFixture {
+	t.Helper()
+	db, otherDB, ctx := authCatalogTestDB(t, version)
 	fixture := catalogDBFixture{db: db, repo: NewAuthProviderCatalogRepository(db, NewUserRepository(db)),
 		replica: NewAuthProviderCatalogRepository(otherDB, NewUserRepository(otherDB)),
 		ctx:     domain.WithAuditActor(ctx, domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: uuid.NewString()}),

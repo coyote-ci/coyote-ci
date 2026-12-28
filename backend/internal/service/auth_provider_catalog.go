@@ -12,28 +12,14 @@ import (
 	"github.com/google/uuid"
 )
 
-type NativeAuthLifecycle struct {
-	Policy domain.InstallationLifecyclePolicy
-	State  domain.InstallationLifecycleState
-}
-
-type nativeAuthLifecycleKey struct{}
+type NativeAuthLifecycle = domain.NativeAuthLifecycle
 
 func WithNativeAuthLifecycle(ctx context.Context, lifecycle NativeAuthLifecycle) context.Context {
-	return context.WithValue(ctx, nativeAuthLifecycleKey{}, lifecycle)
+	return domain.WithNativeAuthLifecycle(ctx, lifecycle)
 }
 
 func NativeAuthLifecycleFromContext(ctx context.Context) (NativeAuthLifecycle, bool) {
-	lifecycle, ok := ctx.Value(nativeAuthLifecycleKey{}).(NativeAuthLifecycle)
-	return lifecycle, ok
-}
-
-func (lifecycle NativeAuthLifecycle) Allows(intent domain.InstallationIntent) bool {
-	if lifecycle.Policy.Mode != domain.InstallationLifecycleManaged || lifecycle.Policy.Epoch <= 0 || lifecycle.Policy.Intent != intent {
-		return false
-	}
-	return (intent == domain.InstallationIntentNormal && lifecycle.State == domain.InstallationInitialized) ||
-		(intent == domain.InstallationIntentRecovery && lifecycle.State == domain.InstallationRecovering)
+	return domain.NativeAuthLifecycleFromContext(ctx)
 }
 
 func OIDCBrowserDigest(ctx context.Context, purpose, browser string) [32]byte {

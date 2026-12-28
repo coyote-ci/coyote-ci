@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 type InstallationIntent string
 
@@ -64,4 +67,30 @@ func ResolveInstallationLifecycle(policy InstallationLifecyclePolicy, record Ins
 		return InstallationCommissioned
 	}
 	return InstallationInitialized
+}
+
+type NativeAuthLifecycle struct {
+	Policy InstallationLifecyclePolicy
+	State  InstallationLifecycleState
+}
+
+type nativeAuthLifecycleKey struct{}
+
+func WithNativeAuthLifecycle(ctx context.Context, lifecycle NativeAuthLifecycle) context.Context {
+	return context.WithValue(ctx, nativeAuthLifecycleKey{}, lifecycle)
+}
+
+// Absence denotes legacy only while managed mode is unavailable to deployed processes.
+// Before arming, managed entry points must reject missing authority instead of falling back to legacy.
+func NativeAuthLifecycleFromContext(ctx context.Context) (NativeAuthLifecycle, bool) {
+	lifecycle, ok := ctx.Value(nativeAuthLifecycleKey{}).(NativeAuthLifecycle)
+	return lifecycle, ok
+}
+
+func (lifecycle NativeAuthLifecycle) Allows(intent InstallationIntent) bool {
+	if lifecycle.Policy.Mode != InstallationLifecycleManaged || lifecycle.Policy.Epoch <= 0 || lifecycle.Policy.Intent != intent {
+		return false
+	}
+	return (intent == InstallationIntentNormal && lifecycle.State == InstallationInitialized) ||
+		(intent == InstallationIntentRecovery && lifecycle.State == InstallationRecovering)
 }

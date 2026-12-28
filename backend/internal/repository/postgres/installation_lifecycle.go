@@ -50,6 +50,10 @@ func (repo *InstallationLifecycleRepository) Status(ctx context.Context) (Instal
 // FenceInstallationLifecycle must precede catalog, administrator, and other row locks in the caller's transaction.
 // The transaction must use READ COMMITTED so the read sees transitions that committed while waiting for the lock.
 func FenceInstallationLifecycle(ctx context.Context, tx *sql.Tx, policy domain.InstallationLifecyclePolicy, required domain.InstallationLifecycleState) error {
+	return fenceInstallationLifecycle(ctx, tx, policy, required, true)
+}
+
+func fenceInstallationLifecycle(ctx context.Context, tx *sql.Tx, policy domain.InstallationLifecyclePolicy, required domain.InstallationLifecycleState, shared bool) error {
 	switch required {
 	case domain.InstallationCommissioned, domain.InstallationInitialized, domain.InstallationRecovering:
 	default:
@@ -62,7 +66,7 @@ func FenceInstallationLifecycle(ctx context.Context, tx *sql.Tx, policy domain.I
 	if isolation != "read committed" {
 		return ErrInstallationConflict
 	}
-	if err := lockAuthProviderCatalog(ctx, tx, true); err != nil {
+	if err := lockAuthProviderCatalog(ctx, tx, shared); err != nil {
 		return err
 	}
 	record, err := readInstallationLifecycle(tx.QueryRowContext(ctx, selectInstallationLifecycle))
@@ -76,6 +80,43 @@ func FenceInstallationLifecycle(ctx context.Context, tx *sql.Tx, policy domain.I
 		return ErrInstallationConflict
 	}
 	return nil
+}
+
+func fenceNativeAuth(ctx context.Context, tx *sql.Tx, intent domain.InstallationIntent, shared bool) error {
+	lifecycle, managed := domain.NativeAuthLifecycleFromContext(ctx)
+	if !managed {
+		return nil
+	}
+	if !lifecycle.Allows(intent) {
+		return ErrInstallationConflict
+	}
+	return fenceInstallationLifecycle(ctx, tx, lifecycle.Policy, lifecycle.State, shared)
+}
+
+func fenceNativeHumanAuth(ctx context.Context, tx *sql.Tx) error {
+	intent := domain.InstallationIntentNormal
+	if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); recovery {
+		intent = domain.InstallationIntentRecovery
+	}
+	return fenceNativeAuth(ctx, tx, intent, true)
+}
+
+type nativeAuthWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func nativeAuthWrite[Result any](ctx context.Context, db *sql.DB, intent domain.InstallationIntent, write func(nativeAuthWriter) (Result, error)) (Result, error) {
+	if _, managed := domain.NativeAuthLifecycleFromContext(ctx); !managed {
+		return write(db)
+	}
+	return auditTransaction(ctx, db, func(tx *sql.Tx) (Result, error) {
+		if err := fenceNativeAuth(ctx, tx, intent, true); err != nil {
+			var zero Result
+			return zero, err
+		}
+		return write(tx)
+	})
 }
 
 func (repo *InstallationLifecycleRepository) Record(ctx context.Context, operation domain.AuditOperation, epoch int64,

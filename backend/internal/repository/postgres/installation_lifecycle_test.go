@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -96,6 +97,117 @@ func TestInstallationFenceOrderingPostgres(t *testing.T) {
 	if fenceErr := FenceInstallationLifecycle(ctx, waiter, recovery, domain.InstallationRecovering); fenceErr != nil {
 		t.Fatalf("current recovery policy rejected: %v", fenceErr)
 	}
+}
+
+func managedInstallationAuthContext(ctx context.Context, epoch int64, intent domain.InstallationIntent) context.Context {
+	state := domain.InstallationInitialized
+	if intent == domain.InstallationIntentRecovery {
+		state = domain.InstallationRecovering
+	}
+	return domain.WithNativeAuthLifecycle(ctx, domain.NativeAuthLifecycle{State: state, Policy: domain.InstallationLifecyclePolicy{
+		Mode: domain.InstallationLifecycleManaged, Epoch: epoch, Intent: intent,
+	}})
+}
+
+func TestInstallationAuthWriteOrderingPostgres(t *testing.T) {
+	db, replica, ctx, descriptor := installationTestDB(t)
+	seedInstallationCatalog(t, db, ctx)
+	installationExec(t, db, ctx, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (7, 'normal', now())`)
+	normal := managedInstallationAuthContext(ctx, 7, domain.InstallationIntentNormal)
+	attempts := NewOIDCLoginRepository(replica)
+	key := domain.OIDCLoginCorrelation{StateDigest: [32]byte{1}, BrowserDigest: [32]byte{2}, RegistrationID: "current",
+		CallbackURI: "https://ci.example/auth/callback/current", Revision: [32]byte{3}}
+	secrets := domain.OIDCLoginSecrets{Nonce: "fixture-nonce", Verifier: "fixture-verifier"}
+	if err := attempts.Create(normal, key, secrets); err != nil {
+		t.Fatal(err)
+	}
+	var replicaPID int
+	if err := replica.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&replicaPID); err != nil {
+		t.Fatal(err)
+	}
+	rowTx, rowPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	if _, err := rowTx.ExecContext(ctx, `SELECT 1 FROM oidc_login_requests WHERE state_digest=$1 FOR UPDATE`, key.StateDigest[:]); err != nil {
+		t.Fatal(err)
+	}
+	type consumeOutcome struct {
+		secrets domain.OIDCLoginSecrets
+		found   bool
+		err     error
+	}
+	consumed := make(chan consumeOutcome, 1)
+	go func() {
+		value, found, err := attempts.Consume(normal, key)
+		consumed <- consumeOutcome{value, found, err}
+	}()
+	waitForHumanAuthBlock(t, ctx, db, replicaPID, rowPID)
+	transitionTx, transitionPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	transition := make(chan error, 1)
+	go func() {
+		defer func() { _ = transitionTx.Rollback() }()
+		if lockErr := lockAuthProviderCatalog(ctx, transitionTx, false); lockErr != nil {
+			transition <- lockErr
+			return
+		}
+		if _, writeErr := transitionTx.ExecContext(ctx, `UPDATE installation_lifecycle SET accepted_epoch=8, accepted_intent='recovery'`); writeErr != nil {
+			transition <- writeErr
+			return
+		}
+		transition <- transitionTx.Commit()
+	}()
+	waitForHumanAuthBlock(t, ctx, db, transitionPID, replicaPID)
+	if err := rowTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if result := <-consumed; !result.found || result.secrets != secrets || result.err != nil {
+		t.Fatalf("authorized consume failed: %+v", result)
+	}
+	if err := <-transition; err != nil {
+		t.Fatal(err)
+	}
+	if err := attempts.Create(normal, key, secrets); !errors.Is(err, ErrInstallationConflict) {
+		t.Fatalf("stale attempt write: %v", err)
+	}
+	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM oidc_login_requests`, 0)
+
+	recovery := managedInstallationAuthContext(ctx, 8, domain.InstallationIntentRecovery)
+	recoveryRepo := NewLocalAuthRecoveryRepository(replica)
+	identity, err := recoveryRepo.CompleteLogin(recovery, descriptor, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumeTx, resumePID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	if lockErr := lockAuthProviderCatalog(ctx, resumeTx, false); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	if _, writeErr := resumeTx.ExecContext(ctx, `UPDATE installation_lifecycle SET accepted_intent='normal'`); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	reserved := make(chan error, 1)
+	go func() {
+		_, reserveErr := recoveryRepo.ReserveLogin(recovery, descriptor)
+		reserved <- reserveErr
+	}()
+	waitForHumanAuthBlock(t, ctx, db, replicaPID, resumePID)
+	if commitErr := resumeTx.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if reserveErr := <-reserved; !errors.Is(reserveErr, ErrInstallationConflict) {
+		t.Fatalf("waiting throttle write accepted stale intent: %v", reserveErr)
+	}
+	if _, loginErr := recoveryRepo.CompleteLogin(recovery, descriptor, uuid.NewString()); !errors.Is(loginErr, ErrInstallationConflict) {
+		t.Fatalf("stale recovery completion: %v", loginErr)
+	}
+	actor := domain.HumanAuditActor(identity.UserID, domain.AuditOriginLocalRecovery, uuid.NewString())
+	staleHuman := domain.WithLocalRecoveryIdentity(recovery, identity)
+	users := NewUserRepository(replica)
+	if approvalErr := users.SetOIDCApproval(staleHuman, uuid.NewString(), nil, actor, time.Now()); !errors.Is(approvalErr, ErrInstallationConflict) {
+		t.Fatalf("stale recovery approval: %v", approvalErr)
+	}
+	if _, statusErr := users.SetHumanStatus(staleHuman, uuid.NewString(), domain.PrincipalStatusInactive, actor, time.Now()); !errors.Is(statusErr, ErrInstallationConflict) {
+		t.Fatalf("stale recovery user mutation: %v", statusErr)
+	}
+	assertLocalRecoveryCount(t, db, ctx, `SELECT throttle_attempts FROM local_auth_recovery`, 0)
+	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation='local_auth_recovery.login'`, 1)
 }
 
 func TestInstallationFenceDenialsPostgres(t *testing.T) {

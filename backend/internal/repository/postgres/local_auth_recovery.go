@@ -60,13 +60,16 @@ func (repo *LocalAuthRecoveryRepository) ValidateDescriptor(ctx context.Context,
 }
 
 func (repo *LocalAuthRecoveryRepository) ReserveLogin(ctx context.Context, descriptor domain.LocalRecoveryDescriptorIdentity) (bool, error) {
-	var reserved bool
-	err := repo.db.QueryRowContext(ctx, `UPDATE local_auth_recovery
+	reserved, err := nativeAuthWrite(ctx, repo.db, domain.InstallationIntentRecovery, func(query nativeAuthWriter) (bool, error) {
+		var reserved bool
+		readErr := query.QueryRowContext(ctx, `UPDATE local_auth_recovery
 		SET throttle_attempts = CASE WHEN throttle_window <= statement_timestamp() - interval '20 seconds' THEN 1 ELSE throttle_attempts + 1 END,
 		throttle_window = CASE WHEN throttle_window <= statement_timestamp() - interval '20 seconds' THEN statement_timestamp() ELSE throttle_window END
 		WHERE singleton AND user_id=$1 AND credential_generation=$2 AND descriptor_fingerprint=$3
 		AND (throttle_window <= statement_timestamp() - interval '20 seconds' OR throttle_attempts < 6)
 		RETURNING true`, descriptor.AdministratorID, descriptor.Generation, descriptor.Fingerprint[:]).Scan(&reserved)
+		return reserved, readErr
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -75,6 +78,9 @@ func (repo *LocalAuthRecoveryRepository) ReserveLogin(ctx context.Context, descr
 
 func (repo *LocalAuthRecoveryRepository) CompleteLogin(ctx context.Context, descriptor domain.LocalRecoveryDescriptorIdentity, requestID string) (domain.LocalRecoverySessionIdentity, error) {
 	return auditTransaction(ctx, repo.db, func(tx *sql.Tx) (domain.LocalRecoverySessionIdentity, error) {
+		if fenceErr := fenceNativeAuth(ctx, tx, domain.InstallationIntentRecovery, true); fenceErr != nil {
+			return domain.LocalRecoverySessionIdentity{}, fenceErr
+		}
 		if lockErr := lockHumanAdministratorSet(ctx, tx); lockErr != nil {
 			return domain.LocalRecoverySessionIdentity{}, lockErr
 		}

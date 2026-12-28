@@ -49,7 +49,8 @@ func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared
 	pins []domain.OIDCRegistrationPin, guard *domain.AuthProviderPublicationGuard) (int64, error) {
 	if guard == nil {
 		actor, _ := domain.AuditActorFromContext(ctx)
-		if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); recovery || actor.Origin == domain.AuditOriginLocalRecovery {
+		_, managed := domain.NativeAuthLifecycleFromContext(ctx)
+		if _, recovery := domain.LocalRecoveryIdentityFromContext(ctx); managed || recovery || actor.Origin == domain.AuditOriginLocalRecovery {
 			return 0, domain.ErrApplicationConfigurationConflict
 		}
 	}
@@ -72,7 +73,12 @@ func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared
 	}
 	return repo.guardedMutation(ctx, prepared.Snapshot.Revision, prepared.InitialGroupID, prepared.Ownership,
 		settings, prepared.HistoricalRevision, prepared.Credentials, prepared.PreparedAt,
-		func(tx *sql.Tx) error { return lockAuthProviderCatalog(ctx, tx, false) },
+		func(tx *sql.Tx) error {
+			if guard == nil {
+				return lockAuthProviderCatalog(ctx, tx, false)
+			}
+			return lockNativeAuthProviderCatalog(ctx, tx, guard.Policy, false)
+		},
 		func(tx *sql.Tx, groupID uuid.UUID, current int64) error {
 			var previous domain.AuthProviderCatalog
 			if current != 0 {
@@ -236,7 +242,7 @@ func (repo *AuthProviderCatalogRepository) SetCatalogApproval(ctx context.Contex
 }
 
 func (repo *AuthProviderCatalogRepository) fence(ctx context.Context, tx *sql.Tx, policy domain.AuthProviderRevisionPolicy, expected [32]byte) (bool, error) {
-	if lockErr := lockAuthProviderCatalog(ctx, tx, true); lockErr != nil {
+	if lockErr := lockNativeAuthProviderCatalog(ctx, tx, policy, true); lockErr != nil {
 		return false, lockErr
 	}
 	var metadata domain.ApplicationConfigurationSnapshot[domain.AuthProviderCatalog]
@@ -252,4 +258,23 @@ func (repo *AuthProviderCatalogRepository) fence(ctx context.Context, tx *sql.Tx
 		return false, domain.ErrApplicationConfigurationConflict
 	}
 	return policy.Application && metadata.Ownership.Owner == domain.ApplicationConfigurationApplication && metadata.Ownership.ActivationEpoch == policy.Epoch, nil
+}
+
+func lockNativeAuthProviderCatalog(ctx context.Context, tx *sql.Tx, policy domain.AuthProviderRevisionPolicy, shared bool) error {
+	lifecycle, managed := domain.NativeAuthLifecycleFromContext(ctx)
+	if !managed {
+		return lockAuthProviderCatalog(ctx, tx, shared)
+	}
+	if lifecycle.Policy.Epoch != policy.Epoch {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	intent := domain.InstallationIntentNormal
+	if !policy.Application {
+		intent = domain.InstallationIntentRecovery
+	}
+	err := fenceNativeAuth(ctx, tx, intent, shared)
+	if errors.Is(err, ErrInstallationConflict) {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	return err
 }

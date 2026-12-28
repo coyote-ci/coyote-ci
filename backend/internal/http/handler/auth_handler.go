@@ -160,7 +160,17 @@ func (h *AuthHandler) createOIDCSession(w http.ResponseWriter, r *http.Request, 
 		writeErrorJSON(w, status, code, message)
 		return
 	}
-	if sessionErr := h.sessions.CreateSession(w, user.ID, user.AuthGeneration); sessionErr != nil {
+	var sessionErr error
+	if _, managed := service.NativeAuthLifecycleFromContext(ctx); managed {
+		if sessions, ok := h.sessions.(*auth.CookieSessionManager); ok {
+			sessionErr = sessions.CreateOIDCSession(ctx, w, user.ID, user.AuthGeneration)
+		} else {
+			sessionErr = auth.ErrSessionInvalid
+		}
+	} else {
+		sessionErr = h.sessions.CreateSession(w, user.ID, user.AuthGeneration)
+	}
+	if sessionErr != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", "unable to create session")
 		return
 	}

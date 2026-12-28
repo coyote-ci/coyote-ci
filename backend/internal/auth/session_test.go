@@ -1,12 +1,69 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
+
+func TestInstallationManagedSession(t *testing.T) {
+	manager := newCookieSessionManagerForTest(t, time.Now())
+	requestContext := func(epoch int64, intent domain.InstallationIntent, state domain.InstallationLifecycleState) context.Context {
+		return service.WithNativeAuthLifecycle(context.Background(), service.NativeAuthLifecycle{
+			Policy: domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: epoch, Intent: intent}, State: state,
+		})
+	}
+	ordinary := requestContext(8, domain.InstallationIntentNormal, domain.InstallationInitialized)
+	recovery := requestContext(8, domain.InstallationIntentRecovery, domain.InstallationRecovering)
+	legacy := context.Background()
+	ordinaryResponse, recoveryResponse, legacyResponse := httptest.NewRecorder(), httptest.NewRecorder(), httptest.NewRecorder()
+	if err := manager.CreateOIDCSession(ordinary, ordinaryResponse, "human", 3); err != nil {
+		t.Fatal(err)
+	}
+	identity := domain.LocalRecoverySessionIdentity{UserID: "recovery", AuthGeneration: 4, CredentialGeneration: 2}
+	if err := manager.CreateRecoverySession(recovery, recoveryResponse, identity); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.CreateSession(legacyResponse, "human", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.CreateOIDCSession(recovery, httptest.NewRecorder(), "human", 3); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("ordinary issuance in recovery: %v", err)
+	}
+	if err := manager.CreateRecoverySession(ordinary, httptest.NewRecorder(), identity); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("recovery issuance in normal intent: %v", err)
+	}
+	for _, test := range []struct {
+		name     string
+		ctx      context.Context
+		response *httptest.ResponseRecorder
+		valid    bool
+	}{
+		{"ordinary", ordinary, ordinaryResponse, true},
+		{"recovery", recovery, recoveryResponse, true},
+		{"legacy", legacy, legacyResponse, true},
+		{"legacy rejects managed", legacy, ordinaryResponse, false},
+		{"managed rejects legacy", ordinary, legacyResponse, false},
+		{"stale epoch", requestContext(9, domain.InstallationIntentNormal, domain.InstallationInitialized), ordinaryResponse, false},
+		{"same epoch resume", ordinary, recoveryResponse, false},
+		{"ordinary class in recovery", recovery, ordinaryResponse, false},
+		{"blocked", requestContext(8, domain.InstallationIntentNormal, domain.InstallationBlocked), ordinaryResponse, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/me", nil).WithContext(test.ctx)
+			req.AddCookie(test.response.Result().Cookies()[0])
+			if _, err := manager.Session(req); (err == nil) != test.valid {
+				t.Fatalf("valid = %v, got %v", test.valid, err)
+			}
+		})
+	}
+}
 
 func TestNewCookieSessionManager_DefaultsAndValidation(t *testing.T) {
 	_, err := NewCookieSessionManager(CookieSessionConfig{})

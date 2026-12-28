@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	nethttp "net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 // maxRequestBodySize is the default limit applied to POST/PUT/PATCH request
@@ -78,6 +80,7 @@ type routerConfig struct {
 	authHandler               *handler.AuthHandler
 	localRecoveryHandler      *handler.LocalAuthRecoveryHandler
 	disableOrdinaryOIDC       bool
+	managedAuth               func(context.Context) service.NativeAuthLifecycle
 	notificationHandler       *handler.NotificationHandler
 	userHandler               *handler.UserHandler
 	serviceAccountHandler     *handler.ServiceAccountHandler
@@ -164,6 +167,77 @@ func WithoutOrdinaryOIDC(disabled bool) RouterOption {
 	return func(cfg *routerConfig) { cfg.disableOrdinaryOIDC = disabled }
 }
 
+func WithManagedNativeAuth(resolve func(context.Context) service.NativeAuthLifecycle) RouterOption {
+	return func(cfg *routerConfig) { cfg.managedAuth = resolve }
+}
+
+func (cfg routerConfig) nativeAuthScope(next nethttp.HandlerFunc) nethttp.HandlerFunc {
+	return func(w nethttp.ResponseWriter, req *nethttp.Request) {
+		if _, present := service.NativeAuthLifecycleFromContext(req.Context()); !present {
+			lifecycle := cfg.managedAuth(req.Context())
+			req = req.WithContext(service.WithNativeAuthLifecycle(req.Context(), lifecycle))
+		}
+		next(w, req)
+	}
+}
+
+func (cfg routerConfig) managedAuthRoutes(router chi.Router, operations *operationRouter) {
+	require := func(intent domain.InstallationIntent, next nethttp.HandlerFunc) nethttp.HandlerFunc {
+		return cfg.nativeAuthScope(func(w nethttp.ResponseWriter, req *nethttp.Request) {
+			lifecycle, _ := service.NativeAuthLifecycleFromContext(req.Context())
+			if !lifecycle.Allows(intent) {
+				w.Header().Set("Cache-Control", "no-store")
+				if lifecycle.State == domain.InstallationBlocked {
+					nethttp.Error(w, "authentication unavailable", nethttp.StatusServiceUnavailable)
+				} else {
+					nethttp.NotFound(w, req)
+				}
+				return
+			}
+			next(w, req)
+		})
+	}
+	if cfg.localRecoveryHandler != nil {
+		recovery := require(domain.InstallationIntentRecovery, cfg.localRecoveryHandler.Login)
+		router.Get("/auth/recovery/login", recovery)
+		router.Post("/auth/recovery/login", recovery)
+		router.Post("/auth/logout", cfg.localRecoveryHandler.ManagedLogout)
+	}
+	if cfg.authHandler == nil {
+		return
+	}
+	login := require(domain.InstallationIntentNormal, cfg.authHandler.Login)
+	router.Get("/auth/login", login)
+	router.Get("/auth/login/{registrationID}", login)
+	ordinary := require(domain.InstallationIntentNormal, cfg.authHandler.Callback)
+	callback := ordinary
+	if cfg.authProviderHandler != nil && cfg.userHandler != nil && cfg.authMiddleware != nil {
+		verification := cfg.nativeAuthScope(func(w nethttp.ResponseWriter, req *nethttp.Request) {
+			lifecycle, _ := service.NativeAuthLifecycleFromContext(req.Context())
+			if !lifecycle.Allows(domain.InstallationIntentNormal) && !lifecycle.Allows(domain.InstallationIntentRecovery) {
+				w.Header().Set("Cache-Control", "no-store")
+				nethttp.Error(w, "authentication unavailable", nethttp.StatusServiceUnavailable)
+				return
+			}
+			cfg.authProviderHandler.Callback(w, req)
+		})
+		verify := operations.authenticateInteractive(cfg.userHandler.RequireOIDCApprovalAdministrator(verification))
+		router.Post("/auth/callback/{registrationID}", func(w nethttp.ResponseWriter, req *nethttp.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			verify.ServeHTTP(w, req)
+		})
+		callback = func(w nethttp.ResponseWriter, req *nethttp.Request) {
+			if auth.IsAuthProviderVerificationCallback(req.URL.Query()) {
+				verification(w, req)
+				return
+			}
+			ordinary(w, req)
+		}
+	}
+	router.Get("/auth/callback/{registrationID}", callback)
+}
+
 func WithProjectMembershipHandler(projectMembershipHandler *handler.ProjectMembershipHandler) RouterOption {
 	return func(cfg *routerConfig) {
 		cfg.projectMembershipHandler = projectMembershipHandler
@@ -199,6 +273,28 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	for _, option := range options {
 		option(&cfg)
 	}
+	if cfg.managedAuth != nil && cfg.authMiddleware != nil {
+		legacyAuth := cfg.authMiddleware
+		cfg.authMiddleware = func(next nethttp.Handler) nethttp.Handler {
+			authenticate := legacyAuth(next)
+			scoped := cfg.nativeAuthScope(func(w nethttp.ResponseWriter, req *nethttp.Request) {
+				lifecycle, _ := service.NativeAuthLifecycleFromContext(req.Context())
+				if lifecycle.State == domain.InstallationBlocked {
+					w.Header().Set("Cache-Control", "no-store")
+					nethttp.Error(w, "authentication unavailable", nethttp.StatusServiceUnavailable)
+					return
+				}
+				authenticate.ServeHTTP(w, req)
+			})
+			return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, req *nethttp.Request) {
+				if _, bearer := auth.BearerToken(req); bearer {
+					authenticate.ServeHTTP(w, req)
+					return
+				}
+				scoped(w, req)
+			})
+		}
+	}
 
 	r := chi.NewRouter()
 	policies := newRESTOperationPolicies()
@@ -228,12 +324,14 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 	// Keep bare health endpoints for simple infra probes.
 	r.Get("/health", handler.Health)
 	r.Get("/healthz", handler.Health)
-	if cfg.localRecoveryHandler != nil {
+	if cfg.managedAuth != nil {
+		cfg.managedAuthRoutes(r, operations)
+	} else if cfg.localRecoveryHandler != nil {
 		r.Get("/auth/recovery/login", cfg.localRecoveryHandler.Login)
 		r.Post("/auth/recovery/login", cfg.localRecoveryHandler.Login)
 		r.Post("/auth/logout", cfg.localRecoveryHandler.Logout)
 	}
-	if cfg.authHandler != nil {
+	if cfg.managedAuth == nil && cfg.authHandler != nil {
 		ordinaryOIDC := !cfg.disableOrdinaryOIDC && cfg.localRecoveryHandler == nil
 		if ordinaryOIDC {
 			r.Get("/auth/login", cfg.authHandler.Login)
@@ -280,7 +378,11 @@ func NewRouter(buildHandler *handler.BuildHandler, artifactHandler *handler.Arti
 			})
 		}
 		if cfg.userHandler != nil {
-			r.Get("/auth/config", cfg.userHandler.GetAuthConfig)
+			authConfig := cfg.userHandler.GetAuthConfig
+			if cfg.managedAuth != nil {
+				authConfig = cfg.nativeAuthScope(authConfig)
+			}
+			r.Get("/auth/config", authConfig)
 		}
 		if cfg.notificationHandler != nil {
 			if cfg.notificationHandler.HasSampleSender() {

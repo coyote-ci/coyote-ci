@@ -106,6 +106,9 @@ func (admin *AuthProviderAdministration) mayWrite() bool {
 }
 
 func (admin *AuthProviderAdministration) actorAllowed(ctx context.Context, actor domain.AuthProviderAdministrator) bool {
+	if !admin.catalog.matchesNativeLifecycle(ctx) {
+		return false
+	}
 	identity, recovery := domain.LocalRecoveryIdentityFromContext(ctx)
 	if !admin.recoveryMode() {
 		return !recovery && actor.RecoveryGeneration == 0
@@ -115,6 +118,9 @@ func (admin *AuthProviderAdministration) actorAllowed(ctx context.Context, actor
 }
 
 func (admin *AuthProviderAdministration) Effective(ctx context.Context) (AuthProviderAdminCatalog, error) {
+	if !admin.catalog.matchesNativeLifecycle(ctx) {
+		return AuthProviderAdminCatalog{}, ErrApplicationConfigurationIneligible
+	}
 	current, err := admin.current(ctx)
 	if err != nil {
 		return AuthProviderAdminCatalog{}, err
@@ -486,6 +492,7 @@ func (admin *AuthProviderAdministration) Authorize(ctx context.Context, actor do
 		start.Attempt.Correlation.Revision != verification.EffectiveRevision {
 		return domain.AuthProviderVerificationStart{}, domain.ErrApplicationConfigurationInvalid
 	}
+	start.Attempt.Correlation.BrowserDigest = OIDCBrowserDigest(ctx, "verification", start.BrowserBinding)
 	if err = admin.store.CreateVerificationAttempt(ctx, id, actor, start.Attempt); err != nil {
 		return domain.AuthProviderVerificationStart{}, err
 	}
@@ -495,11 +502,11 @@ func (admin *AuthProviderAdministration) Authorize(ctx context.Context, actor do
 func (admin *AuthProviderAdministration) CheckCallback(ctx context.Context, id uuid.UUID, providerID, host, path, state, browser string) error {
 	callback := admin.publicURL + "/auth/callback/" + providerID
 	expected, err := url.Parse(callback)
-	if admin.store == nil || err != nil || !domain.ValidOIDCRegistrationID(providerID) || expected.Host != host || expected.EscapedPath() != path {
+	if admin.store == nil || err != nil || !admin.catalog.matchesNativeLifecycle(ctx) || !domain.ValidOIDCRegistrationID(providerID) || expected.Host != host || expected.EscapedPath() != path {
 		return domain.ErrApplicationConfigurationConflict
 	}
 	return admin.store.CheckVerificationAttempt(ctx, id, domain.OIDCLoginCorrelation{
-		StateDigest: sha256.Sum256([]byte(state)), BrowserDigest: sha256.Sum256([]byte(browser)),
+		StateDigest: sha256.Sum256([]byte(state)), BrowserDigest: OIDCBrowserDigest(ctx, "verification", browser),
 		RegistrationID: providerID, CallbackURI: callback,
 	})
 }
@@ -515,7 +522,7 @@ func (admin *AuthProviderAdministration) Complete(ctx context.Context, actor dom
 	if err != nil || callback == "" || path != expected.EscapedPath() {
 		return domain.ErrApplicationConfigurationConflict
 	}
-	key := domain.OIDCLoginCorrelation{StateDigest: sha256.Sum256([]byte(state)), BrowserDigest: sha256.Sum256([]byte(browser)),
+	key := domain.OIDCLoginCorrelation{StateDigest: sha256.Sum256([]byte(state)), BrowserDigest: OIDCBrowserDigest(ctx, "verification", browser),
 		RegistrationID: providerID, CallbackURI: callback, Revision: verification.EffectiveRevision}
 	attempt, err := admin.store.ClaimVerificationAttempt(ctx, id, actor, key)
 	if err != nil {

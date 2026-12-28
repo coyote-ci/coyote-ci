@@ -184,9 +184,14 @@ func TestMachineOperationWebsiteRoutes(t *testing.T) {
 	for _, setter := range []func(auth.Mode, auth.ProjectRoleLookup){buildHandler.SetAuthorization, jobHandler.SetAuthorization, projectHandler.SetAuthorization, artifactHandler.SetAuthorization, versionHandler.SetAuthorization} {
 		setter(auth.ModeHeader, grants)
 	}
+	var lifecycleReads atomic.Int64
 	newRouter := func(mode auth.Mode, credentials MachineCredentials) http.Handler {
 		return NewRouter(buildHandler, artifactHandler, jobHandler, projectHandler, versionHandler, nil, &handler.EventHandler{}, "test-secret",
-			WithMachineCredentials(credentials), WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: mode}, nil)))
+			WithMachineCredentials(credentials), WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: mode}, nil)),
+			WithManagedNativeAuth(func(context.Context) service.NativeAuthLifecycle {
+				lifecycleReads.Add(1)
+				return service.NativeAuthLifecycle{State: domain.InstallationBlocked}
+			}))
 	}
 	router := newRouter(auth.ModeHeader, credentials)
 	project, job := "/api/projects/"+projectID, "/api/jobs/"+jobID
@@ -195,12 +200,16 @@ func TestMachineOperationWebsiteRoutes(t *testing.T) {
 	request := func(target, token string, status int) string {
 		t.Helper()
 		before := credentialRepo.touches.Load()
+		beforeLifecycle := lifecycleReads.Load()
 		req := httptest.NewRequest(http.MethodGet, target, nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("X-Coyote-User-Email", "trusted@example.test")
 		req.AddCookie(&http.Cookie{Name: "coyote_session", Value: "human-session"})
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)
+		if lifecycleReads.Load() != beforeLifecycle {
+			t.Fatalf("machine request consulted the browser lifecycle resolver: %s", target)
+		}
 		wantTouches := int64(0)
 		if status == 200 {
 			wantTouches = 1

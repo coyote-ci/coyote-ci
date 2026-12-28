@@ -25,6 +25,23 @@ type nativeAuthentication struct {
 	providers           *service.AuthProviderAdministration
 }
 
+func managedNativeAuthResolver(db *sql.DB, policy domain.InstallationLifecyclePolicy, descriptor *domain.LocalRecoveryDescriptorIdentity) func(context.Context) service.NativeAuthLifecycle {
+	lifecycle := postgres.NewInstallationLifecycleRepository(db, nil)
+	recovery := postgres.NewLocalAuthRecoveryRepository(db)
+	return func(ctx context.Context) service.NativeAuthLifecycle {
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		record, err := lifecycle.Status(readCtx)
+		state := domain.ResolveInstallationLifecycle(policy, domain.InstallationLifecycle{
+			Epoch: record.Epoch, Intent: domain.InstallationIntent(record.Intent), CompletedAt: record.CompletedAt,
+		}, err)
+		if state == domain.InstallationRecovering && (descriptor == nil || recovery.ValidateDescriptor(readCtx, *descriptor) != nil) {
+			state = domain.InstallationBlocked
+		}
+		return service.NativeAuthLifecycle{Policy: policy, State: state}
+	}
+}
+
 func configureNativeAuthentication(ctx context.Context, cfg config.Config, db *sql.DB, users *postgres.UserRepository,
 	userService *service.UserService, attempts *postgres.OIDCLoginRepository) (nativeAuthentication, error) {
 	policy, err := config.LoadApplicationConfigurationPolicy()

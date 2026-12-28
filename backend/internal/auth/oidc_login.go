@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 )
@@ -228,7 +229,9 @@ func (f *OIDCLoginFlow) begin(ctx context.Context, loginPath string, cache *oidc
 		return OIDCLoginStart{}, ErrOIDCLoginFailed
 	}
 	state, nonce, verifier, browser := oauth2.GenerateVerifier(), oauth2.GenerateVerifier(), oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
-	if err := f.store.Create(ctx, provider.correlation(state, browser), domain.OIDCLoginSecrets{Nonce: nonce, Verifier: verifier}); err != nil {
+	correlation := provider.correlation(state, browser)
+	correlation.BrowserDigest = service.OIDCBrowserDigest(ctx, "ordinary", browser)
+	if err := f.store.Create(ctx, correlation, domain.OIDCLoginSecrets{Nonce: nonce, Verifier: verifier}); err != nil {
 		return OIDCLoginStart{}, errors.New("could not persist OIDC login request")
 	}
 	return OIDCLoginStart{URL: adapter.AuthorizationURL(state, nonce, verifier), State: state, BrowserBinding: browser}, nil
@@ -261,7 +264,9 @@ func (f *OIDCLoginFlow) complete(ctx context.Context, callbackPath, browser stri
 		return OIDCIdentity{}, ErrOIDCInvalidCallback
 	}
 	provider := f.providers[index]
-	secrets, consumed, err := f.store.Consume(ctx, provider.correlation(states[0], browser))
+	correlation := provider.correlation(states[0], browser)
+	correlation.BrowserDigest = service.OIDCBrowserDigest(ctx, "ordinary", browser)
+	secrets, consumed, err := f.store.Consume(ctx, correlation)
 	if err != nil {
 		return OIDCIdentity{}, errors.New("could not consume OIDC login request")
 	}

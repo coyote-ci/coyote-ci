@@ -5,6 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +18,8 @@ import (
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	coyotehttp "github.com/coyote-ci/coyote-ci/backend/internal/http"
+	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
@@ -22,6 +27,114 @@ import (
 )
 
 const testAuthRecoveryPassword = "a local recovery passphrase"
+
+func TestInstallationManagedAuthRuntimePostgres(t *testing.T) {
+	const origin = "https://ci.example"
+	const login = "/auth/recovery/login"
+	db, replica, _ := applicationTestDatabases(t)
+	ctx := t.Context()
+	hash, err := auth.HashRecoveryPassword([]byte(testAuthRecoveryPassword))
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor := config.LocalAuthRecovery{AdministratorID: uuid.New(), Username: "recovery", PasswordHash: hash, Generation: 1}
+	accepted := domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID, Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
+	if initErr := postgres.NewLocalAuthRecoveryRepository(db).Initialize(ctx, accepted, domain.AuditActor{
+		Origin: domain.AuditOriginSystem, RequestID: uuid.NewString(),
+	}); initErr != nil {
+		t.Fatal(initErr)
+	}
+	users := service.NewUserService(postgres.NewUserRepository(replica))
+	recovery := service.NewLocalAuthRecovery(postgres.NewLocalAuthRecoveryRepository(replica), descriptor, auth.VerifyRecoveryPassword)
+	sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "managed runtime fixture", Secure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryHandler, err := handler.NewLocalAuthRecoveryHandler(recovery, sessions, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normal := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 1, Intent: domain.InstallationIntentNormal}
+	read := managedNativeAuthResolver(replica, normal, nil)
+	var reads int
+	router := coyotehttp.NewRouter(&handler.BuildHandler{}, &handler.ArtifactHandler{}, &handler.JobHandler{}, &handler.ProjectHandler{},
+		&handler.VersionTagHandler{}, &handler.SourceCredentialHandler{}, &handler.EventHandler{}, "fixture",
+		coyotehttp.WithUserHandler(handler.NewUserHandler(users, auth.ModeOIDC)),
+		coyotehttp.WithLocalAuthRecoveryHandler(recoveryHandler),
+		coyotehttp.WithAuthMiddleware(auth.Middleware(auth.MiddlewareConfig{Mode: auth.ModeOIDC, Sessions: sessions, LocalRecovery: recovery}, users)),
+		coyotehttp.WithManagedNativeAuth(func(ctx context.Context) service.NativeAuthLifecycle { reads++; return read(ctx) }))
+	serve := func(req *http.Request, status int, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		before := reads
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != status || reads != before+1 || !strings.Contains(response.Body.String(), body) {
+			t.Fatalf("%s %s: status=%d reads=%d body=%s", req.Method, req.URL.Path, response.Code, reads-before, response.Body)
+		}
+		return response
+	}
+	get := func(path string) *http.Request { return httptest.NewRequest(http.MethodGet, origin+path, nil) }
+	writeFixture := func(statement string) {
+		t.Helper()
+		if _, writeErr := db.ExecContext(ctx, statement); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	serve(get("/api/auth/config"), 200, `"login_url":null`)
+	writeFixture(`INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent) VALUES (1, 'normal')`)
+	if state := read(ctx).State; state != domain.InstallationCommissioned {
+		t.Fatalf("commissioned state=%v", state)
+	}
+	writeFixture(`UPDATE installation_lifecycle SET completed_at = now()`)
+	if state := read(ctx).State; state != domain.InstallationInitialized {
+		t.Fatalf("initialized state=%v", state)
+	}
+	writeFixture(`UPDATE installation_lifecycle SET accepted_epoch = 2, accepted_intent = 'recovery'`)
+	serve(get("/api/auth/config"), 503, "unavailable")
+	recoveryPolicy := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 2, Intent: domain.InstallationIntentRecovery}
+	read = managedNativeAuthResolver(replica, recoveryPolicy, nil)
+	serve(get(login), 503, "unavailable")
+	wrong := accepted
+	wrong.Generation++
+	read = managedNativeAuthResolver(replica, recoveryPolicy, &wrong)
+	serve(get(login), 503, "unavailable")
+	read = managedNativeAuthResolver(replica, recoveryPolicy, &accepted)
+	serve(get("/api/auth/config"), 200, `"login_url":"/auth/recovery/login"`)
+	form := serve(get(login), 200, "<form").Result().Cookies()
+	if len(form) != 1 {
+		t.Fatal("expected a recovery CSRF cookie")
+	}
+	values := url.Values{"username": {descriptor.Username}, "password": {testAuthRecoveryPassword}, "csrf": {form[0].Value}}
+	post := httptest.NewRequest(http.MethodPost, origin+login, strings.NewReader(values.Encode()))
+	post.Header.Set("Origin", origin)
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	post.AddCookie(form[0])
+	var session *http.Cookie
+	for _, cookie := range serve(post, 303, "").Result().Cookies() {
+		if cookie.Name == "coyote_session" {
+			session = cookie
+		}
+	}
+	if session == nil {
+		t.Fatal("no recovery session issued")
+	}
+	me := func(path string) *http.Request {
+		req := get(path)
+		req.AddCookie(session)
+		return req
+	}
+	serve(me("/api/me"), 200, `"auth_method":"local_recovery"`)
+	serve(me("/api/projects"), 403, "recovery session is not permitted")
+	writeFixture(`UPDATE installation_lifecycle SET accepted_intent = 'normal'`)
+	normal.Epoch = 2
+	read = managedNativeAuthResolver(replica, normal, nil)
+	serve(me("/api/me"), 401, "")
+	writeFixture(`ALTER TABLE installation_lifecycle RENAME TO inaccessible_installation_lifecycle`)
+	failed := serve(me("/api/me"), 503, "unavailable")
+	if failed.Header().Get("Cache-Control") != "no-store" || strings.Contains(failed.Body.String(), "installation_lifecycle") {
+		t.Fatal("lifecycle database failure was not sanitized and marked no-store")
+	}
+}
 
 func TestAuthRecoveryNativeStartupAndCommandsPostgres(t *testing.T) {
 	db, replica, dsn := applicationTestDatabases(t)

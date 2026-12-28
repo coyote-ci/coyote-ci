@@ -125,6 +125,7 @@ func checkInstallationFreshness(ctx context.Context, tx *sql.Tx, recoveryID stri
 		EXISTS (SELECT FROM principals WHERE id <> $1::uuid) OR
 		EXISTS (SELECT FROM application_config_groups WHERE group_key = $2) OR
 		EXISTS (SELECT FROM oidc_registrations) OR
+		EXISTS (SELECT FROM source_credentials) OR
 		EXISTS (SELECT FROM jobs) OR EXISTS (SELECT FROM builds) OR
 		EXISTS (SELECT FROM projects WHERE id <> '00000000-0000-0000-0000-000000000001'::uuid
 			OR slug <> 'default' OR name <> 'Default Project' OR updated_at <> created_at
@@ -174,8 +175,7 @@ func (repo *InstallationLifecycleRepository) readInstallationCatalogPins(ctx con
 
 func checkInstallationAdministrator(ctx context.Context, tx *sql.Tx, pins []domain.OIDCRegistrationPin) error {
 	for _, pin := range pins {
-		var boundIssuer, subject string
-		err := tx.QueryRowContext(ctx, `SELECT profile.oidc_issuer, profile.oidc_subject
+		rows, err := tx.QueryContext(ctx, `SELECT profile.oidc_issuer, profile.oidc_subject
 			FROM oidc_registrations registration
 			JOIN users profile ON (profile.oidc_issuer = registration.issuer
 				OR (registration.issuer = 'https://accounts.google.com' AND profile.oidc_issuer = 'accounts.google.com'))
@@ -185,16 +185,21 @@ func checkInstallationAdministrator(ctx context.Context, tx *sql.Tx, pins []doma
 				AND principal.kind = 'human' AND principal.status = 'active' AND principal.global_role = 'admin'
 				AND profile.oidc_subject IS NOT NULL AND NOT EXISTS (SELECT FROM local_auth_recovery WHERE user_id = principal.id)
 				AND NOT EXISTS (SELECT FROM oidc_registrations other WHERE other.issuer = registration.issuer AND other.id <> registration.id)
-			ORDER BY principal.id LIMIT 1 FOR UPDATE OF principal, profile`, pin.RegistrationID, pin.Issuer, pin.Tenant, pin.HostedDomain, pin.DirectoryTenant).
-			Scan(&boundIssuer, &subject)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
+			ORDER BY principal.id FOR UPDATE OF principal, profile`, pin.RegistrationID, pin.Issuer, pin.Tenant, pin.HostedDomain, pin.DirectoryTenant)
 		if err != nil {
 			return err
 		}
-		if pin.AcceptsExactSubject(boundIssuer, subject) {
-			return nil
+		for rows.Next() {
+			var boundIssuer, subject string
+			if scanErr := rows.Scan(&boundIssuer, &subject); scanErr != nil {
+				return errors.Join(scanErr, rows.Close())
+			}
+			if pin.AcceptsExactSubject(boundIssuer, subject) {
+				return rows.Close()
+			}
+		}
+		if iterationErr := rows.Err(); iterationErr != nil {
+			return iterationErr
 		}
 	}
 	return ErrInstallationNotAdoptable

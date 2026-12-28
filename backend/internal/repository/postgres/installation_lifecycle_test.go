@@ -179,6 +179,17 @@ func TestInstallationAdoptAndRecoverPostgres(t *testing.T) {
 	if _, err := adopt(8); !errors.Is(err, ErrInstallationNotAdoptable) {
 		t.Fatalf("catalog epoch mismatch: %v", err)
 	}
+	installationExec(t, db, ctx, `UPDATE users SET oidc_subject=repeat('a', 256) WHERE id=$1`, admin.ID)
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("only administrator has an oversized subject: %v", err)
+	}
+	secondAdmin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	firstID, secondID := admin.ID, secondAdmin.ID
+	if firstID > secondID {
+		firstID, secondID = secondID, firstID
+	}
+	installationExec(t, db, ctx, `UPDATE users SET oidc_issuer='https://current.example',
+		oidc_subject=CASE WHEN id=$1 THEN repeat('a', 256) ELSE 'valid-subject' END WHERE id IN ($1, $2)`, firstID, secondID)
 	completed, err := adopt(7)
 	if err != nil || completed.CompletedAt == nil || completed.Intent != "normal" || completed.Epoch != 7 {
 		t.Fatalf("adopted: %+v, %v", completed, err)

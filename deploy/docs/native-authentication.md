@@ -50,6 +50,16 @@ An external PostgreSQL connection must retain the approved network and any trust
 
 The migrator must reach the release target and a descriptor must be initialized before the native listener starts. Publishing a catalog does not switch modes. All serving replicas must use the same policy and publication epoch before ordinary OAuth is exposed.
 
+## Record installation lifecycle state
+
+The optional `server installation status` command reports the durable lifecycle record. A missing record is `unclassified`, not proof that the database is fresh. These records fence competing installation operator writes only. They do not control running replicas, enable setup, or replace the existing activation, recovery, or deployment procedures.
+
+On a deliberately fresh, migrated database with the accepted native recovery descriptor, `server installation commission --epoch N` requires explicit `COYOTE_APPLICATION_CONFIG_MODE=deployment` and the matching `COYOTE_APPLICATION_CONFIG_EPOCH`. Besides the unchanged default project and native recovery initialization, rotation, and login records for that descriptor's principal, ordinary identities, audit history, jobs, builds, project changes, and provider catalog or registration history disqualify commissioning. Read-only historical traffic without durable evidence cannot be detected; the operator must attest freshness. Quiesce legacy writers before classifying a database.
+
+For an existing native installation, `server installation adopt --epoch N` requires `application` mode at that epoch, the accepted descriptor, and a current application-owned catalog with an active, bound ordinary administrator associated with one of its pinned registrations. Bindings store issuer and subject, not a registration ID; ambiguous same-issuer pin history disqualifies that registration as adoption evidence. Publication alone is not sufficient. No IdP call is made.
+
+`server installation accept-recovery --epoch N` records `recovery` intent for an adopted installation at a strictly newer, explicitly configured recovery epoch without changing its completion timestamp or enabling recovery on any server. An exact completed command may be retried safely. These commands do not migrate the database, issue bootstrap codes, or change credentials.
+
 ## Onboard an exact external administrator
 
 The recovery principal cannot be bound to an external identity. Candidate proof verifies the exact provider, issuer and subject but does not bind or sign in the human. Publication creates first-binding approval when needed; an approved new binding is created at the first successful ordinary sign-in in application mode. See [provider registration](../../backend/docs/oidc-provider-registration.md).

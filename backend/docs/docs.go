@@ -11849,6 +11849,9 @@ const docTemplate = `{
         "domain.AuditOperation": {
             "type": "string",
             "enum": [
+                "installation.commission",
+                "installation.adopt",
+                "installation.accept_recovery",
                 "service_account.create",
                 "service_account.update",
                 "service_account.grant",
@@ -11918,6 +11921,9 @@ const docTemplate = `{
                 "directory_evidence.expire"
             ],
             "x-enum-varnames": [
+                "AuditInstallationCommission",
+                "AuditInstallationAdopt",
+                "AuditInstallationAcceptRecovery",
                 "AuditServiceAccountCreate",
                 "AuditServiceAccountUpdate",
                 "AuditServiceAccountGrant",
@@ -12036,7 +12042,8 @@ const docTemplate = `{
                 "application_release",
                 "job",
                 "directory_mapping",
-                "directory_evidence"
+                "directory_evidence",
+                "installation"
             ],
             "x-enum-varnames": [
                 "AuditTargetPrincipal",
@@ -12060,7 +12067,8 @@ const docTemplate = `{
                 "AuditTargetApplicationRelease",
                 "AuditTargetJob",
                 "AuditTargetDirectoryMapping",
-                "AuditTargetDirectoryEvidence"
+                "AuditTargetDirectoryEvidence",
+                "AuditTargetInstallation"
             ]
         },
         "domain.AuthProviderSettings": {

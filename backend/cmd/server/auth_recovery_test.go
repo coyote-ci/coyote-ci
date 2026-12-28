@@ -28,6 +28,99 @@ import (
 
 const testAuthRecoveryPassword = "a local recovery passphrase"
 
+func TestInstallationServerAccessAndBackground(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	completion := service.NewInstallationCompletion(func(context.Context) (*time.Time, error) {
+		completedAt := time.Now()
+		return &completedAt, nil
+	})
+	routerCalls := 0
+	router := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		routerCalls++
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/", router)
+	for _, path := range []string{"/readyz", "/api/readyz", "/debug/vars", "/swagger/"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	}
+	managed := installationServerHandler(router, mux, completion)
+	check := func(handler http.Handler, method, path, bearer string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != want {
+			t.Errorf("%s %s: got %d, want %d", method, path, response.Code, want)
+		}
+	}
+	check(managed, "GET", "/readyz", "", http.StatusOK)
+	check(managed, "GET", "/api/healthz", "", http.StatusNoContent)
+	check(managed, "GET", "/api/public/projects", "", http.StatusServiceUnavailable)
+	check(managed, "GET", "/api/builds", "fixture-pat", http.StatusServiceUnavailable)
+	check(managed, "POST", "/api/builds", "fixture-machine", http.StatusServiceUnavailable)
+	check(managed, "POST", "/api/webhooks/github/apps/fixture", "", http.StatusServiceUnavailable)
+	check(managed, "POST", "/api/internal/workspace-helper/publish", "fixture-capability", http.StatusServiceUnavailable)
+	check(managed, "GET", "/debug/vars", "", http.StatusServiceUnavailable)
+	check(managed, "GET", "/swagger/doc.json", "", http.StatusServiceUnavailable)
+	if routerCalls != 1 {
+		t.Fatalf("blocked requests reached router: %d calls", routerCalls)
+	}
+	check(installationServerHandler(router, mux, nil), "GET", "/debug/vars", "", http.StatusOK)
+	check(installationServerHandler(router, mux, nil), "GET", "/debug/vars", "fixture-pat", http.StatusUnauthorized)
+	started := make(chan int, 2)
+	runInstallationBackground(ctx, completion, time.Millisecond,
+		func(context.Context) { started <- 1 }, backgroundDrain("fixture", nil),
+		backgroundDrain("fixture", func(context.Context) error {
+			started <- 2
+			return errors.New("fixture failure")
+		}))
+	if len(started) != 2 {
+		t.Fatal("confirmed installation did not start each deferred loop once")
+	}
+	first, second := <-started, <-started
+	if first == second {
+		t.Fatal("a deferred loop started twice")
+	}
+	check(managed, "GET", "/api/builds", "fixture-pat", http.StatusNoContent)
+	check(managed, "GET", "/debug/vars", "fixture-pat", http.StatusUnauthorized)
+	blocked := service.NewInstallationCompletion(func(context.Context) (*time.Time, error) {
+		cancel()
+		return nil, nil
+	})
+	runInstallationBackground(ctx, blocked, time.Hour, func(context.Context) {
+		t.Error("canceled wait started a background loop")
+	})
+	runInstallationBackground(ctx, nil, time.Hour, func(context.Context) {
+		t.Error("canceled legacy context started a background loop")
+	})
+}
+
+func TestInstallationServerNativeAuthDoesNotFallBack(t *testing.T) {
+	completion := service.NewInstallationCompletion(nil)
+	legacy := func(context.Context) service.NativeAuthLifecycle {
+		return service.NativeAuthLifecycle{Policy: domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleLegacy}}
+	}
+	if resolver := installationNativeAuthResolver(nil, legacy); resolver != nil {
+		t.Fatal("legacy composition installed a managed resolver")
+	}
+	for _, resolver := range []func(context.Context) service.NativeAuthLifecycle{nil, legacy} {
+		state := installationNativeAuthResolver(completion, resolver)(t.Context())
+		if state.State != domain.InstallationBlocked || state.Policy.Mode != domain.InstallationLifecycleManaged {
+			t.Fatalf("managed composition did not fail closed: %+v", state)
+		}
+	}
+	managed := service.NativeAuthLifecycle{Policy: domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 7,
+		Intent: domain.InstallationIntentRecovery}, State: domain.InstallationRecovering}
+	if state := installationNativeAuthResolver(completion, func(context.Context) service.NativeAuthLifecycle { return managed })(t.Context()); state != managed {
+		t.Fatalf("installation access gate altered recovery authority: %+v", state)
+	}
+}
+
 func TestInstallationManagedAuthRuntimePostgres(t *testing.T) {
 	const origin = "https://ci.example"
 	const login = "/auth/recovery/login"

@@ -28,6 +28,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	dockerrunner "github.com/coyote-ci/coyote-ci/backend/internal/runner/docker"
 	"github.com/coyote-ci/coyote-ci/backend/internal/runner/inprocess"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	buildsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/build"
 	executionsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/execution"
 	versiontagsvc "github.com/coyote-ci/coyote-ci/backend/internal/service/versiontag"
@@ -229,7 +230,7 @@ func TestRunWorkerIteration_ClaimFailure(t *testing.T) {
 func TestRunWorkerLoop_StopsOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := runWorkerLoop(ctx, executionsvc.ControllerFunc(func(context.Context) error { return nil }), time.Millisecond); !errors.Is(err, context.Canceled) {
+	if err := runWorkerLoop(ctx, executionsvc.ControllerFunc(func(context.Context) error { return nil }), time.Millisecond, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context canceled, got %v", err)
 	}
 }
@@ -242,7 +243,7 @@ func TestRunWorkerLoop_ProcessesTickerUntilCanceled(t *testing.T) {
 	}
 	output := captureWorkerLogOutput(t, func() {
 		controller := workersvc.NewSynchronousController(worker)
-		if err := runWorkerLoop(ctx, controller, time.Millisecond); !errors.Is(err, context.Canceled) {
+		if err := runWorkerLoop(ctx, controller, time.Millisecond, nil); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context canceled, got %v", err)
 		}
 	})
@@ -251,6 +252,59 @@ func TestRunWorkerLoop_ProcessesTickerUntilCanceled(t *testing.T) {
 	}
 	if worker.executeCalls != 0 {
 		t.Fatalf("expected execute not to run, got %d", worker.executeCalls)
+	}
+}
+
+func TestInstallationWorkerWaitsBeforeReconciling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	completedAt := time.Now()
+	reads, reconciles := 0, 0
+	completion := service.NewInstallationCompletion(func(context.Context) (*time.Time, error) {
+		reads++
+		switch reads {
+		case 1:
+			return nil, nil
+		case 2:
+			return nil, errors.New("unavailable")
+		default:
+			return &completedAt, nil
+		}
+	})
+	controller := executionsvc.ControllerFunc(func(context.Context) error {
+		reconciles++
+		if !completion.Confirmed() {
+			t.Fatal("worker reconciled before completion")
+		}
+		if reconciles == 3 {
+			cancel()
+		}
+		return nil
+	})
+	if loopErr := runWorkerLoop(ctx, controller, time.Millisecond, completion); !errors.Is(loopErr, context.Canceled) {
+		t.Fatal(loopErr)
+	}
+	if reads != 3 || reconciles != 3 {
+		t.Fatalf("got %d reads and %d reconciles; want 3 of each", reads, reconciles)
+	}
+	if loopErr := runWorkerLoop(ctx, controller, time.Millisecond, service.NewInstallationCompletion(nil)); !errors.Is(loopErr, context.Canceled) || reconciles != 3 {
+		t.Fatalf("canceled worker started reconciliation: %v", loopErr)
+	}
+}
+
+func TestInstallationWorkerRuntimeCancelsBeforeCompletion(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	completion := service.NewInstallationCompletion(func(context.Context) (*time.Time, error) {
+		cancel()
+		return nil, nil
+	})
+	controller := executionsvc.ControllerFunc(func(context.Context) error {
+		t.Fatal("incomplete worker entered reconciliation")
+		return nil
+	})
+	if runErr := runWorkerRuntime(ctx, controller, &fakeWorkerStatusProvider{}, "", completion); !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("worker did not stop its completion wait: %v", runErr)
 	}
 }
 
@@ -425,7 +479,7 @@ func TestNewRepositoryAwareCheckoutResolver(t *testing.T) {
 func TestStartWorkerStatusServer_EmptyAddrIsNoop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startWorkerStatusServer(ctx, "   ", &fakeWorkerStatusProvider{})
+	startWorkerStatusServer(ctx, "   ", newWorkerStatusHandler(&fakeWorkerStatusProvider{}))
 }
 
 func TestNewWorkerStatusHandler_Healthz(t *testing.T) {

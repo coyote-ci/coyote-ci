@@ -21,6 +21,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	apphttp "github.com/coyote-ci/coyote-ci/backend/internal/http"
 	imagebuildexec "github.com/coyote-ci/coyote-ci/backend/internal/imagebuild"
 	kubernetesexec "github.com/coyote-ci/coyote-ci/backend/internal/kubernetes"
 	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
@@ -202,14 +203,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	startWorkerStatusServer(ctx, cfg.WorkerStatusAddr, workerService)
-
 	log.Printf("starting worker loop")
 	controller, controllerErr := resolveExecutionControllerWithImageBuild(cfg, workerService, logSink, externalImageBuildRepo, sourceArchivePreparer, artifactRepo, artifactResolver)
 	if controllerErr != nil {
 		log.Fatalf("failed to configure execution controller: %v", controllerErr)
 	}
-	if err := runWorkerLoop(ctx, controller, defaultPollInterval); err != nil && !errors.Is(err, context.Canceled) {
+	if err := runWorkerRuntime(ctx, controller, workerService, cfg.WorkerStatusAddr, nil); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("worker loop failed: %v", err)
 	}
 	log.Printf("worker stopped")
@@ -503,7 +502,21 @@ func defaultWorkerID() string {
 	return fmt.Sprintf("%s-%d", hostname, os.Getpid())
 }
 
-func runWorkerLoop(ctx context.Context, controller executionsvc.Controller, pollInterval time.Duration) error {
+func runWorkerRuntime(ctx context.Context, controller executionsvc.Controller, worker workerStatusProvider, statusAddr string, completion *service.InstallationCompletion) error {
+	status := newWorkerStatusHandler(worker)
+	if completion != nil {
+		status = apphttp.GateInstallationAccess(status, completion.Confirmed, "/healthz")
+	}
+	startWorkerStatusServer(ctx, statusAddr, status)
+	return runWorkerLoop(ctx, controller, defaultPollInterval, completion)
+}
+
+func runWorkerLoop(ctx context.Context, controller executionsvc.Controller, pollInterval time.Duration, completion *service.InstallationCompletion) error {
+	if completion != nil {
+		if waitErr := completion.Wait(ctx, pollInterval); waitErr != nil {
+			return waitErr
+		}
+	}
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
@@ -527,7 +540,7 @@ func newWorkerVersionTagService(versionTagRepo repository.VersionTagRepository, 
 	return versiontagsvc.NewService(versionTagRepo).WithArtifactLabels(artifactLabelRepo)
 }
 
-func startWorkerStatusServer(ctx context.Context, addr string, worker workerStatusProvider) {
+func startWorkerStatusServer(ctx context.Context, addr string, handler nethttp.Handler) {
 	trimmed := strings.TrimSpace(addr)
 	if trimmed == "" {
 		return
@@ -535,7 +548,7 @@ func startWorkerStatusServer(ctx context.Context, addr string, worker workerStat
 
 	srv := &nethttp.Server{
 		Addr:    trimmed,
-		Handler: newWorkerStatusHandler(worker),
+		Handler: handler,
 	}
 
 	go func() {

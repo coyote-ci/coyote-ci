@@ -47,6 +47,37 @@ func (repo *InstallationLifecycleRepository) Status(ctx context.Context) (Instal
 	return readInstallationLifecycle(repo.db.QueryRowContext(ctx, selectInstallationLifecycle))
 }
 
+// FenceInstallationLifecycle must precede catalog, administrator, and other row locks in the caller's transaction.
+// The transaction must use READ COMMITTED so the read sees transitions that committed while waiting for the lock.
+func FenceInstallationLifecycle(ctx context.Context, tx *sql.Tx, policy domain.InstallationLifecyclePolicy, required domain.InstallationLifecycleState) error {
+	switch required {
+	case domain.InstallationCommissioned, domain.InstallationInitialized, domain.InstallationRecovering:
+	default:
+		return ErrInstallationConflict
+	}
+	var isolation string
+	if err := tx.QueryRowContext(ctx, `SHOW transaction_isolation`).Scan(&isolation); err != nil {
+		return err
+	}
+	if isolation != "read committed" {
+		return ErrInstallationConflict
+	}
+	if err := lockAuthProviderCatalog(ctx, tx, true); err != nil {
+		return err
+	}
+	record, err := readInstallationLifecycle(tx.QueryRowContext(ctx, selectInstallationLifecycle))
+	if err != nil {
+		return err
+	}
+	state := domain.ResolveInstallationLifecycle(policy, domain.InstallationLifecycle{
+		Epoch: record.Epoch, Intent: domain.InstallationIntent(record.Intent), CompletedAt: record.CompletedAt,
+	}, nil)
+	if state != required {
+		return ErrInstallationConflict
+	}
+	return nil
+}
+
 func (repo *InstallationLifecycleRepository) Record(ctx context.Context, operation domain.AuditOperation, epoch int64,
 	descriptor domain.LocalRecoveryDescriptorIdentity, actor domain.AuditActor) (InstallationLifecycle, error) {
 	intent := "normal"

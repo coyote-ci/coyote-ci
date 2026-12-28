@@ -34,6 +34,121 @@ func newTestInstallationRepository(db *sql.DB) *InstallationLifecycleRepository 
 	})
 }
 
+func TestInstallationFenceOrderingPostgres(t *testing.T) {
+	db, replica, ctx, descriptor := installationTestDB(t)
+	repo := newTestInstallationRepository(db)
+	other := newTestInstallationRepository(replica)
+	normal := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 7, Intent: domain.InstallationIntentNormal}
+	seedInstallationCatalog(t, db, ctx)
+	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	installationExec(t, db, ctx, `UPDATE users SET oidc_issuer='https://current.example', oidc_subject='admin' WHERE id=$1`, admin.ID)
+	if _, adoptErr := repo.Record(ctx, domain.AuditInstallationAdopt, 7, descriptor, localRecoveryAuditActor()); adoptErr != nil {
+		t.Fatal(adoptErr)
+	}
+	var replicaPID int
+	if readErr := replica.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&replicaPID); readErr != nil {
+		t.Fatal(readErr)
+	}
+	transition := func(epoch int64) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			_, recordErr := other.Record(ctx, domain.AuditInstallationAcceptRecovery, epoch, descriptor, localRecoveryAuditActor())
+			result <- recordErr
+		}()
+		return result
+	}
+	fenceTx, fencePID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	if fenceErr := FenceInstallationLifecycle(ctx, fenceTx, normal, domain.InstallationInitialized); fenceErr != nil {
+		t.Fatal(fenceErr)
+	}
+	firstTransition := transition(8)
+	waitForHumanAuthBlock(t, ctx, db, replicaPID, fencePID)
+	if commitErr := fenceTx.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if recordErr := <-firstTransition; recordErr != nil {
+		t.Fatal(recordErr)
+	}
+
+	recovery := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 8, Intent: domain.InstallationIntentRecovery}
+	rowTx, rowPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	if _, lockErr := rowTx.ExecContext(ctx, selectInstallationLifecycle+` FOR UPDATE`); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	secondTransition := transition(9)
+	waitForHumanAuthBlock(t, ctx, db, replicaPID, rowPID)
+	waiter, waiterPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	staleFence := make(chan error, 1)
+	go func() {
+		staleFence <- FenceInstallationLifecycle(ctx, waiter, recovery, domain.InstallationRecovering)
+	}()
+	waitForHumanAuthBlock(t, ctx, db, waiterPID, replicaPID)
+	if commitErr := rowTx.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if recordErr := <-secondTransition; recordErr != nil {
+		t.Fatal(recordErr)
+	}
+	if fenceErr := <-staleFence; !errors.Is(fenceErr, ErrInstallationConflict) {
+		t.Fatalf("waiting fence accepted stale policy: %v", fenceErr)
+	}
+	recovery.Epoch = 9
+	if fenceErr := FenceInstallationLifecycle(ctx, waiter, recovery, domain.InstallationRecovering); fenceErr != nil {
+		t.Fatalf("current recovery policy rejected: %v", fenceErr)
+	}
+}
+
+func TestInstallationFenceDenialsPostgres(t *testing.T) {
+	db, _, ctx, descriptor := installationTestDB(t)
+	policy := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 7, Intent: domain.InstallationIntentNormal}
+	assertFence := func(isolation sql.IsolationLevel, policy domain.InstallationLifecyclePolicy, required domain.InstallationLifecycleState, want error) {
+		t.Helper()
+		tx, _ := beginInstallationTestTransaction(t, ctx, db, isolation)
+		defer func() { _ = tx.Rollback() }()
+		if err := FenceInstallationLifecycle(ctx, tx, policy, required); !errors.Is(err, want) {
+			t.Fatalf("fence with %+v requiring %q: got %v, want %v", policy, required, err, want)
+		}
+	}
+	assertFence(sql.LevelReadCommitted, policy, domain.InstallationCommissioned, ErrInstallationConflict)
+	repo := newTestInstallationRepository(db)
+	if _, commissionErr := repo.Record(ctx, domain.AuditInstallationCommission, 7, descriptor, localRecoveryAuditActor()); commissionErr != nil {
+		t.Fatal(commissionErr)
+	}
+	assertFence(sql.LevelReadCommitted, policy, domain.InstallationCommissioned, nil)
+	assertFence(sql.LevelReadCommitted, policy, domain.InstallationInitialized, ErrInstallationConflict)
+	assertFence(sql.LevelReadCommitted, policy, domain.InstallationBlocked, ErrInstallationConflict)
+	assertFence(sql.LevelReadCommitted, domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleLegacy}, domain.InstallationCommissioned, ErrInstallationConflict)
+	assertFence(sql.LevelRepeatableRead, policy, domain.InstallationCommissioned, ErrInstallationConflict)
+
+	tx, _ := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	if _, setErr := tx.ExecContext(ctx, `SET LOCAL search_path = pg_catalog`); setErr != nil {
+		t.Fatal(setErr)
+	}
+	if fenceErr := FenceInstallationLifecycle(ctx, tx, policy, domain.InstallationCommissioned); fenceErr == nil || errors.Is(fenceErr, ErrInstallationConflict) {
+		t.Fatalf("expected a lifecycle read error, got %v", fenceErr)
+	}
+	if rollbackErr := tx.Rollback(); rollbackErr != nil {
+		t.Fatal(rollbackErr)
+	}
+	if fenceErr := FenceInstallationLifecycle(ctx, tx, policy, domain.InstallationCommissioned); !errors.Is(fenceErr, sql.ErrTxDone) {
+		t.Fatalf("closed transaction: %v", fenceErr)
+	}
+}
+
+func beginInstallationTestTransaction(t *testing.T, ctx context.Context, db *sql.DB, isolation sql.IsolationLevel) (*sql.Tx, int) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: isolation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	var pid int
+	if readErr := tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); readErr != nil {
+		t.Fatal(readErr)
+	}
+	return tx, pid
+}
+
 func TestInstallationCommissionPostgres(t *testing.T) {
 	db, replica, ctx, descriptor := installationTestDB(t)
 	repo := newTestInstallationRepository(db)

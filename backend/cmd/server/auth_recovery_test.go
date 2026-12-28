@@ -559,7 +559,7 @@ func TestAuthRecoveryServerDispatch(t *testing.T) {
 		{name: "initialize requires descriptor", args: []string{"auth-recovery", "initialize"}, want: "invalid local authentication recovery descriptor"},
 		{name: "retired upgrade option", args: []string{"auth-recovery", "initialize", "--upgrade"}, want: errAuthRecoveryUsage.Error()},
 		{name: "generation requires descriptor", args: []string{"auth-recovery", "apply-generation"}, want: "invalid local authentication recovery descriptor"},
-		{name: "ordinary startup", want: "invalid execution profile catalog"},
+		{name: "ordinary startup", want: "failed to resolve database configuration", env: []string{"DATABASE_URL_FILE=/does/not/exist"}},
 		{name: "unknown auth mode", want: "AUTH_MODE must be", env: []string{"AUTH_MODE=" + retiredValue}},
 		{name: "retired auth configuration", want: "OIDC_CLIENT_SECRET is no longer supported", env: []string{"AUTH_MODE=oidc", "OIDC_CLIENT_SECRET=" + retiredValue}},
 	} {

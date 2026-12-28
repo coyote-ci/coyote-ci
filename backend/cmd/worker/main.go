@@ -18,6 +18,7 @@ import (
 
 	"cloud.google.com/go/storage"
 
+	"github.com/coyote-ci/coyote-ci/backend/cmd/internal/installationruntime"
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -91,14 +92,9 @@ func main() {
 		return
 	}
 	cfg := config.Load()
-	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
-	if profilesErr != nil {
-		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
-	}
-	log.Printf("execution configuration backend=%q profiles_digest=%s", cfg.ExecutionBackend, profilesDigest)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	log.Printf("database config: %s", dbopen.ConfigMode(cfg))
-	logEmailNotificationConfig(cfg)
-	logNotificationLinkConfig(cfg.PublicURL)
 
 	dbURL, dbPoolCfg, databaseConfigErr := dbopen.FromConfig(cfg)
 	if databaseConfigErr != nil {
@@ -113,6 +109,25 @@ func main() {
 			log.Printf("error closing database: %v", closeErr)
 		}
 	}()
+	readLifecycle := repositorypostgres.NewInstallationLifecycleRepository(db, nil).RuntimeStatus
+	state, lifecycleErr := installationruntime.Read(ctx, readLifecycle)
+	if lifecycleErr != nil {
+		log.Fatal("could not read installation lifecycle; verify PostgreSQL availability and migrations")
+	}
+	completion := installationruntime.Completion(ctx, readLifecycle, state)
+	if waitErr := installationruntime.Wait(ctx, completion, cfg.WorkerStatusAddr, db.PingContext, "/healthz"); waitErr != nil {
+		if !errors.Is(waitErr, context.Canceled) {
+			log.Fatal(waitErr)
+		}
+		return
+	}
+	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
+	if profilesErr != nil {
+		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
+	}
+	log.Printf("execution configuration backend=%q profiles_digest=%s", cfg.ExecutionBackend, profilesDigest)
+	logEmailNotificationConfig(cfg)
+	logNotificationLinkConfig(cfg.PublicURL)
 
 	buildRepo := repositorypostgres.NewBuildRepository(db)
 	executionJobRepo := repositorypostgres.NewExecutionJobRepository(db)
@@ -200,15 +215,12 @@ func main() {
 	workerService := workersvc.NewExecutionWorkerServiceWithLease(buildService, defaultWorkerID(), leaseDuration)
 	workerService.SetWorkerRepository(workerRepo)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	log.Printf("starting worker loop")
 	controller, controllerErr := resolveExecutionControllerWithImageBuild(cfg, workerService, logSink, externalImageBuildRepo, sourceArchivePreparer, artifactRepo, artifactResolver)
 	if controllerErr != nil {
 		log.Fatalf("failed to configure execution controller: %v", controllerErr)
 	}
-	if err := runWorkerRuntime(ctx, controller, workerService, cfg.WorkerStatusAddr, nil); err != nil && !errors.Is(err, context.Canceled) {
+	if err := runWorkerRuntime(ctx, controller, workerService, cfg.WorkerStatusAddr, completion); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("worker loop failed: %v", err)
 	}
 	log.Printf("worker stopped")

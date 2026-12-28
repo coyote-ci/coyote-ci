@@ -4,17 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/google/uuid"
 )
 
 func installationTestDB(t *testing.T) (*sql.DB, *sql.DB, context.Context, domain.LocalRecoveryDescriptorIdentity) {
 	t.Helper()
-	db, replica, ctx := authCatalogTestDB(t, "00080")
+	db, replica, ctx := authCatalogTestDB(t, "00081")
 	descriptor := domain.LocalRecoveryDescriptorIdentity{AdministratorID: uuid.New(), Generation: 1, Fingerprint: [32]byte{1}}
 	if err := NewLocalAuthRecoveryRepository(db).Initialize(ctx, descriptor, localRecoveryAuditActor()); err != nil {
 		t.Fatal(err)
@@ -334,6 +336,83 @@ func TestInstallationRejectsPriorOperationPostgres(t *testing.T) {
 	}
 }
 
+func TestInstallationArmCommissionPostgres(t *testing.T) {
+	db, replica, ctx, descriptor := installationTestDB(t)
+	repo := newTestInstallationRepository(db)
+	actor := localRecoveryAuditActor()
+	if _, armErr := repo.Arm(ctx, 7, domain.InstallationCommissioned, descriptor, actor); !errors.Is(armErr, ErrInstallationConflict) {
+		t.Fatalf("unclassified arm: %v", armErr)
+	}
+	if _, recordErr := repo.Record(ctx, domain.AuditInstallationCommission, 7, descriptor, actor); recordErr != nil {
+		t.Fatal(recordErr)
+	}
+	if _, armErr := repo.Arm(ctx, 7, domain.InstallationCommissioned, descriptor, domain.AuditActor{}); !errors.Is(armErr, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("arm with invalid audit actor: %v", armErr)
+	}
+	if current, readErr := repo.Status(ctx); readErr != nil || current.ArmedEpoch != nil {
+		t.Fatalf("invalid audit must roll back arming: %+v %v", current, readErr)
+	}
+	stale := descriptor
+	stale.Fingerprint[0]++
+	if _, armErr := repo.Arm(ctx, 7, domain.InstallationCommissioned, stale, actor); !errors.Is(armErr, domain.ErrLocalRecoveryState) {
+		t.Fatalf("stale descriptor: %v", armErr)
+	}
+	installationExec(t, db, ctx, `UPDATE projects SET name='Used after classification' WHERE slug='default'`)
+	if _, armErr := repo.Arm(ctx, 7, domain.InstallationCommissioned, descriptor, actor); !errors.Is(armErr, ErrInstallationNotFresh) {
+		t.Fatalf("prior operation after classification: %v", armErr)
+	}
+	installationExec(t, db, ctx, `UPDATE projects SET name='Default Project' WHERE slug='default'`)
+	blocker, blockerPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	if lockErr := lockAuthProviderCatalog(ctx, blocker, false); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	var armPID int
+	if readErr := replica.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&armPID); readErr != nil {
+		t.Fatal(readErr)
+	}
+	arm := func(store *sql.DB) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			state, armErr := newTestInstallationRepository(store).Arm(ctx, 7, domain.InstallationCommissioned, descriptor, actor)
+			if armErr == nil && (state.ArmedEpoch == nil || *state.ArmedEpoch != 7 || state.CompletedAt != nil) {
+				armErr = fmt.Errorf("invalid armed state: %+v", state)
+			}
+			result <- armErr
+		}()
+		return result
+	}
+	firstArm := arm(replica)
+	waitForHumanAuthBlock(t, ctx, db, armPID, blockerPID)
+	writer, writerPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	legacy := make(chan error, 1)
+	go func() { legacy <- fenceNativeHumanAuth(ctx, writer) }()
+	waitForHumanAuthBlock(t, ctx, db, writerPID, armPID)
+	secondArm := arm(db)
+	if commitErr := blocker.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if armErr := <-firstArm; armErr != nil {
+		t.Fatal(armErr)
+	}
+	if legacyErr := <-legacy; !errors.Is(legacyErr, ErrInstallationConflict) {
+		t.Fatalf("waiting identity writer used stale legacy authority: %v", legacyErr)
+	}
+	if rollbackErr := writer.Rollback(); rollbackErr != nil {
+		t.Fatal(rollbackErr)
+	}
+	if retryErr := <-secondArm; retryErr != nil {
+		t.Fatal(retryErr)
+	}
+	users := NewUserRepository(db)
+	if _, createErr := users.Create(ctx, domain.User{Email: "legacy@example.test", GlobalRole: domain.GlobalRoleAdmin}); !errors.Is(createErr, ErrInstallationConflict) {
+		t.Fatalf("missing context created a human after arming: %v", createErr)
+	}
+	if _, admitErr := users.ResolveOIDC(ctx, "https://current.example", "stale", "", nil, time.Now(), domain.OIDCAdmission{}); !errors.Is(admitErr, repository.ErrInvalidHumanIdentity) {
+		t.Fatalf("missing context used the legacy OIDC path: %v", admitErr)
+	}
+	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation = 'installation.arm'`, 1)
+}
+
 const installationCatalogSettings = `{"providers":[{"id":"current","label":"Current OIDC","kind":"oidc","issuer":"https://current.example","client_id":"coyote-ci"}]}`
 
 func seedInstallationCatalog(t *testing.T, db *sql.DB, ctx context.Context) uuid.UUID {
@@ -440,4 +519,68 @@ func TestInstallationAdoptAndRecoverPostgres(t *testing.T) {
 	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation = 'installation.accept_recovery'
 		AND metadata IN ('{"previous_epoch":7,"previous_intent":"normal","epoch":8,"intent":"recovery"}',
 		'{"previous_epoch":8,"previous_intent":"recovery","epoch":9,"intent":"recovery"}')`, 2)
+	if state, armErr := repo.Arm(ctx, 9, domain.InstallationRecovering, descriptor, actor); armErr != nil || state.ArmedEpoch == nil || *state.ArmedEpoch != 9 || !state.CompletedAt.Equal(*completed.CompletedAt) {
+		t.Fatalf("arm previously classified recovery: %+v, %v", state, armErr)
+	}
+}
+
+func TestInstallationArmAndRecoveryOrderingPostgres(t *testing.T) {
+	db, replica, ctx, descriptor := installationTestDB(t)
+	repo := newTestInstallationRepository(db)
+	actor := localRecoveryAuditActor()
+	group := seedInstallationCatalog(t, db, ctx)
+	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	installationExec(t, db, ctx, `UPDATE users SET oidc_issuer='https://current.example', oidc_subject='admin' WHERE id=$1`, admin.ID)
+	adopted, err := repo.Record(ctx, domain.AuditInstallationAdopt, 7, descriptor, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installationExec(t, db, ctx, `UPDATE principals SET status='inactive' WHERE id=$1`, admin.ID)
+	if _, armErr := repo.Arm(ctx, 7, domain.InstallationInitialized, descriptor, actor); !errors.Is(armErr, ErrInstallationNotAdoptable) {
+		t.Fatalf("invalidated administrator evidence: %v", armErr)
+	}
+	installationExec(t, db, ctx, `UPDATE principals SET status='active' WHERE id=$1`, admin.ID)
+	installationExec(t, db, ctx, `DELETE FROM application_config_credentials WHERE group_id=$1`, group)
+	if _, armErr := repo.Arm(ctx, 7, domain.InstallationInitialized, descriptor, actor); !errors.Is(armErr, ErrInstallationNotAdoptable) {
+		t.Fatalf("invalidated catalog evidence: %v", armErr)
+	}
+	seedInstallationCredential(t, db, ctx, group, domain.AuthProviderCredentialSlot("current"))
+	blocker, blockerPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+	if lockErr := lockHumanAdministratorSet(ctx, blocker); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	var armPID int
+	if readErr := replica.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&armPID); readErr != nil {
+		t.Fatal(readErr)
+	}
+	arm := make(chan error, 1)
+	go func() {
+		_, armErr := newTestInstallationRepository(replica).Arm(ctx, 7, domain.InstallationInitialized, descriptor, actor)
+		arm <- armErr
+	}()
+	waitForHumanAuthBlock(t, ctx, db, armPID, blockerPID)
+	recovery := make(chan error, 1)
+	go func() {
+		_, recoveryErr := repo.Record(ctx, domain.AuditInstallationAcceptRecovery, 8, descriptor, actor)
+		recovery <- recoveryErr
+	}()
+	if commitErr := blocker.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if armErr := <-arm; armErr != nil {
+		t.Fatal(armErr)
+	}
+	if recoveryErr := <-recovery; recoveryErr != nil {
+		t.Fatal(recoveryErr)
+	}
+	state, readErr := repo.Status(ctx)
+	if readErr != nil || state.ArmedEpoch == nil || *state.ArmedEpoch != 7 || state.Epoch != 8 || state.Intent != "recovery" || !state.CompletedAt.Equal(*adopted.CompletedAt) {
+		t.Fatalf("recovery altered arming or completion: %+v, %v", state, readErr)
+	}
+	for _, epoch := range []int64{7, 8} {
+		if _, armErr := repo.Arm(ctx, epoch, domain.InstallationRecovering, descriptor, actor); !errors.Is(armErr, ErrInstallationConflict) {
+			t.Fatalf("recovery must not rearm the database: %v", armErr)
+		}
+	}
+	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation = 'installation.arm'`, 1)
 }

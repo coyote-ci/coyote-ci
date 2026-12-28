@@ -26,10 +26,13 @@ const humanUserColumns = `u.id, u.email, u.display_name, u.created_at, u.updated
 const selectHumanUser = `SELECT ` + humanUserColumns + ` FROM users u LEFT JOIN principals p ON p.id = u.id`
 
 func (r *UserRepository) ResolveOIDC(ctx context.Context, issuer, subject, email string, name *string, now time.Time, admission domain.OIDCAdmission) (domain.User, error) {
-	if _, managed := domain.NativeAuthLifecycleFromContext(ctx); managed {
-		return domain.User{}, repository.ErrInvalidHumanIdentity
-	}
 	return auditTransaction(ctx, r.db, func(tx *sql.Tx) (domain.User, error) {
+		if fenceErr := fenceLegacyNativeAuth(ctx, tx, true); fenceErr != nil {
+			if errors.Is(fenceErr, ErrInstallationConflict) {
+				return domain.User{}, repository.ErrInvalidHumanIdentity
+			}
+			return domain.User{}, fenceErr
+		}
 		return r.resolveOIDC(ctx, tx, issuer, subject, email, name, now, admission)
 	})
 }

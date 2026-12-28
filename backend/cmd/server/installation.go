@@ -18,21 +18,22 @@ import (
 )
 
 var (
-	errInstallationUsage      = errors.New("usage: server installation {status|commission --epoch N|adopt --epoch N|accept-recovery --epoch N}")
+	errInstallationUsage      = errors.New("usage: server installation {status|commission --epoch N|adopt --epoch N|accept-recovery --epoch N|arm --epoch N --expect commissioned|initialized|recovering}")
 	errInstallationPolicy     = errors.New("installation command requires the matching deployment mode and epoch")
 	errInstallationDatabase   = errors.New("installation command requires available PostgreSQL with the installation lifecycle migration applied")
 	errInstallationDescriptor = errors.New("commissioning and adoption require a mounted native recovery descriptor accepted by PostgreSQL")
 )
 
-func parseInstallationCommand(args []string, mode, configuredEpoch string) (domain.AuditOperation, int64, error) {
+func parseInstallationCommand(args []string, mode, configuredEpoch string) (domain.AuditOperation, int64, domain.InstallationLifecycleState, error) {
 	if len(args) == 1 && args[0] == "status" {
-		return "", 0, nil
+		return "", 0, "", nil
 	}
-	if len(args) != 3 || args[1] != "--epoch" {
-		return "", 0, errInstallationUsage
+	if len(args) < 3 || args[1] != "--epoch" || (args[0] != "arm" && len(args) != 3) {
+		return "", 0, "", errInstallationUsage
 	}
 	var operation domain.AuditOperation
 	var requiredMode string
+	var expected domain.InstallationLifecycleState
 	switch args[0] {
 	case "commission":
 		operation, requiredMode = domain.AuditInstallationCommission, "deployment"
@@ -40,27 +41,45 @@ func parseInstallationCommand(args []string, mode, configuredEpoch string) (doma
 		operation, requiredMode = domain.AuditInstallationAdopt, "application"
 	case "accept-recovery":
 		operation, requiredMode = domain.AuditInstallationAcceptRecovery, "recovery"
+	case "arm":
+		if len(args) != 5 || args[3] != "--expect" {
+			return "", 0, "", errInstallationUsage
+		}
+		operation = domain.AuditInstallationArm
+		expected = domain.InstallationLifecycleState(args[4])
+		switch expected {
+		case domain.InstallationCommissioned, domain.InstallationInitialized:
+			requiredMode = "application"
+		case domain.InstallationRecovering:
+			requiredMode = "recovery"
+		default:
+			return "", 0, "", errInstallationUsage
+		}
 	default:
-		return "", 0, errInstallationUsage
+		return "", 0, "", errInstallationUsage
 	}
 	epoch, err := strconv.ParseInt(args[2], 10, 64)
 	if err != nil || epoch <= 0 || strconv.FormatInt(epoch, 10) != args[2] {
-		return "", 0, errInstallationUsage
+		return "", 0, "", errInstallationUsage
 	}
 	policy, err := config.ParseApplicationConfigurationPolicy(mode, configuredEpoch)
 	if err != nil || mode != requiredMode || policy.Epoch() != epoch {
-		return "", 0, errInstallationPolicy
+		return "", 0, "", errInstallationPolicy
 	}
-	return operation, epoch, nil
+	return operation, epoch, expected, nil
 }
 
 func runInstallationCommand(ctx context.Context, args []string, output io.Writer) error {
-	operation, epoch, err := parseInstallationCommand(args, os.Getenv("COYOTE_APPLICATION_CONFIG_MODE"), os.Getenv("COYOTE_APPLICATION_CONFIG_EPOCH"))
+	operation, epoch, expected, err := parseInstallationCommand(args, os.Getenv("COYOTE_APPLICATION_CONFIG_MODE"), os.Getenv("COYOTE_APPLICATION_CONFIG_EPOCH"))
 	if err != nil {
 		return err
 	}
+	cfg := config.Load()
+	if operation == domain.AuditInstallationArm && auth.ParseMode(cfg.AuthMode) != auth.ModeOIDC {
+		return errInstallationPolicy
+	}
 	var identity domain.LocalRecoveryDescriptorIdentity
-	if operation == domain.AuditInstallationCommission || operation == domain.AuditInstallationAdopt {
+	if operation == domain.AuditInstallationArm || operation == domain.AuditInstallationCommission || operation == domain.AuditInstallationAdopt {
 		descriptor, descriptorErr := config.LoadMountedLocalAuthRecovery()
 		if descriptorErr != nil {
 			return errInstallationDescriptor
@@ -68,7 +87,6 @@ func runInstallationCommand(ctx context.Context, args []string, output io.Writer
 		identity = domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID,
 			Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
 	}
-	cfg := config.Load()
 	dsn, err := cfg.DatabaseURL()
 	if err != nil {
 		return errInstallationDatabase
@@ -92,7 +110,12 @@ func runInstallationCommand(ctx context.Context, args []string, output io.Writer
 		if idErr != nil {
 			return errors.New("could not generate an installation audit request ID")
 		}
-		state, err = repo.Record(ctx, operation, epoch, identity, domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: requestID.String()})
+		actor := domain.AuditActor{Origin: domain.AuditOriginSystem, RequestID: requestID.String()}
+		if operation == domain.AuditInstallationArm {
+			state, err = repo.Arm(ctx, epoch, expected, identity, actor)
+		} else {
+			state, err = repo.Record(ctx, operation, epoch, identity, actor)
+		}
 	}
 	switch {
 	case errors.Is(err, domain.ErrLocalRecoveryState):
@@ -128,6 +151,15 @@ func writeInstallationStatus(output io.Writer, state postgres.InstallationLifecy
 			return err
 		}
 	}
-	_, err := fmt.Fprintln(output, "Lifecycle records do not control running replicas.")
+	if state.ArmedEpoch != nil {
+		_, err := fmt.Fprintf(output, "Accepted intent: %s\nEnforcement: armed (epoch %d)\n", state.Intent, *state.ArmedEpoch)
+		return err
+	}
+	if state.Epoch > 0 {
+		if _, err := fmt.Fprintf(output, "Accepted intent: %s\n", state.Intent); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintln(output, "Enforcement: unarmed. Lifecycle records do not control running replicas.")
 	return err
 }

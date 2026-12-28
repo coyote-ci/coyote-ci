@@ -29,7 +29,7 @@ import (
 
 func localRecoveryTestDB(t *testing.T) (*sql.DB, *sql.DB, context.Context) {
 	t.Helper()
-	return authCatalogTestDB(t, "00076")
+	return authCatalogTestDB(t, "00081")
 }
 
 func authCatalogTestDB(t *testing.T, migration string) (*sql.DB, *sql.DB, context.Context) {

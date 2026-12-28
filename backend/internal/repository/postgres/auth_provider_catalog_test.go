@@ -37,7 +37,7 @@ func (repo *AuthProviderCatalogRepository) publishForTest(ctx context.Context, p
 
 func newCatalogDBFixture(t *testing.T) catalogDBFixture {
 	t.Helper()
-	return newCatalogDBFixtureAt(t, "00076")
+	return newCatalogDBFixtureAt(t, "00081")
 }
 
 func newCatalogDBFixtureAt(t *testing.T, version string) catalogDBFixture {
@@ -242,7 +242,7 @@ func catalogOperationAfterRecoveryTransition(t *testing.T, fixture catalogDBFixt
 }
 
 func TestInstallationCatalogAdmissionTransitionPostgres(t *testing.T) {
-	fixture := newCatalogDBFixtureAt(t, "00080")
+	fixture := newCatalogDBFixtureAt(t, "00081")
 	ctx := managedInstallationAuthContext(fixture.ctx, 1, domain.InstallationIntentNormal)
 	installationExec(t, fixture.db, ctx, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (1,'normal',now())`)
 	prepared := fixture.prepare(t, "initial")

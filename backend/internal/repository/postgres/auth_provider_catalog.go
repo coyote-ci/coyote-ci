@@ -75,7 +75,7 @@ func (repo *AuthProviderCatalogRepository) publish(ctx context.Context, prepared
 		settings, prepared.HistoricalRevision, prepared.Credentials, prepared.PreparedAt,
 		func(tx *sql.Tx) error {
 			if guard == nil {
-				return lockAuthProviderCatalog(ctx, tx, false)
+				return nativeCatalogFenceError(fenceLegacyNativeAuth(ctx, tx, false))
 			}
 			return lockNativeAuthProviderCatalog(ctx, tx, guard.Policy, false)
 		},
@@ -263,7 +263,7 @@ func (repo *AuthProviderCatalogRepository) fence(ctx context.Context, tx *sql.Tx
 func lockNativeAuthProviderCatalog(ctx context.Context, tx *sql.Tx, policy domain.AuthProviderRevisionPolicy, shared bool) error {
 	lifecycle, managed := domain.NativeAuthLifecycleFromContext(ctx)
 	if !managed {
-		return lockAuthProviderCatalog(ctx, tx, shared)
+		return nativeCatalogFenceError(fenceLegacyNativeAuth(ctx, tx, shared))
 	}
 	if lifecycle.Policy.Epoch != policy.Epoch {
 		return domain.ErrApplicationConfigurationConflict
@@ -272,7 +272,10 @@ func lockNativeAuthProviderCatalog(ctx context.Context, tx *sql.Tx, policy domai
 	if !policy.Application {
 		intent = domain.InstallationIntentRecovery
 	}
-	err := fenceNativeAuth(ctx, tx, intent, shared)
+	return nativeCatalogFenceError(fenceNativeAuth(ctx, tx, intent, shared))
+}
+
+func nativeCatalogFenceError(err error) error {
 	if errors.Is(err, ErrInstallationConflict) {
 		return domain.ErrApplicationConfigurationConflict
 	}

@@ -7,7 +7,6 @@ import (
 	nethttp "net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	coyotemcp "github.com/coyote-ci/coyote-ci/backend/internal/mcp"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	platformdb "github.com/coyote-ci/coyote-ci/backend/internal/platform/db"
-	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 func TestValidateAuthMode(t *testing.T) {
@@ -44,7 +42,7 @@ func TestValidateAuthMode(t *testing.T) {
 
 func TestRunRejectsDisabledAuthBeforeOpeningDatabase(t *testing.T) {
 	openCalled := false
-	runErr := run(context.Background(), config.Config{AuthMode: string(auth.ModeDisabled)}, testMCPConfig(), nil, func(string, platformdb.PoolConfig) (*sql.DB, error) {
+	runErr := run(context.Background(), config.Config{AuthMode: string(auth.ModeDisabled)}, testMCPConfig(), func(string, platformdb.PoolConfig) (*sql.DB, error) {
 		openCalled = true
 		return nil, nil
 	}, func(*nethttp.Server) error {
@@ -62,7 +60,7 @@ func TestRunReportsDatabaseConfigurationFailure(t *testing.T) {
 	runErr := run(context.Background(), config.Config{
 		AuthMode:        string(auth.ModeOIDC),
 		DatabaseURLFile: "/does/not/exist",
-	}, testMCPConfig(), nil, func(string, platformdb.PoolConfig) (*sql.DB, error) {
+	}, testMCPConfig(), func(string, platformdb.PoolConfig) (*sql.DB, error) {
 		t.Fatal("database opener should not be called")
 		return nil, nil
 	}, func(*nethttp.Server) error {
@@ -78,9 +76,11 @@ func TestRunWiresHealthServerAndShutsDown(t *testing.T) {
 	if mockErr != nil {
 		t.Fatalf("new mock database: %v", mockErr)
 	}
+	mock.ExpectQuery("SELECT accepted_epoch, accepted_intent, completed_at, armed_epoch FROM installation_lifecycle").
+		WillReturnRows(sqlmock.NewRows([]string{"accepted_epoch", "accepted_intent", "completed_at", "armed_epoch"}))
 	mock.ExpectClose()
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
 
 	appConfig := config.Config{
 		AuthMode:          string(auth.ModeOIDC),
@@ -90,7 +90,7 @@ func TestRunWiresHealthServerAndShutsDown(t *testing.T) {
 		DBConnMaxLifetime: time.Minute,
 		DBConnMaxIdleTime: time.Minute,
 	}
-	runErr := run(ctx, appConfig, testMCPConfig(), nil, func(databaseURL string, pool platformdb.PoolConfig) (*sql.DB, error) {
+	runErr := run(ctx, appConfig, testMCPConfig(), func(databaseURL string, pool platformdb.PoolConfig) (*sql.DB, error) {
 		if databaseURL != appConfig.DatabaseURLValue {
 			t.Fatalf("database URL=%q", databaseURL)
 		}
@@ -120,7 +120,7 @@ func TestRunReturnsDatabaseOpenFailure(t *testing.T) {
 	runErr := run(context.Background(), config.Config{
 		AuthMode:         string(auth.ModeOIDC),
 		DatabaseURLValue: "postgres://coyote:secret@db/coyote_ci?sslmode=disable",
-	}, testMCPConfig(), nil, func(string, platformdb.PoolConfig) (*sql.DB, error) {
+	}, testMCPConfig(), func(string, platformdb.PoolConfig) (*sql.DB, error) {
 		return nil, wantErr
 	}, func(*nethttp.Server) error {
 		return nil
@@ -131,51 +131,62 @@ func TestRunReturnsDatabaseOpenFailure(t *testing.T) {
 }
 
 func TestInstallationMCPAccess(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	mock.ExpectClose()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	var installed atomic.Bool
-	completedAt := time.Now()
-	completion := service.NewInstallationCompletion(func(context.Context) (*time.Time, error) {
-		if installed.Load() {
-			return &completedAt, nil
-		}
-		return nil, nil
-	})
-	cfg := config.Config{AuthMode: string(auth.ModeOIDC), DatabaseURLValue: "postgres://fixture@db/coyote_ci?sslmode=disable"}
-	runErr := run(ctx, cfg, testMCPConfig(), completion, func(string, platformdb.PoolConfig) (*sql.DB, error) {
-		return db, nil
-	}, func(server *nethttp.Server) error {
-		check := func(method, path, bearer string, want int) {
-			t.Helper()
-			req := httptest.NewRequest(method, path, nil)
-			if bearer != "" {
-				req.Header.Set("Authorization", "Bearer "+bearer)
+	for _, scenario := range []struct {
+		name, authMode, intent, wantError string
+		completed                         any
+		wantStatus                        int
+	}{
+		{name: "commissioned", authMode: "oidc", intent: "normal", wantStatus: nethttp.StatusServiceUnavailable},
+		{name: "recovering", authMode: "oidc", intent: "recovery", completed: time.Now(), wantStatus: nethttp.StatusUnauthorized},
+		{name: "disabled", authMode: "disabled", intent: "normal", wantError: "requires authentication"},
+		{name: "unreadable", authMode: "oidc", wantError: "could not read installation lifecycle"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
 			}
-			response := httptest.NewRecorder()
-			server.Handler.ServeHTTP(response, req)
-			if response.Code != want {
-				t.Errorf("%s %s: got %d, want %d", method, path, response.Code, want)
+			const lifecycleQuery = "SELECT accepted_epoch, accepted_intent, completed_at, armed_epoch FROM installation_lifecycle"
+			row := func() *sqlmock.Rows {
+				return sqlmock.NewRows([]string{"accepted_epoch", "accepted_intent", "completed_at", "armed_epoch"}).AddRow(int64(7), scenario.intent, scenario.completed, int64(7))
 			}
-		}
-		check("GET", coyotemcp.HealthPath, "", nethttp.StatusOK)
-		check("POST", coyotemcp.Path, "fixture", nethttp.StatusServiceUnavailable)
-		installed.Store(true)
-		if !completion.Check(ctx) {
-			t.Fatal("could not confirm fixture completion")
-		}
-		check("POST", coyotemcp.Path, "", nethttp.StatusUnauthorized)
-		return nethttp.ErrServerClosed
-	})
-	if runErr != nil {
-		t.Fatal(runErr)
-	}
-	if expectationsErr := mock.ExpectationsWereMet(); expectationsErr != nil {
-		t.Fatal(expectationsErr)
+			if scenario.intent == "" {
+				mock.ExpectQuery(lifecycleQuery).WillReturnError(errors.New("unavailable"))
+			} else {
+				mock.ExpectQuery(lifecycleQuery).WillReturnRows(row())
+			}
+			if scenario.wantError == "" {
+				mock.ExpectQuery(lifecycleQuery).WillReturnRows(row())
+			}
+			mock.ExpectClose()
+			cfg := config.Config{AuthMode: scenario.authMode, DatabaseURLValue: "postgres://fixture@db/coyote_ci?sslmode=disable"}
+			mcpConfig := testMCPConfig()
+			mcpConfig.AllowDisabledAuth = true
+			runErr := run(t.Context(), cfg, mcpConfig, func(string, platformdb.PoolConfig) (*sql.DB, error) {
+				return db, nil
+			}, func(server *nethttp.Server) error {
+				if scenario.wantError != "" {
+					t.Fatal("started without acceptable lifecycle authority")
+				}
+				for _, check := range []struct {
+					method, path string
+					status       int
+				}{{"GET", coyotemcp.HealthPath, nethttp.StatusOK}, {"POST", coyotemcp.Path, scenario.wantStatus}} {
+					response := httptest.NewRecorder()
+					server.Handler.ServeHTTP(response, httptest.NewRequest(check.method, check.path, nil))
+					if response.Code != check.status {
+						t.Errorf("%s %s: got %d, want %d", check.method, check.path, response.Code, check.status)
+					}
+				}
+				return nethttp.ErrServerClosed
+			})
+			if scenario.wantError == "" && runErr != nil || scenario.wantError != "" && (runErr == nil || !strings.Contains(runErr.Error(), scenario.wantError)) {
+				t.Fatalf("startup: %v", runErr)
+			}
+			if expectationsErr := mock.ExpectationsWereMet(); expectationsErr != nil {
+				t.Fatal(expectationsErr)
+			}
+		})
 	}
 }
 

@@ -14,7 +14,7 @@ import (
 
 func (r *UserRepository) PinOIDCRegistration(ctx context.Context, pin domain.OIDCRegistrationPin) error {
 	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
-		if lockErr := lockAuthProviderCatalog(ctx, tx, false); lockErr != nil {
+		if lockErr := fenceLegacyNativeAuth(ctx, tx, false); lockErr != nil {
 			return struct{}{}, lockErr
 		}
 		return struct{}{}, pinOIDCRegistration(ctx, tx, pin)

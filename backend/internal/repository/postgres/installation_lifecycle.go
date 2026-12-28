@@ -21,6 +21,11 @@ type InstallationLifecycle struct {
 	Epoch       int64
 	Intent      string
 	CompletedAt *time.Time
+	ArmedEpoch  *int64
+}
+
+func (state InstallationLifecycle) Record() domain.InstallationLifecycle {
+	return domain.InstallationLifecycle{Epoch: state.Epoch, Intent: domain.InstallationIntent(state.Intent), CompletedAt: state.CompletedAt, ArmedEpoch: state.ArmedEpoch}
 }
 
 type InstallationLifecycleRepository struct {
@@ -32,11 +37,12 @@ func NewInstallationLifecycleRepository(db *sql.DB, derivePins func(domain.AuthP
 	return &InstallationLifecycleRepository{db: db, derivePins: derivePins}
 }
 
-const selectInstallationLifecycle = `SELECT accepted_epoch, accepted_intent, completed_at FROM installation_lifecycle WHERE singleton`
+const installationLifecycleColumns = `accepted_epoch, accepted_intent, completed_at, armed_epoch`
+const selectInstallationLifecycle = `SELECT ` + installationLifecycleColumns + ` FROM installation_lifecycle WHERE singleton`
 
 func readInstallationLifecycle(row rowScanner) (InstallationLifecycle, error) {
 	var state InstallationLifecycle
-	err := row.Scan(&state.Epoch, &state.Intent, &state.CompletedAt)
+	err := row.Scan(&state.Epoch, &state.Intent, &state.CompletedAt, &state.ArmedEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return InstallationLifecycle{}, nil
 	}
@@ -45,6 +51,11 @@ func readInstallationLifecycle(row rowScanner) (InstallationLifecycle, error) {
 
 func (repo *InstallationLifecycleRepository) Status(ctx context.Context) (InstallationLifecycle, error) {
 	return readInstallationLifecycle(repo.db.QueryRowContext(ctx, selectInstallationLifecycle))
+}
+
+func (repo *InstallationLifecycleRepository) RuntimeStatus(ctx context.Context) (domain.InstallationLifecycle, error) {
+	state, err := repo.Status(ctx)
+	return state.Record(), err
 }
 
 // FenceInstallationLifecycle must precede catalog, administrator, and other row locks in the caller's transaction.
@@ -59,24 +70,36 @@ func fenceInstallationLifecycle(ctx context.Context, tx *sql.Tx, policy domain.I
 	default:
 		return ErrInstallationConflict
 	}
-	var isolation string
-	if err := tx.QueryRowContext(ctx, `SHOW transaction_isolation`).Scan(&isolation); err != nil {
-		return err
-	}
-	if isolation != "read committed" {
-		return ErrInstallationConflict
-	}
-	if err := lockAuthProviderCatalog(ctx, tx, shared); err != nil {
-		return err
-	}
-	record, err := readInstallationLifecycle(tx.QueryRowContext(ctx, selectInstallationLifecycle))
+	record, err := lockedInstallationLifecycle(ctx, tx, shared)
 	if err != nil {
 		return err
 	}
-	state := domain.ResolveInstallationLifecycle(policy, domain.InstallationLifecycle{
-		Epoch: record.Epoch, Intent: domain.InstallationIntent(record.Intent), CompletedAt: record.CompletedAt,
-	}, nil)
-	if state != required {
+	if domain.ResolveInstallationLifecycle(policy, record.Record(), nil) != required {
+		return ErrInstallationConflict
+	}
+	return nil
+}
+
+func lockedInstallationLifecycle(ctx context.Context, tx *sql.Tx, shared bool) (InstallationLifecycle, error) {
+	var isolation string
+	if err := tx.QueryRowContext(ctx, `SHOW transaction_isolation`).Scan(&isolation); err != nil {
+		return InstallationLifecycle{}, err
+	}
+	if isolation != "read committed" {
+		return InstallationLifecycle{}, ErrInstallationConflict
+	}
+	if err := lockAuthProviderCatalog(ctx, tx, shared); err != nil {
+		return InstallationLifecycle{}, err
+	}
+	return readInstallationLifecycle(tx.QueryRowContext(ctx, selectInstallationLifecycle))
+}
+
+func fenceLegacyNativeAuth(ctx context.Context, tx *sql.Tx, shared bool) error {
+	record, err := lockedInstallationLifecycle(ctx, tx, shared)
+	if err != nil {
+		return err
+	}
+	if _, managed := domain.NativeAuthLifecycleFromContext(ctx); managed || record.ArmedEpoch != nil {
 		return ErrInstallationConflict
 	}
 	return nil
@@ -85,7 +108,7 @@ func fenceInstallationLifecycle(ctx context.Context, tx *sql.Tx, policy domain.I
 func fenceNativeAuth(ctx context.Context, tx *sql.Tx, intent domain.InstallationIntent, shared bool) error {
 	lifecycle, managed := domain.NativeAuthLifecycleFromContext(ctx)
 	if !managed {
-		return nil
+		return fenceLegacyNativeAuth(ctx, tx, shared)
 	}
 	if !lifecycle.Allows(intent) {
 		return ErrInstallationConflict
@@ -107,9 +130,6 @@ type nativeAuthWriter interface {
 }
 
 func nativeAuthWrite[Result any](ctx context.Context, db *sql.DB, intent domain.InstallationIntent, write func(nativeAuthWriter) (Result, error)) (Result, error) {
-	if _, managed := domain.NativeAuthLifecycleFromContext(ctx); !managed {
-		return write(db)
-	}
 	return auditTransaction(ctx, db, func(tx *sql.Tx) (Result, error) {
 		if err := fenceNativeAuth(ctx, tx, intent, true); err != nil {
 			var zero Result
@@ -165,7 +185,7 @@ func (repo *InstallationLifecycleRepository) Record(ctx context.Context, operati
 				return InstallationLifecycle{}, domain.ErrLocalRecoveryState
 			}
 			if operation == domain.AuditInstallationCommission {
-				err = checkInstallationFreshness(ctx, tx, descriptor.AdministratorID.String())
+				err = checkInstallationFreshness(ctx, tx, descriptor.AdministratorID.String(), 0)
 			} else {
 				err = checkInstallationAdministrator(ctx, tx, pins)
 			}
@@ -176,11 +196,11 @@ func (repo *InstallationLifecycleRepository) Record(ctx context.Context, operati
 		var recorded InstallationLifecycle
 		if intent == "normal" {
 			recorded, err = readInstallationLifecycle(tx.QueryRowContext(ctx, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at)
-				VALUES ($1, 'normal', CASE WHEN $2 THEN clock_timestamp() END) RETURNING accepted_epoch, accepted_intent, completed_at`,
+				VALUES ($1, 'normal', CASE WHEN $2 THEN clock_timestamp() END) RETURNING `+installationLifecycleColumns,
 				epoch, operation == domain.AuditInstallationAdopt))
 		} else {
 			recorded, err = readInstallationLifecycle(tx.QueryRowContext(ctx, `UPDATE installation_lifecycle
-				SET accepted_epoch=$1, accepted_intent='recovery' WHERE singleton RETURNING accepted_epoch, accepted_intent, completed_at`, epoch))
+				SET accepted_epoch=$1, accepted_intent='recovery' WHERE singleton RETURNING `+installationLifecycleColumns, epoch))
 		}
 		if err != nil {
 			return InstallationLifecycle{}, err
@@ -191,7 +211,69 @@ func (repo *InstallationLifecycleRepository) Record(ctx context.Context, operati
 	})
 }
 
-func checkInstallationFreshness(ctx context.Context, tx *sql.Tx, recoveryID string) error {
+func (repo *InstallationLifecycleRepository) Arm(ctx context.Context, epoch int64, expected domain.InstallationLifecycleState,
+	descriptor domain.LocalRecoveryDescriptorIdentity, actor domain.AuditActor) (InstallationLifecycle, error) {
+	return auditTransaction(ctx, repo.db, func(tx *sql.Tx) (InstallationLifecycle, error) {
+		if lockErr := lockAuthProviderCatalog(ctx, tx, false); lockErr != nil {
+			return InstallationLifecycle{}, lockErr
+		}
+		current, err := readInstallationLifecycle(tx.QueryRowContext(ctx, selectInstallationLifecycle+` FOR UPDATE`))
+		if err != nil {
+			return InstallationLifecycle{}, err
+		}
+		intent := domain.InstallationIntentNormal
+		switch expected {
+		case domain.InstallationCommissioned, domain.InstallationInitialized:
+		case domain.InstallationRecovering:
+			intent = domain.InstallationIntentRecovery
+		default:
+			return InstallationLifecycle{}, ErrInstallationConflict
+		}
+		policy := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: epoch, Intent: intent}
+		if domain.ResolveInstallationLifecycle(policy, current.Record(), nil) != expected {
+			return InstallationLifecycle{}, ErrInstallationConflict
+		}
+		if current.ArmedEpoch != nil {
+			if *current.ArmedEpoch == epoch {
+				return current, nil
+			}
+			return InstallationLifecycle{}, ErrInstallationConflict
+		}
+		var pins []domain.OIDCRegistrationPin
+		if expected == domain.InstallationInitialized {
+			pins, err = repo.readInstallationCatalogPins(ctx, tx, epoch)
+			if err != nil {
+				return InstallationLifecycle{}, err
+			}
+		}
+		if lockErr := lockHumanAdministratorSet(ctx, tx); lockErr != nil {
+			return InstallationLifecycle{}, lockErr
+		}
+		recovery, readErr := scanLocalRecovery(tx.QueryRowContext(ctx, selectLocalRecovery))
+		if readErr != nil || recovery.LocalRecoveryDescriptorIdentity != descriptor {
+			return InstallationLifecycle{}, domain.ErrLocalRecoveryState
+		}
+		switch expected {
+		case domain.InstallationCommissioned:
+			err = checkInstallationFreshness(ctx, tx, descriptor.AdministratorID.String(), epoch)
+		case domain.InstallationInitialized:
+			err = checkInstallationAdministrator(ctx, tx, pins)
+		}
+		if err != nil {
+			return InstallationLifecycle{}, err
+		}
+		armed, err := readInstallationLifecycle(tx.QueryRowContext(ctx, `UPDATE installation_lifecycle
+			SET armed_epoch = $1 WHERE singleton RETURNING `+installationLifecycleColumns, epoch))
+		if err != nil {
+			return InstallationLifecycle{}, err
+		}
+		event := domain.NewAuditEvent(actor, domain.AuditTarget{Kind: domain.AuditTargetInstallation, ID: domain.InstallationAuditID}, domain.AuditInstallationArm, time.Now().UTC())
+		event.Metadata = domain.InstallationAuditMetadata{Epoch: epoch, Intent: string(intent)}
+		return armed, appendAuditEvent(ctx, tx, event)
+	})
+}
+
+func checkInstallationFreshness(ctx context.Context, tx *sql.Tx, recoveryID string, commissionEpoch int64) error {
 	var used bool
 	err := tx.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT FROM principals WHERE id <> $1::uuid) OR
@@ -202,9 +284,10 @@ func checkInstallationFreshness(ctx context.Context, tx *sql.Tx, recoveryID stri
 		EXISTS (SELECT FROM projects WHERE id <> '00000000-0000-0000-0000-000000000001'::uuid
 			OR slug <> 'default' OR name <> 'Default Project' OR updated_at <> created_at
 			OR description IS DISTINCT FROM 'Compatibility project for jobs created before project assignment existed.') OR
-		EXISTS (SELECT FROM audit_events WHERE NOT (target_kind = 'principal' AND target_id = $1::uuid
-			AND operation IN ('local_auth_recovery.initialize', 'local_auth_recovery.apply_generation', 'local_auth_recovery.login')))`,
-		recoveryID, domain.AuthProviderCatalogKey).Scan(&used)
+		EXISTS (SELECT FROM audit_events WHERE NOT ((target_kind = 'principal' AND target_id = $1::uuid
+			AND operation IN ('local_auth_recovery.initialize', 'local_auth_recovery.apply_generation', 'local_auth_recovery.login'))
+			OR (target_kind = 'installation' AND operation = 'installation.commission' AND metadata = jsonb_build_object('epoch', $3::bigint, 'intent', 'normal'))))`,
+		recoveryID, domain.AuthProviderCatalogKey, commissionEpoch).Scan(&used)
 	if err != nil {
 		return err
 	}

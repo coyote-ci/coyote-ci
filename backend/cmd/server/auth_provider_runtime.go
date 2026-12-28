@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
@@ -19,6 +21,7 @@ import (
 type catalogValues = service.ApplicationConfigurationValues[domain.AuthProviderCatalog]
 
 type nativeAuthentication struct {
+	descriptor          domain.LocalRecoveryDescriptorIdentity
 	recovery            *service.LocalAuthRecovery
 	disableOrdinaryOIDC bool
 	login               *auth.OIDCLoginFlow
@@ -32,9 +35,7 @@ func managedNativeAuthResolver(db *sql.DB, policy domain.InstallationLifecyclePo
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		record, err := lifecycle.Status(readCtx)
-		state := domain.ResolveInstallationLifecycle(policy, domain.InstallationLifecycle{
-			Epoch: record.Epoch, Intent: domain.InstallationIntent(record.Intent), CompletedAt: record.CompletedAt,
-		}, err)
+		state := domain.ResolveInstallationLifecycle(policy, record.Record(), err)
 		if state == domain.InstallationRecovering && (descriptor == nil || recovery.ValidateDescriptor(readCtx, *descriptor) != nil) {
 			state = domain.InstallationBlocked
 		}
@@ -48,17 +49,12 @@ func configureNativeAuthentication(ctx context.Context, cfg config.Config, db *s
 	if err != nil {
 		return nativeAuthentication{}, err
 	}
-	descriptor, err := config.LoadMountedLocalAuthRecovery()
+	recoveryRepo := postgres.NewLocalAuthRecoveryRepository(db)
+	descriptor, identity, err := acceptedRecoveryDescriptor(ctx, recoveryRepo)
 	if err != nil {
 		return nativeAuthentication{}, err
 	}
-	recoveryRepo := postgres.NewLocalAuthRecoveryRepository(db)
-	identity := domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID,
-		Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
-	if validateErr := recoveryRepo.ValidateDescriptor(ctx, identity); validateErr != nil {
-		return nativeAuthentication{}, errors.New("local authentication recovery is not initialized or does not match the mounted descriptor; verify migrations for this release and the accepted descriptor generation")
-	}
-	configured := nativeAuthentication{disableOrdinaryOIDC: !policy.AllowsApplication()}
+	configured := nativeAuthentication{descriptor: identity, disableOrdinaryOIDC: !policy.AllowsApplication()}
 	if policy.AllowsLocalRecovery() {
 		configured.recovery = service.NewLocalAuthRecovery(recoveryRepo, descriptor, auth.VerifyRecoveryPassword)
 	}
@@ -68,6 +64,53 @@ func configureNativeAuthentication(ctx context.Context, cfg config.Config, db *s
 	configured.login, configured.providers = configureAuthProviderRuntime(cfg, policy, users, userService, attempts,
 		postgres.NewAuthProviderCatalogRepository(db, users))
 	return configured, nil
+}
+
+func acceptedRecoveryDescriptor(ctx context.Context, recoveryRepo *postgres.LocalAuthRecoveryRepository) (config.LocalAuthRecovery, domain.LocalRecoveryDescriptorIdentity, error) {
+	descriptor, err := config.LoadMountedLocalAuthRecovery()
+	if err != nil {
+		return config.LocalAuthRecovery{}, domain.LocalRecoveryDescriptorIdentity{}, err
+	}
+	identity := domain.LocalRecoveryDescriptorIdentity{AdministratorID: descriptor.AdministratorID,
+		Generation: descriptor.Generation, Fingerprint: descriptor.Fingerprint()}
+	if validateErr := recoveryRepo.ValidateDescriptor(ctx, identity); validateErr != nil {
+		return config.LocalAuthRecovery{}, domain.LocalRecoveryDescriptorIdentity{}, errors.New("local authentication recovery is not initialized or does not match the mounted descriptor; verify migrations for this release and the accepted descriptor generation")
+	}
+	return descriptor, identity, nil
+}
+
+func validateArmedNativeStartup(ctx context.Context, cfg config.Config, db *sql.DB) error {
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, _, descriptorErr := acceptedRecoveryDescriptor(readCtx, postgres.NewLocalAuthRecoveryRepository(db)); descriptorErr != nil {
+		return descriptorErr
+	}
+	secret, err := cfg.SessionSecretValue()
+	if err != nil {
+		return fmt.Errorf("failed to resolve session secret: %w", err)
+	}
+	sessions, err := configureNativeSessions(cfg, secret)
+	if err != nil {
+		return err
+	}
+	if _, originErr := handler.NewLocalAuthRecoveryHandler(nil, sessions, cfg.PublicURL); originErr != nil {
+		return errors.New("native authentication requires a canonical HTTPS public origin")
+	}
+	return nil
+}
+
+func configureNativeSessions(cfg config.Config, secret string) (*auth.CookieSessionManager, error) {
+	sameSite, err := auth.ParseSameSite(cfg.SessionCookieSameSite)
+	if err != nil {
+		return nil, fmt.Errorf("invalid session cookie same-site setting: %w", err)
+	}
+	sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{
+		Secret: secret, CookieName: cfg.SessionCookieName, Secure: true, SameSite: sameSite,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to configure sessions: %w", err)
+	}
+	return sessions, nil
 }
 
 func configureAuthProviderRuntime(cfg config.Config, policy config.ApplicationConfigurationPolicy, users *postgres.UserRepository,

@@ -2914,6 +2914,7 @@ definitions:
     - installation.commission
     - installation.adopt
     - installation.accept_recovery
+    - installation.arm
     - service_account.create
     - service_account.update
     - service_account.grant
@@ -2986,6 +2987,7 @@ definitions:
     - AuditInstallationCommission
     - AuditInstallationAdopt
     - AuditInstallationAcceptRecovery
+    - AuditInstallationArm
     - AuditServiceAccountCreate
     - AuditServiceAccountUpdate
     - AuditServiceAccountGrant

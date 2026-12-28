@@ -16,6 +16,7 @@ type InstallationLifecycle struct {
 	Epoch       int64
 	Intent      InstallationIntent
 	CompletedAt *time.Time
+	ArmedEpoch  *int64
 }
 
 type InstallationLifecycleMode string
@@ -80,8 +81,7 @@ func WithNativeAuthLifecycle(ctx context.Context, lifecycle NativeAuthLifecycle)
 	return context.WithValue(ctx, nativeAuthLifecycleKey{}, lifecycle)
 }
 
-// Absence denotes legacy only while managed mode is unavailable to deployed processes.
-// Before arming, managed entry points must reject missing authority instead of falling back to legacy.
+// Repository transactions must verify that the installation is unarmed before using legacy authority.
 func NativeAuthLifecycleFromContext(ctx context.Context) (NativeAuthLifecycle, bool) {
 	lifecycle, ok := ctx.Value(nativeAuthLifecycleKey{}).(NativeAuthLifecycle)
 	return lifecycle, ok

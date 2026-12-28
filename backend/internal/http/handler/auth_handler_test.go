@@ -107,6 +107,24 @@ func TestAuthHandler_CallbackTenantAdmissionAndEstablishedBinding(t *testing.T) 
 }
 
 func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		name := "legacy"
+		if managed {
+			name = "managed"
+		}
+		t.Run(name, func(t *testing.T) { testCallbackCreatesSessionForPreauthorizedUser(t, managed) })
+	}
+}
+
+func testCallbackCreatesSessionForPreauthorizedUser(t *testing.T, managed bool) {
+	t.Helper()
+	ctx := t.Context()
+	lifecycle := service.NativeAuthLifecycle{Policy: domain.InstallationLifecyclePolicy{
+		Mode: domain.InstallationLifecycleManaged, Epoch: 7, Intent: domain.InstallationIntentNormal,
+	}, State: domain.InstallationInitialized}
+	if managed {
+		ctx = service.WithNativeAuthLifecycle(ctx, lifecycle)
+	}
 	repo, approval := callbackUserRepository(t)
 	userService := callbackUsers(callbackSnapshotRepository{UserRepository: repo})
 	sessions := newTestSessionManager(t)
@@ -127,7 +145,7 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 		t.Fatalf("expected login redirect, got %d", loginRes.Code)
 	}
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
+	callbackReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/auth/callback/google?state="+fakeOIDC.lastState+"&code=code", nil)
 	for _, cookie := range loginRes.Result().Cookies() {
 		callbackReq.AddCookie(cookie)
 	}
@@ -151,7 +169,7 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 		t.Fatalf("expected preauthorized user display name update, got %+v", users[0])
 	}
 
-	sessionReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	sessionReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	for _, cookie := range callbackRes.Result().Cookies() {
 		sessionReq.AddCookie(cookie)
 	}
@@ -162,6 +180,12 @@ func TestAuthHandler_CallbackCreatesSessionForPreauthorizedUser(t *testing.T) {
 	}
 	if userID != created.ID || session.Generation != 7 {
 		t.Fatalf("expected committed identity snapshot for %q, got %+v", created.ID, session)
+	}
+	if managed {
+		lifecycle.Policy.Epoch++
+		if _, staleErr := sessions.Session(sessionReq.WithContext(service.WithNativeAuthLifecycle(t.Context(), lifecycle))); staleErr == nil {
+			t.Fatal("callback session accepted under a newer lifecycle")
+		}
 	}
 }
 

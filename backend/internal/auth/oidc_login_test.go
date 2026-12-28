@@ -13,9 +13,57 @@ import (
 	"testing/synctest"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 )
+
+func TestInstallationManagedOAuthCorrelation(t *testing.T) {
+	const origin = "https://ci.example"
+	const callback = "/auth/callback/github"
+	store := &testOIDCLoginStore{requests: make(map[domain.OIDCLoginCorrelation]domain.OIDCLoginSecrets)}
+	settings := domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{
+		{ID: "github", Label: "GitHub", Kind: "github", ClientID: "client"},
+	}}
+	configs, registrations, err := CatalogOIDCProviders(settings, map[string][]byte{domain.AuthProviderCredentialSlot("github"): []byte("fixture")}, origin, OIDCOutboundPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := [32]byte{42}
+	flow := NewCatalogOIDCLoginFlow(configs, registrations, revision, store, OIDCOutboundPolicy{})
+	flow.providers[0].build = func(context.Context) (loginProvider, error) {
+		return testLoginProvider{authorize: func(string, string, string) string { return origin },
+			validate: func(url.Values) bool { return true },
+			exchange: func(context.Context, string, string, string) (ExternalIdentityEvidence, error) {
+				return ExternalIdentityEvidence{Issuer: githubIdentityNamespace, Subject: "42"}, nil
+			}}, nil
+	}
+	requestContext := func(epoch int64, intent domain.InstallationIntent) context.Context {
+		return service.WithNativeAuthLifecycle(t.Context(), service.NativeAuthLifecycle{Policy: domain.InstallationLifecyclePolicy{
+			Mode: domain.InstallationLifecycleManaged, Epoch: epoch, Intent: intent,
+		}, State: domain.InstallationInitialized})
+	}
+	ordinary := requestContext(7, domain.InstallationIntentNormal)
+	start, err := flow.Begin(ordinary, "/auth/login/github")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if service.OIDCBrowserDigest(ordinary, "ordinary", start.BrowserBinding) == service.OIDCBrowserDigest(ordinary, "verification", start.BrowserBinding) {
+		t.Fatal("OAuth purposes share a digest")
+	}
+	response := url.Values{"state": {start.State}, "code": {"fixture-code"}}
+	for _, ctx := range []context.Context{t.Context(), requestContext(8, domain.InstallationIntentNormal), requestContext(7, domain.InstallationIntentRecovery)} {
+		if _, _, callbackErr := flow.CompleteWithRevision(ctx, callback, start.BrowserBinding, response); !errors.Is(callbackErr, ErrOIDCInvalidCallback) {
+			t.Fatalf("foreign lifecycle consumed ordinary attempt: %v", callbackErr)
+		}
+	}
+	if _, got, callbackErr := flow.CompleteWithRevision(ordinary, callback, start.BrowserBinding, response); callbackErr != nil || got != revision {
+		t.Fatalf("authorized callback revision=%x, err=%v", got, callbackErr)
+	}
+	if _, _, callbackErr := flow.CompleteWithRevision(ordinary, callback, start.BrowserBinding, response); !errors.Is(callbackErr, ErrOIDCInvalidCallback) {
+		t.Fatalf("replayed attempt: %v", callbackErr)
+	}
+}
 
 type testOIDCLoginStore struct {
 	mu       sync.Mutex

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 var ErrSessionNotFound = errors.New("session not found")
@@ -46,10 +48,29 @@ type CookieSessionManager struct {
 }
 
 type Session struct {
-	UserID             string `json:"user_id"`
-	ExpiresAt          int64  `json:"expires_at"`
-	Generation         int64  `json:"generation"`
-	RecoveryGeneration int64  `json:"local_recovery_generation,omitempty"`
+	UserID             string          `json:"user_id"`
+	ExpiresAt          int64           `json:"expires_at"`
+	Generation         int64           `json:"generation"`
+	RecoveryGeneration int64           `json:"local_recovery_generation,omitempty"`
+	Lifecycle          *managedSession `json:"installation_lifecycle,omitempty"`
+}
+
+type managedSession struct {
+	Version int                       `json:"version"`
+	Epoch   int64                     `json:"epoch"`
+	Intent  domain.InstallationIntent `json:"intent"`
+	Class   string                    `json:"class"`
+}
+
+func newManagedSession(ctx context.Context, intent domain.InstallationIntent, class string) (*managedSession, error) {
+	lifecycle, managed := service.NativeAuthLifecycleFromContext(ctx)
+	if !managed {
+		return nil, nil
+	}
+	if !lifecycle.Allows(intent) {
+		return nil, ErrSessionInvalid
+	}
+	return &managedSession{Version: 1, Epoch: lifecycle.Policy.Epoch, Intent: intent, Class: class}, nil
 }
 
 func NewCookieSessionManager(cfg CookieSessionConfig) (*CookieSessionManager, error) {
@@ -97,14 +118,23 @@ func ParseSameSite(value string) (http.SameSite, error) {
 }
 
 func (m *CookieSessionManager) CreateSession(w http.ResponseWriter, userID string, generation int64) error {
+	return m.CreateOIDCSession(context.Background(), w, userID, generation)
+}
+
+func (m *CookieSessionManager) CreateOIDCSession(ctx context.Context, w http.ResponseWriter, userID string, generation int64) error {
 	trimmedID := strings.TrimSpace(userID)
 	if trimmedID == "" || generation <= 0 {
 		return ErrSessionInvalid
+	}
+	lifecycle, err := newManagedSession(ctx, domain.InstallationIntentNormal, "ordinary")
+	if err != nil {
+		return err
 	}
 	value, encodeErr := m.encode(Session{
 		UserID:     trimmedID,
 		ExpiresAt:  m.now().UTC().Add(m.sessionTTL).Unix(),
 		Generation: generation,
+		Lifecycle:  lifecycle,
 	})
 	if encodeErr != nil {
 		return encodeErr
@@ -118,11 +148,19 @@ func (m *CookieSessionManager) ClearSession(w http.ResponseWriter) {
 }
 
 func (m *CookieSessionManager) CreateLocalRecoverySession(w http.ResponseWriter, identity domain.LocalRecoverySessionIdentity) error {
+	return m.CreateRecoverySession(context.Background(), w, identity)
+}
+
+func (m *CookieSessionManager) CreateRecoverySession(ctx context.Context, w http.ResponseWriter, identity domain.LocalRecoverySessionIdentity) error {
 	if strings.TrimSpace(identity.UserID) == "" || identity.AuthGeneration <= 0 || identity.CredentialGeneration <= 0 {
 		return ErrSessionInvalid
 	}
+	lifecycle, err := newManagedSession(ctx, domain.InstallationIntentRecovery, "recovery")
+	if err != nil {
+		return err
+	}
 	value, err := m.encode(Session{UserID: identity.UserID, ExpiresAt: m.now().Add(localRecoverySessionTTL).Unix(),
-		Generation: identity.AuthGeneration, RecoveryGeneration: identity.CredentialGeneration})
+		Generation: identity.AuthGeneration, RecoveryGeneration: identity.CredentialGeneration, Lifecycle: lifecycle})
 	if err != nil {
 		return err
 	}
@@ -142,6 +180,14 @@ func (m *CookieSessionManager) Session(r *http.Request) (Session, error) {
 		return Session{}, decodeErr
 	}
 	if strings.TrimSpace(payload.UserID) == "" || payload.Generation <= 0 || payload.RecoveryGeneration < 0 || payload.ExpiresAt <= m.now().UTC().Unix() {
+		return Session{}, ErrSessionInvalid
+	}
+	intent, class := domain.InstallationIntentNormal, "ordinary"
+	if payload.RecoveryGeneration > 0 {
+		intent, class = domain.InstallationIntentRecovery, "recovery"
+	}
+	expected, err := newManagedSession(r.Context(), intent, class)
+	if err != nil || (expected == nil) != (payload.Lifecycle == nil) || (expected != nil && *expected != *payload.Lifecycle) {
 		return Session{}, ErrSessionInvalid
 	}
 	return payload, nil

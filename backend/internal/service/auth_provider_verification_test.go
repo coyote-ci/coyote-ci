@@ -1,12 +1,60 @@
 package service
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/google/uuid"
 )
+
+type verificationCallbackFixture struct {
+	authProviderVerificationStore
+	id          uuid.UUID
+	correlation domain.OIDCLoginCorrelation
+}
+
+func (store verificationCallbackFixture) CheckVerificationAttempt(_ context.Context, id uuid.UUID, correlation domain.OIDCLoginCorrelation) error {
+	if id != store.id || correlation != store.correlation {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	return nil
+}
+
+func TestInstallationManagedVerificationCallback(t *testing.T) {
+	const origin, path, providerID = "https://ci.example", "/auth/callback/github", "github"
+	const state, browser = "verification-state", "browser-binding"
+	ctx := t.Context()
+	policy := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 7, Intent: domain.InstallationIntentRecovery}
+	recovery := NativeAuthLifecycle{Policy: policy, State: domain.InstallationRecovering}
+	recoveryCtx := WithNativeAuthLifecycle(ctx, recovery)
+	store := verificationCallbackFixture{id: uuid.New(), correlation: domain.OIDCLoginCorrelation{
+		StateDigest: sha256.Sum256([]byte(state)), BrowserDigest: OIDCBrowserDigest(recoveryCtx, "verification", browser),
+		CallbackURI: origin + path, RegistrationID: providerID,
+	}}
+	catalog := &AuthProviderCatalog{policy: domain.AuthProviderRevisionPolicy{Epoch: 7}}
+	admin := NewAuthProviderAdministration(catalog, store, AuthProviderVerificationOAuth{}, "recovery", origin)
+	if checkErr := admin.CheckCallback(recoveryCtx, store.id, providerID, "ci.example", path, state, browser); checkErr != nil {
+		t.Fatal(checkErr)
+	}
+	stale := recovery
+	stale.Policy.Epoch++
+	normal := recovery
+	normal.Policy.Intent, normal.State = domain.InstallationIntentNormal, domain.InstallationInitialized
+	for _, foreign := range []context.Context{ctx, WithNativeAuthLifecycle(ctx, stale), WithNativeAuthLifecycle(ctx, normal)} {
+		if checkErr := admin.CheckCallback(foreign, store.id, providerID, "ci.example", path, state, browser); !errors.Is(checkErr, domain.ErrApplicationConfigurationConflict) {
+			t.Fatalf("verification callback accepted a foreign lifecycle: %v", checkErr)
+		}
+	}
+	identity := domain.LocalRecoverySessionIdentity{UserID: uuid.NewString(), AuthGeneration: 3, CredentialGeneration: 2}
+	actor := domain.AuthProviderAdministrator{ID: identity.UserID, Generation: identity.AuthGeneration, RecoveryGeneration: identity.CredentialGeneration}
+	if admin.actorAllowed(recoveryCtx, actor) || !admin.actorAllowed(domain.WithLocalRecoveryIdentity(recoveryCtx, identity), actor) {
+		t.Fatal("recovery provider administration did not require the matching recovery credential class")
+	}
+}
 
 func TestAuthProviderCandidateSettings(t *testing.T) {
 	catalog := domain.AuthProviderCatalog{Providers: []domain.AuthProviderSettings{{ID: "existing", Kind: "oidc", Label: "Existing"}}}

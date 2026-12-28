@@ -312,7 +312,19 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) GetAuthConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	response := api.AuthConfigResponse{AuthMode: string(h.authMode)}
-	if h.localRecoveryLogin {
+	recoveryLogin := h.localRecoveryLogin
+	if lifecycle, managed := service.NativeAuthLifecycleFromContext(r.Context()); managed {
+		recoveryLogin = lifecycle.Allows(domain.InstallationIntentRecovery)
+		if !recoveryLogin && !lifecycle.Allows(domain.InstallationIntentNormal) {
+			if lifecycle.State == domain.InstallationUnclassified || lifecycle.State == domain.InstallationCommissioned {
+				writeDataJSON(w, http.StatusOK, response)
+			} else {
+				writeErrorJSON(w, http.StatusServiceUnavailable, "unavailable", "authentication configuration unavailable")
+			}
+			return
+		}
+	}
+	if recoveryLogin {
 		url := localRecoveryLoginPath
 		response.LoginURL = &url
 		writeDataJSON(w, http.StatusOK, response)

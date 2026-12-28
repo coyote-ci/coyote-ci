@@ -91,7 +91,7 @@ func (handler *LocalAuthRecoveryHandler) Login(w http.ResponseWriter, r *http.Re
 		handler.form(w, http.StatusUnauthorized)
 		return
 	}
-	if cookieErr := handler.sessions.CreateLocalRecoverySession(w, identity); cookieErr != nil {
+	if cookieErr := handler.sessions.CreateRecoverySession(r.Context(), w, identity); cookieErr != nil {
 		http.Error(w, "Unable to sign in.", http.StatusServiceUnavailable)
 		return
 	}
@@ -107,6 +107,20 @@ func (handler *LocalAuthRecoveryHandler) Logout(w http.ResponseWriter, r *http.R
 	}
 	handler.sessions.ClearSession(w)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (handler *LocalAuthRecoveryHandler) ManagedLogout(w http.ResponseWriter, r *http.Request) {
+	setOIDCBrowserHeaders(w)
+	if !handler.sameOriginPOST(r) {
+		http.Error(w, "Unable to sign out.", http.StatusForbidden)
+		return
+	}
+	handler.sessions.ClearSession(w)
+	if wantsHTMLRedirect(r) {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	writeDataJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (handler *LocalAuthRecoveryHandler) sameOriginPOST(r *http.Request) bool {

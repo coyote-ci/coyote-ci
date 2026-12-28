@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,6 +29,7 @@ type AuthProviderVerificationSpec struct {
 	Callbacks          map[string]string
 	RecoveryGeneration int64                       `json:",omitempty"`
 	RecoveryTarget     *AuthProviderRecoveryTarget `json:",omitempty"`
+	Lifecycle          json.RawMessage             `json:",omitempty"`
 }
 
 type AuthProviderVerificationResult struct {
@@ -77,6 +79,7 @@ type AuthProviderVerificationAttempt struct {
 	Secrets     OIDCLoginSecrets
 	Endpoints   [32]byte
 	ExpiresAt   time.Time
+	Lifecycle   json.RawMessage
 }
 
 type AuthProviderVerificationStart struct {

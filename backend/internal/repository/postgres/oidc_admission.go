@@ -109,6 +109,9 @@ func (r *UserRepository) GetOIDCApproval(ctx context.Context, id string) (*domai
 
 func (r *UserRepository) SetOIDCApproval(ctx context.Context, id string, approval *domain.OIDCApproval, actor domain.AuditActor, now time.Time) error {
 	_, err := auditTransaction(ctx, r.db, func(tx *sql.Tx) (struct{}, error) {
+		if fenceErr := fenceNativeHumanAuth(ctx, tx); fenceErr != nil {
+			return struct{}{}, fenceErr
+		}
 		if guardErr := rejectDesignatedLocalPrincipal(ctx, tx, id); guardErr != nil {
 			return struct{}{}, guardErr
 		}

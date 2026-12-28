@@ -316,6 +316,150 @@ func verificationProvider(pin domain.OIDCRegistrationPin) domain.AuthProviderSet
 	return domain.AuthProviderSettings{ID: pin.RegistrationID, Kind: "oidc", Issuer: pin.Issuer, Label: "Provider", ClientID: "test-client"}
 }
 
+func TestInstallationVerificationAuthorityPostgres(t *testing.T) {
+	fixture := newCatalogDBFixtureAt(t, "00080")
+	legacy := fixture.ctx
+	managed := managedInstallationAuthContext(legacy, 1, domain.InstallationIntentNormal)
+	installationExec(t, fixture.db, legacy, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (1, 'normal', now())`)
+	admin := verificationAdminFixture(t, fixture, fixture.repo, "1")
+	actor := domain.AuthProviderAdministrator{ID: fixture.recovery.ID, Generation: fixture.recovery.AuthGeneration}
+	provider := verificationProvider(fixture.recoveryPin)
+	operation := func(ctx context.Context) domain.AuthProviderVerification {
+		t.Helper()
+		status, err := admin.Create(ctx, actor, service.AuthProviderVerificationRequest{Kind: "activate_catalog", Providers: []domain.AuthProviderSettings{provider},
+			Replacements: map[string][]byte{provider.ID: []byte("fixture-secret")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := fixture.replica.GetVerification(ctx, status.ID, actor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	old, current := operation(legacy), operation(managed)
+	if old.EffectiveRevision != current.EffectiveRevision || len(old.Spec.Lifecycle) != 0 || len(current.Spec.Lifecycle) == 0 {
+		t.Fatal("evidence binding changed the catalog revision or legacy format")
+	}
+	for _, test := range []struct {
+		ctx context.Context
+		id  uuid.UUID
+	}{
+		{legacy, current.ID}, {managed, old.ID},
+		{managedInstallationAuthContext(legacy, 2, domain.InstallationIntentNormal), current.ID},
+		{managedInstallationAuthContext(legacy, 1, domain.InstallationIntentRecovery), current.ID},
+	} {
+		if _, statusErr := fixture.replica.GetVerification(test.ctx, test.id, actor); statusErr == nil {
+			t.Fatal("verification operation crossed incompatible authority")
+		}
+	}
+	if _, loginErr := fixture.replica.users.ResolveOIDC(managed, provider.Issuer, "recovery-subject", "", nil, time.Now(), domain.OIDCAdmission{}); !errors.Is(loginErr, repository.ErrInvalidHumanIdentity) {
+		t.Fatalf("managed revisionless admission: %v", loginErr)
+	}
+	start, err := admin.Authorize(managed, actor, current.ID, provider.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := start.Attempt.Correlation
+	if checkErr := fixture.replica.CheckVerificationAttempt(managed, current.ID, key); checkErr != nil {
+		t.Fatal(checkErr)
+	}
+	for _, stamp := range []string{`null`, `false`, `"invalid"`, `{}`, `{"Version":1,"Mode":"managed","Epoch":1,"Intent":"normal"}`,
+		`{"Version":2,"Mode":"managed","Epoch":1,"Intent":"normal","Class":"oidc"}`,
+		`{"Version":1,"Mode":"managed","Epoch":1,"Intent":"normal","Class":"local_recovery"}`} {
+		installationExec(t, fixture.db, legacy, `UPDATE auth_provider_verifications SET operation=jsonb_set(operation,'{Lifecycle}',$2::jsonb) WHERE id=$1`, current.ID, stamp)
+		for _, ctx := range []context.Context{legacy, managed} {
+			if _, readErr := fixture.replica.GetVerification(ctx, current.ID, actor); !errors.Is(readErr, domain.ErrApplicationConfigurationNotFound) {
+				t.Fatalf("stamp %s returned a status: %v", stamp, readErr)
+			}
+			if checkErr := fixture.replica.CheckVerificationAttempt(ctx, current.ID, key); !errors.Is(checkErr, domain.ErrApplicationConfigurationConflict) {
+				t.Fatalf("stamp %s allowed callback relay: %v", stamp, checkErr)
+			}
+			if _, claimErr := fixture.replica.ClaimVerificationAttempt(ctx, current.ID, actor, key); !errors.Is(claimErr, domain.ErrApplicationConfigurationConflict) {
+				t.Fatalf("stamp %s allowed callback claim: %v", stamp, claimErr)
+			}
+		}
+	}
+	installationExec(t, fixture.db, legacy, `UPDATE auth_provider_verifications SET operation=jsonb_set(operation,'{Lifecycle}',$2::jsonb) WHERE id=$1`, current.ID, current.Spec.Lifecycle)
+	claimed, err := fixture.replica.ClaimVerificationAttempt(managed, current.ID, actor, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, claimErr := fixture.replica.ClaimVerificationAttempt(managed, current.ID, actor, key); !errors.Is(claimErr, domain.ErrApplicationConfigurationConflict) {
+		t.Fatalf("candidate proof was reusable: %v", claimErr)
+	}
+	if recordErr := fixture.replica.RecordVerificationResult(legacy, current.ID, actor, claimed, true, true); !errors.Is(recordErr, domain.ErrApplicationConfigurationConflict) {
+		t.Fatalf("managed claim acquired legacy authority: %v", recordErr)
+	}
+	if recordErr := fixture.replica.RecordVerificationResult(managed, current.ID, actor, claimed, true, true); recordErr != nil {
+		t.Fatal(recordErr)
+	}
+	if _, publishErr := admin.Publish(legacy, actor, current.ID, 0); !errors.Is(publishErr, domain.ErrApplicationConfigurationConflict) {
+		t.Fatalf("legacy published managed proof: %v", publishErr)
+	}
+	pending := operation(managed)
+	pendingStart, err := admin.Authorize(managed, actor, pending.ID, provider.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingClaim, err := fixture.replica.ClaimVerificationAttempt(managed, pending.ID, actor, pendingStart.Attempt.Correlation)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	discover := func(ctx context.Context, _ verificationCatalogValues) (map[string][32]byte, error) {
+		ready <- struct{}{}
+		select {
+		case <-release:
+			return map[string][32]byte{provider.ID: claimed.Endpoints}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	results := make(chan error, 2)
+	for _, repo := range []*AuthProviderCatalogRepository{fixture.repo, fixture.replica} {
+		publisher := verificationAdminFixtureWithDiscovery(t, fixture, repo, "application", "1", discover)
+		go func() {
+			_, publishErr := publisher.Publish(managed, actor, current.ID, 0)
+			results <- publishErr
+		}()
+	}
+	for range 2 {
+		select {
+		case <-ready:
+		case earlyErr := <-results:
+			t.Fatalf("publication ended before transaction race: %v", earlyErr)
+		case <-managed.Done():
+			t.Fatal(managed.Err())
+		}
+	}
+	close(release)
+	wins := 0
+	for range 2 {
+		if publishErr := <-results; publishErr == nil {
+			wins++
+		} else if !errors.Is(publishErr, domain.ErrApplicationConfigurationConflict) {
+			t.Fatal(publishErr)
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("expected one committed publication, got %d", wins)
+	}
+	assertLocalRecoveryCount(t, fixture.db, legacy, `SELECT count(*) FROM application_config_revisions`, 1)
+	if _, readErr := fixture.replica.GetVerification(managed, current.ID, actor); !errors.Is(readErr, domain.ErrApplicationConfigurationNotFound) {
+		t.Fatalf("published proof was not consumed: %v", readErr)
+	}
+	installationExec(t, fixture.db, legacy, `UPDATE installation_lifecycle SET accepted_epoch=2`)
+	for _, ctx := range []context.Context{managed, managedInstallationAuthContext(legacy, 2, domain.InstallationIntentNormal)} {
+		if recordErr := fixture.replica.RecordVerificationResult(ctx, pending.ID, actor, pendingClaim, true, true); !errors.Is(recordErr, domain.ErrApplicationConfigurationConflict) {
+			t.Fatalf("an asynchronous result survived the transition: %v", recordErr)
+		}
+	}
+	assertLocalRecoveryCount(t, fixture.db, legacy, `SELECT count(*) FROM auth_provider_verifications WHERE operation ? 'Lifecycle' AND results='{}'::jsonb`, 1)
+}
+
 func TestOIDCCandidateVerificationPublicationPostgres(t *testing.T) {
 	fixture := newCatalogDBFixture(t)
 	ctx := fixture.ctx

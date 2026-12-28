@@ -94,6 +94,15 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 // @schemes http
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "installation" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		commandErr := runInstallationCommand(ctx, os.Args[2:], os.Stdout)
+		stop()
+		if commandErr != nil {
+			log.Fatal(commandErr)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "auth-recovery" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		commandErr := dispatchAuthRecoveryCommand(ctx, os.Args[2:], func() ([]byte, error) {

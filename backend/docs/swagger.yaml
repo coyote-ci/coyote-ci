@@ -2911,6 +2911,9 @@ definitions:
     - AuditAudienceProject
   domain.AuditOperation:
     enum:
+    - installation.commission
+    - installation.adopt
+    - installation.accept_recovery
     - service_account.create
     - service_account.update
     - service_account.grant
@@ -2980,6 +2983,9 @@ definitions:
     - directory_evidence.expire
     type: string
     x-enum-varnames:
+    - AuditInstallationCommission
+    - AuditInstallationAdopt
+    - AuditInstallationAcceptRecovery
     - AuditServiceAccountCreate
     - AuditServiceAccountUpdate
     - AuditServiceAccountGrant
@@ -3093,6 +3099,7 @@ definitions:
     - job
     - directory_mapping
     - directory_evidence
+    - installation
     type: string
     x-enum-varnames:
     - AuditTargetPrincipal
@@ -3117,6 +3124,7 @@ definitions:
     - AuditTargetJob
     - AuditTargetDirectoryMapping
     - AuditTargetDirectoryEvidence
+    - AuditTargetInstallation
   domain.AuthProviderSettings:
     properties:
       client_id:

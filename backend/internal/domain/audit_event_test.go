@@ -8,6 +8,38 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestInstallationAuditEvent(t *testing.T) {
+	actor := AuditActor{Origin: AuditOriginSystem, RequestID: uuid.NewString()}
+	target := AuditTarget{Kind: AuditTargetInstallation, ID: InstallationAuditID}
+	for _, scenario := range []struct {
+		name      string
+		operation AuditOperation
+		metadata  AuditMetadata
+		invalid   bool
+	}{
+		{"commission", AuditInstallationCommission, InstallationAuditMetadata{Epoch: 1, Intent: "normal"}, false},
+		{"adopt", AuditInstallationAdopt, InstallationAuditMetadata{Epoch: 1, Intent: "normal"}, false},
+		{"recover", AuditInstallationAcceptRecovery, InstallationAuditMetadata{Epoch: 2, Intent: "recovery", PreviousEpoch: 1, PreviousIntent: "normal"}, false},
+		{"stale", AuditInstallationAcceptRecovery, InstallationAuditMetadata{Epoch: 2, Intent: "recovery", PreviousEpoch: 2, PreviousIntent: "normal"}, true},
+		{"fake recovery", AuditInstallationCommission, InstallationAuditMetadata{Epoch: 1, Intent: "recovery"}, true},
+		{"missing metadata", AuditInstallationAdopt, nil, true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			event := NewAuditEvent(actor, target, scenario.operation, time.Now())
+			event.Metadata = scenario.metadata
+			if err := event.Validate(); (err != nil) != scenario.invalid {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+			if !scenario.invalid {
+				event.Target.ID = uuid.NewString()
+				if err := event.Validate(); !errors.Is(err, ErrInvalidAuditEvent) {
+					t.Fatalf("non-singleton target accepted: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestSCMProjectGrantAuditEvent(t *testing.T) {
 	actor := HumanAuditActor(uuid.NewString(), AuditOriginOIDC, uuid.NewString())
 	target := AuditTarget{Kind: AuditTargetSCMProjectConnectionGrant, ID: uuid.NewString()}

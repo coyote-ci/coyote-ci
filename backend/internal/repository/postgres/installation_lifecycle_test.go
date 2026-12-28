@@ -1,0 +1,205 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"testing"
+
+	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
+	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/google/uuid"
+)
+
+func installationTestDB(t *testing.T) (*sql.DB, *sql.DB, context.Context, domain.LocalRecoveryDescriptorIdentity) {
+	t.Helper()
+	db, replica, ctx := authCatalogTestDB(t, "00080")
+	descriptor := domain.LocalRecoveryDescriptorIdentity{AdministratorID: uuid.New(), Generation: 1, Fingerprint: [32]byte{1}}
+	if err := NewLocalAuthRecoveryRepository(db).Initialize(ctx, descriptor, localRecoveryAuditActor()); err != nil {
+		t.Fatal(err)
+	}
+	return db, replica, ctx, descriptor
+}
+
+func installationExec(t *testing.T, db *sql.DB, ctx context.Context, statement string, args ...any) {
+	t.Helper()
+	if _, err := db.ExecContext(ctx, statement, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newTestInstallationRepository(db *sql.DB) *InstallationLifecycleRepository {
+	return NewInstallationLifecycleRepository(db, func(catalog domain.AuthProviderCatalog) ([]domain.OIDCRegistrationPin, error) {
+		return auth.CatalogOIDCPins(catalog, "https://ci.example", auth.OIDCOutboundPolicy{})
+	})
+}
+
+func TestInstallationCommissionPostgres(t *testing.T) {
+	db, replica, ctx, descriptor := installationTestDB(t)
+	repo := newTestInstallationRepository(db)
+	if state, err := repo.Status(ctx); err != nil || state.Epoch != 0 {
+		t.Fatalf("unclassified: %+v, %v", state, err)
+	}
+	stale := descriptor
+	stale.Generation++
+	if _, err := repo.Record(ctx, domain.AuditInstallationCommission, 1, stale, localRecoveryAuditActor()); !errors.Is(err, domain.ErrLocalRecoveryState) {
+		t.Fatalf("stale descriptor: %v", err)
+	}
+	if _, err := repo.Record(ctx, domain.AuditInstallationCommission, 1, descriptor, domain.AuditActor{}); !errors.Is(err, domain.ErrInvalidAuditEvent) {
+		t.Fatalf("invalid audit actor: %v", err)
+	}
+	if state, err := repo.Status(ctx); err != nil || state.Epoch != 0 {
+		t.Fatalf("audit rollback: %+v, %v", state, err)
+	}
+	if _, err := NewLocalAuthRecoveryRepository(db).CompleteLogin(ctx, descriptor, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	for index, connection := range []*sql.DB{db, replica} {
+		go func(epoch int64, store *sql.DB) {
+			<-start
+			_, err := newTestInstallationRepository(store).Record(ctx, domain.AuditInstallationCommission, epoch, descriptor, localRecoveryAuditActor())
+			results <- err
+		}(int64(index+1), connection)
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first == nil {
+		first, second = second, first
+	}
+	if second != nil || !errors.Is(first, ErrInstallationConflict) {
+		t.Fatalf("competing commissions: %v, %v", first, second)
+	}
+	state, err := repo.Status(ctx)
+	if err != nil || state.Epoch <= 0 || state.CompletedAt != nil || state.Intent != "normal" {
+		t.Fatalf("commissioned: %+v, %v", state, err)
+	}
+	if _, retryErr := repo.Record(ctx, domain.AuditInstallationCommission, state.Epoch, descriptor, localRecoveryAuditActor()); retryErr != nil {
+		t.Fatal(retryErr)
+	}
+	for _, operation := range []domain.AuditOperation{domain.AuditInstallationAdopt, domain.AuditInstallationAcceptRecovery} {
+		if _, conflictErr := repo.Record(ctx, operation, state.Epoch, descriptor, localRecoveryAuditActor()); !errors.Is(conflictErr, ErrInstallationConflict) {
+			t.Fatalf("commissioned %s: %v", operation, conflictErr)
+		}
+	}
+	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation = 'installation.commission'`, 1)
+}
+
+func TestInstallationRejectsPriorOperationPostgres(t *testing.T) {
+	for _, scenario := range []string{"ordinary principal", "anonymous project edit", "provider publication"} {
+		t.Run(scenario, func(t *testing.T) {
+			db, _, ctx, descriptor := installationTestDB(t)
+			switch scenario {
+			case "ordinary principal":
+				createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+			case "anonymous project edit":
+				installationExec(t, db, ctx, `UPDATE projects SET name = 'Prior operation' WHERE slug = 'default'`)
+			case "provider publication":
+				seedInstallationCatalog(t, db, ctx)
+			}
+			repo := newTestInstallationRepository(db)
+			if _, err := repo.Record(ctx, domain.AuditInstallationCommission, 1, descriptor, localRecoveryAuditActor()); !errors.Is(err, ErrInstallationNotFresh) {
+				t.Fatalf("prior operation: %v", err)
+			}
+			assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM installation_lifecycle`, 0)
+		})
+	}
+}
+
+const installationCatalogSettings = `{"providers":[{"id":"current","label":"Current OIDC","kind":"oidc","issuer":"https://current.example","client_id":"coyote-ci"}]}`
+
+func seedInstallationCatalog(t *testing.T, db *sql.DB, ctx context.Context) uuid.UUID {
+	t.Helper()
+	group := uuid.New()
+	installationExec(t, db, ctx, `INSERT INTO application_config_groups (id,group_key) VALUES($1,'auth_providers')`, group)
+	installationExec(t, db, ctx, `INSERT INTO application_config_revisions (group_id,revision,owner,activation_epoch,settings,created_at)
+		VALUES($1,1,'application',7,$2::jsonb,now())`, group, installationCatalogSettings)
+	installationExec(t, db, ctx, `UPDATE application_config_groups SET active_revision=1 WHERE id=$1`, group)
+	installationExec(t, db, ctx, `INSERT INTO oidc_registrations (id,audit_id,issuer,tenant,hosted_domain,directory_tenant) VALUES
+		('current',$1,'https://current.example','https://current.example','',''),
+		('retired',$2,'https://retired.example','https://retired.example','','')`, uuid.New(), uuid.New())
+	seedInstallationCredential(t, db, ctx, group, domain.AuthProviderCredentialSlot("current"))
+	return group
+}
+
+func seedInstallationCredential(t *testing.T, db *sql.DB, ctx context.Context, group uuid.UUID, slot string) {
+	t.Helper()
+	installationExec(t, db, ctx, `INSERT INTO application_config_credentials
+		(group_id,slot,logical_version,storage_generation,format_version,key_id,nonce,ciphertext)
+		VALUES($1,$2,1,$3,1,'key-1',$4,$5)`, group, slot, uuid.New(), make([]byte, 12), make([]byte, 32))
+}
+
+func TestInstallationAdoptAndRecoverPostgres(t *testing.T) {
+	db, replica, ctx, descriptor := installationTestDB(t)
+	repo := newTestInstallationRepository(db)
+	other := newTestInstallationRepository(replica)
+	actor := localRecoveryAuditActor()
+	adopt := func(epoch int64) (InstallationLifecycle, error) {
+		return repo.Record(ctx, domain.AuditInstallationAdopt, epoch, descriptor, actor)
+	}
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("missing catalog: %v", err)
+	}
+	group := seedInstallationCatalog(t, db, ctx)
+	admin := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleAdmin)
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("unbound administrator: %v", err)
+	}
+	installationExec(t, db, ctx, `UPDATE users SET oidc_issuer='https://retired.example', oidc_subject='subject' WHERE id=$1`, admin.ID)
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("retired registration: %v", err)
+	}
+	installationExec(t, db, ctx, `UPDATE users SET oidc_issuer='https://current.example' WHERE id=$1`, admin.ID)
+	installationExec(t, db, ctx, `UPDATE principals SET status='inactive' WHERE id=$1`, admin.ID)
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("disabled administrator: %v", err)
+	}
+	installationExec(t, db, ctx, `UPDATE principals SET status='active' WHERE id=$1`, admin.ID)
+	installationExec(t, db, ctx, `UPDATE oidc_registrations SET issuer='https://current.example' WHERE id='retired'`)
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("ambiguous registration: %v", err)
+	}
+	installationExec(t, db, ctx, `UPDATE oidc_registrations SET issuer='https://retired.example' WHERE id='retired'`)
+	installationExec(t, db, ctx, `UPDATE application_config_revisions SET settings = settings #- '{providers,0,client_id}' WHERE group_id=$1`, group)
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("malformed settings: %v", err)
+	}
+	installationExec(t, db, ctx, `UPDATE application_config_revisions SET settings=$2::jsonb WHERE group_id=$1`, group, installationCatalogSettings)
+	installationExec(t, db, ctx, `DELETE FROM application_config_credentials WHERE group_id=$1`, group)
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("missing credentials: %v", err)
+	}
+	seedInstallationCredential(t, db, ctx, group, domain.AuthProviderCredentialSlot("current"))
+	seedInstallationCredential(t, db, ctx, group, domain.AuthProviderCredentialSlot("retired"))
+	if _, err := adopt(7); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("unexpected credential slot: %v", err)
+	}
+	installationExec(t, db, ctx, `DELETE FROM application_config_credentials WHERE group_id=$1 AND slot=$2`, group, domain.AuthProviderCredentialSlot("retired"))
+	if _, err := adopt(8); !errors.Is(err, ErrInstallationNotAdoptable) {
+		t.Fatalf("catalog epoch mismatch: %v", err)
+	}
+	completed, err := adopt(7)
+	if err != nil || completed.CompletedAt == nil || completed.Intent != "normal" || completed.Epoch != 7 {
+		t.Fatalf("adopted: %+v, %v", completed, err)
+	}
+	if _, retryErr := adopt(7); retryErr != nil {
+		t.Fatal(retryErr)
+	}
+	for _, epoch := range []int64{0, 6, 7, 8, 8, 7, 9} {
+		state, recordErr := other.Record(ctx, domain.AuditInstallationAcceptRecovery, epoch, descriptor, actor)
+		if epoch <= 7 {
+			if !errors.Is(recordErr, ErrInstallationConflict) {
+				t.Fatalf("conflicting recovery epoch %d: %v", epoch, recordErr)
+			}
+			continue
+		}
+		if recordErr != nil || state.CompletedAt == nil || !state.CompletedAt.Equal(*completed.CompletedAt) || state.Epoch != epoch || state.Intent != "recovery" {
+			t.Fatalf("recovery epoch %d: %+v, %v", epoch, state, recordErr)
+		}
+	}
+	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation = 'installation.adopt'`, 1)
+	assertLocalRecoveryCount(t, db, ctx, `SELECT count(*) FROM audit_events WHERE operation = 'installation.accept_recovery'
+		AND metadata IN ('{"previous_epoch":7,"previous_intent":"normal","epoch":8,"intent":"recovery"}',
+		'{"previous_epoch":8,"previous_intent":"recovery","epoch":9,"intent":"recovery"}')`, 2)
+}

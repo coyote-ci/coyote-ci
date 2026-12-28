@@ -115,6 +115,14 @@ type AuditOperation string
 const AuditTargetApplicationConfiguration = "application_configuration"
 
 const (
+	AuditTargetInstallation         AuditTargetKind = "installation"
+	InstallationAuditID                             = "00000000-0000-0000-0000-000000000001"
+	AuditInstallationCommission     AuditOperation  = "installation.commission"
+	AuditInstallationAdopt          AuditOperation  = "installation.adopt"
+	AuditInstallationAcceptRecovery AuditOperation  = "installation.accept_recovery"
+)
+
+const (
 	AuditApplicationConfigurationActivate            = "application_configuration.activate"
 	AuditApplicationConfigurationUpdate              = "application_configuration.update"
 	AuditApplicationConfigurationRestore             = "application_configuration.restore"
@@ -305,6 +313,11 @@ func (event AuditEvent) Validate() error {
 		if event.Outcome != "success" {
 			return ErrInvalidAuditEvent
 		}
+	case AuditInstallationCommission, AuditInstallationAdopt, AuditInstallationAcceptRecovery:
+		target = AuditTargetInstallation
+		if event.Outcome != "success" || event.Actor.Origin != AuditOriginSystem {
+			return ErrInvalidAuditEvent
+		}
 	case AuditJobCreate, AuditJobUpdate, AuditJobDelete:
 		target, project, projectAudience = AuditTargetJob, true, true
 	case AuditDirectoryMappingCreate, AuditDirectoryMappingUpdate, AuditDirectoryMappingDelete:
@@ -337,6 +350,8 @@ func (event AuditEvent) Validate() error {
 
 func (event AuditEvent) validTarget() bool {
 	switch event.Target.Kind {
+	case AuditTargetInstallation:
+		return event.Target.ID == InstallationAuditID && event.Target.PrincipalID == ""
 	case AuditTargetPrincipal, AuditTargetMembership:
 		return event.Target.ID == event.Target.PrincipalID
 	case AuditTargetCredential, AuditTargetDirectoryEvidence:
@@ -361,6 +376,15 @@ type ApplicationConfigurationAuditMetadata struct {
 }
 
 func (ApplicationConfigurationAuditMetadata) isAuditMetadata() {}
+
+type InstallationAuditMetadata struct {
+	Epoch          int64  `json:"epoch"`
+	Intent         string `json:"intent"`
+	PreviousEpoch  int64  `json:"previous_epoch,omitempty"`
+	PreviousIntent string `json:"previous_intent,omitempty"`
+}
+
+func (InstallationAuditMetadata) isAuditMetadata() {}
 
 type OIDCAdmissionAuditMetadata struct {
 	RegistrationID string             `json:"registration_id"`
@@ -445,6 +469,21 @@ func (ServiceAccountCredentialRevokeAuditMetadata) isAuditMetadata() {}
 func (ServiceAccountDisableAuditMetadata) isAuditMetadata()          {}
 
 func (event AuditEvent) ValidateMetadata() error {
+	if event.Target.Kind == AuditTargetInstallation {
+		metadata, ok := event.Metadata.(InstallationAuditMetadata)
+		if !ok || metadata.Epoch <= 0 {
+			return ErrInvalidAuditEvent
+		}
+		if event.Operation == AuditInstallationAcceptRecovery {
+			if metadata.Intent == "recovery" && metadata.PreviousEpoch > 0 && metadata.PreviousEpoch < metadata.Epoch &&
+				(metadata.PreviousIntent == "normal" || metadata.PreviousIntent == "recovery") {
+				return nil
+			}
+		} else if metadata.Intent == "normal" && metadata.PreviousEpoch == 0 && metadata.PreviousIntent == "" {
+			return nil
+		}
+		return ErrInvalidAuditEvent
+	}
 	if event.Target.Kind == AuditTargetApplicationConfiguration {
 		metadata, ok := event.Metadata.(ApplicationConfigurationAuditMetadata)
 		if !ok || metadata.Revision <= 0 {

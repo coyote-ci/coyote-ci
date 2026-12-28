@@ -17,6 +17,7 @@ import (
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
+	apphttp "github.com/coyote-ci/coyote-ci/backend/internal/http"
 	"github.com/coyote-ci/coyote-ci/backend/internal/logs"
 	coyotemcp "github.com/coyote-ci/coyote-ci/backend/internal/mcp"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
@@ -39,14 +40,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if runErr := run(ctx, appConfig, mcpConfig, platformdb.Open, func(server *nethttp.Server) error {
+	if runErr := run(ctx, appConfig, mcpConfig, nil, platformdb.Open, func(server *nethttp.Server) error {
 		return server.ListenAndServe()
 	}); runErr != nil {
 		log.Fatal(runErr)
 	}
 }
 
-func run(ctx context.Context, appConfig config.Config, mcpConfig coyotemcp.Config, openDatabase func(string, platformdb.PoolConfig) (*sql.DB, error), serve func(*nethttp.Server) error) error {
+func run(ctx context.Context, appConfig config.Config, mcpConfig coyotemcp.Config, completion *service.InstallationCompletion, openDatabase func(string, platformdb.PoolConfig) (*sql.DB, error), serve func(*nethttp.Server) error) error {
 	if authModeErr := validateAuthMode(auth.ParseMode(appConfig.AuthMode), mcpConfig); authModeErr != nil {
 		return authModeErr
 	}
@@ -96,6 +97,19 @@ func run(ctx context.Context, appConfig config.Config, mcpConfig coyotemcp.Confi
 	})
 	if handlerErr != nil {
 		return fmt.Errorf("failed to configure MCP server: %w", handlerErr)
+	}
+	if completion != nil {
+		handler = apphttp.GateInstallationAccess(handler, completion.Confirmed, coyotemcp.HealthPath, coyotemcp.ReadyPath)
+		waitCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		defer func() {
+			cancel()
+			<-done
+		}()
+		go func() {
+			defer close(done)
+			_ = completion.Wait(waitCtx, time.Second)
+		}()
 	}
 
 	server := &nethttp.Server{

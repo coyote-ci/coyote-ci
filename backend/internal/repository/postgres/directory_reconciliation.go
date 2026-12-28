@@ -11,7 +11,21 @@ import (
 )
 
 func (repo *DirectoryRepository) ClaimDirectoryAttempts(ctx context.Context, scope domain.DirectoryScope, issuers []string, limit int, lease time.Duration) ([]domain.DirectoryAttempt, error) {
-	rows, err := repo.db.QueryContext(ctx, `WITH candidates AS MATERIALIZED (
+	if _, managed := domain.NativeAuthLifecycleFromContext(ctx); !managed {
+		return claimDirectoryAttempts(ctx, repo.db, scope, issuers, limit, lease)
+	}
+	return auditTransaction(ctx, repo.db, func(tx *sql.Tx) ([]domain.DirectoryAttempt, error) {
+		if fenceErr := fenceNativeAuth(ctx, tx, domain.InstallationIntentNormal, true); fenceErr != nil {
+			return nil, fenceErr
+		}
+		return claimDirectoryAttempts(ctx, tx, scope, issuers, limit, lease)
+	})
+}
+
+func claimDirectoryAttempts(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, scope domain.DirectoryScope, issuers []string, limit int, lease time.Duration) ([]domain.DirectoryAttempt, error) {
+	rows, err := queryer.QueryContext(ctx, `WITH candidates AS MATERIALIZED (
 		SELECT m.id AS mapping_id,m.group_id,m.project_id,m.role,m.revision,p.id AS principal_id,
 		       u.oidc_issuer,u.oidc_subject,u.auth_generation
 		FROM directory_mappings m

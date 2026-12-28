@@ -460,6 +460,47 @@ func TestInstallationVerificationAuthorityPostgres(t *testing.T) {
 	assertLocalRecoveryCount(t, fixture.db, legacy, `SELECT count(*) FROM auth_provider_verifications WHERE operation ? 'Lifecycle' AND results='{}'::jsonb`, 1)
 }
 
+func TestInstallationCatalogPublicationTransitionPostgres(t *testing.T) {
+	fixture := newCatalogDBFixtureAt(t, "00080")
+	ctx := managedInstallationAuthContext(fixture.ctx, 1, domain.InstallationIntentNormal)
+	installationExec(t, fixture.db, ctx, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (1,'normal',now())`)
+	admin := verificationAdminFixture(t, fixture, fixture.replica, "1")
+	actor := domain.AuthProviderAdministrator{ID: fixture.recovery.ID, Generation: fixture.recovery.AuthGeneration}
+	provider := verificationProvider(fixture.recoveryPin)
+	const credential = "transition-test-secret"
+	status, err := admin.Create(ctx, actor, service.AuthProviderVerificationRequest{Kind: "activate_catalog", Providers: []domain.AuthProviderSettings{provider},
+		Replacements: map[string][]byte{provider.ID: []byte(credential)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := admin.Authorize(ctx, actor, status.ID, provider.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completeErr := admin.Complete(ctx, actor, status.ID, provider.ID, "/auth/callback/"+provider.ID, start.State, start.BrowserBinding,
+		url.Values{"expected_credential": {credential}, "subject": {"recovery-subject"}}); completeErr != nil {
+		t.Fatal(completeErr)
+	}
+	stored, err := fixture.repo.GetVerification(ctx, status.ID, actor)
+	if err != nil || !stored.VerifiedAt(stored.ObservedAt) {
+		t.Fatalf("fixture was not publishable: %v", err)
+	}
+	var audits int
+	if readErr := fixture.db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events`).Scan(&audits); readErr != nil {
+		t.Fatal(readErr)
+	}
+	publishErr := catalogOperationAfterRecoveryTransition(t, fixture, func(ctx context.Context) error {
+		_, err := admin.Publish(ctx, actor, status.ID, 0)
+		return err
+	})
+	if !errors.Is(publishErr, domain.ErrApplicationConfigurationConflict) {
+		t.Fatalf("waiting catalog publication survived the lifecycle transition: %v", publishErr)
+	}
+	assertLocalRecoveryCount(t, fixture.db, ctx, `SELECT count(*) FROM application_config_revisions`, 0)
+	assertLocalRecoveryCount(t, fixture.db, ctx, `SELECT count(*) FROM auth_provider_verifications`, 1)
+	assertLocalRecoveryCount(t, fixture.db, ctx, `SELECT count(*) FROM audit_events`, audits)
+}
+
 func TestOIDCCandidateVerificationPublicationPostgres(t *testing.T) {
 	fixture := newCatalogDBFixture(t)
 	ctx := fixture.ctx

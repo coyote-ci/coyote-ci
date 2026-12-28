@@ -7,6 +7,7 @@ import (
 	nethttp "net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	coyotemcp "github.com/coyote-ci/coyote-ci/backend/internal/mcp"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	platformdb "github.com/coyote-ci/coyote-ci/backend/internal/platform/db"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 )
 
 func TestValidateAuthMode(t *testing.T) {
@@ -42,7 +44,7 @@ func TestValidateAuthMode(t *testing.T) {
 
 func TestRunRejectsDisabledAuthBeforeOpeningDatabase(t *testing.T) {
 	openCalled := false
-	runErr := run(context.Background(), config.Config{AuthMode: string(auth.ModeDisabled)}, testMCPConfig(), func(string, platformdb.PoolConfig) (*sql.DB, error) {
+	runErr := run(context.Background(), config.Config{AuthMode: string(auth.ModeDisabled)}, testMCPConfig(), nil, func(string, platformdb.PoolConfig) (*sql.DB, error) {
 		openCalled = true
 		return nil, nil
 	}, func(*nethttp.Server) error {
@@ -60,7 +62,7 @@ func TestRunReportsDatabaseConfigurationFailure(t *testing.T) {
 	runErr := run(context.Background(), config.Config{
 		AuthMode:        string(auth.ModeOIDC),
 		DatabaseURLFile: "/does/not/exist",
-	}, testMCPConfig(), func(string, platformdb.PoolConfig) (*sql.DB, error) {
+	}, testMCPConfig(), nil, func(string, platformdb.PoolConfig) (*sql.DB, error) {
 		t.Fatal("database opener should not be called")
 		return nil, nil
 	}, func(*nethttp.Server) error {
@@ -88,7 +90,7 @@ func TestRunWiresHealthServerAndShutsDown(t *testing.T) {
 		DBConnMaxLifetime: time.Minute,
 		DBConnMaxIdleTime: time.Minute,
 	}
-	runErr := run(ctx, appConfig, testMCPConfig(), func(databaseURL string, pool platformdb.PoolConfig) (*sql.DB, error) {
+	runErr := run(ctx, appConfig, testMCPConfig(), nil, func(databaseURL string, pool platformdb.PoolConfig) (*sql.DB, error) {
 		if databaseURL != appConfig.DatabaseURLValue {
 			t.Fatalf("database URL=%q", databaseURL)
 		}
@@ -118,13 +120,62 @@ func TestRunReturnsDatabaseOpenFailure(t *testing.T) {
 	runErr := run(context.Background(), config.Config{
 		AuthMode:         string(auth.ModeOIDC),
 		DatabaseURLValue: "postgres://coyote:secret@db/coyote_ci?sslmode=disable",
-	}, testMCPConfig(), func(string, platformdb.PoolConfig) (*sql.DB, error) {
+	}, testMCPConfig(), nil, func(string, platformdb.PoolConfig) (*sql.DB, error) {
 		return nil, wantErr
 	}, func(*nethttp.Server) error {
 		return nil
 	})
 	if !errors.Is(runErr, wantErr) {
 		t.Fatalf("run error=%v", runErr)
+	}
+}
+
+func TestInstallationMCPAccess(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.ExpectClose()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var installed atomic.Bool
+	completedAt := time.Now()
+	completion := service.NewInstallationCompletion(func(context.Context) (*time.Time, error) {
+		if installed.Load() {
+			return &completedAt, nil
+		}
+		return nil, nil
+	})
+	cfg := config.Config{AuthMode: string(auth.ModeOIDC), DatabaseURLValue: "postgres://fixture@db/coyote_ci?sslmode=disable"}
+	runErr := run(ctx, cfg, testMCPConfig(), completion, func(string, platformdb.PoolConfig) (*sql.DB, error) {
+		return db, nil
+	}, func(server *nethttp.Server) error {
+		check := func(method, path, bearer string, want int) {
+			t.Helper()
+			req := httptest.NewRequest(method, path, nil)
+			if bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+bearer)
+			}
+			response := httptest.NewRecorder()
+			server.Handler.ServeHTTP(response, req)
+			if response.Code != want {
+				t.Errorf("%s %s: got %d, want %d", method, path, response.Code, want)
+			}
+		}
+		check("GET", coyotemcp.HealthPath, "", nethttp.StatusOK)
+		check("POST", coyotemcp.Path, "fixture", nethttp.StatusServiceUnavailable)
+		installed.Store(true)
+		if !completion.Check(ctx) {
+			t.Fatal("could not confirm fixture completion")
+		}
+		check("POST", coyotemcp.Path, "", nethttp.StatusUnauthorized)
+		return nethttp.ErrServerClosed
+	})
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+	if expectationsErr := mock.ExpectationsWereMet(); expectationsErr != nil {
+		t.Fatal(expectationsErr)
 	}
 }
 

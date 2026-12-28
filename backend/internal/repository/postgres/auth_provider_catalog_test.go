@@ -216,6 +216,69 @@ func TestOIDCCatalogPublicationAndAdmissionPostgres(t *testing.T) {
 	}
 }
 
+func catalogOperationAfterRecoveryTransition(t *testing.T, fixture catalogDBFixture, contender func(context.Context) error) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(fixture.ctx, 10*time.Second)
+	defer cancel()
+	var replicaPID int
+	if readErr := fixture.replica.db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&replicaPID); readErr != nil {
+		t.Fatal(readErr)
+	}
+	transition, transitionPID := beginInstallationTestTransaction(t, ctx, fixture.db, sql.LevelReadCommitted)
+	defer func() { _ = transition.Rollback() }()
+	if lockErr := lockAuthProviderCatalog(ctx, transition, false); lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	result := make(chan error, 1)
+	go func() { result <- contender(managedInstallationAuthContext(ctx, 1, domain.InstallationIntentNormal)) }()
+	waitForHumanAuthBlock(t, ctx, fixture.db, replicaPID, transitionPID)
+	if _, writeErr := transition.ExecContext(ctx, `UPDATE installation_lifecycle SET accepted_epoch=2, accepted_intent='recovery'`); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if commitErr := transition.Commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	return <-result
+}
+
+func TestInstallationCatalogAdmissionTransitionPostgres(t *testing.T) {
+	fixture := newCatalogDBFixtureAt(t, "00080")
+	ctx := managedInstallationAuthContext(fixture.ctx, 1, domain.InstallationIntentNormal)
+	installationExec(t, fixture.db, ctx, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (1,'normal',now())`)
+	prepared := fixture.prepare(t, "initial")
+	current, err := fixture.repo.publishForTest(fixture.ctx, prepared, []domain.OIDCRegistrationPin{fixture.pin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := fixture.policy.Token(prepared.Snapshot.GroupID, current, prepared.Ownership)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installationExec(t, fixture.db, ctx, `UPDATE users SET oidc_issuer=$2 WHERE id=$1`, fixture.recovery.ID, fixture.pin.Issuer)
+	evidence := domain.AuthProviderAdmission{Revision: revision, Issuer: fixture.pin.Issuer, Subject: "recovery-subject",
+		OIDC: domain.OIDCAdmission{OIDCAuthority: fixture.pin.OIDCAuthority, TenantVerified: true}}
+	if user, admitErr := fixture.repo.Admit(ctx, fixture.policy, evidence, time.Now()); admitErr != nil || user.ID != fixture.recovery.ID {
+		t.Fatalf("current managed admission did not succeed: %v", admitErr)
+	}
+	evidence.Subject = "invited-subject"
+	actor := domain.HumanAuditActor(fixture.recovery.ID, domain.AuditOriginOIDC, uuid.NewString())
+	approval := domain.OIDCApproval{OIDCAuthority: fixture.pin.OIDCAuthority, Method: domain.OIDCExactSubject, Issuer: evidence.Issuer, Subject: evidence.Subject}
+	if approveErr := fixture.repo.SetCatalogApproval(ctx, fixture.policy, revision, fixture.invited.ID, approval, actor, time.Now()); approveErr != nil {
+		t.Fatal(approveErr)
+	}
+	admitErr := catalogOperationAfterRecoveryTransition(t, fixture, func(ctx context.Context) error {
+		_, err := fixture.replica.Admit(ctx, fixture.policy, evidence, time.Now())
+		return err
+	})
+	if !errors.Is(admitErr, domain.ErrApplicationConfigurationConflict) {
+		t.Fatalf("waiting catalog admission survived the lifecycle transition: %v", admitErr)
+	}
+	var bound int
+	if readErr := fixture.db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE id=$1 AND oidc_subject=$2`, fixture.invited.ID, evidence.Subject).Scan(&bound); readErr != nil || bound != 0 {
+		t.Fatalf("denied admission bound the invited identity: %d, %v", bound, readErr)
+	}
+}
+
 type fencedLoginFixture struct {
 	attempts *OIDCLoginRepository
 	pin      domain.OIDCRegistrationPin

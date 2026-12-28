@@ -56,7 +56,7 @@ func TestOIDCDirectoryRuntimePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, migrationErr := migrations.UpTo(ctx, 76); migrationErr != nil {
+	if _, migrationErr := migrations.UpTo(ctx, 80); migrationErr != nil {
 		t.Fatal(migrationErr)
 	}
 	repo := postgres.NewUserRepository(db)
@@ -133,7 +133,8 @@ func TestOIDCDirectoryRuntimePostgres(t *testing.T) {
 		if providerErr != nil {
 			t.Fatal(providerErr)
 		}
-		current := auth.NewCatalogOIDCLoginFlow(configs, registrations, [32]byte{1}, attempts, outbound)
+		googleFlow := auth.NewCatalogOIDCLoginFlow(configs, registrations, [32]byte{1}, attempts, outbound)
+		current := googleFlow
 		login := auth.NewDynamicOIDCLoginFlow(publicURL, func(context.Context) (*auth.OIDCLoginFlow, error) { return current, nil })
 		store := effectiveDirectoryStore{DirectoryRepository: directoryRepo, login: login}
 		memberships := service.NewProjectMembershipService(postgres.NewProjectRepository(db), postgres.NewProjectMembershipRepository(db))
@@ -151,6 +152,87 @@ func TestOIDCDirectoryRuntimePostgres(t *testing.T) {
 		}
 		if cached, readErr := directoryRepo.DirectoryRoleProvenance(ctx, legacyScope, []string{googlePin.Issuer}, projectID, googleUserID); readErr != nil || cached != domain.ProjectMemberRoleMaintainer {
 			t.Fatalf("fixture grant should remain cached after the provider switch: %q, %v", cached, readErr)
+		}
+		current = googleFlow
+		policy := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 1, Intent: domain.InstallationIntentNormal}
+		resolve := managedNativeAuthResolver(db, policy, nil)
+		lifecycle := postgres.NewInstallationLifecycleRepository(db, nil)
+		completion := service.NewInstallationCompletion(func(ctx context.Context) (*time.Time, error) {
+			record, readErr := lifecycle.Status(ctx)
+			return record.CompletedAt, readErr
+		})
+		execSQL(`INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent) VALUES (1, 'normal')`)
+		if store.enableAtStartup(ctx, completion, resolve) {
+			t.Fatal("incomplete startup enabled directory configuration")
+		}
+		execSQL(`UPDATE installation_lifecycle SET completed_at=now()`)
+		if !store.enableAtStartup(ctx, completion, resolve) {
+			t.Fatal("completed normal startup did not enable the directory")
+		}
+		request := domain.WithNativeAuthLifecycle(ctx, store.authority)
+		issuers := []string{googlePin.Issuer}
+		if role, roleErr := store.DirectoryRoleProvenance(request, legacyScope, issuers, projectID, googleUserID); roleErr != nil || role != domain.ProjectMemberRoleMaintainer {
+			t.Fatalf("current managed directory authority did not grant provenance: %q, %v", role, roleErr)
+		}
+		if roles, roleErr := store.EffectiveDirectoryRoles(request, legacyScope, issuers, googleUserID, 1, []string{projectID}); roleErr != nil || roles[projectID] != domain.ProjectMemberRoleMaintainer {
+			t.Fatalf("current managed directory authority did not grant effective roles: %v, %v", roles, roleErr)
+		}
+		if role, roleErr := store.DirectoryRoleProvenance(ctx, legacyScope, issuers, projectID, googleUserID); roleErr != nil || role != "" {
+			t.Fatalf("missing request authority granted directory provenance: %q, %v", role, roleErr)
+		}
+		interruptedRead := func() effectiveDirectoryStore {
+			copyStore := store
+			checked := false
+			copyStore.resolve = func(context.Context) service.NativeAuthLifecycle {
+				if checked {
+					return service.NativeAuthLifecycle{State: domain.InstallationBlocked}
+				}
+				checked = true
+				return store.authority
+			}
+			return copyStore
+		}
+		if roles, roleErr := interruptedRead().EffectiveDirectoryRoles(request, legacyScope, issuers, googleUserID, 1, []string{projectID}); roleErr != nil || len(roles) != 0 {
+			t.Fatalf("authority changed during role lookup: %v, %v", roles, roleErr)
+		}
+		if role, roleErr := interruptedRead().DirectoryRoleProvenance(request, legacyScope, issuers, projectID, googleUserID); roleErr != nil || role != "" {
+			t.Fatalf("authority changed during provenance lookup: %q, %v", role, roleErr)
+		}
+		if claimed, claimErr := store.ClaimDirectoryAttempts(ctx, legacyScope, issuers, 1, time.Minute); claimErr != nil || len(claimed) != 1 {
+			t.Fatalf("could not claim under current normal authority: %v", claimErr)
+		}
+		execSQL(`UPDATE directory_membership_evidence SET attempt_id=NULL, lease_until=NULL, next_attempt_at=now() WHERE mapping_id=$1`, mapping.ID)
+		interrupted := store
+		checks := 0
+		interrupted.resolve = func(readCtx context.Context) service.NativeAuthLifecycle {
+			checks++
+			if checks == 2 {
+				execSQL(`UPDATE installation_lifecycle SET accepted_epoch=2, accepted_intent='recovery'`)
+			}
+			return resolve(readCtx)
+		}
+		if claimed, claimErr := interrupted.ClaimDirectoryAttempts(ctx, legacyScope, issuers, 1, time.Minute); claimErr != nil || len(claimed) != 0 || checks != 2 {
+			t.Fatalf("transition during claim handed work to the directory provider: %v, %v (checks %d)", claimed, claimErr, checks)
+		}
+		execSQL(`UPDATE directory_membership_evidence SET attempt_id=NULL, lease_until=NULL, next_attempt_at=now() WHERE mapping_id=$1`, mapping.ID)
+		var restarting effectiveDirectoryStore
+		if restarting.enableAtStartup(ctx, completion, resolve) || restarting.enableAtStartup(ctx, completion, nil) {
+			t.Fatal("startup with a stale policy enabled the directory")
+		}
+		if !restarting.enableAtStartup(ctx, nil, nil) {
+			t.Fatal("legacy directory startup was gated")
+		}
+		if roles, roleErr := store.EffectiveDirectoryRoles(request, legacyScope, issuers, googleUserID, 1, []string{projectID}); roleErr != nil || len(roles) != 0 {
+			t.Fatalf("stale request granted a directory role: %v, %v", roles, roleErr)
+		}
+		if role, roleErr := store.DirectoryRoleProvenance(request, legacyScope, issuers, projectID, googleUserID); roleErr != nil || role != "" {
+			t.Fatalf("stale request granted directory provenance: %q, %v", role, roleErr)
+		}
+		if claimed, claimErr := store.ClaimDirectoryAttempts(ctx, legacyScope, issuers, 1, time.Minute); claimErr != nil || len(claimed) != 0 {
+			t.Fatalf("stale directory runtime acquired a claim: %v", claimErr)
+		}
+		if !completion.Check(ctx) {
+			t.Fatal("auth recovery cleared execution completion")
 		}
 	})
 }

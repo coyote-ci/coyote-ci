@@ -15,6 +15,111 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
+func TestInstallationDirectoryClaimOrderingPostgres(t *testing.T) {
+	for _, ordering := range []string{"transition_first", "claim_first"} {
+		t.Run(ordering, func(t *testing.T) {
+			db, replica, fixtureCtx, _ := installationTestDB(t)
+			ctx, cancel := context.WithTimeout(fixtureCtx, 10*time.Second)
+			defer cancel()
+			const issuer = "https://accounts.google.com"
+			const project = "00000000-0000-0000-0000-000000000001"
+			scope := domain.DirectoryScope{RegistrationID: "directory", Provider: "google_workspace", TenantID: "Cexpected"}
+			user := createAdministratorTestUser(t, ctx, db, domain.GlobalRoleUser)
+			mappingID, oldToken := uuid.NewString(), uuid.NewString()
+			installationExec(t, db, ctx, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (7,'normal',now())`)
+			installationExec(t, db, ctx, `UPDATE users SET oidc_issuer=$2,oidc_subject='directory-user' WHERE id=$1`, user.ID, issuer)
+			installationExec(t, db, ctx, `INSERT INTO directory_registrations VALUES ($1,$2,$3)`, scope.RegistrationID, scope.Provider, scope.TenantID)
+			installationExec(t, db, ctx, `INSERT INTO directory_mappings (id,registration_id,provider,tenant_id,group_id,project_id,role)
+				VALUES ($1,$2,$3,$4,'groupid',$5,'viewer')`, mappingID, scope.RegistrationID, scope.Provider, scope.TenantID, project)
+			installationExec(t, db, ctx, `INSERT INTO directory_membership_evidence (mapping_id,principal_id,attempt_id,lease_until,next_attempt_at)
+				VALUES ($1,$2,$3,now()-interval '1 minute',now()-interval '2 minutes')`, mappingID, user.ID, oldToken)
+			var claimPID int
+			if readErr := replica.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&claimPID); readErr != nil {
+				t.Fatal(readErr)
+			}
+			type claimResult struct {
+				attempts []domain.DirectoryAttempt
+				err      error
+			}
+			startClaim := func() <-chan claimResult {
+				result := make(chan claimResult, 1)
+				go func() {
+					normal := managedInstallationAuthContext(ctx, 7, domain.InstallationIntentNormal)
+					attempts, claimErr := NewDirectoryRepository(replica).ClaimDirectoryAttempts(normal, scope, []string{issuer}, 1, time.Minute)
+					result <- claimResult{attempts, claimErr}
+				}()
+				return result
+			}
+			commitRecovery := func(tx *sql.Tx) {
+				t.Helper()
+				if _, writeErr := tx.ExecContext(ctx, `UPDATE installation_lifecycle SET accepted_epoch=8, accepted_intent='recovery'`); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				if commitErr := tx.Commit(); commitErr != nil {
+					t.Fatal(commitErr)
+				}
+			}
+			if ordering == "transition_first" {
+				evidence := func() string {
+					t.Helper()
+					var row string
+					if readErr := db.QueryRowContext(ctx, `SELECT to_jsonb(e)::text FROM directory_membership_evidence e WHERE mapping_id=$1 AND principal_id=$2`,
+						mappingID, user.ID).Scan(&row); readErr != nil {
+						t.Fatal(readErr)
+					}
+					return row
+				}
+				before := evidence()
+				transition, transitionPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+				if lockErr := lockAuthProviderCatalog(ctx, transition, false); lockErr != nil {
+					t.Fatal(lockErr)
+				}
+				claimed := startClaim()
+				waitForHumanAuthBlock(t, ctx, db, claimPID, transitionPID)
+				commitRecovery(transition)
+				if result := <-claimed; !errors.Is(result.err, ErrInstallationConflict) || len(result.attempts) != 0 {
+					t.Fatalf("stale claim was not rejected: %+v", result)
+				}
+				if after := evidence(); after != before {
+					t.Fatalf("stale claim changed evidence: before %s, after %s", before, after)
+				}
+				return
+			}
+
+			rowLock, rowPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+			if _, lockErr := rowLock.ExecContext(ctx, `SELECT 1 FROM directory_membership_evidence WHERE mapping_id=$1 AND principal_id=$2 FOR UPDATE`, mappingID, user.ID); lockErr != nil {
+				t.Fatal(lockErr)
+			}
+			claimed := startClaim()
+			waitForHumanAuthBlock(t, ctx, db, claimPID, rowPID)
+			transition, transitionPID := beginInstallationTestTransaction(t, ctx, db, sql.LevelReadCommitted)
+			locked := make(chan error, 1)
+			go func() { locked <- lockAuthProviderCatalog(ctx, transition, false) }()
+			waitForHumanAuthBlock(t, ctx, db, transitionPID, claimPID)
+			if commitErr := rowLock.Commit(); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			if lockErr := <-locked; lockErr != nil {
+				t.Fatal(lockErr)
+			}
+			result := <-claimed
+			if result.err != nil || len(result.attempts) != 1 || result.attempts[0].PrincipalID != user.ID {
+				t.Fatalf("authorized claim failed: %+v", result)
+			}
+			var token string
+			var leaseUntil time.Time
+			if readErr := transition.QueryRowContext(ctx, `SELECT attempt_id,lease_until FROM directory_membership_evidence WHERE mapping_id=$1 AND principal_id=$2`,
+				mappingID, user.ID).Scan(&token, &leaseUntil); readErr != nil {
+				t.Fatal(readErr)
+			}
+			if token == oldToken || token != result.attempts[0].Token || !leaseUntil.Equal(result.attempts[0].StartedAt.Add(time.Minute)) {
+				t.Fatalf("transition did not see committed claim: token %s, lease until %s", token, leaseUntil)
+			}
+			commitRecovery(transition)
+		})
+	}
+}
+
 func TestDirectoryReconciliationPostgres(t *testing.T) {
 	db, ctx := principalTestDB(t)
 	repo := NewDirectoryRepository(db)

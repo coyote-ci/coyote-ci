@@ -94,6 +94,10 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 // @schemes http
 
 func main() {
+	runServer(nil, nil)
+}
+
+func runServer(completion *service.InstallationCompletion, resolveNativeAuth func(context.Context) service.NativeAuthLifecycle) {
 	if len(os.Args) > 1 && os.Args[1] == "installation" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		commandErr := runInstallationCommand(ctx, os.Args[2:], os.Stdout)
@@ -355,10 +359,16 @@ func main() {
 		oidcLogin, authProviderAdmin = nativeAuth.login, nativeAuth.providers
 	}
 	var directoryReconciler *service.DirectoryReconciler
-	var directoryStore *repositorypostgres.DirectoryRepository
-	if !disableOrdinaryOIDC {
+	directoryStore := effectiveDirectoryStore{login: oidcLogin}
+	if !disableOrdinaryOIDC && directoryStore.enableAtStartup(ctx, completion, resolveNativeAuth) {
+		var active func(domain.DirectoryScope) bool
+		if completion != nil {
+			active = func(scope domain.DirectoryScope) bool {
+				return directoryStore.registrationEffective(ctx, scope) && directoryStore.authorityCurrent(ctx, false)
+			}
+		}
 		var directoryErr error
-		directoryReconciler, directoryStore, directoryErr = configureDirectory(ctx, oidcLogin, db)
+		directoryReconciler, directoryStore.DirectoryRepository, directoryErr = configureDirectory(ctx, oidcLogin, db, active)
 		if directoryErr != nil {
 			log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
 		}
@@ -366,10 +376,12 @@ func main() {
 	var projectRoles auth.ProjectRoleLookup = projectMembershipService
 	directoryAdmin := service.NewDirectoryAdministration(projectMembershipService, nil, domain.DirectoryScope{}, nil, 0)
 	if directoryReconciler != nil {
-		effectiveDirectory := effectiveDirectoryStore{DirectoryRepository: directoryStore, login: oidcLogin}
-		projectRoles = directoryProjectRoles{ProjectMembershipService: projectMembershipService, store: effectiveDirectory,
+		if directoryStore.resolve != nil {
+			directoryReconciler.Store = directoryStore
+		}
+		projectRoles = directoryProjectRoles{ProjectMembershipService: projectMembershipService, store: directoryStore,
 			scope: directoryReconciler.Provider.Scope(), issuers: directoryReconciler.Issuers}
-		directoryAdmin = service.NewDirectoryAdministration(projectMembershipService, effectiveDirectory, directoryReconciler.Provider.Scope(),
+		directoryAdmin = service.NewDirectoryAdministration(projectMembershipService, directoryStore, directoryReconciler.Provider.Scope(),
 			directoryReconciler.Issuers, directoryReconciler.Stale)
 	}
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
@@ -515,6 +527,7 @@ func main() {
 		apphttp.WithWorkspaceHelperHandler(workspaceHelperHandler),
 		apphttp.WithPublicHandler(publicHandler),
 		apphttp.WithApplicationReleaseHandler(applicationReleaseHandler),
+		apphttp.WithManagedNativeAuth(installationNativeAuthResolver(completion, resolveNativeAuth)),
 	)
 	mux := nethttp.NewServeMux()
 	mux.Handle("/debug/vars", expvar.Handler())
@@ -525,30 +538,22 @@ func main() {
 
 	addr := ":" + cfg.AppPort
 	log.Printf("starting server on %s", addr)
-	go releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run(ctx)
-	server := &nethttp.Server{Addr: addr, Handler: apphttp.IsolateRESTCredentials(router, mux)}
+	server := &nethttp.Server{Addr: addr, Handler: installationServerHandler(router, mux, completion)}
 	var wg sync.WaitGroup
 	wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
 	if directoryReconciler != nil {
 		wg.Go(func() { directoryReconciler.Run(ctx) })
 	}
-	wg.Go(func() { jobService.RunArtifactTriggerRecovery(ctx, 10*time.Second) })
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := notificationRecoveryDrain.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("notification recovery drain stopped with error: %v", err)
-		}
-	}()
+	var scmDrain func(context.Context) error
 	if scmStatusRecoveryDrain != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := scmStatusRecoveryDrain.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("scm status recovery drain stopped with error: %v", err)
-			}
-		}()
+		scmDrain = scmStatusRecoveryDrain.Run
 	}
+	wg.Go(func() {
+		runInstallationBackground(ctx, completion, time.Second,
+			releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run,
+			func(ctx context.Context) { jobService.RunArtifactTriggerRecovery(ctx, 10*time.Second) },
+			backgroundDrain("notification", notificationRecoveryDrain.Run), backgroundDrain("scm status", scmDrain))
+	})
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -562,6 +567,57 @@ func main() {
 		log.Fatalf("server failed: %v", err)
 	}
 	wg.Wait()
+}
+
+func installationServerHandler(router nethttp.Handler, mux *nethttp.ServeMux, completion *service.InstallationCompletion) nethttp.Handler {
+	isolated := apphttp.IsolateRESTCredentials(router, mux)
+	if completion == nil {
+		return isolated
+	}
+	return apphttp.GateInstallationAccess(isolated, completion.Confirmed,
+		"/health", "/healthz", "/api/health", "/api/healthz", "/readyz", "/api/readyz")
+}
+
+func installationNativeAuthResolver(completion *service.InstallationCompletion, resolve func(context.Context) service.NativeAuthLifecycle) func(context.Context) service.NativeAuthLifecycle {
+	if completion == nil {
+		return nil
+	}
+	return func(ctx context.Context) service.NativeAuthLifecycle {
+		if resolve != nil {
+			if lifecycle := resolve(ctx); lifecycle.Policy.Mode == domain.InstallationLifecycleManaged {
+				return lifecycle
+			}
+		}
+		return service.NativeAuthLifecycle{Policy: domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged}, State: domain.InstallationBlocked}
+	}
+}
+
+func backgroundDrain(name string, run func(context.Context) error) func(context.Context) {
+	if run == nil {
+		return nil
+	}
+	return func(ctx context.Context) {
+		if err := run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("%s recovery drain stopped with error: %v", name, err)
+		}
+	}
+}
+
+func runInstallationBackground(ctx context.Context, completion *service.InstallationCompletion, interval time.Duration, loops ...func(context.Context)) {
+	if completion != nil && completion.Wait(ctx, interval) != nil {
+		return
+	}
+	var workers sync.WaitGroup
+	for _, loop := range loops {
+		if ctx.Err() != nil {
+			break
+		}
+		if loop == nil {
+			continue
+		}
+		workers.Go(func() { loop(ctx) })
+	}
+	workers.Wait()
 }
 
 func databaseConfigError(err error) string {

@@ -21,6 +21,10 @@ export default defineConfig({
   server: {
     port: 3000,
     proxy: {
+      "^/(?:api/setup|auth/callback)/": {
+        target: backendTarget,
+        changeOrigin: false,
+      },
       "/api": {
         target: backendTarget,
         changeOrigin: true,

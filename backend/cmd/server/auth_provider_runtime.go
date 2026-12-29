@@ -158,7 +158,12 @@ func wireAuthProviderRuntime(cfg config.Config, users *postgres.UserRepository, 
 	}, func(ctx context.Context, evidence domain.AuthProviderAdmission, now time.Time) (domain.User, error) {
 		return store.Admit(ctx, catalog.RevisionPolicy(), evidence, now)
 	})
-	verification := service.AuthProviderVerificationOAuth{
+	admin := service.NewAuthProviderAdministration(catalog, store, providerVerificationOAuth(build), os.Getenv("COYOTE_APPLICATION_CONFIG_MODE"), cfg.PublicURL)
+	return flow, admin
+}
+
+func providerVerificationOAuth(build func(catalogValues, [32]byte) (*auth.OIDCLoginFlow, error)) service.AuthProviderVerificationOAuth {
+	return service.AuthProviderVerificationOAuth{
 		Discover: func(ctx context.Context, values catalogValues) (map[string][32]byte, error) {
 			candidate, buildErr := build(values, [32]byte{})
 			if buildErr != nil {
@@ -185,8 +190,6 @@ func wireAuthProviderRuntime(cfg config.Config, users *postgres.UserRepository, 
 			return identity.Issuer, identity.Subject, nil
 		},
 	}
-	admin := service.NewAuthProviderAdministration(catalog, store, verification, os.Getenv("COYOTE_APPLICATION_CONFIG_MODE"), cfg.PublicURL)
-	return flow, admin
 }
 
 func clearCatalogCredentials(values catalogValues) {

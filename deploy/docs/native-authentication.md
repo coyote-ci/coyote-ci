@@ -82,6 +82,25 @@ The command prints the code once after committing it. There is no retrieval comm
 
 For the setup API, preserve the public Host and Origin when proxying TLS traffic to the startup listener. Setup limits apply per listener and per direct peer; clients behind the same ingress can share a budget. Forwarded identity headers do not expand it. Wait for `Retry-After` on `429` and use ingress-side controls for edge traffic management if needed.
 
+## Wizard configuration and verification contract
+
+The durable configuration layer does not open new startup routes, publish a catalog, create a principal, or complete installation. Drafts belong to the armed epoch; replacing or expiring a setup session preserves the encrypted draft and storage validation but invalidates its browser attempts and proof. A resumed browser must verify again. A new provider draft or authorization supersedes the previous proof.
+
+Register the normal provider callback at `https://<canonical-host>/auth/callback/<registration-id>`. The future startup route accepts the provider's cross-site GET only as a relay: it must not claim the attempt, exchange the code, issue a cookie, or grant application access. Serve a same-origin relay with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and restrictive CSP. The relay removes callback query parameters from browser history and posts them to `POST /api/setup/provider/finalize` with the original registration path, expected draft ID from the parsed state, and the original callback parameters (including `state`). Only that same-origin POST can finalize. Require the exact canonical Host and Origin and exactly one existing `Secure`, `HttpOnly`, `SameSite=Strict` setup cookie. Derive the absolute callback URI on the server; never trust a browser-supplied URL. A missing cookie, wrong path, duplicate state, stale/replayed attempt, or mismatched session cannot establish proof. Scrub callback query strings from ingress access logs. The finalization response exposes status only, not the verified identity or credentials.
+
+Storage and SMTP remain deployment-owned; browser-managed settings are deferred. Validate every configured storage dependency required by the selected execution topology, not just artifact storage:
+
+| Dependency | Server validation boundary | Deployment prerequisite |
+| --- | --- | --- |
+| Artifacts | Validate the effective filesystem mount or GCS bucket/prefix and the server identity's required access. | Worker and helper upload, read, and mount access under their own identities. Preserve access to any separately configured artifact read stores. |
+| Workspace revisions | Validate the configured workspace revision target where the server reads or brokers revision archives. When strict revisions are required, an absent target is not success. | Worker publication and restore, helper archive upload/download, and shared volume or bucket consistency. |
+| Worker cache | Validate the cache target as the server only when server-side helper services broker cache objects. A disabled cache is not a required store. | Worker or helper cache access, including restore and save under the selected execution mode. |
+| Workspace and execution-local storage | The server cannot attest worker-local scratch paths, execution volumes, or pod mounts. | Provision and smoke-test writable scratch, shared mounts, and workload identity in the actual worker or helper environment. |
+
+Use probes under the existing roots or prefixes, never create volumes or buckets. The write/read probe requires create, read, and delete on one reserved `.coyote-installation-probe` key; only use it where those capabilities are intended. A read-only target needs a deployment-supplied read check, not extra write rights. Successful write probes remove the file or the exact GCS generation even if reading fails. A cleanup failure is a validation failure. Create-only retries never generate new names: after an interrupted probe, operators can inspect and remove the reserved file or object before retrying. GCS retention, soft delete, or object lifecycle policies remain deployment concerns. The probe cannot certify another process's runtime identity or filesystem view.
+
+Notification testing is optional and not a completion prerequisite. No setup email-send endpoint is provided by the durable layer. Any later test must use an explicitly deployment-configured recipient, fixed test content, and throttling, not a browser-supplied recipient or message.
+
 ## Onboard an exact external administrator
 
 The recovery principal cannot be bound to an external identity. Candidate proof verifies the exact provider, issuer and subject but does not bind or sign in the human. Publication creates first-binding approval when needed; an approved new binding is created at the first successful ordinary sign-in in application mode. See [provider registration](../../backend/docs/oidc-provider-registration.md).

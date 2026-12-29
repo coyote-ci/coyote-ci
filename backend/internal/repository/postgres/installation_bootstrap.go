@@ -92,11 +92,16 @@ func (repo *InstallationBootstrapRepository) Redeem(ctx context.Context, policy 
 }
 
 func (repo *InstallationBootstrapRepository) Validate(ctx context.Context, policy domain.InstallationLifecyclePolicy, session [32]byte) (time.Time, bool, error) {
-	return repo.withSlot(ctx, policy, false, func(_ *sql.Tx, slot bootstrapSlot, now time.Time) (time.Time, error) {
+	return repo.withSession(ctx, policy, session, false, func(*sql.Tx, time.Time, time.Time) error { return nil })
+}
+
+func (repo *InstallationBootstrapRepository) withSession(ctx context.Context, policy domain.InstallationLifecyclePolicy, session [32]byte, write bool,
+	apply func(tx *sql.Tx, now, expiresAt time.Time) error) (time.Time, bool, error) {
+	return repo.withSlot(ctx, policy, write, func(tx *sql.Tx, slot bootstrapSlot, now time.Time) (time.Time, error) {
 		if slot.epoch != policy.Epoch || !now.Before(slot.sessionExpiresAt.Time) || subtle.ConstantTimeCompare(session[:], slot.session) != 1 {
 			return time.Time{}, nil
 		}
-		return slot.sessionExpiresAt.Time, nil
+		return slot.sessionExpiresAt.Time, apply(tx, now, slot.sessionExpiresAt.Time)
 	})
 }
 

@@ -40,6 +40,8 @@ func NewInstallationSetupHandler(sessions installationSetupSessions, origin stri
 	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || origin != "https://"+parsed.Host {
 		return nil, service.ErrInstallationSetupUnavailable
 	}
+	origin = browserPublicOrigin(origin)
+	parsed, _ = url.Parse(origin)
 	return &InstallationSetupHandler{sessions: sessions, origin: origin, host: parsed.Host, limiter: setupThrottle{seed: maphash.MakeSeed()}}, nil
 }
 

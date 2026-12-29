@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -120,6 +125,18 @@ func TestInstallationCommandPostgres(t *testing.T) {
 		}
 	}
 	validStartup := config.Config{PublicURL: "https://ci.example", SessionSecret: "synthetic-session-secret"}
+	startupEnv := []string{
+		"AUTH_MODE=oidc", "DATABASE_URL=" + dsn, "COYOTE_APPLICATION_CONFIG_MODE=application",
+		"COYOTE_APPLICATION_CONFIG_EPOCH=4", "COYOTE_LOCAL_AUTH_RECOVERY_FILE=" + path,
+		"COYOTE_PUBLIC_URL=" + validStartup.PublicURL, "SESSION_SECRET=" + validStartup.SessionSecret,
+	}
+	startupChild := func(ctx context.Context) *exec.Cmd {
+		args := []string{"-test.run=^TestAuthRecoveryServerDispatch$"}
+		if coverage := flag.Lookup("test.gocoverdir"); coverage != nil && coverage.Value.String() != "" {
+			args = append(args, "-test.gocoverdir="+coverage.Value.String())
+		}
+		return exec.CommandContext(ctx, os.Args[0], append(args, "--", "auth-recovery-test-child")...)
+	}
 	if startupErr := validateArmedNativeStartup(ctx, validStartup, replica); startupErr != nil {
 		t.Fatalf("valid deployment-owned startup inputs: %v", startupErr)
 	}
@@ -137,19 +154,85 @@ func TestInstallationCommandPostgres(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			childCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			child := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestAuthRecoveryServerDispatch$", "--", "auth-recovery-test-child")
-			child.Env = []string{
-				"AUTH_MODE=oidc", "DATABASE_URL=" + dsn, "COYOTE_APPLICATION_CONFIG_MODE=application",
-				"COYOTE_APPLICATION_CONFIG_EPOCH=4", "COYOTE_LOCAL_AUTH_RECOVERY_FILE=" + path,
-				"COYOTE_PUBLIC_URL=" + validStartup.PublicURL, "SESSION_SECRET=" + validStartup.SessionSecret,
-				"COYOTE_EXECUTION_PROFILES_JSON={", scenario.key + "=" + scenario.value,
-			}
+			child := startupChild(childCtx)
+			child.Env = append(slices.Clone(startupEnv), "COYOTE_EXECUTION_PROFILES_JSON={", scenario.key+"="+scenario.value)
 			logs, startErr := child.CombinedOutput()
 			if startErr == nil || childCtx.Err() != nil || !bytes.Contains(logs, []byte(scenario.want)) {
 				t.Fatalf("expected fail-fast startup error %q, got %v: %s", scenario.want, startErr, logs)
 			}
 		})
 	}
+	runCommissionedServer := func(t *testing.T, complete bool) {
+		t.Helper()
+		listener, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		address := listener.Addr().String()
+		if closeErr := listener.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		_, port, splitErr := net.SplitHostPort(address)
+		if splitErr != nil {
+			t.Fatal(splitErr)
+		}
+		childCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		child := startupChild(childCtx)
+		child.Env = append(slices.Clone(startupEnv), "APP_PORT="+port,
+			"ARTIFACT_STORAGE_ROOT="+t.TempDir(), "EMAIL_NOTIFICATIONS_ENABLED=false")
+		if !complete {
+			child.Env = append(child.Env, "COYOTE_EXECUTION_PROFILES_JSON={")
+		}
+		var logs bytes.Buffer
+		child.Stdout, child.Stderr = &logs, &logs
+		if startErr := child.Start(); startErr != nil {
+			t.Fatal(startErr)
+		}
+		defer func() {
+			_ = child.Process.Signal(syscall.SIGTERM)
+			if waitErr := child.Wait(); waitErr != nil {
+				t.Errorf("server did not shut down cleanly: %v\n%s", waitErr, &logs)
+			}
+		}()
+		client := &http.Client{Timeout: time.Second}
+		defer client.CloseIdleConnections()
+		awaitStatus := func(path string, want int) {
+			t.Helper()
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			var status int
+			for childCtx.Err() == nil {
+				request, requestErr := http.NewRequestWithContext(childCtx, http.MethodGet, "http://"+address+path, nil)
+				if requestErr != nil {
+					t.Fatal(requestErr)
+				}
+				if response, requestErr := client.Do(request); requestErr == nil {
+					status = response.StatusCode
+					_ = response.Body.Close()
+					if status == want {
+						return
+					}
+				}
+				select {
+				case <-childCtx.Done():
+				case <-ticker.C:
+				}
+			}
+			t.Fatalf("%s: last status %d, want %d", path, status, want)
+		}
+		awaitStatus("/readyz", http.StatusOK)
+		awaitStatus("/api/projects", http.StatusServiceUnavailable)
+		if !complete {
+			return
+		}
+		if _, completeErr := replica.ExecContext(childCtx, `UPDATE installation_lifecycle SET completed_at = now() WHERE singleton`); completeErr != nil {
+			t.Fatal(completeErr)
+		}
+		awaitStatus("/api/projects", http.StatusUnauthorized)
+	}
+	t.Run("shutdown while waiting for completion", func(t *testing.T) { runCommissionedServer(t, false) })
+	t.Run("completion opens the same running server", func(t *testing.T) { runCommissionedServer(t, true) })
 	t.Setenv("DATABASE_URL_FILE", filepath.Join(t.TempDir(), "missing-db-url"))
 	if commandErr := runInstallationCommand(ctx, []string{"status"}, &output); !errors.Is(commandErr, errInstallationDatabase) {
 		t.Fatalf("unexpected database error: %v", commandErr)

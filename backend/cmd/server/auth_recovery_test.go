@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -541,8 +542,8 @@ func TestReadAuthRecoveryPasswordLine(t *testing.T) {
 }
 
 func TestAuthRecoveryServerDispatch(t *testing.T) {
-	if len(os.Args) > 3 && os.Args[2] == "--" && os.Args[3] == "auth-recovery-test-child" {
-		os.Args = append(os.Args[:1:1], os.Args[4:]...)
+	if args := flag.Args(); len(args) > 0 && args[0] == "auth-recovery-test-child" {
+		os.Args = append(os.Args[:1:1], args[1:]...)
 		main()
 		return
 	}

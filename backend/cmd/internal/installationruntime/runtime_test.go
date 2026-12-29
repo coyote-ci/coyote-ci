@@ -154,3 +154,19 @@ func TestInstallationWaitServesOnlyProbes(t *testing.T) {
 		t.Fatalf("probe-less worker did not cancel: %v", waitErr)
 	}
 }
+
+func TestInstallationWaitPropagatesListenerFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeErr := listener.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	completion := service.NewInstallationCompletion(nil)
+	if waitErr := waitWithProbes(ctx, completion, listener, http.NotFoundHandler()); !errors.Is(waitErr, net.ErrClosed) || ctx.Err() != nil {
+		t.Fatalf("expected listener failure before timeout, got %v (context: %v)", waitErr, ctx.Err())
+	}
+}

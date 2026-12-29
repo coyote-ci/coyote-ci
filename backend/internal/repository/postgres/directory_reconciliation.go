@@ -11,9 +11,6 @@ import (
 )
 
 func (repo *DirectoryRepository) ClaimDirectoryAttempts(ctx context.Context, scope domain.DirectoryScope, issuers []string, limit int, lease time.Duration) ([]domain.DirectoryAttempt, error) {
-	if _, managed := domain.NativeAuthLifecycleFromContext(ctx); !managed {
-		return claimDirectoryAttempts(ctx, repo.db, scope, issuers, limit, lease)
-	}
 	return auditTransaction(ctx, repo.db, func(tx *sql.Tx) ([]domain.DirectoryAttempt, error) {
 		if fenceErr := fenceNativeAuth(ctx, tx, domain.InstallationIntentNormal, true); fenceErr != nil {
 			return nil, fenceErr

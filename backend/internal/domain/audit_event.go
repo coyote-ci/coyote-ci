@@ -120,6 +120,7 @@ const (
 	AuditInstallationCommission     AuditOperation  = "installation.commission"
 	AuditInstallationAdopt          AuditOperation  = "installation.adopt"
 	AuditInstallationAcceptRecovery AuditOperation  = "installation.accept_recovery"
+	AuditInstallationArm            AuditOperation  = "installation.arm"
 )
 
 const (
@@ -313,7 +314,7 @@ func (event AuditEvent) Validate() error {
 		if event.Outcome != "success" {
 			return ErrInvalidAuditEvent
 		}
-	case AuditInstallationCommission, AuditInstallationAdopt, AuditInstallationAcceptRecovery:
+	case AuditInstallationCommission, AuditInstallationAdopt, AuditInstallationAcceptRecovery, AuditInstallationArm:
 		target = AuditTargetInstallation
 		if event.Outcome != "success" || event.Actor.Origin != AuditOriginSystem {
 			return ErrInvalidAuditEvent
@@ -479,7 +480,7 @@ func (event AuditEvent) ValidateMetadata() error {
 				(metadata.PreviousIntent == "normal" || metadata.PreviousIntent == "recovery") {
 				return nil
 			}
-		} else if metadata.Intent == "normal" && metadata.PreviousEpoch == 0 && metadata.PreviousIntent == "" {
+		} else if (metadata.Intent == "normal" || (event.Operation == AuditInstallationArm && metadata.Intent == "recovery")) && metadata.PreviousEpoch == 0 && metadata.PreviousIntent == "" {
 			return nil
 		}
 		return ErrInvalidAuditEvent

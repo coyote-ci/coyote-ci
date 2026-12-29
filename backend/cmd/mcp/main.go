@@ -15,6 +15,7 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/coyote-ci/coyote-ci/backend/cmd/internal/installationruntime"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	apphttp "github.com/coyote-ci/coyote-ci/backend/internal/http"
@@ -40,14 +41,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if runErr := run(ctx, appConfig, mcpConfig, nil, platformdb.Open, func(server *nethttp.Server) error {
+	if runErr := run(ctx, appConfig, mcpConfig, platformdb.Open, func(server *nethttp.Server) error {
 		return server.ListenAndServe()
 	}); runErr != nil {
 		log.Fatal(runErr)
 	}
 }
 
-func run(ctx context.Context, appConfig config.Config, mcpConfig coyotemcp.Config, completion *service.InstallationCompletion, openDatabase func(string, platformdb.PoolConfig) (*sql.DB, error), serve func(*nethttp.Server) error) error {
+func run(ctx context.Context, appConfig config.Config, mcpConfig coyotemcp.Config, openDatabase func(string, platformdb.PoolConfig) (*sql.DB, error), serve func(*nethttp.Server) error) error {
 	if authModeErr := validateAuthMode(auth.ParseMode(appConfig.AuthMode), mcpConfig); authModeErr != nil {
 		return authModeErr
 	}
@@ -65,6 +66,15 @@ func run(ctx context.Context, appConfig config.Config, mcpConfig coyotemcp.Confi
 			log.Printf("error closing database: %v", closeErr)
 		}
 	}()
+	readLifecycle := repositorypostgres.NewInstallationLifecycleRepository(db, nil).RuntimeStatus
+	state, lifecycleErr := installationruntime.Read(ctx, readLifecycle)
+	if lifecycleErr != nil {
+		return errors.New("could not read installation lifecycle; verify PostgreSQL availability and migrations")
+	}
+	if state.ArmedEpoch != nil && auth.ParseMode(appConfig.AuthMode) == auth.ModeDisabled {
+		return errors.New("MCP server requires authentication on an armed installation")
+	}
+	completion := installationruntime.Completion(ctx, readLifecycle, state)
 
 	buildRepo := repositorypostgres.NewBuildRepository(db)
 	artifactRepo := repositorypostgres.NewArtifactRepository(db)

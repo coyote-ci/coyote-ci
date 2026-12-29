@@ -209,7 +209,11 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksPAT(t *testing.T) {
 			request := addStepIndexParam(addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
 			request.Header.Set("Authorization", "Bearer coyote_pat_fixture")
 			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, request.WithContext(context.WithValue(ctx, chi.RouteCtxKey, chi.RouteContext(request.Context()))))
+			streamCtx := auth.WithNativeLifecycleResolver(context.WithValue(ctx, chi.RouteCtxKey, chi.RouteContext(request.Context())), func(context.Context) domain.NativeAuthLifecycle {
+				t.Fatal("PAT stream consulted native lifecycle authority")
+				return domain.NativeAuthLifecycle{}
+			})
+			handler.ServeHTTP(response, request.WithContext(streamCtx))
 			if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" || checks != 2 || ctx.Err() != nil {
 				t.Fatalf("expected stream to open and close after recheck: status=%d checks=%d deadline=%v", response.Code, checks, ctx.Err())
 			}
@@ -247,7 +251,11 @@ func (resolver streamHumanResolver) GetUser(ctx context.Context, id string) (dom
 
 func TestBuildHandlerStreamBuildStepLogs_RechecksInteractiveHuman(t *testing.T) {
 	for _, mode := range []auth.Mode{auth.ModeOIDC, auth.ModeHeader} {
-		for _, failure := range []string{"generation", "project access", "outage", "disconnect"} {
+		failures := []string{"generation", "project access", "outage", "disconnect"}
+		if mode == auth.ModeOIDC {
+			failures = append(failures, "epoch", "intent", "blocked")
+		}
+		for _, failure := range failures {
 			t.Run(string(mode)+"/"+failure, func(t *testing.T) {
 				repo := &fakeRepo{build: domain.Build{ID: "build-1", ProjectID: "project-1", Status: domain.BuildStatusRunning}}
 				handler := NewBuildHandler(buildsvc.NewBuildService(repo, nil, logs.NewMemorySink()))
@@ -285,13 +293,37 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksInteractiveHuman(t *testing.T) 
 				request := addStepIndexParam(addBuildIDParam(httptest.NewRequest(http.MethodGet, "/builds/build-1/steps/0/logs/stream", nil), "build-1"), "0")
 				request = request.WithContext(context.WithValue(ctx, chi.RouteCtxKey, chi.RouteContext(request.Context())))
 				config := auth.MiddlewareConfig{Mode: mode}
+				lifecycleReads := 0
 				if mode == auth.ModeOIDC {
 					sessions, err := auth.NewCookieSessionManager(auth.CookieSessionConfig{Secret: "fixture"})
 					if err != nil {
 						t.Fatal(err)
 					}
 					cookie := httptest.NewRecorder()
-					if createErr := sessions.CreateSession(cookie, human.ID, human.AuthGeneration); createErr != nil {
+					if failure == "epoch" || failure == "intent" || failure == "blocked" {
+						initial := domain.NativeAuthLifecycle{Policy: domain.InstallationLifecyclePolicy{
+							Mode: domain.InstallationLifecycleManaged, Epoch: 7, Intent: domain.InstallationIntentNormal,
+						}, State: domain.InstallationInitialized}
+						streamCtx := auth.WithNativeLifecycleResolver(domain.WithNativeAuthLifecycle(request.Context(), initial), func(readCtx context.Context) domain.NativeAuthLifecycle {
+							lifecycleReads++
+							if lifecycleReads == 1 {
+								return initial
+							}
+							validationCtx = readCtx
+							current := initial
+							switch failure {
+							case "epoch":
+								current.Policy.Epoch++
+							case "intent":
+								current.Policy.Intent, current.State = domain.InstallationIntentRecovery, domain.InstallationRecovering
+							case "blocked":
+								current.State = domain.InstallationBlocked
+							}
+							return current
+						})
+						request = request.WithContext(streamCtx)
+					}
+					if createErr := sessions.CreateOIDCSession(request.Context(), cookie, human.ID, human.AuthGeneration); createErr != nil {
 						t.Fatal(createErr)
 					}
 					request.AddCookie(cookie.Result().Cookies()[0])
@@ -317,6 +349,9 @@ func TestBuildHandlerStreamBuildStepLogs_RechecksInteractiveHuman(t *testing.T) 
 				}
 				if ctx.Err() != nil || validationCtx == nil || validationCtx.Err() != context.Canceled {
 					t.Fatal("stream did not exit promptly and release the validation context")
+				}
+				if lifecycleReads != 0 && (lifecycleReads != 2 || checks != 2) {
+					t.Fatalf("expected one accepted and one rejected lifecycle recheck: lifecycle reads=%d identity reads=%d", lifecycleReads, checks)
 				}
 				if mode == auth.ModeOIDC && failure == "generation" {
 					reconnect := httptest.NewRecorder()

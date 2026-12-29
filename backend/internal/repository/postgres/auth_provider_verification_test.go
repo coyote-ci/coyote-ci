@@ -317,7 +317,7 @@ func verificationProvider(pin domain.OIDCRegistrationPin) domain.AuthProviderSet
 }
 
 func TestInstallationVerificationAuthorityPostgres(t *testing.T) {
-	fixture := newCatalogDBFixtureAt(t, "00080")
+	fixture := newCatalogDBFixtureAt(t, "00081")
 	legacy := fixture.ctx
 	managed := managedInstallationAuthContext(legacy, 1, domain.InstallationIntentNormal)
 	installationExec(t, fixture.db, legacy, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (1, 'normal', now())`)
@@ -461,7 +461,7 @@ func TestInstallationVerificationAuthorityPostgres(t *testing.T) {
 }
 
 func TestInstallationCatalogPublicationTransitionPostgres(t *testing.T) {
-	fixture := newCatalogDBFixtureAt(t, "00080")
+	fixture := newCatalogDBFixtureAt(t, "00081")
 	ctx := managedInstallationAuthContext(fixture.ctx, 1, domain.InstallationIntentNormal)
 	installationExec(t, fixture.db, ctx, `INSERT INTO installation_lifecycle (accepted_epoch, accepted_intent, completed_at) VALUES (1,'normal',now())`)
 	admin := verificationAdminFixture(t, fixture, fixture.replica, "1")

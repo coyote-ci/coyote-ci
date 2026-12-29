@@ -2,11 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +31,7 @@ func TestInstallationCommandPolicy(t *testing.T) {
 		name, mode, configuredEpoch string
 		args                        []string
 		want                        domain.AuditOperation
+		state                       domain.InstallationLifecycleState
 		wantErr                     error
 	}{
 		{name: "status", args: []string{"status"}},
@@ -37,10 +45,15 @@ func TestInstallationCommandPolicy(t *testing.T) {
 		{name: "commission", mode: "deployment", configuredEpoch: "1", args: []string{"commission", "--epoch", "1"}, want: domain.AuditInstallationCommission},
 		{name: "adopt", mode: "application", configuredEpoch: "1", args: []string{"adopt", "--epoch", "1"}, want: domain.AuditInstallationAdopt},
 		{name: "recovery", mode: "recovery", configuredEpoch: "1", args: []string{"accept-recovery", "--epoch", "1"}, want: domain.AuditInstallationAcceptRecovery},
+		{name: "arm commissioned", mode: "application", configuredEpoch: "1", args: []string{"arm", "--epoch", "1", "--expect", "commissioned"}, want: domain.AuditInstallationArm, state: domain.InstallationCommissioned},
+		{name: "arm initialized", mode: "application", configuredEpoch: "1", args: []string{"arm", "--epoch", "1", "--expect", "initialized"}, want: domain.AuditInstallationArm, state: domain.InstallationInitialized},
+		{name: "arm recovering", mode: "recovery", configuredEpoch: "1", args: []string{"arm", "--epoch", "1", "--expect", "recovering"}, want: domain.AuditInstallationArm, state: domain.InstallationRecovering},
+		{name: "arm requires expectation", args: []string{"arm", "--epoch", "1"}, wantErr: errInstallationUsage},
+		{name: "arm disallows unknown state", args: []string{"arm", "--epoch", "1", "--expect", "unclassified"}, wantErr: errInstallationUsage},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			operation, _, err := parseInstallationCommand(scenario.args, scenario.mode, scenario.configuredEpoch)
-			if operation != scenario.want || !errors.Is(err, scenario.wantErr) {
+			operation, _, state, err := parseInstallationCommand(scenario.args, scenario.mode, scenario.configuredEpoch)
+			if operation != scenario.want || state != scenario.state || !errors.Is(err, scenario.wantErr) {
 				t.Fatalf("got %q, %v; want %q, %v", operation, err, scenario.want, scenario.wantErr)
 			}
 		})
@@ -97,6 +110,129 @@ func TestInstallationCommandPostgres(t *testing.T) {
 	if commandErr := runInstallationCommand(ctx, []string{"accept-recovery", "--epoch", "5"}, &output); !errors.Is(commandErr, postgres.ErrInstallationConflict) {
 		t.Fatalf("recorded recovery for incomplete installation: %v", commandErr)
 	}
+	t.Setenv("COYOTE_APPLICATION_CONFIG_EPOCH", "4")
+	t.Setenv("AUTH_MODE", "oidc")
+	arm := []string{"arm", "--epoch", "4", "--expect", "commissioned"}
+	if commandErr := runInstallationCommand(ctx, arm, &output); !errors.Is(commandErr, errInstallationPolicy) {
+		t.Fatalf("armed in the recovery deployment mode: %v", commandErr)
+	}
+	t.Setenv("COYOTE_APPLICATION_CONFIG_MODE", "application")
+	for _, command := range [][]string{arm, arm, {"status"}} {
+		output.Reset()
+		if commandErr := runInstallationCommand(ctx, command, &output); commandErr != nil || !strings.Contains(output.String(), "Enforcement: armed (epoch 4)") ||
+			!strings.Contains(output.String(), "Accepted intent: normal") || strings.Contains(output.String(), "Completed at:") {
+			t.Fatalf("unexpected arm status: %v, %q", commandErr, output.String())
+		}
+	}
+	validStartup := config.Config{PublicURL: "https://ci.example", SessionSecret: "synthetic-session-secret"}
+	startupEnv := []string{
+		"AUTH_MODE=oidc", "DATABASE_URL=" + dsn, "COYOTE_APPLICATION_CONFIG_MODE=application",
+		"COYOTE_APPLICATION_CONFIG_EPOCH=4", "COYOTE_LOCAL_AUTH_RECOVERY_FILE=" + path,
+		"COYOTE_PUBLIC_URL=" + validStartup.PublicURL, "SESSION_SECRET=" + validStartup.SessionSecret,
+	}
+	startupChild := func(ctx context.Context) *exec.Cmd {
+		args := []string{"-test.run=^TestAuthRecoveryServerDispatch$"}
+		if coverage := flag.Lookup("test.gocoverdir"); coverage != nil && coverage.Value.String() != "" {
+			args = append(args, "-test.gocoverdir="+coverage.Value.String())
+		}
+		return exec.CommandContext(ctx, os.Args[0], append(args, "--", "auth-recovery-test-child")...)
+	}
+	if startupErr := validateArmedNativeStartup(ctx, validStartup, replica); startupErr != nil {
+		t.Fatalf("valid deployment-owned startup inputs: %v", startupErr)
+	}
+	stalePath := filepath.Join(t.TempDir(), "stale-descriptor")
+	if writeErr := os.WriteFile(stalePath, bytes.ReplaceAll(data, []byte("generation: 1"), []byte("generation: 2")), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	for _, scenario := range []struct{ name, key, value, want string }{
+		{"missing descriptor", "COYOTE_LOCAL_AUTH_RECOVERY_FILE", stalePath + ".missing", "invalid local authentication recovery descriptor"},
+		{"unaccepted descriptor", "COYOTE_LOCAL_AUTH_RECOVERY_FILE", stalePath, "not initialized or does not match"},
+		{"invalid public origin", "COYOTE_PUBLIC_URL", "http://ci.example", "canonical HTTPS public origin"},
+		{"missing signing material", "SESSION_SECRET", "", "session secret is required"},
+		{"unreadable signing file", "SESSION_SECRET_FILE", stalePath + ".missing", "failed to resolve session secret"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			childCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			child := startupChild(childCtx)
+			child.Env = append(slices.Clone(startupEnv), "COYOTE_EXECUTION_PROFILES_JSON={", scenario.key+"="+scenario.value)
+			logs, startErr := child.CombinedOutput()
+			if startErr == nil || childCtx.Err() != nil || !bytes.Contains(logs, []byte(scenario.want)) {
+				t.Fatalf("expected fail-fast startup error %q, got %v: %s", scenario.want, startErr, logs)
+			}
+		})
+	}
+	runCommissionedServer := func(t *testing.T, complete bool) {
+		t.Helper()
+		listener, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		address := listener.Addr().String()
+		if closeErr := listener.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		_, port, splitErr := net.SplitHostPort(address)
+		if splitErr != nil {
+			t.Fatal(splitErr)
+		}
+		childCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		child := startupChild(childCtx)
+		child.Env = append(slices.Clone(startupEnv), "APP_PORT="+port,
+			"ARTIFACT_STORAGE_ROOT="+t.TempDir(), "EMAIL_NOTIFICATIONS_ENABLED=false")
+		if !complete {
+			child.Env = append(child.Env, "COYOTE_EXECUTION_PROFILES_JSON={")
+		}
+		var logs bytes.Buffer
+		child.Stdout, child.Stderr = &logs, &logs
+		if startErr := child.Start(); startErr != nil {
+			t.Fatal(startErr)
+		}
+		defer func() {
+			_ = child.Process.Signal(syscall.SIGTERM)
+			if waitErr := child.Wait(); waitErr != nil {
+				t.Errorf("server did not shut down cleanly: %v\n%s", waitErr, &logs)
+			}
+		}()
+		client := &http.Client{Timeout: time.Second}
+		defer client.CloseIdleConnections()
+		awaitStatus := func(path string, want int) {
+			t.Helper()
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			var status int
+			for childCtx.Err() == nil {
+				request, requestErr := http.NewRequestWithContext(childCtx, http.MethodGet, "http://"+address+path, nil)
+				if requestErr != nil {
+					t.Fatal(requestErr)
+				}
+				if response, requestErr := client.Do(request); requestErr == nil {
+					status = response.StatusCode
+					_ = response.Body.Close()
+					if status == want {
+						return
+					}
+				}
+				select {
+				case <-childCtx.Done():
+				case <-ticker.C:
+				}
+			}
+			t.Fatalf("%s: last status %d, want %d", path, status, want)
+		}
+		awaitStatus("/readyz", http.StatusOK)
+		awaitStatus("/api/projects", http.StatusServiceUnavailable)
+		if !complete {
+			return
+		}
+		if _, completeErr := replica.ExecContext(childCtx, `UPDATE installation_lifecycle SET completed_at = now() WHERE singleton`); completeErr != nil {
+			t.Fatal(completeErr)
+		}
+		awaitStatus("/api/projects", http.StatusUnauthorized)
+	}
+	t.Run("shutdown while waiting for completion", func(t *testing.T) { runCommissionedServer(t, false) })
+	t.Run("completion opens the same running server", func(t *testing.T) { runCommissionedServer(t, true) })
 	t.Setenv("DATABASE_URL_FILE", filepath.Join(t.TempDir(), "missing-db-url"))
 	if commandErr := runInstallationCommand(ctx, []string{"status"}, &output); !errors.Is(commandErr, errInstallationDatabase) {
 		t.Fatalf("unexpected database error: %v", commandErr)
@@ -122,9 +258,29 @@ func TestInstallationMigrationDowngradePostgres(t *testing.T) {
 	if _, downErr := provider.DownTo(ctx, 79); downErr == nil || !strings.Contains(downErr.Error(), "has recorded state") {
 		t.Fatalf("downgrade did not protect recorded state: %v", downErr)
 	}
+	if _, upErr := provider.Up(ctx); upErr != nil {
+		t.Fatalf("reapply arming migration: %v", upErr)
+	}
 	state, readErr := postgres.NewInstallationLifecycleRepository(db, nil).Status(ctx)
-	if readErr != nil || state.Epoch != 1 || state.Intent != "normal" {
+	if readErr != nil || state.Epoch != 1 || state.Intent != "normal" || state.ArmedEpoch != nil {
 		t.Fatalf("state after refused downgrade: %+v, %v", state, readErr)
+	}
+	if _, downErr := provider.DownTo(ctx, 80); downErr != nil {
+		t.Fatalf("unarmed migration 81 downgrade: %v", downErr)
+	}
+	if _, upErr := provider.Up(ctx); upErr != nil {
+		t.Fatalf("reapply migration 81: %v", upErr)
+	}
+	if _, armErr := db.ExecContext(ctx, `UPDATE installation_lifecycle SET armed_epoch=accepted_epoch WHERE singleton`); armErr != nil {
+		t.Fatal(armErr)
+	}
+	for _, statement := range []string{`UPDATE installation_lifecycle SET armed_epoch=NULL`, `DELETE FROM installation_lifecycle`} {
+		if _, writeErr := db.ExecContext(ctx, statement); writeErr == nil || !strings.Contains(writeErr.Error(), "arming is permanent") {
+			t.Fatalf("armed marker not protected: %v", writeErr)
+		}
+	}
+	if _, downErr := provider.DownTo(ctx, 80); downErr == nil || !strings.Contains(downErr.Error(), "lifecycle is armed") {
+		t.Fatalf("armed migration 81 downgrade was not refused: %v", downErr)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/coyote-ci/coyote-ci/backend/cmd/internal/installationruntime"
 	docs "github.com/coyote-ci/coyote-ci/backend/docs"
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
@@ -94,10 +95,10 @@ func notificationRecoveryEmailSender(cfg config.Config) (platformemail.Sender, e
 // @schemes http
 
 func main() {
-	runServer(nil, nil)
+	runServer()
 }
 
-func runServer(completion *service.InstallationCompletion, resolveNativeAuth func(context.Context) service.NativeAuthLifecycle) {
+func runServer() {
 	if len(os.Args) > 1 && os.Args[1] == "installation" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		commandErr := runInstallationCommand(ctx, os.Args[2:], os.Stdout)
@@ -135,32 +136,9 @@ func runServer(completion *service.InstallationCompletion, resolveNativeAuth fun
 	if credentialConfigErr != nil {
 		log.Fatalf("invalid service account credential configuration: %v", credentialConfigErr)
 	}
-	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
-	if profilesErr != nil {
-		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
-	}
-	log.Printf("execution configuration backend=%q profiles_digest=%s", cfg.ExecutionBackend, profilesDigest)
-	emailSender, emailSenderErr := notificationRecoveryEmailSender(cfg)
-	if emailSenderErr != nil {
-		log.Fatalf("failed to configure email sender: %v", emailSenderErr)
-	}
-	docs.SwaggerInfo.BasePath = "/api"
-	docs.SwaggerInfo.Version = versioninfo.Current().Version
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	log.Printf("database config: %s", dbopen.ConfigMode(cfg))
-	if cfg.EmailNotificationsEnabled {
-		log.Printf("email notifications enabled via smtp %s:%s", cfg.SMTPHost, cfg.SMTPPort)
-		if strings.TrimSpace(cfg.EmailNotificationRecipients) == "" {
-			log.Printf("email notifications enabled but no recipients configured")
-		}
-	} else {
-		log.Printf("email notifications disabled")
-	}
-	if strings.TrimSpace(cfg.PublicURL) == "" {
-		log.Printf("public url is not configured; slack project/job/build links are disabled")
-	} else {
-		log.Printf("public url configured for notification links: %s", cfg.PublicURL)
-	}
-
 	dbURL, dbPoolCfg, databaseConfigErr := dbopen.FromConfig(cfg)
 	if databaseConfigErr != nil {
 		log.Fatal(databaseConfigError(databaseConfigErr))
@@ -174,6 +152,64 @@ func runServer(completion *service.InstallationCompletion, resolveNativeAuth fun
 			log.Printf("error closing database: %v", closeErr)
 		}
 	}()
+	authMode := auth.ParseMode(cfg.AuthMode)
+	addr := ":" + cfg.AppPort
+	readLifecycle := repositorypostgres.NewInstallationLifecycleRepository(db, nil).RuntimeStatus
+	state, lifecycleErr := installationruntime.Read(ctx, readLifecycle)
+	if lifecycleErr != nil {
+		log.Fatal("could not read installation lifecycle; verify PostgreSQL availability and migrations")
+	}
+	configuredMode, configuredEpoch := os.Getenv("COYOTE_APPLICATION_CONFIG_MODE"), os.Getenv("COYOTE_APPLICATION_CONFIG_EPOCH")
+	policy, policyErr := installationruntime.ServerPolicy(state, authMode, configuredMode, configuredEpoch)
+	if policyErr != nil {
+		log.Fatal(policyErr)
+	}
+	if state.ArmedEpoch != nil {
+		if startupErr := validateArmedNativeStartup(ctx, cfg, db); startupErr != nil {
+			log.Fatal(startupErr)
+		}
+	}
+	completion := installationruntime.Completion(ctx, readLifecycle, state)
+	if waitErr := installationruntime.Wait(ctx, completion, addr, db.PingContext,
+		"/health", "/healthz", "/api/health", "/api/healthz", "/readyz", "/api/readyz"); waitErr != nil {
+		if !errors.Is(waitErr, context.Canceled) {
+			log.Fatal(waitErr)
+		}
+		return
+	}
+	if completion != nil {
+		current, readErr := installationruntime.Read(ctx, readLifecycle)
+		if readErr != nil || current.ArmedEpoch == nil || *current.ArmedEpoch != *state.ArmedEpoch {
+			log.Fatal("installation lifecycle changed during startup")
+		}
+		if _, currentPolicyErr := installationruntime.ServerPolicy(current, authMode, configuredMode, configuredEpoch); currentPolicyErr != nil {
+			log.Fatal(currentPolicyErr)
+		}
+	}
+	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
+	if profilesErr != nil {
+		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
+	}
+	log.Printf("execution configuration backend=%q profiles_digest=%s", cfg.ExecutionBackend, profilesDigest)
+	emailSender, emailSenderErr := notificationRecoveryEmailSender(cfg)
+	if emailSenderErr != nil {
+		log.Fatalf("failed to configure email sender: %v", emailSenderErr)
+	}
+	docs.SwaggerInfo.BasePath = "/api"
+	docs.SwaggerInfo.Version = versioninfo.Current().Version
+	if cfg.EmailNotificationsEnabled {
+		log.Printf("email notifications enabled via smtp %s:%s", cfg.SMTPHost, cfg.SMTPPort)
+		if strings.TrimSpace(cfg.EmailNotificationRecipients) == "" {
+			log.Printf("email notifications enabled but no recipients configured")
+		}
+	} else {
+		log.Printf("email notifications disabled")
+	}
+	if strings.TrimSpace(cfg.PublicURL) == "" {
+		log.Printf("public url is not configured; slack project/job/build links are disabled")
+	} else {
+		log.Printf("public url configured for notification links: %s", cfg.PublicURL)
+	}
 
 	buildRepo := repositorypostgres.NewBuildRepository(db)
 	applicationReleaseRepo := repositorypostgres.NewApplicationReleaseRepository(db)
@@ -342,9 +378,7 @@ func runServer(completion *service.InstallationCompletion, resolveNativeAuth fun
 	projectHandler.SetSCMDiscovery(scmAdminService)
 	jobService.WithSCMDiscovery(scmAdminService)
 	publicHandler := handler.NewPublicHandler(projectService, buildService, jobService)
-	authMode := auth.ParseMode(cfg.AuthMode)
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	var resolveNativeAuth func(context.Context) service.NativeAuthLifecycle
 	var localRecovery *service.LocalAuthRecovery
 	var disableOrdinaryOIDC bool
 	var oidcLogin *auth.OIDCLoginFlow
@@ -357,6 +391,9 @@ func runServer(completion *service.InstallationCompletion, resolveNativeAuth fun
 		}
 		localRecovery, disableOrdinaryOIDC = nativeAuth.recovery, nativeAuth.disableOrdinaryOIDC
 		oidcLogin, authProviderAdmin = nativeAuth.login, nativeAuth.providers
+		if completion != nil {
+			resolveNativeAuth = managedNativeAuthResolver(db, policy, &nativeAuth.descriptor)
+		}
 	}
 	var directoryReconciler *service.DirectoryReconciler
 	directoryStore := effectiveDirectoryStore{login: oidcLogin}
@@ -463,18 +500,9 @@ func runServer(completion *service.InstallationCompletion, resolveNativeAuth fun
 		log.Print("WARNING: audit reads unavailable: configure SESSION_SECRET or SESSION_SECRET_FILE")
 	}
 	if authMode == auth.ModeOIDC {
-		sameSite, sameSiteErr := auth.ParseSameSite(cfg.SessionCookieSameSite)
-		if sameSiteErr != nil {
-			log.Fatalf("invalid session cookie same-site setting: %v", sameSiteErr)
-		}
-		createdSessionManager, sessionErr := auth.NewCookieSessionManager(auth.CookieSessionConfig{
-			Secret:     sessionSecret,
-			CookieName: cfg.SessionCookieName,
-			Secure:     true,
-			SameSite:   sameSite,
-		})
+		createdSessionManager, sessionErr := configureNativeSessions(cfg, sessionSecret)
 		if sessionErr != nil {
-			log.Fatalf("failed to configure sessions: %v", sessionErr)
+			log.Fatal(sessionErr)
 		}
 		sessionManager = createdSessionManager
 		recoveryHandler, recoveryErr := handler.NewLocalAuthRecoveryHandler(localRecovery, sessionManager, cfg.PublicURL)
@@ -536,7 +564,6 @@ func runServer(completion *service.InstallationCompletion, resolveNativeAuth fun
 	mux.Handle("/api/readyz", nethttp.HandlerFunc(readyHandler.Ready))
 	mux.Handle("/", router)
 
-	addr := ":" + cfg.AppPort
 	log.Printf("starting server on %s", addr)
 	server := &nethttp.Server{Addr: addr, Handler: installationServerHandler(router, mux, completion)}
 	var wg sync.WaitGroup

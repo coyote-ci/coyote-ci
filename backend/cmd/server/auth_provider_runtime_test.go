@@ -56,7 +56,7 @@ func TestOIDCDirectoryRuntimePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, migrationErr := migrations.UpTo(ctx, 80); migrationErr != nil {
+	if _, migrationErr := migrations.Up(ctx); migrationErr != nil {
 		t.Fatal(migrationErr)
 	}
 	repo := postgres.NewUserRepository(db)

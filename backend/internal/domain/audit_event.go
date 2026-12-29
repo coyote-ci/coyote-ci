@@ -112,6 +112,8 @@ func MembershipAuditTarget(principalID string) AuditTarget {
 
 type AuditOperation string
 
+const AuditInstallationComplete AuditOperation = "installation.complete"
+
 const AuditTargetApplicationConfiguration = "application_configuration"
 
 const (
@@ -318,7 +320,7 @@ func (event AuditEvent) Validate() error {
 			return ErrInvalidAuditEvent
 		}
 	case AuditInstallationCommission, AuditInstallationAdopt, AuditInstallationAcceptRecovery, AuditInstallationArm,
-		AuditInstallationSetupIssue, AuditInstallationSetupReplace, AuditInstallationSetupRedeem:
+		AuditInstallationSetupIssue, AuditInstallationSetupReplace, AuditInstallationSetupRedeem, AuditInstallationComplete:
 		target = AuditTargetInstallation
 		if event.Outcome != "success" || event.Actor.Origin != AuditOriginSystem {
 			return ErrInvalidAuditEvent

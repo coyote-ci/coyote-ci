@@ -52,22 +52,31 @@ func ResolveWorkspaceRevisionStore(cfg WorkspaceRevisionStoreConfig) (*Workspace
 		}
 	}
 
-	var defaultStore WorkspaceRevisionStore
+	resolver := &WorkspaceRevisionStoreResolver{stores: stores}
 	switch domain.StorageProvider(provider) {
 	case domain.StorageProviderFilesystem:
-		defaultStore = stores[domain.StorageProviderFilesystem]
+		resolver.defaultStore = stores[domain.StorageProviderFilesystem]
 	case domain.StorageProviderGCS:
 		if strings.TrimSpace(cfg.GCSBucket) == "" {
 			return nil, errors.New("WORKSPACE_REVISION_STORAGE_PROVIDER=gcs but WORKSPACE_REVISION_GCS_BUCKET is empty")
 		}
-		defaultStore = stores[domain.StorageProviderGCS]
+		resolver.defaultStore = stores[domain.StorageProviderGCS]
 	default:
+		_ = resolver.Close()
 		return nil, fmt.Errorf("unsupported workspace revision storage provider %q", cfg.Provider)
 	}
-	if defaultStore == nil {
+	if resolver.defaultStore == nil {
+		_ = resolver.Close()
 		return nil, fmt.Errorf("workspace revision storage provider %q is not configured", provider)
 	}
-	return &WorkspaceRevisionStoreResolver{defaultStore: defaultStore, stores: stores}, nil
+	return resolver, nil
+}
+
+func (r *WorkspaceRevisionStoreResolver) Close() error {
+	if store, ok := r.stores[domain.StorageProviderGCS].(*GCSWorkspaceRevisionStore); ok {
+		return store.Close()
+	}
+	return nil
 }
 
 func (r *WorkspaceRevisionStoreResolver) Provider() domain.StorageProvider {

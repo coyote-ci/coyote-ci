@@ -28,14 +28,24 @@ type bootstrapResult struct {
 
 func (repo *InstallationBootstrapRepository) withSlot(ctx context.Context, policy domain.InstallationLifecyclePolicy, write bool,
 	apply func(*sql.Tx, bootstrapSlot, time.Time) (time.Time, error)) (time.Time, bool, error) {
+	return repo.withLifecycleSlot(ctx, policy, write, true, apply)
+}
+
+func (repo *InstallationBootstrapRepository) withLifecycleSlot(ctx context.Context, policy domain.InstallationLifecyclePolicy, write, shared bool,
+	apply func(*sql.Tx, bootstrapSlot, time.Time) (time.Time, error)) (time.Time, bool, error) {
 	result, err := auditTransaction(ctx, repo.db, func(tx *sql.Tx) (bootstrapResult, error) {
-		state, lockErr := lockedInstallationLifecycle(ctx, tx, true)
+		state, lockErr := lockedInstallationLifecycle(ctx, tx, shared)
 		if lockErr != nil {
 			return bootstrapResult{}, lockErr
 		}
 		if state.ArmedEpoch == nil || *state.ArmedEpoch != policy.Epoch ||
 			domain.ResolveInstallationLifecycle(policy, state.Record(), nil) != domain.InstallationCommissioned {
 			return bootstrapResult{}, nil
+		}
+		if !shared {
+			if _, lockErr := tx.ExecContext(ctx, selectInstallationLifecycle+` FOR UPDATE`); lockErr != nil {
+				return bootstrapResult{}, lockErr
+			}
 		}
 		query := `SELECT COALESCE(epoch, 0), code_digest, code_expires_at, session_digest, session_expires_at FROM installation_bootstrap WHERE singleton`
 		if write {
@@ -98,11 +108,15 @@ func (repo *InstallationBootstrapRepository) Validate(ctx context.Context, polic
 func (repo *InstallationBootstrapRepository) withSession(ctx context.Context, policy domain.InstallationLifecyclePolicy, session [32]byte, write bool,
 	apply func(tx *sql.Tx, now, expiresAt time.Time) error) (time.Time, bool, error) {
 	return repo.withSlot(ctx, policy, write, func(tx *sql.Tx, slot bootstrapSlot, now time.Time) (time.Time, error) {
-		if slot.epoch != policy.Epoch || !now.Before(slot.sessionExpiresAt.Time) || subtle.ConstantTimeCompare(session[:], slot.session) != 1 {
+		if !slot.matchesSession(policy.Epoch, session, now) {
 			return time.Time{}, nil
 		}
 		return slot.sessionExpiresAt.Time, apply(tx, now, slot.sessionExpiresAt.Time)
 	})
+}
+
+func (slot bootstrapSlot) matchesSession(epoch int64, session [32]byte, now time.Time) bool {
+	return slot.epoch == epoch && now.Before(slot.sessionExpiresAt.Time) && subtle.ConstantTimeCompare(session[:], slot.session) == 1
 }
 
 func auditBootstrap(ctx context.Context, tx *sql.Tx, epoch int64, actor domain.AuditActor, operation domain.AuditOperation, now time.Time) error {

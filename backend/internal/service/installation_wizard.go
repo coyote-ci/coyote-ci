@@ -14,6 +14,7 @@ import (
 type installationWizardStore interface {
 	WizardProgress(context.Context, domain.InstallationLifecyclePolicy, [32]byte,
 		func(*domain.InstallationWizardProgress, time.Time, time.Time) error) (domain.InstallationWizardProgress, error)
+	CompleteWizard(context.Context, domain.InstallationLifecyclePolicy, [32]byte, domain.InstallationCompletionCandidate) error
 }
 
 type InstallationWizard struct {
@@ -31,10 +32,10 @@ func NewInstallationWizard(store installationWizardStore, policy domain.Installa
 }
 
 type InstallationWizardStatus struct {
-	Revision         int64
-	StorageValidated bool
-	Provider         *domain.AuthProviderSettings
-	ProofExpiresAt   *time.Time
+	Revision         int64                        `json:"revision"`
+	StorageValidated bool                         `json:"storage_validated"`
+	Provider         *domain.AuthProviderSettings `json:"provider,omitempty"`
+	ProofExpiresAt   *time.Time                   `json:"proof_expires_at,omitempty"`
 }
 
 func (wizard *InstallationWizard) progress(ctx context.Context, token string,
@@ -222,6 +223,55 @@ func (wizard *InstallationWizard) FinalizeProvider(ctx context.Context, token st
 		return nil
 	})
 	return err
+}
+
+func (wizard *InstallationWizard) Complete(ctx context.Context, token string, expected int64, fingerprint, email string,
+	displayName *string, preflight func(context.Context, domain.OIDCRegistrationPin) error) error {
+	progress, err := wizard.progress(ctx, token, nil)
+	if err != nil {
+		return err
+	}
+	if progress.Revision != expected {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	email = NormalizeEmail(email)
+	if email == "" || len(email) > 254 || fingerprint == "" || progress.StorageFingerprint != fingerprint ||
+		progress.StorageValidationAttempt == uuid.Nil || progress.Draft == nil || progress.Verification == nil || progress.Verification.Proof == nil {
+		return domain.ErrApplicationConfigurationInvalid
+	}
+	values, valuesErr := wizard.values(progress.Draft)
+	if valuesErr != nil {
+		return valuesErr
+	}
+	defer clearApplicationCredentials(values.Credentials)
+	proof := *progress.Verification.Proof
+	pins, pinErr := wizard.pins(values.Settings)
+	if pinErr != nil || len(pins) != 1 || pins[0] != proof.Pin || !proof.Pin.AcceptsExactSubject(proof.Issuer, proof.Subject) {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	if preflight == nil {
+		return domain.ErrApplicationConfigurationPersistence
+	}
+	if preflightErr := preflight(ctx, proof.Pin); preflightErr != nil {
+		return preflightErr
+	}
+	endpoints, discoverErr := wizard.oauth.Discover(ctx, values)
+	if current, found := endpoints[proof.Pin.RegistrationID]; discoverErr != nil || !found || current != proof.Endpoints {
+		return domain.ErrApplicationConfigurationConflict
+	}
+	ring, ringErr := wizard.loadCipher()
+	if ringErr != nil || ring == nil {
+		return domain.ErrApplicationConfigurationPersistence
+	}
+	slot := domain.AuthProviderCredentialSlot(proof.Pin.RegistrationID)
+	credential, encryptErr := ring.Encrypt(progress.Draft.ID, slot, values.Credentials[slot])
+	if encryptErr != nil {
+		return domain.ErrApplicationConfigurationPersistence
+	}
+	return wizard.store.CompleteWizard(ctx, wizard.policy, setupDigest("session", token), domain.InstallationCompletionCandidate{
+		Revision: expected, DraftID: progress.Draft.ID, StorageFingerprint: fingerprint, StorageAttempt: progress.StorageValidationAttempt,
+		Proof: proof, Credential: credential, Administrator: domain.User{ID: uuid.NewString(), Email: email, DisplayName: normalizeStringPtr(displayName)},
+	})
 }
 
 func minTime(first, second time.Time) time.Time {

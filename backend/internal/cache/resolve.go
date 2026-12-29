@@ -46,6 +46,7 @@ func ResolveStore(cfg StoreConfig) (Store, error) {
 			Prefix: cfg.GCSPrefix,
 		})
 		if err != nil {
+			_ = client.Close()
 			if cfg.Strict {
 				return nil, err
 			}

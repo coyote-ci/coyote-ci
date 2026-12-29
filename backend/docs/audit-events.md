@@ -59,6 +59,8 @@ operation, reason, and correlation ID, and leave the original denial unchanged.
 
 Installation bootstrap records `installation.setup_code_issue`, `installation.setup_code_replace`, and `installation.setup_code_redeem` as system events targeting the singleton installation. Each successful event commits with its credential change and contains only the accepted epoch and normal intent as metadata. Denied attempts do not append durable audit events. Codes, session tokens, digests, and cookie headers never belong in audit records.
 
+`installation.complete` records the successful first-run transition as a system event with only the accepted epoch and normal intent. It commits with provider publication and pinning, first administrator provisioning, and setup credential consumption. Callback parameters, provider credentials, external subjects, and profile email are not written to this audit event.
+
 ## REST reads
 
 - `GET /api/admin/audit-events` reads the system ledger, including project

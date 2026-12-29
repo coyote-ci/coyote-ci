@@ -2911,6 +2911,7 @@ definitions:
     - AuditAudienceProject
   domain.AuditOperation:
     enum:
+    - installation.complete
     - installation.commission
     - installation.adopt
     - installation.accept_recovery
@@ -2987,6 +2988,7 @@ definitions:
     - directory_evidence.expire
     type: string
     x-enum-varnames:
+    - AuditInstallationComplete
     - AuditInstallationCommission
     - AuditInstallationAdopt
     - AuditInstallationAcceptRecovery
@@ -3275,6 +3277,61 @@ definitions:
     properties:
       expires_at:
         type: string
+    type: object
+  handler.setupAuthorizationResponse:
+    properties:
+      authorization_url:
+        type: string
+    type: object
+  handler.setupCallbackRequest:
+    properties:
+      query:
+        type: string
+      registration_id:
+        type: string
+    type: object
+  handler.setupCompleteRequest:
+    properties:
+      display_name:
+        type: string
+      email:
+        type: string
+      revision:
+        type: integer
+    type: object
+  handler.setupProviderRequest:
+    properties:
+      credential:
+        type: string
+      provider:
+        $ref: '#/definitions/domain.AuthProviderSettings'
+      revision:
+        type: integer
+    type: object
+  handler.setupRevisionRequest:
+    properties:
+      revision:
+        type: integer
+    type: object
+  main.installationRuntimeStatus:
+    properties:
+      status:
+        enum:
+        - setup_required
+        - starting
+        - ready
+        type: string
+    type: object
+  service.InstallationWizardStatus:
+    properties:
+      proof_expires_at:
+        type: string
+      provider:
+        $ref: '#/definitions/domain.AuthProviderSettings'
+      revision:
+        type: integer
+      storage_validated:
+        type: boolean
     type: object
 info:
   contact: {}
@@ -7888,6 +7945,189 @@ paths:
       summary: Refresh SCM repository metadata
       tags:
       - scm
+  /setup/complete:
+    post:
+      consumes:
+      - application/json
+      description: The administrator is bound to the verified issuer and subject.
+        The supplied email is unverified profile metadata. On a lost response, query
+        /setup/status rather than replaying completion.
+      parameters:
+      - description: Expected revision and administrator profile
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handler.setupCompleteRequest'
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "409":
+          description: Conflict
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Publish setup and finish the installation
+      tags:
+      - installation
+  /setup/progress:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/service.InstallationWizardStatus'
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Read installation wizard progress
+      tags:
+      - installation
+  /setup/provider:
+    put:
+      consumes:
+      - application/json
+      parameters:
+      - description: Expected revision, provider settings, and credential
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handler.setupProviderRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.setupRevisionRequest'
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "409":
+          description: Conflict
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Replace the single provider draft
+      tags:
+      - installation
+  /setup/provider/authorize:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Expected draft revision
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handler.setupRevisionRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.setupAuthorizationResponse'
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "409":
+          description: Conflict
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Start external provider verification
+      tags:
+      - installation
+  /setup/provider/finalize:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Registration ID and callback query
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handler.setupCallbackRequest'
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "409":
+          description: Conflict
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Finalize provider proof from the same-origin callback relay
+      tags:
+      - installation
   /setup/session:
     get:
       description: Requires the dedicated setup cookie. The response grants no ordinary
@@ -7955,6 +8195,53 @@ paths:
           schema:
             type: string
       summary: Redeem an installation setup code
+      tags:
+      - installation
+  /setup/status:
+    get:
+      description: Returns setup_required before completion, starting after durable
+        completion while this replica activates, or ready once this replica serves
+        normal routes. No setup cookie is required.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/main.installationRuntimeStatus'
+        "405":
+          description: Method Not Allowed
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Read public installation activation status
+      tags:
+      - installation
+  /setup/storage/validate:
+    post:
+      responses:
+        "204":
+          description: No Content
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "409":
+          description: Conflict
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Probe deployment-configured artifact storage
       tags:
       - installation
   /users:

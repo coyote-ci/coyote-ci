@@ -55,6 +55,7 @@ func ResolveStores(cfg StoreConfig) (*StoreResolver, error) {
 			Project: cfg.GCSProject,
 		})
 		if err != nil {
+			_ = client.Close()
 			if cfg.Strict {
 				return nil, fmt.Errorf("failed to create GCS artifact store: %w", err)
 			}

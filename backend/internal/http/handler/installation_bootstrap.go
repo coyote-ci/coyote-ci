@@ -29,20 +29,21 @@ type installationSetupSessions interface {
 }
 
 type InstallationSetupHandler struct {
-	sessions installationSetupSessions
-	origin   string
-	host     string
-	limiter  setupThrottle
+	sessions  installationSetupSessions
+	publicURL string
+	origin    string
+	host      string
+	limiter   setupThrottle
 }
 
-func NewInstallationSetupHandler(sessions installationSetupSessions, origin string) (*InstallationSetupHandler, error) {
-	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || origin != "https://"+parsed.Host {
+func NewInstallationSetupHandler(sessions installationSetupSessions, publicURL string) (*InstallationSetupHandler, error) {
+	parsed, err := url.Parse(publicURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || publicURL != "https://"+parsed.Host {
 		return nil, service.ErrInstallationSetupUnavailable
 	}
-	origin = browserPublicOrigin(origin)
+	origin := browserPublicOrigin(publicURL)
 	parsed, _ = url.Parse(origin)
-	return &InstallationSetupHandler{sessions: sessions, origin: origin, host: parsed.Host, limiter: setupThrottle{seed: maphash.MakeSeed()}}, nil
+	return &InstallationSetupHandler{sessions: sessions, publicURL: publicURL, origin: origin, host: parsed.Host, limiter: setupThrottle{seed: maphash.MakeSeed()}}, nil
 }
 
 func (handler *InstallationSetupHandler) ServeHTTP(response http.ResponseWriter, request *http.Request) {

@@ -44,7 +44,8 @@ func TestInstallationWizardPostgres(t *testing.T) {
 		t.Fatal(ringErr)
 	}
 	const origin = "https://coyote.example.com"
-	const callback = origin + "/auth/callback/github"
+	const publicURL = origin + ":443"
+	const callback = publicURL + "/auth/callback/github"
 	const issuer = "urn:coyote:identity:github.com"
 	provider := domain.AuthProviderSettings{ID: "github", Label: "GitHub", Kind: "github", ClientID: "client"}
 	var draftID uuid.UUID
@@ -75,7 +76,7 @@ func TestInstallationWizardPostgres(t *testing.T) {
 	newWizard := func(store *InstallationBootstrapRepository) *service.InstallationWizard {
 		return service.NewInstallationWizard(store, policy, func() (*secret.CredentialCipher, error) { return ring, nil },
 			func(catalog domain.AuthProviderCatalog) ([]domain.OIDCRegistrationPin, error) {
-				return auth.CatalogOIDCPins(catalog, origin, auth.OIDCOutboundPolicy{})
+				return auth.CatalogOIDCPins(catalog, publicURL, auth.OIDCOutboundPolicy{})
 			}, oauth)
 	}
 	wizard, restarted := newWizard(repo), newWizard(other)
@@ -178,7 +179,7 @@ func TestInstallationWizardPostgres(t *testing.T) {
 	assertErr(restarted.FinalizeProvider(ctx, replacement, draftID, callback, response()), domain.ErrInstallationWizardSession)
 	completionToken := redeem(false)
 	beforeExchange = nil
-	sessionHandler, setupErr := handler.NewInstallationSetupHandler(setup, origin)
+	sessionHandler, setupErr := handler.NewInstallationSetupHandler(setup, publicURL)
 	assertErr(setupErr, nil)
 	newHTTP := func(finisher *service.InstallationWizard, preflight func(context.Context, domain.OIDCRegistrationPin) error) http.Handler {
 		return handler.NewInstallationWizardHandler(sessionHandler, finisher, "new-storage", func(context.Context) error { return nil }, preflight)

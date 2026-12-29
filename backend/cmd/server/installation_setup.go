@@ -150,7 +150,7 @@ func (server *installationHTTP) ServeHTTP(response http.ResponseWriter, request 
 	active := server.active.Load()
 	setupPath := strings.HasPrefix(request.URL.Path, "/api/setup/")
 	startupCallback := active == nil && strings.HasPrefix(request.URL.Path, "/auth/callback/")
-	if (setupPath || startupCallback) && request.Body != nil && request.Body != http.NoBody {
+	if (active == nil || setupPath) && request.Body != nil && request.Body != http.NoBody {
 		if err := http.NewResponseController(response).SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			response.Header().Set("Cache-Control", "no-store")
 			http.Error(response, "installation unavailable", http.StatusServiceUnavailable)
@@ -296,7 +296,7 @@ func (server *installationHTTP) activate(ctx context.Context, compose func(conte
 			runtime.run(ctx)
 			return
 		}
-		log.Print("server runtime activation failed; retrying")
+		log.Printf("server runtime activation failed; retrying: %v", err)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():

@@ -246,7 +246,7 @@ func (handler *InstallationWizardHandler) finalizeProvider(ctx context.Context, 
 	if !ok {
 		return domain.ErrApplicationConfigurationInvalid
 	}
-	if err = handler.wizard.FinalizeProvider(ctx, token, draft, handler.session.origin+"/auth/callback/"+body.Registration, values); err != nil {
+	if err = handler.wizard.FinalizeProvider(ctx, token, draft, handler.session.publicURL+"/auth/callback/"+body.Registration, values); err != nil {
 		return err
 	}
 	response.WriteHeader(http.StatusNoContent)

@@ -1,6 +1,13 @@
 import { useState, type FormEvent } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
+import { SettingsFields } from "../components/AuthProviderFields";
+import {
+  googleIssuer,
+  validID,
+  providerType,
+  readSettings,
+} from "../components/AuthProviderFields.helpers";
 import type {
   AuthProviderCandidate,
   AuthProviderCredential,
@@ -14,9 +21,6 @@ import type { User } from "../types/identity";
 import { githubIssuer, validGitHubUserID } from "../utils/externalIdentity";
 import { formatTime } from "../utils/time";
 
-const googleIssuer = "https://accounts.google.com";
-const validID = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-type ProviderType = "google" | "github" | "oidc";
 export type ProviderEditor =
   | {
       kind: "activate_catalog" | "upsert_provider";
@@ -24,11 +28,6 @@ export type ProviderEditor =
     }
   | { kind: "restore_revision"; historical: ManagedAuthProviderRevision }
   | { kind: "repair_catalog" };
-
-function providerType(provider?: AuthProviderSettings): ProviderType {
-  if (provider?.kind === "github") return "github";
-  return !provider || provider.issuer === googleIssuer ? "google" : "oidc";
-}
 
 function displayKind(provider: AuthProviderSettings) {
   return { github: "GitHub.com", google: "Google", oidc: "OpenID Connect" }[
@@ -245,144 +244,6 @@ export function CatalogSection({
   );
 }
 
-function SettingsFields({
-  index,
-  existing,
-  callbackOrigin,
-  replaceRequired = false,
-  onIDChange,
-}: {
-  index: number;
-  existing?: ManagedAuthProvider;
-  callbackOrigin?: string;
-  replaceRequired?: boolean;
-  onIDChange?: (id: string) => void;
-}) {
-  const [type, setType] = useState(providerType(existing));
-  const [id, setID] = useState(existing?.id ?? "");
-  const [replace, setReplace] = useState(!existing || replaceRequired);
-  const field = (name: string) => `${index}-${name}`;
-  const callback =
-    existing?.callback_url ??
-    (callbackOrigin && validID.test(id)
-      ? `${callbackOrigin}/auth/callback/${id}`
-      : undefined);
-  return (
-    <fieldset
-      className={
-        replaceRequired
-          ? "job-form-fieldset provider-repair-fields"
-          : "job-form-fieldset"
-      }
-    >
-      <legend>
-        {existing ? `Edit ${existing.id}` : "Provider registration"}
-      </legend>
-      <label>
-        Provider type{" "}
-        <select
-          name={field("type")}
-          value={type}
-          disabled={Boolean(existing)}
-          onChange={(event) => setType(event.target.value as ProviderType)}
-        >
-          <option value="google">Google</option>
-          <option value="github">GitHub.com</option>
-          <option value="oidc">Generic OIDC</option>
-        </select>
-      </label>
-      <label>
-        Registration ID{" "}
-        <input
-          name={field("id")}
-          value={id}
-          readOnly={Boolean(existing)}
-          onChange={(event) => {
-            setID(event.target.value);
-            onIDChange?.(event.target.value);
-          }}
-        />
-      </label>
-      <label>
-        Display label{" "}
-        <input name={field("label")} defaultValue={existing?.label} />
-      </label>
-      <label>
-        Client ID{" "}
-        <input name={field("client")} defaultValue={existing?.client_id} />
-      </label>
-      {type !== "github" && (
-        <>
-          <label>
-            Issuer{" "}
-            <input
-              key={type}
-              name={field("issuer")}
-              defaultValue={type === "google" ? googleIssuer : existing?.issuer}
-              readOnly={type === "google" || Boolean(existing)}
-            />
-          </label>
-          <label>
-            Scopes{" "}
-            <input
-              name={field("scopes")}
-              defaultValue={existing?.scopes?.join(" ")}
-              placeholder="openid email profile"
-            />
-          </label>
-        </>
-      )}
-      {type === "google" && (
-        <>
-          <label>
-            Workspace hosted domain{" "}
-            <input
-              name={field("hosted")}
-              defaultValue={existing?.google_hosted_domain}
-              readOnly={Boolean(existing)}
-            />
-          </label>
-          <label>
-            Workspace customer ID{" "}
-            <input
-              name={field("tenant")}
-              defaultValue={existing?.directory_tenant_id}
-              readOnly={Boolean(existing)}
-            />
-          </label>
-        </>
-      )}
-      {existing && !replaceRequired && (
-        <label>
-          <input
-            type="checkbox"
-            checked={replace}
-            onChange={(event) => setReplace(event.target.checked)}
-          />{" "}
-          Replace client secret
-        </label>
-      )}
-      {replace && (
-        <label>
-          Client secret{" "}
-          <input
-            key={type}
-            type="password"
-            autoComplete="new-password"
-            name={field("secret")}
-          />
-        </label>
-      )}
-      {callback && (
-        <p>
-          Register this exact callback URL in your provider's OAuth client:{" "}
-          <code>{callback}</code>
-        </p>
-      )}
-    </fieldset>
-  );
-}
-
 function canReuse(
   provider: AuthProviderSettings,
   catalog: ManagedAuthProviderCatalog,
@@ -475,61 +336,6 @@ function RestoreFields({
       </ol>
     </>
   );
-}
-
-function readSettings(
-  form: FormData,
-  index: number,
-  existing?: AuthProviderSettings,
-): AuthProviderSettings {
-  const get = (field: string) =>
-    String(form.get(`${index}-${field}`) ?? "").trim();
-  const type = existing ? providerType(existing) : get("type");
-  const provider: AuthProviderSettings = {
-    id: get("id"),
-    label: get("label"),
-    client_id: get("client"),
-    kind: type === "github" ? "github" : "oidc",
-  };
-  if (
-    !validID.test(provider.id) ||
-    !provider.label ||
-    new TextEncoder().encode(provider.label).length > 128 ||
-    !provider.client_id
-  )
-    throw new Error(
-      "Enter a valid registration ID, display label, and client ID.",
-    );
-  if (type === "github") return provider;
-  const issuer = get("issuer");
-  if (
-    !URL.canParse(issuer) ||
-    !issuer.startsWith("https://") ||
-    /[?#]/.test(issuer) ||
-    new URL(issuer).username ||
-    new URL(issuer).password
-  )
-    throw new Error(
-      "Enter a pinned HTTPS issuer URL without credentials, query, or fragment.",
-    );
-  provider.issuer = issuer;
-  const scopes = get("scopes").split(/\s+/).filter(Boolean);
-  if (scopes.length) {
-    if (!scopes.includes("openid"))
-      throw new Error("Custom scopes must include openid.");
-    provider.scopes = scopes;
-  }
-  if (type === "google") {
-    const hosted = get("hosted");
-    const tenant = get("tenant");
-    if (tenant && (!hosted || !/^C[a-zA-Z0-9]+$/.test(tenant)))
-      throw new Error(
-        "A Workspace customer ID requires a hosted domain and a stable C-prefixed customer ID.",
-      );
-    if (hosted) provider.google_hosted_domain = hosted;
-    if (tenant) provider.directory_tenant_id = tenant;
-  }
-  return provider;
 }
 
 export function CandidateForm({

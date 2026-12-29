@@ -131,6 +131,247 @@ html {
   background: var(--color-bg);
 }
 
+.installation-shell {
+  min-height: 100dvh;
+  overflow-wrap: anywhere;
+}
+
+.installation-brand {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px max(20px, calc((100% - 960px) / 2));
+  background: var(--color-header-bg);
+  border-bottom: 1px solid var(--color-header-border);
+  color: var(--color-header-text);
+}
+
+.installation-brand span {
+  border-inline-start: 1px solid var(--color-border-strong);
+  padding-inline-start: 16px;
+  font-size: 0.875rem;
+}
+
+.installation-main {
+  display: grid;
+  grid-template-columns: minmax(0, 208px) minmax(0, 1fr);
+  max-width: 1000px;
+  margin-inline: auto;
+  padding: 44px 20px;
+  box-sizing: border-box;
+  gap: 32px;
+}
+
+.installation-progress ol {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.installation-step-count {
+  color: var(--color-text-muted);
+  font-size: 0.875rem;
+  margin: 0 0 12px 12px;
+}
+
+.installation-progress li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-inline-start: 2px solid transparent;
+  color: var(--color-text-muted);
+}
+
+.installation-progress li[aria-current] {
+  background: var(--color-nav-selected);
+  border-inline-start-color: var(--color-accent);
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.installation-progress li span[aria-hidden] {
+  width: 1.5rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.installation-content {
+  min-width: 0;
+  max-width: 680px;
+  padding: 24px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+}
+
+.installation-content:only-child {
+  grid-column: 2;
+}
+
+.installation-content .page-header-row {
+  margin-bottom: 24px;
+}
+
+.installation-form,
+.installation-form fieldset {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.installation-form fieldset {
+  margin: 0;
+  padding: 12px 0 0;
+  border: 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.installation-form label {
+  display: grid;
+  gap: 4px;
+  font-weight: 500;
+}
+
+.installation-form input,
+.installation-form select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.installation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.installation-content button,
+.installation-primary {
+  display: inline-block;
+  justify-self: start;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 4px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.installation-content button:first-child,
+.installation-content button[type="submit"],
+.installation-content .installation-primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-contrast);
+}
+
+.installation-content button:disabled {
+  background: var(--color-disabled-bg);
+  color: var(--color-disabled-text);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+}
+
+.installation-help,
+.installation-verification {
+  margin-top: 24px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+}
+
+.installation-notice {
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--color-warning-border);
+  color: var(--color-warning-text);
+  background: var(--color-warning-bg);
+}
+
+.installation-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 8px 12px;
+  padding-block: 12px;
+  border-block: 1px solid var(--color-border);
+  margin-bottom: 24px;
+}
+
+.installation-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.installation-copy,
+.installation-activation-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.installation-copy {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.installation-copy [role="status"] {
+  color: var(--color-text-muted);
+  font-size: 0.875rem;
+}
+
+.installation-spinner {
+  flex: 0 0 auto;
+  width: 1rem;
+  height: 1rem;
+  border: 2px solid var(--color-border-strong);
+  border-right-color: transparent;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .installation-spinner {
+    animation: installation-spin 1s linear infinite;
+  }
+}
+
+@keyframes installation-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.installation-summary dt {
+  color: var(--color-text-muted);
+}
+.installation-summary dd {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .installation-main {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 20px 16px;
+  }
+  .installation-content:only-child {
+    grid-column: 1;
+  }
+  .installation-content {
+    padding: 16px;
+  }
+  .installation-progress ol {
+    display: none;
+  }
+  .installation-step-count {
+    margin: 0;
+  }
+}
+
 body {
   font-family: var(--font-ui);
   line-height: 1.5;

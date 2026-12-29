@@ -7,6 +7,18 @@ export {
 } from "./oidcApprovalClient";
 
 export {
+  authorizeSetupProvider,
+  completeSetup,
+  getInstallationStatus,
+  getSetupProgress,
+  getSetupSession,
+  redeemSetupCode,
+  saveSetupProvider,
+  SetupCodeError,
+  validateSetupStorage,
+} from "./installationSetupClient";
+
+export {
   APIError,
   formatAPIErrorMessage,
   isAPIErrorStatus,

@@ -167,3 +167,5 @@ export const appRoutes: RouteObject[] = [
 ];
 
 export const router = createBrowserRouter(appRoutes);
+export const loadInstallationSetup = () =>
+  import("../pages/InstallationSetupPage");

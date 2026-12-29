@@ -260,6 +260,50 @@ it("restores a saved provider after an expired session and handles concurrent re
   expect(screen.queryByLabelText("Client secret")).not.toBeInTheDocument();
 });
 
+it("re-verifies the saved provider after a completion conflict leaves its proof unchanged", async () => {
+  const user = show(proved);
+  await user.type(await screen.findByLabelText("Email"), "admin@example.test");
+  await user.click(screen.getByRole("button", { name: "Review installation" }));
+  vi.mocked(setup.completeSetup).mockRejectedValueOnce(denied(409));
+  await user.click(
+    screen.getByRole("button", { name: "Complete installation" }),
+  );
+  expect(
+    await screen.findByText(/Verify the saved provider again/),
+  ).toBeVisible();
+  expect(screen.queryByLabelText("Client secret")).not.toBeInTheDocument();
+  vi.mocked(setup.authorizeSetupProvider).mockResolvedValue({
+    authorization_url: "https://id.example/authorize",
+  });
+  await user.click(screen.getByRole("button", { name: "Start verification" }));
+  expect(setup.authorizeSetupProvider).toHaveBeenCalledWith(proved.revision);
+  await user.click(
+    await screen.findByRole("button", { name: "Check verification" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "If verification did not finish",
+  );
+  expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+  vi.mocked(setup.getSetupProgress).mockResolvedValue({
+    ...proved,
+    proof_expires_at: "2099-01-01T00:01:00Z",
+  });
+  await user.click(screen.getByRole("button", { name: "Check verification" }));
+  expect(await screen.findByLabelText("Email")).toHaveValue(
+    "admin@example.test",
+  );
+  await user.click(screen.getByRole("button", { name: "Review installation" }));
+  vi.mocked(setup.getInstallationStatus).mockResolvedValue("ready");
+  await user.click(
+    screen.getByRole("button", { name: "Complete installation" }),
+  );
+  expect(
+    await screen.findByRole("link", { name: "Continue to sign in" }),
+  ).toBeVisible();
+  expect(setup.saveSetupProvider).not.toHaveBeenCalled();
+  expect(setup.completeSetup).toHaveBeenCalledTimes(2);
+});
+
 it("recovers an unconfirmed completion without replaying it", async () => {
   const user = show(proved);
   await user.type(await screen.findByLabelText("Email"), "admin@example.test");

@@ -11,6 +11,10 @@ import { SetupCopy, SetupLayout } from "./InstallationSetupPage.sections";
 
 const hasProof = (progress: SetupProgress, now: number) =>
   Date.parse(progress.proof_expires_at ?? "") > now;
+type SetupProof = Pick<SetupProgress, "revision" | "proof_expires_at">;
+const sameProof = (progress: SetupProof, previous?: SetupProof) =>
+  previous?.revision === progress.revision &&
+  previous.proof_expires_at === progress.proof_expires_at;
 const statusCode = (error: unknown) =>
   error instanceof setup.APIError ? error.status : undefined;
 
@@ -34,6 +38,7 @@ export default function InstallationSetupPage({
   const [retryUntil, setRetryUntil] = useState(0);
   const [review, setReview] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [rejectedProof, setRejectedProof] = useState<SetupProof>();
   const [profile, setProfile] = useState<SetupProfile>({ email: "" });
   const [authorizationURL, setAuthorizationURL] = useState("");
   const [clock, setClock] = useState(() => Date.now());
@@ -43,6 +48,7 @@ export default function InstallationSetupPage({
     setExpires("");
     setReview(false);
     setEditing(false);
+    setRejectedProof(undefined);
     setAuthorizationURL("");
     setProfile({ email: "" });
   }
@@ -238,6 +244,9 @@ export default function InstallationSetupPage({
 
   const activationReady = activation === "ready";
   useEffect(() => {
+    if (checkingCompletion && activationReady) window.location.replace("/");
+  }, [activationReady, checkingCompletion]);
+  useEffect(() => {
     if (!checkingCompletion || activationReady) return;
     const controller = new AbortController();
     let timer: number;
@@ -422,7 +431,10 @@ export default function InstallationSetupPage({
     );
   }
 
-  if (!progress.provider || !hasProof(progress, clock) || editing) {
+  const proofRejected = sameProof(progress, rejectedProof);
+  const proofCurrent = hasProof(progress, clock);
+
+  if (!progress.provider || !proofCurrent || proofRejected || editing) {
     return (
       <SetupLayout
         step={2}
@@ -501,9 +513,11 @@ export default function InstallationSetupPage({
           <>
             <p>
               <strong>{progress.provider.label}</strong> is saved.{" "}
-              {progress.proof_expires_at
-                ? "Verification expired. Verify again to continue."
-                : "Verify the administrator account to continue."}
+              {proofRejected && proofCurrent
+                ? "Verify the saved provider again before completing setup."
+                : progress.proof_expires_at
+                  ? "Verification expired. Verify again to continue."
+                  : "Verify the administrator account to continue."}
             </p>
             <p>
               Register this exact redirect URI in the provider's OAuth client
@@ -565,7 +579,11 @@ export default function InstallationSetupPage({
                     onClick={() =>
                       void run(async () => {
                         const saved = await restore();
-                        if (saved && !hasProof(saved, Date.now()))
+                        if (
+                          saved &&
+                          (!hasProof(saved, Date.now()) ||
+                            sameProof(saved, rejectedProof))
+                        )
                           setMessage(
                             "If verification did not finish, reopen the provider or start a new attempt.",
                           );
@@ -626,7 +644,13 @@ export default function InstallationSetupPage({
               type="email"
               required
               maxLength={254}
-              defaultValue={profile.email}
+              value={profile.email}
+              onChange={(event) =>
+                setProfile((current) => ({
+                  ...current,
+                  email: event.target.value,
+                }))
+              }
             />
           </label>
           <label>
@@ -694,6 +718,12 @@ export default function InstallationSetupPage({
                 setActivation("starting");
               } catch (error) {
                 const status = statusCode(error);
+                if (status === 409) {
+                  setRejectedProof({
+                    revision: progress.revision,
+                    proof_expires_at: progress.proof_expires_at,
+                  });
+                }
                 if (status && [400, 403, 409].includes(status)) throw error;
                 setActivation("checking");
               }

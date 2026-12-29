@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"expvar"
 	"fmt"
@@ -50,6 +51,8 @@ import (
 )
 
 var osServerHostname = os.Hostname
+var serverWebhookMetrics = sync.OnceValue(observability.NewExpvarWebhookIngressMetrics)
+var serverNotificationMetrics = sync.OnceValue(observability.NewExpvarNotificationDeliveryMetrics)
 
 type scmStatusRuntime struct {
 	reporter      buildsvc.BuildSCMStatusReporter
@@ -170,43 +173,70 @@ func runServer() {
 		}
 	}
 	completion := installationruntime.Completion(ctx, readLifecycle, state)
+	docs.SwaggerInfo.BasePath = "/api"
+	docs.SwaggerInfo.Version = versioninfo.Current().Version
+	compose := func(ctx context.Context, preflight bool) (serverRuntime, error) {
+		return composeServer(ctx, cfg, db, authMode, machineCredentials, policy, completion, preflight)
+	}
 	var setupRoute nethttp.Handler
 	if state.ArmedEpoch != nil && *state.ArmedEpoch == policy.Epoch &&
 		domain.ResolveInstallationLifecycle(policy, state, nil) == domain.InstallationCommissioned {
-		setup := service.NewInstallationBootstrap(repositorypostgres.NewInstallationBootstrapRepository(db), policy)
-		setupHandler, setupErr := handler.NewInstallationSetupHandler(setup, cfg.PublicURL)
+		setupHandler, setupErr := configureInstallationSetup(cfg, db, policy, func(ctx context.Context) error {
+			_, err := compose(ctx, true)
+			return err
+		})
 		if setupErr != nil {
 			log.Fatal(setupErr)
 		}
 		setupRoute = setupHandler
 	}
-	if waitErr := installationruntime.WaitWithRoute(ctx, completion, addr, db.PingContext, handler.InstallationSetupPath, setupRoute,
-		"/health", "/healthz", "/api/health", "/api/healthz", "/readyz", "/api/readyz"); waitErr != nil {
-		if !errors.Is(waitErr, context.Canceled) {
-			log.Fatal(waitErr)
-		}
-		return
-	}
-	if completion != nil {
+	checkActivation := func(ctx context.Context) error {
 		current, readErr := installationruntime.Read(ctx, readLifecycle)
-		if readErr != nil || current.ArmedEpoch == nil || *current.ArmedEpoch != *state.ArmedEpoch {
-			log.Fatal("installation lifecycle changed during startup")
+		if readErr != nil || current.CompletedAt == nil || current.ArmedEpoch == nil || *current.ArmedEpoch != *state.ArmedEpoch {
+			return errors.New("installation lifecycle changed during startup")
 		}
-		if _, currentPolicyErr := installationruntime.ServerPolicy(current, authMode, configuredMode, configuredEpoch); currentPolicyErr != nil {
-			log.Fatal(currentPolicyErr)
-		}
+		_, err := installationruntime.ServerPolicy(current, authMode, configuredMode, configuredEpoch)
+		return err
 	}
+	activate := func(ctx context.Context) (serverRuntime, error) {
+		if completion == nil {
+			return compose(ctx, false)
+		}
+		if err := checkActivation(ctx); err != nil {
+			return serverRuntime{}, err
+		}
+		runtime, err := compose(ctx, false)
+		if err != nil {
+			return serverRuntime{}, err
+		}
+		if err = checkActivation(ctx); err != nil {
+			runtime.close()
+			return serverRuntime{}, err
+		}
+		return runtime, nil
+	}
+	if serveErr := serveInstallationRuntime(ctx, addr, completion, setupRoute, db.PingContext, activate); serveErr != nil {
+		log.Fatal(serveErr)
+	}
+}
+
+func composeServer(ctx context.Context, cfg config.Config, db *sql.DB, authMode auth.Mode, machineCredentials config.ServiceAccountCredentialConfig,
+	policy domain.InstallationLifecyclePolicy, completion *service.InstallationCompletion, preflight bool) (runtime serverRuntime, result error) {
+	cleanup := &runtimeCleanup{}
+	defer func() {
+		if preflight || result != nil {
+			cleanup.close()
+		}
+	}()
 	profiles, profilesDigest, profilesErr := config.LoadExecutionProfiles()
 	if profilesErr != nil {
-		log.Fatalf("invalid execution profile catalog: %v", profilesErr)
+		return serverRuntime{}, fmt.Errorf("invalid execution profile catalog: %w", profilesErr)
 	}
 	log.Printf("execution configuration backend=%q profiles_digest=%s", cfg.ExecutionBackend, profilesDigest)
 	emailSender, emailSenderErr := notificationRecoveryEmailSender(cfg)
 	if emailSenderErr != nil {
-		log.Fatalf("failed to configure email sender: %v", emailSenderErr)
+		return serverRuntime{}, fmt.Errorf("failed to configure email sender: %w", emailSenderErr)
 	}
-	docs.SwaggerInfo.BasePath = "/api"
-	docs.SwaggerInfo.Version = versioninfo.Current().Version
 	if cfg.EmailNotificationsEnabled {
 		log.Printf("email notifications enabled via smtp %s:%s", cfg.SMTPHost, cfg.SMTPPort)
 		if strings.TrimSpace(cfg.EmailNotificationRecipients) == "" {
@@ -250,7 +280,10 @@ func runServer() {
 	artifactRepo := repositorypostgres.NewArtifactRepository(db)
 	cacheEntryRepo := repositorypostgres.NewCacheEntryRepository(db)
 	workerRepo := repositorypostgres.NewWorkerRepository(db)
-	notificationMetrics := observability.NewExpvarNotificationDeliveryMetrics()
+	notificationMetrics := observability.NewNoopNotificationDeliveryMetrics()
+	if !preflight {
+		notificationMetrics = serverNotificationMetrics()
+	}
 	buildNotificationService, buildNotificationErr := buildsvc.NewBuildNotificationService(buildsvc.BuildNotificationConfig{
 		Enabled:          cfg.EmailNotificationsEnabled,
 		Recipients:       cfg.EmailNotificationRecipients,
@@ -273,7 +306,7 @@ func runServer() {
 		DeliveryMetrics:  notificationMetrics,
 	})
 	if buildNotificationErr != nil {
-		log.Fatalf("failed to configure build notifications: %v", buildNotificationErr)
+		return serverRuntime{}, fmt.Errorf("failed to configure build notifications: %w", buildNotificationErr)
 	}
 	notificationRecoveryDrain, notificationRecoveryErr := buildsvc.NewNotificationRecoveryDrain(buildsvc.NotificationRecoveryDrainConfig{
 		Notifier:  buildNotificationService,
@@ -281,13 +314,13 @@ func runServer() {
 		BatchSize: cfg.NotificationRecoveryBatchSize,
 	})
 	if notificationRecoveryErr != nil {
-		log.Fatalf("failed to configure notification recovery drain: %v", notificationRecoveryErr)
+		return serverRuntime{}, fmt.Errorf("failed to configure notification recovery drain: %w", notificationRecoveryErr)
 	}
 	var scmStatusReporter buildsvc.BuildSCMStatusReporter
 	var scmStatusRecoveryDrain *buildsvc.SCMStatusRecoveryDrain
 	scmStatusDeps, err := configureSCMStatusRuntime(cfg, buildRepo, projectRepo, scmStatusDeliveryRepo, scmConnectionRepo, scmRepositoryRegistrationRepo)
 	if err != nil {
-		log.Fatalf("failed to configure scm status reporting: %v", err)
+		return serverRuntime{}, fmt.Errorf("failed to configure scm status reporting: %w", err)
 	}
 	if scmStatusDeps.reporterImpl != nil {
 		scmStatusRecoveryDrain = scmStatusDeps.recoveryDrain
@@ -302,22 +335,16 @@ func runServer() {
 		source.NewGitWriteBackClient(),
 		source.NewGitHubPullRequestClient("", nil),
 	)
-	artifactResolver, err := artifact.ResolveStores(artifact.StoreConfig{
-		Provider:    cfg.ArtifactStorageProvider,
-		StorageRoot: cfg.ArtifactStorageRoot,
-		GCSBucket:   cfg.ArtifactGCSBucket,
-		GCSPrefix:   cfg.ArtifactGCSPrefix,
-		GCSProject:  cfg.ArtifactGCSProject,
-		Strict:      cfg.ArtifactStorageStrict,
-	})
+	artifactResolver, err := artifact.ResolveStores(serverArtifactConfig(cfg))
 	if err != nil {
-		log.Fatalf("failed to resolve artifact stores: %v", err)
+		return serverRuntime{}, fmt.Errorf("failed to resolve artifact stores: %w", err)
 	}
+	cleanup.add(artifactResolver)
 	logSink := logs.NewPostgresSink(db)
 	versionTagService := versiontagsvc.NewService(versionTagRepo).WithArtifactLabels(artifactLabelRepo)
 	checkoutResolver, checkoutResolverErr := newRepositoryAwareCheckoutResolver(scmConnectionRepo, scmRepositoryRegistrationRepo)
 	if checkoutResolverErr != nil {
-		log.Fatalf("failed to configure repository-aware checkout: %v", checkoutResolverErr)
+		return serverRuntime{}, fmt.Errorf("failed to configure repository-aware checkout: %w", checkoutResolverErr)
 	}
 	artifactService := artifactsvc.NewService(artifactRepo)
 	applicationReleaseService := releasesvc.NewService(applicationReleaseRepo)
@@ -361,8 +388,6 @@ func runServer() {
 	slackWorkspaceIntegrationService := service.NewSlackWorkspaceIntegrationService(slackWorkspaceIntegrationRepo, platformslack.NewClient(nil))
 	personalSlackIdentityService := service.NewUserSlackIdentityService(userSlackIdentityRepo, slackWorkspaceIntegrationRepo, platformslack.NewClient(nil))
 	webhookService := webhooksvc.NewDeliveryIngressService(webhookDeliveryRepo, jobService)
-	webhookMetrics := observability.NewExpvarWebhookIngressMetrics()
-	webhookService.SetMetrics(webhookMetrics)
 	buildHandler := handler.NewBuildHandler(buildService)
 	applicationReleaseHandler := handler.NewApplicationReleaseHandler(applicationReleaseService)
 	workerVisibilityService := workersvc.NewVisibilityService(workerRepo, buildService)
@@ -371,10 +396,10 @@ func runServer() {
 	workerHandler := handler.NewWorkerHandler(workerVisibilityService)
 	workspaceHelperHandler, workspaceHelperErr := newWorkspaceHelperHandler(cfg, executionJobRepo, buildRepo)
 	if workspaceHelperErr != nil {
-		log.Fatalf("failed to configure workspace helper capability exchange: %v", workspaceHelperErr)
+		return serverRuntime{}, fmt.Errorf("failed to configure workspace helper capability exchange: %w", workspaceHelperErr)
 	}
-	if workspaceHelperErr := configureWorkspaceHelperServices(cfg, workspaceHelperHandler, executionJobRepo, buildRepo, workspaceRevisionRepo, checkoutResolver, artifactRepo, artifactResolver, cacheEntryRepo); workspaceHelperErr != nil {
-		log.Fatalf("failed to configure workspace helper services: %v", workspaceHelperErr)
+	if workspaceHelperErr := configureWorkspaceHelperServices(cfg, workspaceHelperHandler, executionJobRepo, buildRepo, workspaceRevisionRepo, checkoutResolver, artifactRepo, artifactResolver, cacheEntryRepo, cleanup); workspaceHelperErr != nil {
+		return serverRuntime{}, fmt.Errorf("failed to configure workspace helper services: %w", workspaceHelperErr)
 	}
 	buildHandler.SetVersionTagService(versionTagService)
 	buildHandler.SetProjectService(projectService)
@@ -397,7 +422,7 @@ func runServer() {
 	if authMode == auth.ModeOIDC {
 		nativeAuth, nativeErr := configureNativeAuthentication(ctx, cfg, db, userRepo, userService, loginRequests)
 		if nativeErr != nil {
-			log.Fatal(nativeErr)
+			return serverRuntime{}, nativeErr
 		}
 		localRecovery, disableOrdinaryOIDC = nativeAuth.recovery, nativeAuth.disableOrdinaryOIDC
 		oidcLogin, authProviderAdmin = nativeAuth.login, nativeAuth.providers
@@ -407,7 +432,7 @@ func runServer() {
 	}
 	var directoryReconciler *service.DirectoryReconciler
 	directoryStore := effectiveDirectoryStore{login: oidcLogin}
-	if !disableOrdinaryOIDC && directoryStore.enableAtStartup(ctx, completion, resolveNativeAuth) {
+	if !preflight && !disableOrdinaryOIDC && directoryStore.enableAtStartup(ctx, completion, resolveNativeAuth) {
 		var active func(domain.DirectoryScope) bool
 		if completion != nil {
 			active = func(scope domain.DirectoryScope) bool {
@@ -417,7 +442,7 @@ func runServer() {
 		var directoryErr error
 		directoryReconciler, directoryStore.DirectoryRepository, directoryErr = configureDirectory(ctx, oidcLogin, db, active)
 		if directoryErr != nil {
-			log.Fatalf("failed to configure directory reconciliation: %v", directoryErr)
+			return serverRuntime{}, fmt.Errorf("failed to configure directory reconciliation: %w", directoryErr)
 		}
 	}
 	var projectRoles auth.ProjectRoleLookup = projectMembershipService
@@ -434,7 +459,7 @@ func runServer() {
 	bootstrapAdmins := auth.ParseBootstrapAdminEmails(cfg.BootstrapAdminEmails)
 	if authMode == auth.ModeHeader {
 		if bootstrapErr := userService.BootstrapAdmins(ctx, bootstrapAdmins); bootstrapErr != nil {
-			log.Fatalf("failed to provision bootstrap admins: %v", bootstrapErr)
+			return serverRuntime{}, fmt.Errorf("failed to provision bootstrap admins: %w", bootstrapErr)
 		}
 	}
 	buildHandler.SetAuthorization(authMode, projectRoles)
@@ -472,7 +497,6 @@ func runServer() {
 		notificationHandler.SetAuthorization(authMode)
 	}
 	githubWebhookResolver := webhooksvc.NewGitHubConnectionResolver(scmConnectionRepo, platformsecret.NewEnvResolver())
-	eventHandler := handler.NewEventHandler(jobService, webhookService, webhookMetrics, githubWebhookResolver)
 	readyHandler := handler.NewReadinessHandler(handler.ReadinessCheckFunc(func(ctx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -504,7 +528,7 @@ func runServer() {
 	auditService, sessionSecret, auditErr := configureAuditReads(cfg, authMode, repositorypostgres.NewAuditEventRepository(db),
 		authorization.NewAuthorizer(false, projectMembershipService))
 	if auditErr != nil {
-		log.Fatal(auditErr)
+		return serverRuntime{}, auditErr
 	}
 	if authMode == auth.ModeHeader && sessionSecret == "" {
 		log.Print("WARNING: audit reads unavailable: configure SESSION_SECRET or SESSION_SECRET_FILE")
@@ -512,12 +536,12 @@ func runServer() {
 	if authMode == auth.ModeOIDC {
 		createdSessionManager, sessionErr := configureNativeSessions(cfg, sessionSecret)
 		if sessionErr != nil {
-			log.Fatal(sessionErr)
+			return serverRuntime{}, sessionErr
 		}
 		sessionManager = createdSessionManager
 		recoveryHandler, recoveryErr := handler.NewLocalAuthRecoveryHandler(localRecovery, sessionManager, cfg.PublicURL)
 		if recoveryErr != nil {
-			log.Fatal("native authentication requires a canonical HTTPS public origin")
+			return serverRuntime{}, errors.New("native authentication requires a canonical HTTPS public origin")
 		}
 		if localRecovery != nil {
 			localRecoveryHandler = recoveryHandler
@@ -537,6 +561,12 @@ func runServer() {
 		LocalRecovery:       recoverySessions,
 		DisableOIDCSessions: disableOrdinaryOIDC,
 	}, userService)
+	if preflight {
+		return serverRuntime{}, nil
+	}
+	webhookMetrics := serverWebhookMetrics()
+	webhookService.SetMetrics(webhookMetrics)
+	eventHandler := handler.NewEventHandler(jobService, webhookService, webhookMetrics, githubWebhookResolver)
 	router := apphttp.NewRouter(
 		buildHandler,
 		artifactHandler,
@@ -574,36 +604,24 @@ func runServer() {
 	mux.Handle("/api/readyz", nethttp.HandlerFunc(readyHandler.Ready))
 	mux.Handle("/", router)
 
-	log.Printf("starting server on %s", addr)
-	server := &nethttp.Server{Addr: addr, Handler: installationServerHandler(router, mux, completion)}
-	var wg sync.WaitGroup
-	wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
-	if directoryReconciler != nil {
-		wg.Go(func() { directoryReconciler.Run(ctx) })
-	}
-	var scmDrain func(context.Context) error
-	if scmStatusRecoveryDrain != nil {
-		scmDrain = scmStatusRecoveryDrain.Run
-	}
-	wg.Go(func() {
-		runInstallationBackground(ctx, completion, time.Second,
-			releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run,
-			func(ctx context.Context) { jobService.RunArtifactTriggerRecovery(ctx, 10*time.Second) },
-			backgroundDrain("notification", notificationRecoveryDrain.Run), backgroundDrain("scm status", scmDrain))
-	})
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("server shutdown error: %v", err)
+	return serverRuntime{handler: installationServerHandler(router, mux, completion), close: cleanup.close, run: func(ctx context.Context) {
+		var wg sync.WaitGroup
+		wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
+		if directoryReconciler != nil {
+			wg.Go(func() { directoryReconciler.Run(ctx) })
 		}
-	}()
-
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, nethttp.ErrServerClosed) {
-		log.Fatalf("server failed: %v", err)
-	}
-	wg.Wait()
+		var scmDrain func(context.Context) error
+		if scmStatusRecoveryDrain != nil {
+			scmDrain = scmStatusRecoveryDrain.Run
+		}
+		wg.Go(func() {
+			runInstallationBackground(ctx, completion, time.Second,
+				releasesvc.NewRecoveryService(applicationReleaseService, 10*time.Second).Run,
+				func(ctx context.Context) { jobService.RunArtifactTriggerRecovery(ctx, 10*time.Second) },
+				backgroundDrain("notification", notificationRecoveryDrain.Run), backgroundDrain("scm status", scmDrain))
+		})
+		wg.Wait()
+	}}, nil
 }
 
 func installationServerHandler(router nethttp.Handler, mux *nethttp.ServeMux, completion *service.InstallationCompletion) nethttp.Handler {
@@ -690,25 +708,37 @@ func newWorkspaceHelperHandler(cfg config.Config, executionJobs repository.Execu
 }
 
 func workspaceRevisionStoreFromConfig(cfg config.Config) (workspacepkg.WorkspaceRevisionStore, error) {
-	provider := strings.ToLower(strings.TrimSpace(cfg.WorkspaceRevisionStorageProvider))
+	settings := serverWorkspaceRevisionConfig(cfg)
+	provider := strings.ToLower(strings.TrimSpace(settings.Provider))
 	if provider == "" || provider == string(domain.StorageProviderFilesystem) {
-		if strings.TrimSpace(cfg.WorkspaceRevisionStorageRoot) == "" {
+		if strings.TrimSpace(settings.StorageRoot) == "" {
 			return nil, nil
 		}
 	}
-	return workspacepkg.ResolveWorkspaceRevisionStore(workspacepkg.WorkspaceRevisionStoreConfig{
+	return workspacepkg.ResolveWorkspaceRevisionStore(settings)
+}
+
+func serverWorkspaceRevisionConfig(cfg config.Config) workspacepkg.WorkspaceRevisionStoreConfig {
+	return workspacepkg.WorkspaceRevisionStoreConfig{
 		Provider:    cfg.WorkspaceRevisionStorageProvider,
 		StorageRoot: cfg.WorkspaceRevisionStorageRoot,
 		GCSBucket:   cfg.WorkspaceRevisionGCSBucket,
 		GCSPrefix:   cfg.WorkspaceRevisionGCSPrefix,
 		Strict:      cfg.WorkspaceRevisionStorageStrict,
-	})
+	}
+}
+
+func serverCacheConfig(cfg config.Config) cachepkg.StoreConfig {
+	return cachepkg.StoreConfig{Provider: cfg.WorkerCacheStorageProvider, StorageRoot: cfg.WorkerCacheStorageRoot,
+		MaxSizeMB: cfg.WorkerCacheMaxSizeMB, GCSBucket: cfg.WorkerCacheGCSBucket, GCSPrefix: cfg.WorkerCacheGCSPrefix,
+		GCSProject: cfg.WorkerCacheGCSProject, Strict: cfg.WorkerCacheStorageStrict}
 }
 
 func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler *handler.WorkspaceHelperHandler, executionJobs repository.ExecutionJobRepository, builds repository.BuildRepository, revisions repository.WorkspaceRevisionRepository, checkoutResolver *buildsvc.RepositoryAwareCheckoutResolver, dependencies ...any) error {
 	var artifactRepo repository.ArtifactRepository
 	var artifactResolver *artifact.StoreResolver
 	var cacheEntries []repository.CacheEntryRepository
+	var cleanup *runtimeCleanup
 	for _, dependency := range dependencies {
 		switch value := dependency.(type) {
 		case repository.ArtifactRepository:
@@ -717,6 +747,8 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 			artifactResolver = value
 		case repository.CacheEntryRepository:
 			cacheEntries = append(cacheEntries, value)
+		case *runtimeCleanup:
+			cleanup = value
 		}
 	}
 	if workspaceHelperHandler == nil {
@@ -729,6 +761,7 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 	if storeErr != nil {
 		return storeErr
 	}
+	cleanup.add(workspaceRevisionStore)
 	archiveReader, archiveReaderOK := workspaceRevisionStore.(workspacepkg.WorkspaceRevisionArchiveReader)
 	if workspaceRevisionStore == nil || !archiveReaderOK {
 		return errors.New("workspace helper prepare requires workspace revision storage")
@@ -777,10 +810,11 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 		if len(cacheEntries) != 1 || cacheEntries[0] == nil {
 			return errors.New("kubernetes cache helper requires cache entry repository")
 		}
-		cacheStore, cacheErr := cachepkg.ResolveStore(cachepkg.StoreConfig{Provider: cfg.WorkerCacheStorageProvider, StorageRoot: cfg.WorkerCacheStorageRoot, MaxSizeMB: cfg.WorkerCacheMaxSizeMB, GCSBucket: cfg.WorkerCacheGCSBucket, GCSPrefix: cfg.WorkerCacheGCSPrefix, GCSProject: cfg.WorkerCacheGCSProject, Strict: cfg.WorkerCacheStorageStrict})
+		cacheStore, cacheErr := cachepkg.ResolveStore(serverCacheConfig(cfg))
 		if cacheErr != nil {
 			return cacheErr
 		}
+		cleanup.add(cacheStore)
 		cacheService, cacheServiceErr := service.NewWorkspaceHelperCacheService(service.WorkspaceHelperCacheServiceConfig{CapabilityAuthorizer: workspaceHelperHandler.PrepareCapabilityAuthorizer(), ExecutionJobs: executionJobs, Builds: builds, Entries: cacheEntries[0], Store: cacheStore, MaxUncompressedBytes: int64(cfg.CacheArchiveMaxUncompressedSizeMB) * 1024 * 1024, MaxArchiveEntries: cfg.CacheArchiveMaxEntries})
 		if cacheServiceErr != nil {
 			return cacheServiceErr

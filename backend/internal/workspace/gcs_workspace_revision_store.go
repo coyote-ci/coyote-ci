@@ -28,6 +28,7 @@ type workspaceRevisionObjectStore interface {
 type GCSWorkspaceRevisionStore struct {
 	objects workspaceRevisionObjectStore
 	prefix  string
+	client  *storage.Client
 }
 
 func NewGCSWorkspaceRevisionStore(client *storage.Client, cfg GCSWorkspaceRevisionStoreConfig) (*GCSWorkspaceRevisionStore, error) {
@@ -38,7 +39,19 @@ func NewGCSWorkspaceRevisionStore(client *storage.Client, cfg GCSWorkspaceRevisi
 	if bucket == "" {
 		return nil, errors.New("gcs workspace revision bucket is required")
 	}
-	return newGCSWorkspaceRevisionStore(&gcsWorkspaceRevisionObjectStore{bucket: client.Bucket(bucket)}, cfg.Prefix)
+	store, err := newGCSWorkspaceRevisionStore(&gcsWorkspaceRevisionObjectStore{bucket: client.Bucket(bucket)}, cfg.Prefix)
+	if err != nil {
+		return nil, err
+	}
+	store.client = client
+	return store, nil
+}
+
+func (s *GCSWorkspaceRevisionStore) Close() error {
+	if s.client == nil {
+		return nil
+	}
+	return s.client.Close()
 }
 
 func newGCSWorkspaceRevisionStore(objects workspaceRevisionObjectStore, prefix string) (*GCSWorkspaceRevisionStore, error) {

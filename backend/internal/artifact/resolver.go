@@ -1,7 +1,9 @@
 package artifact
 
 import (
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
@@ -11,6 +13,16 @@ import (
 type StoreResolver struct {
 	stores          map[domain.StorageProvider]Store
 	defaultProvider domain.StorageProvider
+}
+
+func (r *StoreResolver) Close() error {
+	var result error
+	for _, store := range r.stores {
+		if closer, ok := store.(io.Closer); ok {
+			result = errors.Join(result, closer.Close())
+		}
+	}
+	return result
 }
 
 // NewStoreResolver creates a resolver with the given default and store map.

@@ -86,6 +86,10 @@ func (s *GCSStore) Exists(ctx context.Context, key string) (bool, error) {
 	return false, fmt.Errorf("checking artifact in GCS: %w", err)
 }
 
+func (s *GCSStore) Close() error {
+	return s.client.Close()
+}
+
 func (s *GCSStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	if err := validateKey(key); err != nil {
 		return nil, err

@@ -128,6 +128,26 @@ func TestInstallationCommandPostgres(t *testing.T) {
 		}
 	}
 	validStartup := config.Config{PublicURL: "https://ci.example", SessionSecret: "synthetic-session-secret"}
+	t.Run("preflight reuses runtime validation without publishing", func(t *testing.T) {
+		t.Setenv("COYOTE_EXECUTION_PROFILES_JSON", "{")
+		cfg := config.Load()
+		cfg.PublicURL, cfg.SessionSecret = validStartup.PublicURL, validStartup.SessionSecret
+		cfg.SessionSecretFile, cfg.EmailNotificationsEnabled = "", false
+		cfg.ArtifactStorageRoot = t.TempDir()
+		policy := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: 4, Intent: domain.InstallationIntentNormal}
+		completion := service.NewInstallationCompletion(func(context.Context) (*time.Time, error) { return nil, nil })
+		if _, err := composeServer(ctx, cfg, replica, auth.ModeOIDC, config.ServiceAccountCredentialConfig{}, policy, completion, true); err == nil ||
+			!strings.Contains(err.Error(), "execution profile catalog") {
+			t.Fatalf("preflight did not reject invalid runtime settings: %v", err)
+		}
+		t.Setenv("COYOTE_EXECUTION_PROFILES_JSON", "")
+		for range 2 {
+			runtime, err := composeServer(ctx, cfg, replica, auth.ModeOIDC, config.ServiceAccountCredentialConfig{}, policy, completion, true)
+			if err != nil || runtime.handler != nil || runtime.run != nil || runtime.close != nil {
+				t.Fatalf("preflight must not publish or start a runtime: %v", err)
+			}
+		}
+	})
 	issue := []string{"issue-setup-code", "--epoch", "4"}
 	output.Reset()
 	if issueErr := runInstallationCommand(ctx, issue, failingSetupCodeOutput{}); issueErr == nil || !strings.Contains(issueErr.Error(), "--replace") {
@@ -280,6 +300,8 @@ func TestInstallationCommandPostgres(t *testing.T) {
 		setupCookie = cookies[0]
 		requestSetup("POST", "/api/setup/session", payload, nil, http.StatusUnauthorized)
 		requestSetup("GET", "/api/setup/session", "", setupCookie, http.StatusOK)
+		requestSetup("GET", "/api/setup/progress", "", setupCookie, http.StatusOK)
+		requestSetup("POST", "/api/setup/storage/validate", "", setupCookie, http.StatusNoContent)
 		if _, completeErr := replica.ExecContext(childCtx, `UPDATE installation_lifecycle SET completed_at = now() WHERE singleton`); completeErr != nil {
 			t.Fatal(completeErr)
 		}

@@ -200,6 +200,12 @@ func (repo *ApplicationConfigurationRepository[Settings]) mutate(ctx context.Con
 func (repo *ApplicationConfigurationRepository[Settings]) guardedMutation(ctx context.Context, expected int64, initialGroupID uuid.UUID, ownership domain.ApplicationConfigurationOwnership,
 	settings string, restore int64, credentials map[string]*domain.EncryptedApplicationCredential, now time.Time,
 	beforeGroup func(*sql.Tx) error, afterGroup func(*sql.Tx, uuid.UUID, int64) error) (int64, error) {
+	return repo.writeRevision(ctx, nil, expected, initialGroupID, ownership, settings, restore, credentials, now, beforeGroup, afterGroup)
+}
+
+func (repo *ApplicationConfigurationRepository[Settings]) writeRevision(ctx context.Context, existingTx *sql.Tx, expected int64, initialGroupID uuid.UUID,
+	ownership domain.ApplicationConfigurationOwnership, settings string, restore int64, credentials map[string]*domain.EncryptedApplicationCredential,
+	now time.Time, beforeGroup func(*sql.Tx) error, afterGroup func(*sql.Tx, uuid.UUID, int64) error) (int64, error) {
 	if expected < 0 || now.IsZero() {
 		return 0, domain.ErrApplicationConfigurationInvalid
 	}
@@ -208,7 +214,7 @@ func (repo *ApplicationConfigurationRepository[Settings]) guardedMutation(ctx co
 			return 0, domain.ErrApplicationConfigurationInvalid
 		}
 	}
-	revision, err := auditTransaction(ctx, repo.db, func(tx *sql.Tx) (int64, error) {
+	apply := func(tx *sql.Tx) (int64, error) {
 		if beforeGroup != nil {
 			if beforeErr := beforeGroup(tx); beforeErr != nil {
 				return 0, beforeErr
@@ -287,7 +293,11 @@ func (repo *ApplicationConfigurationRepository[Settings]) guardedMutation(ctx co
 			}
 		}
 		return next, nil
-	})
+	}
+	if existingTx != nil {
+		return apply(existingTx)
+	}
+	revision, err := auditTransaction(ctx, repo.db, apply)
 	return revision, safeApplicationConfigurationError(err)
 }
 

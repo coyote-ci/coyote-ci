@@ -79,6 +79,10 @@ func (s *GCSStore) Restore(ctx context.Context, key string, destinationRoot stri
 	return RestoreResult{Hit: true, SizeBytes: info.Size(), Compression: "tar.gz"}, nil
 }
 
+func (s *GCSStore) Close() error {
+	return s.client.Close()
+}
+
 func (s *GCSStore) Open(ctx context.Context, key string) (io.ReadCloser, RestoreResult, error) {
 	reader, err := s.client.Bucket(s.bucket).Object(s.objectKey(key)).NewReader(ctx)
 	if err != nil {

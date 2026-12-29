@@ -37,3 +37,13 @@ type InstallationProviderProof struct {
 	Endpoints [32]byte
 	ExpiresAt time.Time
 }
+
+type InstallationCompletionCandidate struct {
+	Revision           int64
+	DraftID            uuid.UUID
+	StorageFingerprint string
+	StorageAttempt     uuid.UUID
+	Proof              InstallationProviderProof
+	Credential         EncryptedApplicationCredential
+	Administrator      User
+}

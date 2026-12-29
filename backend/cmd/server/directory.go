@@ -124,12 +124,11 @@ func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.
 		}
 		return nil, nil, errors.New("directory reconciliation requires a durable Google Workspace registration pin")
 	}
-	registration, registrationErr := auth.NewOIDCRegistration(auth.OIDCRegistrationConfig{ID: pin.RegistrationID, IssuerURL: pin.Issuer,
-		GoogleHostedDomain: pin.HostedDomain, DirectoryTenantID: pin.DirectoryTenant})
-	_, tenant := registration.DirectoryRegistration()
-	if registrationErr != nil || tenant == "" {
-		return nil, nil, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
+	registration, registrationErr := directoryRegistration(pin)
+	if registrationErr != nil {
+		return nil, nil, registrationErr
 	}
+	_, tenant := registration.DirectoryRegistration()
 	if active != nil && !active(domain.DirectoryScope{RegistrationID: pin.RegistrationID, TenantID: tenant}) {
 		return nil, nil, nil
 	}
@@ -151,4 +150,35 @@ func configureDirectory(ctx context.Context, login *auth.OIDCLoginFlow, db *sql.
 	}
 	return &service.DirectoryReconciler{Provider: provider, Store: effectiveDirectoryStore{DirectoryRepository: store, login: login}, Issuers: registration.DirectoryIssuers(),
 		Refresh: settings.Refresh, Stale: settings.Stale, Expiry: settings.Expiry}, store, nil
+}
+
+func directoryRegistration(pin domain.OIDCRegistrationPin) (auth.OIDCRegistration, error) {
+	registration, err := auth.NewOIDCRegistration(auth.OIDCRegistrationConfig{ID: pin.RegistrationID, IssuerURL: pin.Issuer,
+		GoogleHostedDomain: pin.HostedDomain, DirectoryTenantID: pin.DirectoryTenant})
+	_, tenant := registration.DirectoryRegistration()
+	if err != nil || tenant == "" {
+		return auth.OIDCRegistration{}, errors.New("directory reconciliation requires OIDC mode with a tenant-pinned Google Workspace registration")
+	}
+	return registration, nil
+}
+
+func validateInstallationDirectory(ctx context.Context, pin domain.OIDCRegistrationPin) error {
+	settings, err := config.LoadDirectory()
+	if err != nil || !settings.Enabled {
+		return err
+	}
+	if settings.RegistrationID != "" && settings.RegistrationID != pin.RegistrationID {
+		return errors.New("directory registration does not match the setup provider")
+	}
+	registration, err := directoryRegistration(pin)
+	if err != nil {
+		return err
+	}
+	client, err := googledirectory.DelegatedHTTPClient(ctx, settings.ServiceAccount, settings.DelegatedAdmin)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	_, err = googledirectory.New(registration, client)
+	return err
 }

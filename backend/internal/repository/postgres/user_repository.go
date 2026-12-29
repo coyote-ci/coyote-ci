@@ -147,13 +147,8 @@ func (r *UserRepository) create(ctx context.Context, user domain.User, actor *do
 	if recovery && user.GlobalRole != domain.GlobalRoleAdmin {
 		return domain.User{}, domain.ErrLocalRecoveryState
 	}
-	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO principals (id, kind, global_role, status, created_at, updated_at)
-		VALUES ($1, 'human', $2, 'active', $3, $4)`, user.ID, user.GlobalRole, user.CreatedAt, user.UpdatedAt); insertErr != nil {
+	if insertErr := insertHumanProfile(ctx, tx, user, "", ""); insertErr != nil {
 		return domain.User{}, insertErr
-	}
-	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO users (id, email, display_name, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5)`, user.ID, user.Email, user.DisplayName, user.CreatedAt, user.UpdatedAt); insertErr != nil {
-		return domain.User{}, mapUserWriteError(insertErr)
 	}
 	created, err := scanUser(tx.QueryRowContext(ctx, selectHumanUser+` WHERE u.id = $1`, user.ID))
 	if err != nil {
@@ -168,6 +163,16 @@ func (r *UserRepository) create(ctx context.Context, user domain.User, actor *do
 		return domain.User{}, commitErr
 	}
 	return created, nil
+}
+
+func insertHumanProfile(ctx context.Context, tx *sql.Tx, user domain.User, issuer, subject string) error {
+	if _, insertErr := tx.ExecContext(ctx, `INSERT INTO principals (id, kind, global_role, status, created_at, updated_at)
+		VALUES ($1, 'human', $2, 'active', $3, $4)`, user.ID, user.GlobalRole, user.CreatedAt, user.UpdatedAt); insertErr != nil {
+		return insertErr
+	}
+	_, insertErr := tx.ExecContext(ctx, `INSERT INTO users (id, email, display_name, created_at, updated_at, oidc_issuer, oidc_subject)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6,''), NULLIF($7,''))`, user.ID, user.Email, user.DisplayName, user.CreatedAt, user.UpdatedAt, issuer, subject)
+	return mapUserWriteError(insertErr)
 }
 
 func (r *UserRepository) GetByID(ctx context.Context, id string) (domain.User, error) {

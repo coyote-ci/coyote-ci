@@ -182,15 +182,20 @@ func (m *CookieSessionManager) Session(r *http.Request) (Session, error) {
 	if strings.TrimSpace(payload.UserID) == "" || payload.Generation <= 0 || payload.RecoveryGeneration < 0 || payload.ExpiresAt <= m.now().UTC().Unix() {
 		return Session{}, ErrSessionInvalid
 	}
+	if !payload.matchesLifecycle(r.Context()) {
+		return Session{}, ErrSessionInvalid
+	}
+	return payload, nil
+}
+
+func (payload Session) matchesLifecycle(ctx context.Context) bool {
 	intent, class := domain.InstallationIntentNormal, "ordinary"
 	if payload.RecoveryGeneration > 0 {
 		intent, class = domain.InstallationIntentRecovery, "recovery"
 	}
-	expected, err := newManagedSession(r.Context(), intent, class)
-	if err != nil || (expected == nil) != (payload.Lifecycle == nil) || (expected != nil && *expected != *payload.Lifecycle) {
-		return Session{}, ErrSessionInvalid
-	}
-	return payload, nil
+	expected, err := newManagedSession(ctx, intent, class)
+	return err == nil && ((expected == nil && payload.Lifecycle == nil) ||
+		(expected != nil && payload.Lifecycle != nil && *expected == *payload.Lifecycle))
 }
 
 func (m *CookieSessionManager) cookie(value string, maxAge time.Duration, path string) *http.Cookie {

@@ -177,7 +177,7 @@ func (cfg routerConfig) nativeAuthScope(next nethttp.HandlerFunc) nethttp.Handle
 			lifecycle := cfg.managedAuth(req.Context())
 			req = req.WithContext(service.WithNativeAuthLifecycle(req.Context(), lifecycle))
 		}
-		next(w, req)
+		next(w, req.WithContext(auth.WithNativeLifecycleResolver(req.Context(), cfg.managedAuth)))
 	}
 }
 

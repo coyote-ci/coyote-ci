@@ -880,6 +880,14 @@ func TestPostgresApplicationConfigurationMigration73(t *testing.T) {
 	}
 }
 
+func seedLegacyGoogleOIDCRegistration(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	if _, insertErr := db.ExecContext(ctx, `INSERT INTO oidc_registrations (id, audit_id, issuer, tenant, hosted_domain, directory_tenant)
+		VALUES ('google', '00000000-0000-4000-8000-000000000071', 'https://accounts.google.com', 'https://accounts.google.com', '', '')`); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+}
+
 func TestPostgresAuthProviderRecoveryMigration74(t *testing.T) {
 	for _, populated := range []bool{false, true} {
 		name := "fresh"
@@ -910,12 +918,7 @@ func TestPostgresAuthProviderRecoveryMigration74(t *testing.T) {
 					t.Fatal(upErr)
 				}
 				execSQL(`UPDATE users SET oidc_issuer='accounts.google.com', oidc_subject='existing-subject', auth_generation=4 WHERE id=$1`, admin)
-				const issuer = "https://accounts.google.com"
-				if pinErr := postgres.NewUserRepository(db).PinOIDCRegistration(ctx, domain.OIDCRegistrationPin{
-					OIDCAuthority: domain.OIDCAuthority{RegistrationID: "google", Tenant: issuer}, Issuer: issuer,
-				}); pinErr != nil {
-					t.Fatal(pinErr)
-				}
+				seedLegacyGoogleOIDCRegistration(t, ctx, db)
 			}
 			if _, upErr := provider.UpTo(ctx, 74); upErr != nil {
 				t.Fatal(upErr)
@@ -948,22 +951,19 @@ func TestPostgresAuthProviderVerificationMigration75(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			const issuer = "https://accounts.google.com"
+			const callbackURI = "https://coyote.example/auth/callback/google"
 			var state [32]byte
 			state[0] = 75
+			var emptyDigest [32]byte
 			if name == "populated_upgrade" {
 				if _, upErr := provider.UpTo(ctx, 74); upErr != nil {
 					t.Fatal(upErr)
 				}
-				if pinErr := postgres.NewUserRepository(db).PinOIDCRegistration(ctx, domain.OIDCRegistrationPin{
-					OIDCAuthority: domain.OIDCAuthority{RegistrationID: "google", Tenant: issuer}, Issuer: issuer,
-				}); pinErr != nil {
-					t.Fatal(pinErr)
-				}
-				if createErr := postgres.NewOIDCLoginRepository(db).Create(ctx, domain.OIDCLoginCorrelation{
-					StateDigest: state, RegistrationID: "google", CallbackURI: "https://coyote.example/auth/callback/google",
-				}, domain.OIDCLoginSecrets{Nonce: "nonce", Verifier: "verifier"}); createErr != nil {
-					t.Fatal(createErr)
+				seedLegacyGoogleOIDCRegistration(t, ctx, db)
+				if _, insertErr := db.ExecContext(ctx, `INSERT INTO oidc_login_requests
+					(state_digest, browser_digest, registration_id, callback_uri, revision, nonce, pkce_verifier, expires_at)
+					VALUES ($1,$2,'google',$3,$2,'nonce','verifier',now() + interval '10 minutes')`, state[:], emptyDigest[:], callbackURI); insertErr != nil {
+					t.Fatal(insertErr)
 				}
 			}
 			if _, upErr := provider.UpTo(ctx, 75); upErr != nil {
@@ -974,11 +974,11 @@ func TestPostgresAuthProviderVerificationMigration75(t *testing.T) {
 				t.Fatalf("expected empty verification storage: count=%d err=%v", count, readErr)
 			}
 			if name == "populated_upgrade" {
-				secrets, consumed, consumeErr := postgres.NewOIDCLoginRepository(db).Consume(ctx, domain.OIDCLoginCorrelation{
-					StateDigest: state, RegistrationID: "google", CallbackURI: "https://coyote.example/auth/callback/google",
-				})
-				if consumeErr != nil || !consumed || secrets.Verifier != "verifier" {
-					t.Fatalf("ordinary attempt did not survive upgrade: consumed=%v err=%v", consumed, consumeErr)
+				var nonce, verifier string
+				if readErr := db.QueryRowContext(ctx, `SELECT nonce, pkce_verifier FROM oidc_login_requests
+					WHERE state_digest=$1 AND browser_digest=$2 AND registration_id='google' AND callback_uri=$3
+					AND revision=$2 AND verification_id IS NULL AND expires_at > now()`, state[:], emptyDigest[:], callbackURI).Scan(&nonce, &verifier); readErr != nil || nonce != "nonce" || verifier != "verifier" {
+					t.Fatalf("ordinary attempt did not survive upgrade: %v", readErr)
 				}
 			}
 		})
@@ -1201,10 +1201,16 @@ func TestPostgresDurableHumanAuthenticationMigration68(t *testing.T) {
 	if readErr := db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE auth_generation=1 AND oidc_issuer IS NULL AND oidc_subject IS NULL`).Scan(&initialized); readErr != nil || initialized != 2 {
 		t.Fatalf("unbound generation backfill: %d, %v", initialized, readErr)
 	}
-	users := postgres.NewUserRepository(db)
-	if provisioned, createErr := service.NewUserService(users).CreateUser(ctx, service.CreateUserInput{Email: "new@example.test"}); createErr != nil || provisioned.AuthGeneration != 1 {
-		t.Fatalf("new human generation=%d: %v", provisioned.AuthGeneration, createErr)
+	const newHuman = "00000000-0000-4000-8000-000000000072"
+	var generation int
+	if createErr := db.QueryRowContext(ctx, `WITH new_principal AS (
+		INSERT INTO principals(id,kind,global_role,status,created_at,updated_at)
+		VALUES($1,'human','admin','active',now(),now()) RETURNING id
+	) INSERT INTO users(id,email,created_at,updated_at)
+		SELECT id,'new@example.test',now(),now() FROM new_principal RETURNING auth_generation`, newHuman).Scan(&generation); createErr != nil || generation != 1 {
+		t.Fatalf("new human generation=%d: %v", generation, createErr)
 	}
+	users := postgres.NewUserRepository(db)
 	tokens := service.NewAPITokenService(postgres.NewAPITokenRepository(db), users)
 	if authenticated, authErr := tokens.AuthenticateAPIToken(ctx, pat); authErr != nil || authenticated.User.ID != first || authenticated.User.GlobalRole != domain.GlobalRoleAdmin || authenticated.User.Email != "first@example.test" {
 		t.Fatalf("existing credential and user: %+v, %v", authenticated.User, authErr)

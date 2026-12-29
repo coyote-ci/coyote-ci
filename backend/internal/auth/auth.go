@@ -28,6 +28,11 @@ type authMethodContextKey struct{}
 type credentialContextKey struct{}
 type patRecheckContextKey struct{}
 type humanRecheckContextKey struct{}
+type nativeLifecycleResolverKey struct{}
+
+func WithNativeLifecycleResolver(ctx context.Context, resolve func(context.Context) domain.NativeAuthLifecycle) context.Context {
+	return context.WithValue(ctx, nativeLifecycleResolverKey{}, resolve)
+}
 
 type humanRecheck struct {
 	resolver   UserResolver
@@ -416,6 +421,17 @@ func RecheckHumanSession(ctx context.Context, request *http.Request) (authorizat
 	if !ok || snapshot.session.Generation <= 0 ||
 		(snapshot.session.ExpiresAt != 0 && snapshot.session.ExpiresAt <= time.Now().Unix()) {
 		return authorization.Principal{}, ErrSessionInvalid
+	}
+	if snapshot.nativeOIDC {
+		resolve, _ := request.Context().Value(nativeLifecycleResolverKey{}).(func(context.Context) domain.NativeAuthLifecycle)
+		if resolve != nil {
+			current := resolve(ctx)
+			if current.Policy.Mode != domain.InstallationLifecycleManaged || !snapshot.session.matchesLifecycle(domain.WithNativeAuthLifecycle(ctx, current)) {
+				return authorization.Principal{}, ErrSessionInvalid
+			}
+		} else if snapshot.session.Lifecycle != nil {
+			return authorization.Principal{}, ErrSessionInvalid
+		}
 	}
 	user, err := snapshot.resolver.GetUser(ctx, snapshot.session.UserID)
 	if err != nil {

@@ -2915,6 +2915,9 @@ definitions:
     - installation.adopt
     - installation.accept_recovery
     - installation.arm
+    - installation.setup_code_issue
+    - installation.setup_code_replace
+    - installation.setup_code_redeem
     - service_account.create
     - service_account.update
     - service_account.grant
@@ -2988,6 +2991,9 @@ definitions:
     - AuditInstallationAdopt
     - AuditInstallationAcceptRecovery
     - AuditInstallationArm
+    - AuditInstallationSetupIssue
+    - AuditInstallationSetupReplace
+    - AuditInstallationSetupRedeem
     - AuditServiceAccountCreate
     - AuditServiceAccountUpdate
     - AuditServiceAccountGrant
@@ -3259,6 +3265,16 @@ definitions:
         enum:
         - viewer
         - maintainer
+    type: object
+  handler.installationSetupCodeRequest:
+    properties:
+      code:
+        type: string
+    type: object
+  handler.installationSetupSessionResponse:
+    properties:
+      expires_at:
+        type: string
     type: object
 info:
   contact: {}
@@ -7872,6 +7888,75 @@ paths:
       summary: Refresh SCM repository metadata
       tags:
       - scm
+  /setup/session:
+    get:
+      description: Requires the dedicated setup cookie. The response grants no ordinary
+        authentication authority.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.installationSetupSessionResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "429":
+          description: Too Many Requests
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Check an installation setup session
+      tags:
+      - installation
+    post:
+      consumes:
+      - application/json
+      description: Available only on the armed, commissioned startup listener. Requires
+        the canonical HTTPS Origin. Success sets an HttpOnly setup cookie, not a login
+        session.
+      parameters:
+      - description: One-time setup code
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handler.installationSetupCodeRequest'
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
+        "403":
+          description: Forbidden
+          schema:
+            type: string
+        "429":
+          description: Too Many Requests
+          schema:
+            type: string
+        "503":
+          description: Service Unavailable
+          schema:
+            type: string
+      summary: Redeem an installation setup code
+      tags:
+      - installation
   /users:
     get:
       description: Lists Coyote users. Local recovery sessions may inspect human profiles

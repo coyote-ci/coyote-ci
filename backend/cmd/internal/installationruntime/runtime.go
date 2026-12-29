@@ -66,6 +66,11 @@ func ServerPolicy(state domain.InstallationLifecycle, mode auth.Mode, configured
 }
 
 func Wait(ctx context.Context, completion *service.InstallationCompletion, address string, ping func(context.Context) error, probes ...string) error {
+	return WaitWithRoute(ctx, completion, address, ping, "", nil, probes...)
+}
+
+func WaitWithRoute(ctx context.Context, completion *service.InstallationCompletion, address string, ping func(context.Context) error,
+	path string, route http.Handler, probes ...string) error {
 	if completion == nil || completion.Confirmed() {
 		return nil
 	}
@@ -76,11 +81,11 @@ func Wait(ctx context.Context, completion *service.InstallationCompletion, addre
 	if err != nil {
 		return err
 	}
-	return waitWithProbes(ctx, completion, listener, probeHandler(ping, probes))
+	return waitWithProbes(ctx, completion, listener, startupHandler(ping, probes, path, route))
 }
 
 func waitWithProbes(ctx context.Context, completion *service.InstallationCompletion, listener net.Listener, handler http.Handler) error {
-	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: handler}
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, Handler: handler}
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	served := make(chan error, 1)
@@ -94,6 +99,17 @@ func waitWithProbes(ctx context.Context, completion *service.InstallationComplet
 		return serveErr
 	}
 	return waitErr
+}
+
+func startupHandler(ping func(context.Context) error, probes []string, path string, route http.Handler) http.Handler {
+	fallback := probeHandler(ping, probes)
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if route != nil && request.URL.Path == path && request.URL.RawPath == "" {
+			route.ServeHTTP(response, request)
+			return
+		}
+		fallback.ServeHTTP(response, request)
+	})
 }
 
 func probeHandler(ping func(context.Context) error, probes []string) http.Handler {

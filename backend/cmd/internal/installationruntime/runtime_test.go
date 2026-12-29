@@ -170,3 +170,27 @@ func TestInstallationWaitPropagatesListenerFailure(t *testing.T) {
 		t.Fatalf("expected listener failure before timeout, got %v (context: %v)", waitErr, ctx.Err())
 	}
 }
+
+func TestInstallationStartupDispatch(t *testing.T) {
+	const path = "/api/setup/session"
+	route := http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) { response.WriteHeader(http.StatusNoContent) })
+	for _, row := range []struct {
+		path  string
+		route http.Handler
+		want  int
+	}{
+		{path, route, http.StatusNoContent},
+		{path, nil, http.StatusServiceUnavailable},
+		{"/api/setup/%73ession", route, http.StatusServiceUnavailable},
+		{path + "/", route, http.StatusServiceUnavailable},
+		{"/readyz", route, http.StatusOK},
+		{"/api/projects", route, http.StatusServiceUnavailable},
+	} {
+		handler := startupHandler(func(context.Context) error { return nil }, []string{"/readyz"}, path, row.route)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, row.path, nil))
+		if response.Code != row.want {
+			t.Fatalf("path %s returned %d, want %d", row.path, response.Code, row.want)
+		}
+	}
+}

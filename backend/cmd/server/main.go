@@ -170,7 +170,17 @@ func runServer() {
 		}
 	}
 	completion := installationruntime.Completion(ctx, readLifecycle, state)
-	if waitErr := installationruntime.Wait(ctx, completion, addr, db.PingContext,
+	var setupRoute nethttp.Handler
+	if state.ArmedEpoch != nil && *state.ArmedEpoch == policy.Epoch &&
+		domain.ResolveInstallationLifecycle(policy, state, nil) == domain.InstallationCommissioned {
+		setup := service.NewInstallationBootstrap(repositorypostgres.NewInstallationBootstrapRepository(db), policy)
+		setupHandler, setupErr := handler.NewInstallationSetupHandler(setup, cfg.PublicURL)
+		if setupErr != nil {
+			log.Fatal(setupErr)
+		}
+		setupRoute = setupHandler
+	}
+	if waitErr := installationruntime.WaitWithRoute(ctx, completion, addr, db.PingContext, handler.InstallationSetupPath, setupRoute,
 		"/health", "/healthz", "/api/health", "/api/healthz", "/readyz", "/api/readyz"); waitErr != nil {
 		if !errors.Is(waitErr, context.Canceled) {
 			log.Fatal(waitErr)

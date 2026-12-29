@@ -6770,6 +6770,106 @@
                 }
             }
         },
+        "/setup/session": {
+            "get": {
+                "description": "Requires the dedicated setup cookie. The response grants no ordinary authentication authority.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "installation"
+                ],
+                "summary": "Check an installation setup session",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handler.installationSetupSessionResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Available only on the armed, commissioned startup listener. Requires the canonical HTTPS Origin. Success sets an HttpOnly setup cookie, not a login session.",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "installation"
+                ],
+                "summary": "Redeem an installation setup code",
+                "parameters": [
+                    {
+                        "description": "One-time setup code",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handler.installationSetupCodeRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "/users": {
             "get": {
                 "description": "Lists Coyote users. Local recovery sessions may inspect human profiles but not project memberships or persistent credentials.",
@@ -11849,6 +11949,9 @@
                 "installation.adopt",
                 "installation.accept_recovery",
                 "installation.arm",
+                "installation.setup_code_issue",
+                "installation.setup_code_replace",
+                "installation.setup_code_redeem",
                 "service_account.create",
                 "service_account.update",
                 "service_account.grant",
@@ -11922,6 +12025,9 @@
                 "AuditInstallationAdopt",
                 "AuditInstallationAcceptRecovery",
                 "AuditInstallationArm",
+                "AuditInstallationSetupIssue",
+                "AuditInstallationSetupReplace",
+                "AuditInstallationSetupRedeem",
                 "AuditServiceAccountCreate",
                 "AuditServiceAccountUpdate",
                 "AuditServiceAccountGrant",
@@ -12269,6 +12375,22 @@
                             "$ref": "#/definitions/domain.ProjectMemberRole"
                         }
                     ]
+                }
+            }
+        },
+        "handler.installationSetupCodeRequest": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string"
+                }
+            }
+        },
+        "handler.installationSetupSessionResponse": {
+            "type": "object",
+            "properties": {
+                "expires_at": {
+                    "type": "string"
                 }
             }
         }

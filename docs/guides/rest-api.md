@@ -86,6 +86,12 @@ Each entry in `providers` reports credential verification independently: `pendin
 
 `publication_eligible` reflects the current proof and catalog revision. It is false for stale and expired operations. Even when it is true, publish rechecks authorization, expiry, revision, and the tested provider endpoints, and rejects changes with `409` without consuming proof.
 
+## Establish a first-run setup session
+
+Only the armed, commissioned startup listener exposes `POST /api/setup/session` and `GET /api/setup/session`. Use the canonical HTTPS origin and do not send credentials in the URL. POST a JSON object with one `code` field and the exact same `Origin`. A successful response is `204` and sets the `__Host-coyote-setup` cookie. GET with that cookie returns `200` and `expires_at` for a currently valid session. The cookie does not authenticate any ordinary route, and ordinary login, recovery, PAT, and machine credentials do not authenticate these routes.
+
+Invalid, expired, consumed, and replaced credentials get the same `401`. A trust check failure gets `403`; a throttled request gets `429` and `Retry-After`. The startup listener rejects requests if setup authority is unavailable; once normal runtime starts, these routes are not mounted. Do not record setup request bodies or cookie headers. See [operator code issuance and replacement](../../deploy/docs/native-authentication.md#obtain-or-replace-a-first-run-setup-code).
+
 ## HTTP conventions
 
 Send `Content-Type: application/json` for JSON request bodies and `Accept: application/json` for JSON responses. Some operations accept no body, including cancel and replay. Successful JSON resource responses generally wrap the resource in `{"data": ...}`; collections can be nested, such as `.data.projects`, `.data.jobs`, and `.data.builds`. Check the status as well as the body: a saved-job run returns `201 Created`, reads and build replay/cancel return `200 OK`, and some administration operations return `204 No Content`. Health responses are not resource envelopes. Artifact downloads are bytes, not JSON, and live logs are `text/event-stream`.

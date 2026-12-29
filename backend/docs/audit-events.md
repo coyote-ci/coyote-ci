@@ -57,6 +57,8 @@ one-minute window per operation limit duplicate writes across replicas; a busy
 lock or recent event can suppress a row. Persistence errors log only the safe
 operation, reason, and correlation ID, and leave the original denial unchanged.
 
+Installation bootstrap records `installation.setup_code_issue`, `installation.setup_code_replace`, and `installation.setup_code_redeem` as system events targeting the singleton installation. Each successful event commits with its credential change and contains only the accepted epoch and normal intent as metadata. Denied attempts do not append durable audit events. Codes, session tokens, digests, and cookie headers never belong in audit records.
+
 ## REST reads
 
 - `GET /api/admin/audit-events` reads the system ledger, including project

@@ -14,11 +14,12 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
+	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	"github.com/google/uuid"
 )
 
 var (
-	errInstallationUsage      = errors.New("usage: server installation {status|commission --epoch N|adopt --epoch N|accept-recovery --epoch N|arm --epoch N --expect commissioned|initialized|recovering}")
+	errInstallationUsage      = errors.New("usage: server installation {status|commission --epoch N|adopt --epoch N|accept-recovery --epoch N|arm --epoch N --expect commissioned|initialized|recovering|issue-setup-code --epoch N [--replace]}")
 	errInstallationPolicy     = errors.New("installation command requires the matching deployment mode and epoch")
 	errInstallationDatabase   = errors.New("installation command requires available PostgreSQL with the installation lifecycle migration applied")
 	errInstallationDescriptor = errors.New("commissioning and adoption require a mounted native recovery descriptor accepted by PostgreSQL")
@@ -39,6 +40,8 @@ func parseInstallationCommand(args []string, mode, configuredEpoch string) (doma
 		operation, requiredMode = domain.AuditInstallationCommission, "deployment"
 	case "adopt":
 		operation, requiredMode = domain.AuditInstallationAdopt, "application"
+	case "issue-setup-code":
+		operation, requiredMode = domain.AuditInstallationSetupIssue, "application"
 	case "accept-recovery":
 		operation, requiredMode = domain.AuditInstallationAcceptRecovery, "recovery"
 	case "arm":
@@ -70,12 +73,16 @@ func parseInstallationCommand(args []string, mode, configuredEpoch string) (doma
 }
 
 func runInstallationCommand(ctx context.Context, args []string, output io.Writer) error {
+	replace := len(args) == 4 && args[0] == "issue-setup-code" && args[3] == "--replace"
+	if replace {
+		args = args[:3]
+	}
 	operation, epoch, expected, err := parseInstallationCommand(args, os.Getenv("COYOTE_APPLICATION_CONFIG_MODE"), os.Getenv("COYOTE_APPLICATION_CONFIG_EPOCH"))
 	if err != nil {
 		return err
 	}
 	cfg := config.Load()
-	if operation == domain.AuditInstallationArm && auth.ParseMode(cfg.AuthMode) != auth.ModeOIDC {
+	if (operation == domain.AuditInstallationArm || operation == domain.AuditInstallationSetupIssue) && auth.ParseMode(cfg.AuthMode) != auth.ModeOIDC {
 		return errInstallationPolicy
 	}
 	var identity domain.LocalRecoveryDescriptorIdentity
@@ -99,6 +106,18 @@ func runInstallationCommand(ctx context.Context, args []string, output io.Writer
 	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if operation == domain.AuditInstallationSetupIssue {
+		policy := domain.InstallationLifecyclePolicy{Mode: domain.InstallationLifecycleManaged, Epoch: epoch, Intent: domain.InstallationIntentNormal}
+		setup := service.NewInstallationBootstrap(postgres.NewInstallationBootstrapRepository(db), policy)
+		code, issueErr := setup.Issue(ctx, replace)
+		if issueErr != nil {
+			return issueErr
+		}
+		if _, writeErr := fmt.Fprintln(output, code); writeErr != nil {
+			return errors.New("could not deliver setup code; rerun with --replace using protected output")
+		}
+		return nil
+	}
 	repo := postgres.NewInstallationLifecycleRepository(db, func(catalog domain.AuthProviderCatalog) ([]domain.OIDCRegistrationPin, error) {
 		return auth.CatalogOIDCPins(catalog, cfg.PublicURL, auth.OIDCOutboundPolicy{})
 	})

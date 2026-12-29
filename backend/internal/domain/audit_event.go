@@ -121,6 +121,9 @@ const (
 	AuditInstallationAdopt          AuditOperation  = "installation.adopt"
 	AuditInstallationAcceptRecovery AuditOperation  = "installation.accept_recovery"
 	AuditInstallationArm            AuditOperation  = "installation.arm"
+	AuditInstallationSetupIssue     AuditOperation  = "installation.setup_code_issue"
+	AuditInstallationSetupReplace   AuditOperation  = "installation.setup_code_replace"
+	AuditInstallationSetupRedeem    AuditOperation  = "installation.setup_code_redeem"
 )
 
 const (
@@ -314,7 +317,8 @@ func (event AuditEvent) Validate() error {
 		if event.Outcome != "success" {
 			return ErrInvalidAuditEvent
 		}
-	case AuditInstallationCommission, AuditInstallationAdopt, AuditInstallationAcceptRecovery, AuditInstallationArm:
+	case AuditInstallationCommission, AuditInstallationAdopt, AuditInstallationAcceptRecovery, AuditInstallationArm,
+		AuditInstallationSetupIssue, AuditInstallationSetupReplace, AuditInstallationSetupRedeem:
 		target = AuditTargetInstallation
 		if event.Outcome != "success" || event.Actor.Origin != AuditOriginSystem {
 			return ErrInvalidAuditEvent

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -44,6 +45,8 @@ func TestInstallationCommandPolicy(t *testing.T) {
 		{name: "invalid deployment epoch", mode: "deployment", configuredEpoch: "01", args: []string{"commission", "--epoch", "1"}, wantErr: errInstallationPolicy},
 		{name: "commission", mode: "deployment", configuredEpoch: "1", args: []string{"commission", "--epoch", "1"}, want: domain.AuditInstallationCommission},
 		{name: "adopt", mode: "application", configuredEpoch: "1", args: []string{"adopt", "--epoch", "1"}, want: domain.AuditInstallationAdopt},
+		{name: "issue setup code", mode: "application", configuredEpoch: "1", args: []string{"issue-setup-code", "--epoch", "1"}, want: domain.AuditInstallationSetupIssue},
+		{name: "no issuance in recovery", mode: "recovery", configuredEpoch: "1", args: []string{"issue-setup-code", "--epoch", "1"}, wantErr: errInstallationPolicy},
 		{name: "recovery", mode: "recovery", configuredEpoch: "1", args: []string{"accept-recovery", "--epoch", "1"}, want: domain.AuditInstallationAcceptRecovery},
 		{name: "arm commissioned", mode: "application", configuredEpoch: "1", args: []string{"arm", "--epoch", "1", "--expect", "commissioned"}, want: domain.AuditInstallationArm, state: domain.InstallationCommissioned},
 		{name: "arm initialized", mode: "application", configuredEpoch: "1", args: []string{"arm", "--epoch", "1", "--expect", "initialized"}, want: domain.AuditInstallationArm, state: domain.InstallationInitialized},
@@ -125,6 +128,21 @@ func TestInstallationCommandPostgres(t *testing.T) {
 		}
 	}
 	validStartup := config.Config{PublicURL: "https://ci.example", SessionSecret: "synthetic-session-secret"}
+	issue := []string{"issue-setup-code", "--epoch", "4"}
+	output.Reset()
+	if issueErr := runInstallationCommand(ctx, issue, failingSetupCodeOutput{}); issueErr == nil || !strings.Contains(issueErr.Error(), "--replace") {
+		t.Fatal("failed delivery must advise replacement without revealing the code")
+	}
+	if issueErr := runInstallationCommand(ctx, issue, &output); !errors.Is(issueErr, service.ErrInstallationSetupActive) || output.Len() != 0 {
+		t.Fatal("an active code must not be retrievable or overwritten")
+	}
+	if issueErr := runInstallationCommand(ctx, append(slices.Clone(issue), "--replace"), &output); issueErr != nil {
+		t.Fatal(issueErr)
+	}
+	setupCode := strings.TrimSuffix(output.String(), "\n")
+	if len(setupCode) != 22 || strings.ContainsAny(setupCode, "\r\n ") {
+		t.Fatal("operator command did not emit exactly one opaque code")
+	}
 	startupEnv := []string{
 		"AUTH_MODE=oidc", "DATABASE_URL=" + dsn, "COYOTE_APPLICATION_CONFIG_MODE=application",
 		"COYOTE_APPLICATION_CONFIG_EPOCH=4", "COYOTE_LOCAL_AUTH_RECOVERY_FILE=" + path,
@@ -185,6 +203,7 @@ func TestInstallationCommandPostgres(t *testing.T) {
 			child.Env = append(child.Env, "COYOTE_EXECUTION_PROFILES_JSON={")
 		}
 		var logs bytes.Buffer
+		var setupCookie *http.Cookie
 		child.Stdout, child.Stderr = &logs, &logs
 		if startErr := child.Start(); startErr != nil {
 			t.Fatal(startErr)
@@ -193,6 +212,9 @@ func TestInstallationCommandPostgres(t *testing.T) {
 			_ = child.Process.Signal(syscall.SIGTERM)
 			if waitErr := child.Wait(); waitErr != nil {
 				t.Errorf("server did not shut down cleanly: %v\n%s", waitErr, &logs)
+			}
+			if strings.Contains(logs.String(), setupCode) || (setupCookie != nil && strings.Contains(logs.String(), setupCookie.Value)) {
+				t.Error("server logs contain setup credentials")
 			}
 		}()
 		client := &http.Client{Timeout: time.Second}
@@ -223,21 +245,63 @@ func TestInstallationCommandPostgres(t *testing.T) {
 		}
 		awaitStatus("/readyz", http.StatusOK)
 		awaitStatus("/api/projects", http.StatusServiceUnavailable)
+		requestSetup := func(method, requestPath, body string, cookie *http.Cookie, wantStatus int) []*http.Cookie {
+			t.Helper()
+			request, requestErr := http.NewRequestWithContext(childCtx, method, "http://"+address+requestPath, strings.NewReader(body))
+			if requestErr != nil {
+				t.Fatal(requestErr)
+			}
+			request.Host = "ci.example"
+			request.Header.Set("Origin", validStartup.PublicURL)
+			request.Header.Set("Content-Type", "application/json")
+			if cookie != nil {
+				request.AddCookie(cookie)
+			}
+			response, requestErr := client.Do(request)
+			if requestErr != nil {
+				t.Fatal(requestErr)
+			}
+			defer func() { _ = response.Body.Close() }()
+			if response.StatusCode != wantStatus {
+				t.Fatalf("%s %s: got %d, want %d", method, requestPath, response.StatusCode, wantStatus)
+			}
+			return response.Cookies()
+		}
+		requestSetup("GET", "/api/setup/session", "", nil, http.StatusUnauthorized)
+		requestSetup("GET", "/api/setup/%73ession", "", nil, http.StatusServiceUnavailable)
 		if !complete {
 			return
 		}
+		payload := fmt.Sprintf(`{"code":%q}`, setupCode)
+		cookies := requestSetup("POST", "/api/setup/session", payload, nil, http.StatusNoContent)
+		if len(cookies) != 1 {
+			t.Fatal("expected one setup cookie")
+		}
+		setupCookie = cookies[0]
+		requestSetup("POST", "/api/setup/session", payload, nil, http.StatusUnauthorized)
+		requestSetup("GET", "/api/setup/session", "", setupCookie, http.StatusOK)
 		if _, completeErr := replica.ExecContext(childCtx, `UPDATE installation_lifecycle SET completed_at = now() WHERE singleton`); completeErr != nil {
 			t.Fatal(completeErr)
 		}
 		awaitStatus("/api/projects", http.StatusUnauthorized)
+		requestSetup("GET", "/api/projects", "", setupCookie, http.StatusUnauthorized)
+		requestSetup("GET", "/api/setup/session", "", setupCookie, http.StatusNotFound)
 	}
 	t.Run("shutdown while waiting for completion", func(t *testing.T) { runCommissionedServer(t, false) })
 	t.Run("completion opens the same running server", func(t *testing.T) { runCommissionedServer(t, true) })
+	output.Reset()
+	if issueErr := runInstallationCommand(ctx, append(slices.Clone(issue), "--replace"), &output); !errors.Is(issueErr, service.ErrInstallationSetupUnavailable) || output.Len() != 0 {
+		t.Fatal("operator command issued a code after completion")
+	}
 	t.Setenv("DATABASE_URL_FILE", filepath.Join(t.TempDir(), "missing-db-url"))
 	if commandErr := runInstallationCommand(ctx, []string{"status"}, &output); !errors.Is(commandErr, errInstallationDatabase) {
 		t.Fatalf("unexpected database error: %v", commandErr)
 	}
 }
+
+type failingSetupCodeOutput struct{}
+
+func (failingSetupCodeOutput) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestInstallationMigrationDowngradePostgres(t *testing.T) {
 	db, _, _ := applicationTestDatabases(t)

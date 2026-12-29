@@ -23,6 +23,10 @@ func TestInstallationAuditEvent(t *testing.T) {
 		{"stale", AuditInstallationAcceptRecovery, InstallationAuditMetadata{Epoch: 2, Intent: "recovery", PreviousEpoch: 2, PreviousIntent: "normal"}, true},
 		{"fake recovery", AuditInstallationCommission, InstallationAuditMetadata{Epoch: 1, Intent: "recovery"}, true},
 		{"missing metadata", AuditInstallationAdopt, nil, true},
+		{"setup issue", AuditInstallationSetupIssue, InstallationAuditMetadata{Epoch: 1, Intent: "normal"}, false},
+		{"setup replacement", AuditInstallationSetupReplace, InstallationAuditMetadata{Epoch: 1, Intent: "normal"}, false},
+		{"setup redemption", AuditInstallationSetupRedeem, InstallationAuditMetadata{Epoch: 1, Intent: "normal"}, false},
+		{"setup recovery rejected", AuditInstallationSetupRedeem, InstallationAuditMetadata{Epoch: 1, Intent: "recovery"}, true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			event := NewAuditEvent(actor, target, scenario.operation, time.Now())

@@ -44,29 +44,44 @@ func (r *ExecutionJobRepository) checkWorkload(ctx context.Context, jobID string
 	if err != nil {
 		return "", err
 	}
-	var existing repository.WorkloadBinding
-	err = tx.QueryRowContext(ctx, `SELECT namespace, job_uid, pod_uid FROM execution_workload_bindings WHERE execution_job_id=$1`, jobID).Scan(&existing.Namespace, &existing.JobUID, &existing.PodUID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", err
+	existing, readErr := readWorkloadBinding(ctx, tx, jobID)
+	if readErr != nil {
+		return "", readErr
 	}
 	digest, claimErr := repository.WorkloadClaim(job, existing, identity, launchDigest, time.Now())
 	if claimErr != nil {
 		return "", claimErr
 	}
 	if register && existing == (repository.WorkloadBinding{}) {
-		result, insertErr := tx.ExecContext(ctx, `INSERT INTO execution_workload_bindings (execution_job_id, namespace, job_uid, pod_uid) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, jobID, identity.Namespace, identity.JobUID, identity.PodUID)
-		if insertErr != nil {
+		if insertErr := insertWorkloadBinding(ctx, tx, jobID, identity); insertErr != nil {
 			return "", insertErr
-		}
-		count, countErr := result.RowsAffected()
-		if countErr != nil {
-			return "", countErr
-		}
-		if count != 1 {
-			return "", repository.ErrWorkloadDenied
 		}
 	}
 	return digest, tx.Commit()
+}
+
+func readWorkloadBinding(ctx context.Context, tx *sql.Tx, jobID string) (repository.WorkloadBinding, error) {
+	var binding repository.WorkloadBinding
+	err := tx.QueryRowContext(ctx, `SELECT namespace, job_uid, pod_uid FROM execution_workload_bindings WHERE execution_job_id=$1`, jobID).Scan(&binding.Namespace, &binding.JobUID, &binding.PodUID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return binding, err
+}
+
+func insertWorkloadBinding(ctx context.Context, tx *sql.Tx, jobID string, identity repository.WorkloadBinding) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO execution_workload_bindings (execution_job_id, namespace, job_uid, pod_uid) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, jobID, identity.Namespace, identity.JobUID, identity.PodUID)
+	if err != nil {
+		return err
+	}
+	count, countErr := result.RowsAffected()
+	if countErr != nil {
+		return countErr
+	}
+	if count != 1 {
+		return repository.ErrWorkloadDenied
+	}
+	return nil
 }
 
 func (r *ExecutionJobRepository) CreateJobsForBuild(ctx context.Context, jobs []domain.ExecutionJob) ([]domain.ExecutionJob, error) {

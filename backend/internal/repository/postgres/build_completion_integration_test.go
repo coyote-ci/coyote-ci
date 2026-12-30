@@ -1019,6 +1019,11 @@ func newBuildCompletionFixture(t *testing.T, count int) *buildCompletionFixture 
 	t.Helper()
 	db := openNotificationIntegrationDB(t)
 	t.Cleanup(func() { closeNotificationIntegrationDB(t, db) })
+	return buildCompletionFixtureForDB(t, db, count)
+}
+
+func buildCompletionFixtureForDB(t *testing.T, db *sql.DB, count int) *buildCompletionFixture {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	fixture := &buildCompletionFixture{db: db, ctx: ctx, buildID: createNotificationIntegrationBuild(t, db, context.Background())}

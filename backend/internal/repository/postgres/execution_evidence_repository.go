@@ -84,7 +84,8 @@ func (r *ExecutionJobRepository) GrantLaunch(ctx context.Context, claim reposito
 				continue
 			}
 			fact := evidence.Facts[(domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: operation}).Key()]
-			if fact.Outcome != domain.EvidenceSucceeded && fact.Outcome != domain.EvidenceSkipped {
+			if fact.Outcome != domain.EvidenceSucceeded && fact.Outcome != domain.EvidenceSkipped &&
+				(operation != domain.EvidenceCacheRestore || fact.Outcome != domain.EvidenceFailed) {
 				return repository.ErrExecutionEvidencePrerequisite
 			}
 		}

@@ -222,6 +222,8 @@ func (s *WorkspaceHelperCapabilityService) validateActiveExecution(ctx context.C
 }
 
 type workspaceHelperCapabilityClaims struct {
+	Namespace      string                     `json:"namespace,omitempty"`
+	Runtime        string                     `json:"runtime,omitempty"`
 	LaunchDigest   string                     `json:"launch_digest,omitempty"`
 	PodName        string                     `json:"pod_name,omitempty"`
 	JobUID         string                     `json:"job_uid,omitempty"`
@@ -235,7 +237,11 @@ type workspaceHelperCapabilityClaims struct {
 }
 
 func (s *WorkspaceHelperCapabilityService) sign(capability domain.WorkspaceHelperCapability) (string, error) {
-	claims, err := json.Marshal(workspaceHelperCapabilityClaims{LaunchDigest: capability.LaunchDigest, PodName: capability.PodName, JobUID: capability.JobUID, Version: workspaceHelperCapabilityVersion, Issuer: workspaceHelperCapabilityIssuer, ExecutionJobID: capability.ExecutionJobID, PodUID: capability.PodUID, Role: capability.Role, ClaimDigest: capability.ClaimDigest, ExpiresAt: capability.ExpiresAt.UTC().Unix()})
+	return s.signCapabilityClaims(workspaceHelperCapabilityClaims{LaunchDigest: capability.LaunchDigest, PodName: capability.PodName, JobUID: capability.JobUID, Version: workspaceHelperCapabilityVersion, Issuer: workspaceHelperCapabilityIssuer, ExecutionJobID: capability.ExecutionJobID, PodUID: capability.PodUID, Role: capability.Role, ClaimDigest: capability.ClaimDigest, ExpiresAt: capability.ExpiresAt.UTC().Unix()})
+}
+
+func (s *WorkspaceHelperCapabilityService) signCapabilityClaims(value workspaceHelperCapabilityClaims) (string, error) {
+	claims, err := json.Marshal(value)
 	if err != nil {
 		return "", err
 	}
@@ -246,35 +252,43 @@ func (s *WorkspaceHelperCapabilityService) sign(capability domain.WorkspaceHelpe
 }
 
 func (s *WorkspaceHelperCapabilityService) verify(token string) (domain.WorkspaceHelperCapability, error) {
-	parts := strings.Split(strings.TrimSpace(token), ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
-	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
+	claims, err := s.readCapabilityClaims(token)
 	if err != nil {
-		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
-	}
-	mac := hmac.New(sha256.New, s.signingKey)
-	_, _ = mac.Write([]byte(parts[0]))
-	if !hmac.Equal(signature, mac.Sum(nil)) {
-		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
-	}
-	var claims workspaceHelperCapabilityClaims
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
+		return domain.WorkspaceHelperCapability{}, err
 	}
 	capability := domain.WorkspaceHelperCapability{LaunchDigest: claims.LaunchDigest, PodName: claims.PodName, JobUID: claims.JobUID, ExecutionJobID: claims.ExecutionJobID, PodUID: claims.PodUID, Role: claims.Role, ClaimDigest: claims.ClaimDigest, ExpiresAt: time.Unix(claims.ExpiresAt, 0).UTC()}
 	if claims.Version != workspaceHelperCapabilityVersion || claims.Issuer != workspaceHelperCapabilityIssuer || !capability.ExpiresAt.After(s.now().UTC()) {
 		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperUnauthorized
 	}
-	if err := validateWorkspaceHelperCapability(capability, true); err != nil {
+	if validateErr := validateWorkspaceHelperCapability(capability, true); validateErr != nil {
 		return domain.WorkspaceHelperCapability{}, ErrWorkspaceHelperCapabilityMalformed
 	}
 	return capability, nil
+}
+
+func (s *WorkspaceHelperCapabilityService) readCapabilityClaims(token string) (workspaceHelperCapabilityClaims, error) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return workspaceHelperCapabilityClaims{}, ErrWorkspaceHelperCapabilityMalformed
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return workspaceHelperCapabilityClaims{}, ErrWorkspaceHelperCapabilityMalformed
+	}
+	mac := hmac.New(sha256.New, s.signingKey)
+	_, _ = mac.Write([]byte(parts[0]))
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return workspaceHelperCapabilityClaims{}, ErrWorkspaceHelperCapabilityMalformed
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return workspaceHelperCapabilityClaims{}, ErrWorkspaceHelperCapabilityMalformed
+	}
+	var claims workspaceHelperCapabilityClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return workspaceHelperCapabilityClaims{}, ErrWorkspaceHelperCapabilityMalformed
+	}
+	return claims, nil
 }
 
 func validateWorkspaceHelperCapability(capability domain.WorkspaceHelperCapability, requireClaimDigest bool) error {

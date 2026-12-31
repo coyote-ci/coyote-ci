@@ -150,7 +150,7 @@ func validateEvidenceReport(report repository.ExecutionEvidenceReport, evidence 
 			}
 			return nil
 		}
-	case domain.EvidenceCommandStarted, domain.EvidenceCommandExited:
+	case domain.EvidenceCommandStarted, domain.EvidenceCommandExited, domain.EvidenceCommandSignaled, domain.EvidenceCommandTimedOut, domain.EvidenceSupervisorFailed:
 		if report.Producer != repository.EvidenceRuntimeObserver {
 			return repository.ErrExecutionEvidenceInvalid
 		}
@@ -177,13 +177,20 @@ func validateEvidenceReport(report repository.ExecutionEvidenceReport, evidence 
 func checkEvidencePrerequisites(ctx context.Context, tx *sql.Tx, evidence domain.ExecutionAttemptEvidence, fact domain.ExecutionEvidenceFact) error {
 	started := evidence.Facts[string(domain.EvidenceCommandStarted)]
 	exited := evidence.Facts[string(domain.EvidenceCommandExited)]
+	supervisor := evidence.Facts[string(domain.EvidenceSupervisorFailed)]
 	switch fact.Kind {
 	case domain.EvidenceCommandStarted:
-		if exited.ExitCode != nil && fact.ObservedAt.After(exited.ObservedAt) {
+		if supervisor.Phase == domain.EvidenceBeforeCommand || (!exited.ObservedAt.IsZero() && fact.ObservedAt.After(exited.ObservedAt)) {
 			return repository.ErrExecutionEvidenceConflict
 		}
-	case domain.EvidenceCommandExited:
-		if !started.ObservedAt.IsZero() && fact.ObservedAt.Before(started.ObservedAt) {
+	case domain.EvidenceCommandExited, domain.EvidenceCommandSignaled, domain.EvidenceCommandTimedOut:
+		if supervisor.Phase == domain.EvidenceBeforeCommand || (!started.ObservedAt.IsZero() && fact.ObservedAt.Before(started.ObservedAt)) ||
+			(supervisor.Phase == domain.EvidenceAfterCommand && fact.ObservedAt.After(supervisor.ObservedAt)) {
+			return repository.ErrExecutionEvidenceConflict
+		}
+	case domain.EvidenceSupervisorFailed:
+		if (fact.Phase == domain.EvidenceBeforeCommand && (!started.ObservedAt.IsZero() || !exited.ObservedAt.IsZero())) ||
+			(fact.Phase == domain.EvidenceAfterCommand && !exited.ObservedAt.IsZero() && fact.ObservedAt.Before(exited.ObservedAt)) {
 			return repository.ErrExecutionEvidenceConflict
 		}
 	case domain.EvidenceOperationReceipt:

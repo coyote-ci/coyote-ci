@@ -79,6 +79,9 @@ func newRepositoryAwareCheckoutResolver(connections checkoutResolverConnectionRe
 func main() {
 	if handled, commandErr := runWorkspaceHelperCommand(context.Background(), os.Args[1:]); handled {
 		if commandErr != nil {
+			if os.Args[1] == "execution-evidence" {
+				log.Fatalf("execution evidence helper failed: %v", commandErr)
+			}
 			var timeoutErr commandTimeoutExitError
 			if errors.As(commandErr, &timeoutErr) {
 				os.Exit(124)
@@ -231,6 +234,9 @@ func databaseConfigError(err error) string {
 }
 
 func runWorkspaceHelperCommand(ctx context.Context, args []string) (bool, error) {
+	if len(args) == 2 && args[0] == "execution-evidence" {
+		return true, runExecutionEvidenceCommand(ctx, args[1])
+	}
 	if len(args) == 2 && args[0] == "timeout" && args[1] == "install" {
 		return true, runCommandTimeout(ctx, args)
 	}

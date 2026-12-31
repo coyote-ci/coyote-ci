@@ -251,8 +251,7 @@ func TestExecutionAttemptEvidenceTerminalRace_Postgres(t *testing.T) {
 			fixture := newBuildCompletionFixture(t, 1)
 			repo := NewExecutionJobRepository(fixture.db)
 			claim, workload := evidenceAuthority(fixture)
-			requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendDocker}), nil)
-			workload.Binding, workload.LaunchDigest = repository.WorkloadBinding{}, ""
+			requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}), nil)
 			_, err := repo.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
 			requireEvidenceError(t, err, nil)
 			now := time.Now().UTC()
@@ -272,8 +271,7 @@ func TestExecutionAttemptEvidenceTerminalRace_Postgres(t *testing.T) {
 			fixture.waitBuildWaiters(t, blocker, 1)
 			result := make(chan error, 1)
 			go func() {
-				code := 0
-				report.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ObservedAt: now, ExitCode: &code}
+				report.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandSignaled, ObservedAt: now, Signal: 15}
 				result <- repo.RecordEvidence(fixture.ctx, report)
 			}()
 			fixture.waitBuildWaiters(t, blocker, 2)
@@ -385,6 +383,37 @@ func TestExecutionAttemptEvidenceCommitRollback_Postgres(t *testing.T) {
 	}
 	if evidence := readEvidence(t, repo, fixture, claim.JobID); evidence.Launch == nil || len(evidence.Facts) != 0 {
 		t.Fatalf("failed commit leaked a fact or changed the grant: %+v", evidence)
+	}
+}
+
+func TestExecutionAttemptEvidenceTypedTerminalFacts_Postgres(t *testing.T) {
+	db, _, _ := authCatalogTestDB(t, "00085")
+	fixture := buildCompletionFixtureForDB(t, db, 1)
+	repo := NewExecutionJobRepository(db)
+	claim, workload := evidenceAuthority(fixture)
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}), nil)
+	_, err := repo.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
+	requireEvidenceError(t, err, nil)
+	now := time.Now().UTC()
+	record := func(fact domain.ExecutionEvidenceFact, want error) {
+		t.Helper()
+		requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver, Fact: fact}), want)
+	}
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted, ObservedAt: now}, nil)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceBeforeCommand, ObservedAt: now}, repository.ErrExecutionEvidenceConflict)
+	terminal := domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandSignaled, Signal: 15, ObservedAt: now.Add(time.Second)}
+	record(terminal, nil)
+	record(terminal, nil)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandTimedOut, Signal: 15, ObservedAt: terminal.ObservedAt}, repository.ErrExecutionEvidenceInvalid)
+	timeout := domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandTimedOut, Signal: 9, ObservedAt: terminal.ObservedAt}
+	record(timeout, repository.ErrExecutionEvidenceConflict)
+	exitCode := 143
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &exitCode, ObservedAt: terminal.ObservedAt}, repository.ErrExecutionEvidenceConflict)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceAfterCommand, ObservedAt: now}, repository.ErrExecutionEvidenceConflict)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceAfterCommand, ObservedAt: now.Add(2 * time.Second)}, nil)
+	facts := readEvidence(t, repo, fixture, claim.JobID).Facts
+	if facts[terminal.Key()] != terminal || len(facts) != 3 {
+		t.Fatalf("stored command result changed: %+v", facts)
 	}
 }
 

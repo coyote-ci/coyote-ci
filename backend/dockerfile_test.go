@@ -63,7 +63,7 @@ func TestDockerfileCrossCompilesWithNativeGoToolchain(t *testing.T) {
 		stage string
 		count int
 	}{
-		{stage: "source-builder", count: 2},
+		{stage: "source-builder", count: 3},
 		{stage: "mcp-builder", count: 1},
 		{stage: "migration-builder", count: 1},
 	} {
@@ -76,6 +76,10 @@ func TestDockerfileCrossCompilesWithNativeGoToolchain(t *testing.T) {
 			strings.Count(stage, "RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build") != target.count {
 			t.Fatalf("%s must cross-compile every binary for the requested target", target.stage)
 		}
+	}
+	if !strings.Contains(dockerfile, "GOARCH=$TARGETARCH go build -o execution-launcher ./cmd/execution-launcher") ||
+		strings.Count(dockerfile, "COPY --from=source-builder /app/execution-launcher /app/execution-launcher") != 2 {
+		t.Fatal("existing worker-bearing images must include the target-specific static launcher")
 	}
 }
 

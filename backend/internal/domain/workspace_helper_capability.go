@@ -10,6 +10,8 @@ const (
 	WorkspaceHelperRoleCacheRestore    WorkspaceHelperRole = "cache-restore"
 	WorkspaceHelperRoleCacheSave       WorkspaceHelperRole = "cache-save"
 	WorkspaceHelperRoleArtifactCollect WorkspaceHelperRole = "artifact-collect"
+	WorkspaceHelperRoleEvidenceLaunch  WorkspaceHelperRole = "evidence-launch"
+	WorkspaceHelperRoleEvidenceObserve WorkspaceHelperRole = "evidence-observe"
 )
 
 func (r WorkspaceHelperRole) Valid() bool {

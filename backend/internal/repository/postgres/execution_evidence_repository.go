@@ -20,7 +20,7 @@ var _ repository.ExecutionEvidenceRepository = (*ExecutionJobRepository)(nil)
 
 var executionRuntimeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:/_.-]{0,255}$`)
 
-const selectExecutionEvidence = `SELECT execution_job_id, protocol_version, backend, operation_policy,
+const selectExecutionEvidence = `SELECT execution_job_id, protocol_version, backend, operation_policy, launcher_args_digest,
 	runtime_instance_id, launch_request_id, launch_authorized_at, facts FROM execution_attempt_evidence WHERE execution_job_id=$1`
 
 func (r *ExecutionJobRepository) ReadEvidence(ctx context.Context, jobID string) (domain.ExecutionAttemptEvidence, error) {
@@ -34,7 +34,8 @@ func (r *ExecutionJobRepository) PrepareEvidence(ctx context.Context, claim repo
 	return r.withExecutionEvidenceTx(ctx, claim, func(tx *sql.Tx, _ domain.ExecutionJob, evidence *domain.ExecutionAttemptEvidence, _ time.Time) error {
 		if evidence != nil {
 			prior := evidence.Descriptor
-			if prior.ProtocolVersion != descriptor.ProtocolVersion || prior.Backend != descriptor.Backend || !maps.Equal(prior.Operations, descriptor.Operations) {
+			if prior.ProtocolVersion != descriptor.ProtocolVersion || prior.Backend != descriptor.Backend ||
+				prior.LauncherArgsDigest != descriptor.LauncherArgsDigest || !maps.Equal(prior.Operations, descriptor.Operations) {
 				return repository.ErrExecutionEvidenceConflict
 			}
 			return nil
@@ -53,8 +54,8 @@ func (r *ExecutionJobRepository) PrepareEvidence(ctx context.Context, claim repo
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO execution_attempt_evidence (execution_job_id, protocol_version, backend, operation_policy)
-			VALUES ($1,$2,$3,$4)`, claim.JobID, descriptor.ProtocolVersion, descriptor.Backend, string(policy))
+		_, err = tx.ExecContext(ctx, `INSERT INTO execution_attempt_evidence (execution_job_id, protocol_version, backend, operation_policy, launcher_args_digest)
+			VALUES ($1,$2,$3,$4,$5)`, claim.JobID, descriptor.ProtocolVersion, descriptor.Backend, string(policy), descriptor.LauncherArgsDigest)
 		return err
 	})
 }
@@ -68,6 +69,10 @@ func (r *ExecutionJobRepository) GrantLaunch(ctx context.Context, claim reposito
 	err := r.withExecutionEvidenceTx(ctx, claim, func(tx *sql.Tx, job domain.ExecutionJob, evidence *domain.ExecutionAttemptEvidence, now time.Time) error {
 		if evidence == nil {
 			return repository.ErrExecutionEvidenceNotFound
+		}
+		if evidence.Descriptor.Backend == domain.EvidenceBackendKubernetes &&
+			(evidence.Descriptor.LauncherArgsDigest == "" || evidence.Descriptor.LauncherArgsDigest != workload.LauncherArgsDigest) {
+			return repository.ErrWorkloadDenied
 		}
 		if validateErr := verifyEvidenceWorkload(ctx, tx, job, claim.JobID, evidence.Descriptor.Backend, workload, now, true); validateErr != nil {
 			return validateErr
@@ -184,13 +189,24 @@ func checkEvidencePrerequisites(ctx context.Context, tx *sql.Tx, evidence domain
 			return repository.ErrExecutionEvidenceConflict
 		}
 	case domain.EvidenceCommandExited, domain.EvidenceCommandSignaled, domain.EvidenceCommandTimedOut:
-		if supervisor.Phase == domain.EvidenceBeforeCommand || (!started.ObservedAt.IsZero() && fact.ObservedAt.Before(started.ObservedAt)) ||
+		if supervisor.Phase == domain.EvidenceBeforeCommand || supervisor.Phase == domain.EvidenceDuringCommand || (!started.ObservedAt.IsZero() && fact.ObservedAt.Before(started.ObservedAt)) ||
 			(supervisor.Phase == domain.EvidenceAfterCommand && fact.ObservedAt.After(supervisor.ObservedAt)) {
 			return repository.ErrExecutionEvidenceConflict
 		}
 	case domain.EvidenceSupervisorFailed:
+		if fact.Phase == domain.EvidenceDuringCommand {
+			if started.ObservedAt.IsZero() {
+				return repository.ErrExecutionEvidencePrerequisite
+			}
+			if !exited.ObservedAt.IsZero() || fact.ObservedAt.Before(started.ObservedAt) {
+				return repository.ErrExecutionEvidenceConflict
+			}
+		}
+		if fact.Phase == domain.EvidenceAfterCommand && exited.ObservedAt.IsZero() {
+			return repository.ErrExecutionEvidencePrerequisite
+		}
 		if (fact.Phase == domain.EvidenceBeforeCommand && (!started.ObservedAt.IsZero() || !exited.ObservedAt.IsZero())) ||
-			(fact.Phase == domain.EvidenceAfterCommand && !exited.ObservedAt.IsZero() && fact.ObservedAt.Before(exited.ObservedAt)) {
+			(fact.Phase == domain.EvidenceAfterCommand && fact.ObservedAt.Before(exited.ObservedAt)) {
 			return repository.ErrExecutionEvidenceConflict
 		}
 	case domain.EvidenceOperationReceipt:
@@ -310,7 +326,7 @@ func scanExecutionEvidence(row *sql.Row) (domain.ExecutionAttemptEvidence, error
 	var policy, facts []byte
 	var runtimeID, requestID sql.NullString
 	var authorizedAt sql.NullTime
-	err := row.Scan(&evidence.ExecutionJobID, &evidence.Descriptor.ProtocolVersion, &evidence.Descriptor.Backend, &policy, &runtimeID, &requestID, &authorizedAt, &facts)
+	err := row.Scan(&evidence.ExecutionJobID, &evidence.Descriptor.ProtocolVersion, &evidence.Descriptor.Backend, &policy, &evidence.Descriptor.LauncherArgsDigest, &runtimeID, &requestID, &authorizedAt, &facts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.ExecutionAttemptEvidence{}, repository.ErrExecutionEvidenceNotFound
 	}

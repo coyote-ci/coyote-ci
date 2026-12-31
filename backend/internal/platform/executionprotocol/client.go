@@ -25,9 +25,10 @@ const (
 )
 
 type ExchangeRequest struct {
-	ExecutionJobID string                     `json:"execution_job_id"`
-	PodUID         string                     `json:"pod_uid"`
-	Role           domain.WorkspaceHelperRole `json:"role"`
+	ExecutionJobID   string                     `json:"execution_job_id"`
+	PodUID           string                     `json:"pod_uid"`
+	Role             domain.WorkspaceHelperRole `json:"role"`
+	RenewObservation bool                       `json:"renew_observation,omitempty"`
 }
 
 type ExchangeResponse struct {

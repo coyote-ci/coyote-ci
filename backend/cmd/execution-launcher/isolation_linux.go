@@ -24,8 +24,23 @@ func isolateLauncher() error {
 	}); err != nil {
 		return err
 	}
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var capabilities [2]unix.CapUserData
+	if err = unix.Capget(&header, &capabilities[0]); err != nil {
+		return fmt.Errorf("read launcher process capabilities: %w", err)
+	}
+	if err = checkSignalingCapabilities(capabilities[0]); err != nil {
+		return err
+	}
 	if err = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return fmt.Errorf("protect launcher process: %w", err)
+	}
+	return nil
+}
+
+func checkSignalingCapabilities(capabilities unix.CapUserData) error {
+	if capabilities.Permitted&(1<<unix.CAP_SETUID) != 0 && capabilities.Effective&(1<<unix.CAP_KILL) == 0 {
+		return errors.New("execution launcher requires effective CAP_KILL when CAP_SETUID is permitted")
 	}
 	return nil
 }
@@ -49,7 +64,7 @@ func checkCapabilityBoundary(read func(uintptr) (int, error)) error {
 		case unix.CAP_SYS_PTRACE:
 			return errors.New("execution launcher cannot run with CAP_SYS_PTRACE")
 		default:
-			return fmt.Errorf("Linux capability %d is incompatible with launcher isolation", capability)
+			return fmt.Errorf("unsupported Linux capability %d for launcher isolation", capability)
 		}
 	}
 }

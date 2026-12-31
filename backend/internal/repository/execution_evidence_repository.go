@@ -21,9 +21,10 @@ type ExecutionEvidenceClaim struct {
 }
 
 type ExecutionEvidenceWorkload struct {
-	Binding           WorkloadBinding
-	LaunchDigest      string
-	RuntimeInstanceID string
+	Binding            WorkloadBinding
+	LaunchDigest       string
+	RuntimeInstanceID  string
+	LauncherArgsDigest string
 }
 
 type ExecutionEvidenceProducer string

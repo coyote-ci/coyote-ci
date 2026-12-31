@@ -15,7 +15,7 @@ import (
 )
 
 type executionEvidenceAuthority interface {
-	Exchange(context.Context, string, string, string, domain.WorkspaceHelperRole) (string, error)
+	Exchange(context.Context, string, string, string, domain.WorkspaceHelperRole, bool) (string, error)
 	GrantLaunch(context.Context, string, string) (domain.ExecutionLaunchGrant, error)
 	ReportObservation(context.Context, string, domain.ExecutionEvidenceFact) error
 }
@@ -47,7 +47,7 @@ func (h ExecutionEvidenceHandler) ServeHTTP(writer http.ResponseWriter, request 
 		var payload executionprotocol.ExchangeRequest
 		if err = decodeEvidenceRequest(decoder, &payload); err == nil {
 			var capability string
-			capability, err = h.Authority.Exchange(ctx, token, payload.ExecutionJobID, payload.PodUID, payload.Role)
+			capability, err = h.Authority.Exchange(ctx, token, payload.ExecutionJobID, payload.PodUID, payload.Role, payload.RenewObservation)
 			if err == nil {
 				writeEvidenceJSON(writer, http.StatusOK, executionprotocol.ExchangeResponse{Capability: capability})
 			}

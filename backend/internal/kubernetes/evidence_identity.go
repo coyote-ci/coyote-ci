@@ -24,75 +24,86 @@ type EvidenceIdentityVerifier struct {
 	Config    EvidenceJobConfig
 }
 
-func (v EvidenceIdentityVerifier) VerifyEvidence(ctx context.Context, token, executionJobID, podUID string, role domain.WorkspaceHelperRole) (service.VerifiedWorkloadIdentity, string, error) {
+func (v EvidenceIdentityVerifier) VerifyEvidence(ctx context.Context, token, executionJobID, podUID string, role domain.WorkspaceHelperRole, renewObservation bool) (service.VerifiedWorkloadIdentity, service.VerifiedEvidenceRuntime, error) {
+	var runtime service.VerifiedEvidenceRuntime
 	if role != domain.WorkspaceHelperRoleEvidenceLaunch && role != domain.WorkspaceHelperRoleEvidenceObserve {
-		return service.VerifiedWorkloadIdentity{}, "", ErrWorkloadIdentityUnauthorized
+		return service.VerifiedWorkloadIdentity{}, runtime, ErrWorkloadIdentityUnauthorized
 	}
 	if v.Workloads == nil || v.Config.WorkerImage == "" || v.Config.HTTPSOrigin == "" {
-		return service.VerifiedWorkloadIdentity{}, "", service.ErrResourceEvidenceUnavailable
+		return service.VerifiedWorkloadIdentity{}, runtime, service.ErrResourceEvidenceUnavailable
 	}
 	identity, err := v.Workloads.VerifyWorkspaceHelper(ctx, token, executionJobID, podUID, role)
 	if err != nil {
-		return service.VerifiedWorkloadIdentity{}, "", err
+		return service.VerifiedWorkloadIdentity{}, runtime, err
 	}
-	runtime, err := v.CheckEvidence(ctx, identity, role == domain.WorkspaceHelperRoleEvidenceLaunch, nil)
+	runtime, err = v.CheckEvidence(ctx, identity, !renewObservation || role == domain.WorkspaceHelperRoleEvidenceLaunch, nil)
 	return identity, runtime, err
 }
 
-func (v EvidenceIdentityVerifier) CheckEvidence(ctx context.Context, identity service.VerifiedWorkloadIdentity, launching bool, resources *domain.ExecutionResources) (string, error) {
+func (v EvidenceIdentityVerifier) CheckEvidence(ctx context.Context, identity service.VerifiedWorkloadIdentity, launching bool, resources *domain.ExecutionResources) (service.VerifiedEvidenceRuntime, error) {
+	var runtime service.VerifiedEvidenceRuntime
 	if v.Workloads == nil || v.Config.WorkerImage == "" || v.Config.HTTPSOrigin == "" || identity.Namespace != v.Workloads.expectedNamespace {
-		return "", ErrWorkloadIdentityUnauthorized
+		return runtime, ErrWorkloadIdentityUnauthorized
 	}
 	client, ok := v.Workloads.client.(interface {
 		GetJob(context.Context, string, string) (*batchv1.Job, error)
 	})
 	if !ok {
-		return "", service.ErrResourceEvidenceUnavailable
+		return runtime, service.ErrResourceEvidenceUnavailable
 	}
 	name := jobName(identity.ExecutionJobID)
 	job, err := client.GetJob(ctx, identity.Namespace, name)
 	if err != nil {
-		return "", classifyHelperEvidenceError(err)
+		return runtime, classifyHelperEvidenceError(err)
 	}
 	if job == nil || string(job.UID) != identity.JobUID || job.Name != name || job.Namespace != identity.Namespace || (launching && job.DeletionTimestamp != nil) ||
 		job.Labels["coyote-ci.io/execution-job-id"] != identity.ExecutionJobID || job.Spec.Template.Annotations[executionClaimDigestAnnotation] != identity.ClaimDigest {
-		return "", ErrWorkloadIdentityUnauthorized
+		return runtime, ErrWorkloadIdentityUnauthorized
 	}
 	pod, err := v.Workloads.client.GetPod(ctx, identity.Namespace, identity.PodName)
 	if err != nil {
-		return "", classifyHelperEvidenceError(err)
+		return runtime, classifyHelperEvidenceError(err)
 	}
 	if pod == nil || pod.Namespace != identity.Namespace || pod.Name != identity.PodName || string(pod.UID) != identity.PodUID || (launching && pod.DeletionTimestamp != nil) ||
 		pod.Spec.ServiceAccountName != v.Workloads.expectedServiceAccount || pod.Labels["coyote-ci.io/execution-job-id"] != identity.ExecutionJobID ||
 		pod.Annotations[executionClaimDigestAnnotation] != identity.ClaimDigest {
-		return "", ErrWorkloadIdentityUnauthorized
+		return runtime, ErrWorkloadIdentityUnauthorized
 	}
 	owner := metav1.GetControllerOf(pod)
 	if owner == nil || owner.Kind != "Job" || owner.APIVersion != "batch/v1" || owner.Name != job.Name || owner.UID != job.UID {
-		return "", ErrWorkloadIdentityUnauthorized
+		return runtime, ErrWorkloadIdentityUnauthorized
 	}
 	if err = validateEvidenceBuildIsolation(pod); err != nil {
-		return "", fmt.Errorf("%w: %w", service.ErrEvidenceIsolation, err)
+		return runtime, fmt.Errorf("%w: %w", service.ErrEvidenceIsolation, err)
 	}
 	if err = validateEvidencePodLayout(pod, identity.ExecutionJobID, v.Config); err != nil {
-		return "", fmt.Errorf("%w: %w", service.ErrEvidenceIsolation, err)
+		return runtime, fmt.Errorf("%w: %w", service.ErrEvidenceIsolation, err)
 	}
 	if err = verifyPodResources(pod, resources); err != nil {
-		return "", fmt.Errorf("%w: %w", service.ErrResourceMismatch, err)
+		return runtime, fmt.Errorf("%w: %w", service.ErrResourceMismatch, err)
 	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name != "build" {
 			continue
 		}
 		if status.RestartCount != 0 {
-			return "", ErrWorkloadIdentityUnauthorized
+			return runtime, ErrWorkloadIdentityUnauthorized
 		}
 		if !evidenceContainerID.MatchString(status.ContainerID) || (launching && status.State.Running == nil) {
-			return "", service.ErrResourceEvidenceUnavailable
+			return runtime, service.ErrResourceEvidenceUnavailable
 		}
-		return fmt.Sprintf("%s/%s/%s", identity.JobUID, identity.PodUID, status.ContainerID), nil
+		if launching && slices.ContainsFunc(pod.Status.Conditions, func(condition corev1.PodCondition) bool {
+			return condition.Type == corev1.DisruptionTarget && condition.Status == corev1.ConditionTrue
+		}) {
+			return runtime, service.ErrResourceEvidenceUnavailable
+		}
+		buildIndex := slices.IndexFunc(pod.Spec.Containers, func(container corev1.Container) bool { return container.Name == "build" })
+		return service.VerifiedEvidenceRuntime{
+			InstanceID:         fmt.Sprintf("%s/%s/%s", identity.JobUID, identity.PodUID, status.ContainerID),
+			LauncherArgsDigest: domain.ExecutionLauncherArgsDigest(pod.Spec.Containers[buildIndex].Args),
+		}, nil
 	}
-	return "", service.ErrResourceEvidenceUnavailable
+	return runtime, service.ErrResourceEvidenceUnavailable
 }
 
 func validateEvidencePodLayout(pod *corev1.Pod, jobID string, config EvidenceJobConfig) error {

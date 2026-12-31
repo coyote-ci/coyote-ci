@@ -1,6 +1,12 @@
 package domain
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"regexp"
+	"time"
+)
 
 type ExecutionEvidenceBackend string
 
@@ -29,13 +35,30 @@ const (
 )
 
 type ExecutionEvidenceDescriptor struct {
-	ProtocolVersion int
-	Backend         ExecutionEvidenceBackend
-	Operations      map[ExecutionEvidenceOperation]ExecutionEvidencePolicy
+	ProtocolVersion    int
+	Backend            ExecutionEvidenceBackend
+	Operations         map[ExecutionEvidenceOperation]ExecutionEvidencePolicy
+	LauncherArgsDigest string
+}
+
+var executionLauncherArgsDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func ExecutionLauncherArgsDigest(args []string) string {
+	var encoded []byte
+	for _, arg := range args {
+		encoded = binary.BigEndian.AppendUint64(encoded, uint64(len(arg)))
+		encoded = append(encoded, arg...)
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
 }
 
 func (descriptor ExecutionEvidenceDescriptor) Valid() bool {
 	if descriptor.ProtocolVersion != 1 || (descriptor.Backend != EvidenceBackendKubernetes && descriptor.Backend != EvidenceBackendDocker) {
+		return false
+	}
+	if descriptor.Backend == EvidenceBackendKubernetes && !executionLauncherArgsDigestPattern.MatchString(descriptor.LauncherArgsDigest) ||
+		descriptor.Backend == EvidenceBackendDocker && descriptor.LauncherArgsDigest != "" {
 		return false
 	}
 	for operation, policy := range descriptor.Operations {
@@ -102,6 +125,7 @@ type ExecutionSupervisorPhase string
 
 const (
 	EvidenceBeforeCommand ExecutionSupervisorPhase = "before_command"
+	EvidenceDuringCommand ExecutionSupervisorPhase = "during_command"
 	EvidenceAfterCommand  ExecutionSupervisorPhase = "after_command"
 )
 
@@ -173,7 +197,7 @@ func (fact ExecutionEvidenceFact) Valid() bool {
 		case EvidenceCommandTimedOut:
 			return fact.ExitCode == nil && fact.Signal == 9
 		case EvidenceSupervisorFailed:
-			return fact.ExitCode == nil && (fact.Phase == EvidenceBeforeCommand || fact.Phase == EvidenceAfterCommand)
+			return fact.ExitCode == nil && (fact.Phase == EvidenceBeforeCommand || fact.Phase == EvidenceDuringCommand || fact.Phase == EvidenceAfterCommand)
 		default:
 			return fact.ExitCode == nil
 		}

@@ -64,6 +64,9 @@ func TestPrepareEvidenceJobIsDetached(t *testing.T) {
 		t.Fatal("lost existing deadline or evidence authority")
 	}
 	build, oldBuild := job.Spec.Template.Spec.Containers[0], legacy.Spec.Template.Spec.Containers[0]
+	if !repo.descriptor.Valid() || repo.descriptor.LauncherArgsDigest != domain.ExecutionLauncherArgsDigest(build.Args) {
+		t.Fatal("prepared descriptor did not bind rendered launcher arguments")
+	}
 	if build.Args[0] != "0" || build.Args[1] != oldBuild.Command[0] || !reflect.DeepEqual(build.Args[2:], oldBuild.Args) ||
 		build.WorkingDir != oldBuild.WorkingDir || !reflect.DeepEqual(build.Env, oldBuild.Env) || !reflect.DeepEqual(build.Resources, oldBuild.Resources) || build.Image != oldBuild.Image {
 		t.Fatalf("new launcher changed original command settings: %+v", build)
@@ -159,23 +162,34 @@ func TestAdmittedEvidenceRuntimeBinding(t *testing.T) {
 				t.Fatal(err)
 			}
 			verifier := EvidenceIdentityVerifier{Workloads: base, Config: config}
-			identity, runtime, err := verifier.VerifyEvidence(t.Context(), "projected", "job-1", "pod-1", domain.WorkspaceHelperRoleEvidenceLaunch)
+			identity, runtime, err := verifier.VerifyEvidence(t.Context(), "projected", "job-1", "pod-1", domain.WorkspaceHelperRoleEvidenceLaunch, false)
 			if !errors.Is(err, scenario.want) {
-				t.Fatalf("identity=%+v runtime=%q error=%v want %v", identity, runtime, err, scenario.want)
+				t.Fatalf("identity=%+v runtime=%+v error=%v want %v", identity, runtime, err, scenario.want)
 			}
-			if err == nil && (runtime != "job-uid/pod-1/containerd://original" || identity.Namespace != "ci") {
-				t.Fatalf("incomplete identity: %+v %s", identity, runtime)
+			if err == nil && (runtime.InstanceID != "job-uid/pod-1/containerd://original" || runtime.LauncherArgsDigest != domain.ExecutionLauncherArgsDigest(job.Spec.Template.Spec.Containers[0].Args) || identity.Namespace != "ci") {
+				t.Fatalf("incomplete identity: %+v %+v", identity, runtime)
 			}
 		})
 	}
 }
 
-func TestExecutionEvidenceTerminatingWorkload(t *testing.T) {
-	for _, target := range []string{"pod", "job"} {
-		t.Run(target, func(t *testing.T) {
-			step := workersvc.WorkerRunnableStep{JobID: uuid.NewString(), ClaimToken: "claim", Command: "sh"}
+func TestExecutionEvidenceLaunchAvailability(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		want error
+	}{
+		{name: "deleting pod", want: ErrWorkloadIdentityUnauthorized},
+		{name: "deleting job", want: ErrWorkloadIdentityUnauthorized},
+		{name: "disruption target", want: service.ErrResourceEvidenceUnavailable},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			step := workersvc.WorkerRunnableStep{JobID: uuid.NewString(), ClaimToken: "claim", Command: "sh", Args: []string{"-c", "exit 0"}}
 			config := EvidenceJobConfig{WorkerImage: "managed:version", ServiceAccount: "coyote-workspace-helper", HTTPSOrigin: "https://coyote.internal"}
-			job := renderEvidenceJob("ci", step, config)
+			repo := &evidenceJobRepository{grant: &domain.ExecutionLaunchGrant{RuntimeInstanceID: "job-uid/pod-1/containerd://original"}}
+			job, err := PrepareEvidenceJob(t.Context(), repo, "ci", step, config)
+			if err != nil {
+				t.Fatal(err)
+			}
 			job.UID = "job-uid"
 			pod := validHelperPod()
 			pod.Spec = *job.Spec.Template.Spec.DeepCopy()
@@ -193,44 +207,62 @@ func TestExecutionEvidenceTerminatingWorkload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			repo := &evidenceJobRepository{descriptor: domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes},
-				grant: &domain.ExecutionLaunchGrant{RuntimeInstanceID: "job-uid/pod-1/containerd://original"}}
 			authority, err := service.NewExecutionEvidenceService(caps, EvidenceIdentityVerifier{Workloads: base, Config: config}, repo)
 			if err != nil {
 				t.Fatal(err)
 			}
-			exchange := func(role domain.WorkspaceHelperRole) (string, error) {
+			exchange := func(role domain.WorkspaceHelperRole, renewObservation bool) (string, error) {
 				audience, _ := workspaceHelperAudience(role)
 				client.review.Status.Audiences = []string{audience}
-				return authority.Exchange(t.Context(), "projected", step.JobID, "pod-1", role)
+				return authority.Exchange(t.Context(), "projected", step.JobID, "pod-1", role, renewObservation)
 			}
-			launch, err := exchange(domain.WorkspaceHelperRoleEvidenceLaunch)
+			originalArgs, templateArgs := pod.Spec.Containers[0].Args, job.Spec.Template.Spec.Containers[0].Args
+			rewritten := []string{"0", "sh", "-c", "exit 42"}
+			pod.Spec.Containers[0].Args, job.Spec.Template.Spec.Containers[0].Args = rewritten, rewritten
+			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceLaunch, false); !errors.Is(exchangeErr, repository.ErrWorkloadDenied) {
+				t.Fatalf("rewritten command authorized by matching live Job template: %v", exchangeErr)
+			}
+			pod.Spec.Containers[0].Args, job.Spec.Template.Spec.Containers[0].Args = originalArgs, templateArgs
+			launch, err := exchange(domain.WorkspaceHelperRoleEvidenceLaunch, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			observer, err := exchange(domain.WorkspaceHelperRoleEvidenceObserve)
+			pod.Spec.Containers[0].Args = append([]string{"90"}, originalArgs[1:]...)
+			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceObserve, false); !errors.Is(exchangeErr, repository.ErrWorkloadDenied) {
+				t.Fatalf("admitted timeout rewrite authorized observer handoff after durable grant: %v", exchangeErr)
+			}
+			pod.Spec.Containers[0].Args = originalArgs
+			observer, err := exchange(domain.WorkspaceHelperRoleEvidenceObserve, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			deleting := metav1.Now()
-			if target == "pod" {
+			switch scenario.name {
+			case "deleting pod":
 				pod.DeletionTimestamp = &deleting
-			} else {
+			case "deleting job":
 				job.DeletionTimestamp = &deleting
+			case "disruption target":
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue}}
 			}
-			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceLaunch); !errors.Is(exchangeErr, ErrWorkloadIdentityUnauthorized) {
-				t.Fatalf("terminating %s obtained launch capability: %v", target, exchangeErr)
+			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceObserve, false); !errors.Is(exchangeErr, scenario.want) {
+				t.Fatalf("observer handoff after durable grant: got %v, want %v", exchangeErr, scenario.want)
 			}
-			if _, grantErr := authority.GrantLaunch(t.Context(), launch, uuid.NewString()); !errors.Is(grantErr, ErrWorkloadIdentityUnauthorized) {
-				t.Fatalf("existing capability authorized launch on terminating %s: %v", target, grantErr)
+			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceLaunch, true); !errors.Is(exchangeErr, scenario.want) {
+				t.Fatalf("launch capability exchange: got %v, want %v", exchangeErr, scenario.want)
 			}
-			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 143}}
-			refreshed, err := exchange(domain.WorkspaceHelperRoleEvidenceObserve)
+			if _, grantErr := authority.GrantLaunch(t.Context(), launch, uuid.NewString()); !errors.Is(grantErr, scenario.want) {
+				t.Fatalf("grant with existing capability: got %v, want %v", grantErr, scenario.want)
+			}
+			if scenario.name != "disruption target" {
+				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 143}}
+			}
+			refreshed, err := exchange(domain.WorkspaceHelperRoleEvidenceObserve, true)
 			if err != nil {
 				t.Fatalf("authorized terminating workload could not exchange: %v", err)
 			}
 			client.review.Status.Authenticated = false
-			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceObserve); !errors.Is(exchangeErr, ErrWorkloadIdentityUnauthorized) {
+			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceObserve, true); !errors.Is(exchangeErr, ErrWorkloadIdentityUnauthorized) {
 				t.Fatalf("unauthenticated terminating workload obtained a capability: %v", exchangeErr)
 			}
 			fact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandSignaled, Signal: 15, ObservedAt: time.Now().UTC()}
@@ -254,6 +286,12 @@ func TestExecutionEvidenceTerminatingWorkload(t *testing.T) {
 			}
 			pod.UID = "pod-1"
 			client.review.Status.Authenticated = true
+			if scenario.name == "disruption target" {
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceObserve, false); exchangeErr != nil {
+					t.Fatalf("handoff stayed blocked after disruption cleared: %v", exchangeErr)
+				}
+			}
 			client.review.Status.Audiences = []string{workspaceHelperPrepareAudience}
 			if _, legacyErr := base.VerifyWorkspaceHelper(t.Context(), "projected", step.JobID, "pod-1", domain.WorkspaceHelperRolePrepare); legacyErr != nil {
 				t.Fatalf("legacy TokenReview-backed identity verification changed: %v", legacyErr)

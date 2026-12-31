@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,8 +28,8 @@ type observerBridgeAuthority struct {
 	started  func()
 }
 
-func (observerBridgeAuthority) Exchange(_ context.Context, token, jobID, podUID string, role domain.WorkspaceHelperRole) (string, error) {
-	if token != "projected-"+string(role) || uuid.Validate(jobID) != nil || podUID != "local-pod" {
+func (observerBridgeAuthority) Exchange(_ context.Context, token, jobID, podUID string, role domain.WorkspaceHelperRole, renewObservation bool) (string, error) {
+	if token != "projected-"+string(role) || uuid.Validate(jobID) != nil || podUID != "local-pod" || renewObservation {
 		return "", errors.New("unexpected projected identity")
 	}
 	return "capability-" + string(role), nil
@@ -57,6 +59,7 @@ func TestExecutionObserverLinuxLauncherBridge(t *testing.T) {
 		t.Skip("requires a separate Linux launcher container and shared control socket")
 	}
 	expectLoss := os.Getenv("COYOTE_TEST_EXECUTION_LAUNCHER_LOSS") == "1"
+	expectDeletion := os.Getenv("COYOTE_TEST_EXECUTION_POD_DELETION") == "1"
 	authority := observerBridgeAuthority{observed: make(chan domain.ExecutionEvidenceFact, 3)}
 	if expectLoss {
 		authority.started = func() { t.Log("command start persisted") }
@@ -68,7 +71,22 @@ func TestExecutionObserverLinuxLauncherBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	limit, expectedExit := 15*time.Second, 124
+	parent := t.Context()
+	var terminationMarker <-chan error
+	if expectDeletion {
+		limit, expectedExit = time.Minute, 37
+		termination, stop := signal.NotifyContext(parent, syscall.SIGTERM)
+		defer stop()
+		parent = termination
+		marked := make(chan error, 1)
+		terminationMarker = marked
+		stopMarker := context.AfterFunc(termination, func() {
+			marked <- os.WriteFile(path+".draining", nil, 0600)
+		})
+		defer stopMarker()
+	}
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	err = runExecutionObserver(ctx, path, &executionObserver{client: client, jobID: uuid.NewString(), podUID: "local-pod", readToken: func(role domain.WorkspaceHelperRole) (string, error) {
 		return "projected-" + string(role), nil
@@ -83,19 +101,32 @@ func TestExecutionObserverLinuxLauncherBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if expectDeletion {
+		if parent.Err() == nil {
+			t.Fatal("observer completed without receiving Pod shutdown")
+		}
+		select {
+		case markerErr := <-terminationMarker:
+			if markerErr != nil {
+				t.Fatal(markerErr)
+			}
+		case <-t.Context().Done():
+			t.Fatal("observer did not mark Pod shutdown")
+		}
+	}
 	if len(authority.observed) != 2 {
 		t.Fatalf("expected start and terminal observations, got %d", len(authority.observed))
 	}
 	started, terminal := <-authority.observed, <-authority.observed
-	if started.Kind != domain.EvidenceCommandStarted || terminal.Kind != domain.EvidenceCommandExited || terminal.ExitCode == nil || *terminal.ExitCode != 124 {
-		t.Fatalf("expected literal exit 124 across the bridge, got %+v and %+v", started, terminal)
+	if started.Kind != domain.EvidenceCommandStarted || terminal.Kind != domain.EvidenceCommandExited || terminal.ExitCode == nil || *terminal.ExitCode != expectedExit {
+		t.Fatalf("expected literal exit %d across the bridge, got %+v and %+v", expectedExit, started, terminal)
 	}
 }
 
 type observerClientFixture struct {
 	launches    []executionprotocol.LaunchRequest
 	observed    []domain.ExecutionEvidenceFact
-	exchanges   []domain.WorkspaceHelperRole
+	exchanges   []executionprotocol.ExchangeRequest
 	exchangeErr func(int) error
 	launchError func(attempt int) error
 	observeErr  func(attempt int) error
@@ -105,7 +136,7 @@ func (client *observerClientFixture) Exchange(_ context.Context, projected strin
 	if projected != "projected-"+string(request.Role) || request.PodUID != "pod" || uuid.Validate(request.ExecutionJobID) != nil {
 		return "", errors.New("wrong projected identity")
 	}
-	client.exchanges = append(client.exchanges, request.Role)
+	client.exchanges = append(client.exchanges, request)
 	if client.exchangeErr != nil {
 		if err := client.exchangeErr(len(client.exchanges)); err != nil {
 			return "", err
@@ -181,6 +212,52 @@ func readObserverMarker(t *testing.T, connection *net.UnixConn, want byte) {
 	}
 }
 
+func TestExecutionObserverShutdownBoundsHandoffAndDrain(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		name := "pending handoff"
+		if released {
+			name = "stalled observation stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fixture := &observerClientFixture{}
+			if !released {
+				fixture.launchError = func(int) error {
+					cancel()
+					return nil
+				}
+			}
+			observer := &executionObserver{client: fixture, jobID: uuid.NewString(), podUID: "pod", readToken: func(role domain.WorkspaceHelperRole) (string, error) {
+				return "projected-" + string(role), nil
+			}}
+			server, launcher := net.Pipe()
+			defer func() { _ = launcher.Close() }()
+			result := make(chan error, 1)
+			go func() {
+				defer func() { _ = server.Close() }()
+				result <- observer.serve(ctx, server, uuid.NewString(), 10*time.Millisecond)
+			}()
+			if err := launcher.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var marker [1]byte
+			if released {
+				if _, err := io.ReadFull(launcher, marker[:]); err != nil || marker[0] != executionprotocol.LocalGrant {
+					t.Fatalf("handoff did not complete: marker=%d err=%v", marker[0], err)
+				}
+				cancel()
+			}
+			if _, err := io.ReadFull(launcher, marker[:]); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected shutdown to close the connection, got %v", err)
+			}
+			if err := <-result; err == nil || (!released && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("unexpected observer shutdown result: %v", err)
+			}
+		})
+	}
+}
+
 func TestExecutionObserverRetryKeepsOriginalHandoffAndFacts(t *testing.T) {
 	client := &observerClientFixture{
 		launchError: func(attempt int) error {
@@ -230,7 +307,7 @@ func TestExecutionObserverRetainsOnlyUsableObservationAuthority(t *testing.T) {
 		{name: "expired and renewed", failure: &executionprotocol.StatusError{Status: http.StatusUnauthorized, Code: executionprotocol.CapabilityExpiredCode}, reviewLimit: 3, wantReviews: 3, wantAck: true},
 		{name: "expired and renewal denied", failure: &executionprotocol.StatusError{Status: http.StatusUnauthorized, Code: executionprotocol.CapabilityExpiredCode}, reviewLimit: 2, wantReviews: 3},
 		{name: "invalid capability is not renewed", failure: &executionprotocol.StatusError{Status: http.StatusUnauthorized, Code: "workload_rejected"}, reviewLimit: 3, wantReviews: 2},
-		{name: "initial observation exchange denied", reviewLimit: 1, wantReviews: 2},
+		{name: "deletion after grant denies initial observation exchange", reviewLimit: 1, wantReviews: 2},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			client := &observerClientFixture{
@@ -271,6 +348,11 @@ func TestExecutionObserverRetainsOnlyUsableObservationAuthority(t *testing.T) {
 			if err := <-result; (err == nil) != scenario.wantAck || len(client.exchanges) != scenario.wantReviews || len(client.launches) != 1 {
 				t.Fatalf("exchanges=%v grants=%v error=%v", client.exchanges, client.launches, err)
 			}
+			for index, exchange := range client.exchanges {
+				if exchange.RenewObservation != (index >= 2) {
+					t.Fatalf("unexpected renewal flag on exchange %d: %+v", index, exchange)
+				}
+			}
 		})
 	}
 }
@@ -280,12 +362,14 @@ func TestExecutionObserverDoesNotAckUncommittedOrMissingFacts(t *testing.T) {
 		name   string
 		launch bool
 		fact   domain.ExecutionEvidenceKind
+		phase  domain.ExecutionSupervisorPhase
 		want   string
 	}{
-		{"grant failed", false, "", "launch was not acknowledged"},
-		{"launcher lost before observation", true, "", "without an authoritative command result"},
-		{"invalid observation order", true, domain.EvidenceCommandSignaled, "unexpected launcher observation order"},
-		{"persistence failed", true, domain.EvidenceCommandStarted, "observation was not acknowledged"},
+		{name: "grant failed", want: "launch was not acknowledged"},
+		{name: "launcher lost before observation", launch: true, want: "without an authoritative command result"},
+		{name: "invalid observation order", launch: true, fact: domain.EvidenceCommandSignaled, want: "unexpected launcher observation order"},
+		{name: "supervisor failure missing start", launch: true, fact: domain.EvidenceSupervisorFailed, phase: domain.EvidenceDuringCommand, want: "unexpected launcher observation order"},
+		{name: "persistence failed", launch: true, fact: domain.EvidenceCommandStarted, want: "observation was not acknowledged"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			reject := &executionprotocol.StatusError{Status: http.StatusConflict}
@@ -297,7 +381,7 @@ func TestExecutionObserverDoesNotAckUncommittedOrMissingFacts(t *testing.T) {
 			if scenario.launch {
 				readObserverMarker(t, connection, executionprotocol.LocalGrant)
 				if scenario.fact != "" {
-					fact := domain.ExecutionEvidenceFact{Kind: scenario.fact, ObservedAt: time.Now().UTC()}
+					fact := domain.ExecutionEvidenceFact{Kind: scenario.fact, Phase: scenario.phase, ObservedAt: time.Now().UTC()}
 					if scenario.fact == domain.EvidenceCommandSignaled {
 						fact.Signal = 9
 					}
@@ -321,18 +405,19 @@ func TestExecutionObserverDoesNotAckUncommittedOrMissingFacts(t *testing.T) {
 }
 
 func TestExecutionObserverAcknowledgesSupervisorFailureWithoutReplacingCommandResult(t *testing.T) {
-	for _, phase := range []domain.ExecutionSupervisorPhase{domain.EvidenceBeforeCommand, domain.EvidenceAfterCommand} {
+	for _, phase := range []domain.ExecutionSupervisorPhase{domain.EvidenceBeforeCommand, domain.EvidenceDuringCommand, domain.EvidenceAfterCommand} {
 		t.Run(string(phase), func(t *testing.T) {
 			client := &observerClientFixture{}
 			connection, result, _ := openObserverFixture(t, client)
 			readObserverMarker(t, connection, executionprotocol.LocalGrant)
 			started := time.Now().UTC()
 			var facts []domain.ExecutionEvidenceFact
+			if phase != domain.EvidenceBeforeCommand {
+				facts = append(facts, domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted, ObservedAt: started})
+			}
 			if phase == domain.EvidenceAfterCommand {
 				code := 0
-				facts = append(facts,
-					domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted, ObservedAt: started},
-					domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &code, ObservedAt: started.Add(time.Second)})
+				facts = append(facts, domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &code, ObservedAt: started.Add(time.Second)})
 			}
 			facts = append(facts, domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: phase, ObservedAt: started.Add(2 * time.Second)})
 			encoder := json.NewEncoder(connection)
@@ -350,6 +435,9 @@ func TestExecutionObserverAcknowledgesSupervisorFailureWithoutReplacingCommandRe
 			}
 			if len(client.observed) != len(facts) || client.observed[len(facts)-1] != facts[len(facts)-1] {
 				t.Fatalf("unexpected observations: %+v", client.observed)
+			}
+			if phase != domain.EvidenceBeforeCommand && client.observed[0] != facts[0] {
+				t.Fatalf("missing command start: %+v", client.observed)
 			}
 			if phase == domain.EvidenceAfterCommand && (client.observed[1].ExitCode == nil || *client.observed[1].ExitCode != 0) {
 				t.Fatalf("supervisor failure replaced the command exit: %+v", client.observed)

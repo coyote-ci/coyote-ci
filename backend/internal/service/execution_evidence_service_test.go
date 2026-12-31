@@ -27,6 +27,9 @@ func (repo *evidenceAuthorityRepository) GrantLaunch(_ context.Context, _ reposi
 	if repo.writeErr != nil {
 		return domain.ExecutionLaunchGrant{}, repo.writeErr
 	}
+	if workload.LauncherArgsDigest != repo.evidence.Descriptor.LauncherArgsDigest {
+		return domain.ExecutionLaunchGrant{}, repository.ErrWorkloadDenied
+	}
 	grant := domain.ExecutionLaunchGrant{RequestID: requestID, RuntimeInstanceID: workload.RuntimeInstanceID}
 	repo.evidence.Launch = &grant
 	return grant, nil
@@ -38,20 +41,22 @@ func (repo *evidenceAuthorityRepository) RecordEvidence(_ context.Context, repor
 }
 
 type evidenceAuthorityIdentity struct {
-	identity VerifiedWorkloadIdentity
-	runtime  string
-	err      error
+	identity   VerifiedWorkloadIdentity
+	runtime    string
+	argsDigest string
+	err        error
 }
 
-func (identity *evidenceAuthorityIdentity) VerifyEvidence(_ context.Context, token, _, _ string, _ domain.WorkspaceHelperRole) (VerifiedWorkloadIdentity, string, error) {
+func (identity *evidenceAuthorityIdentity) VerifyEvidence(ctx context.Context, token, _, _ string, _ domain.WorkspaceHelperRole, _ bool) (VerifiedWorkloadIdentity, VerifiedEvidenceRuntime, error) {
 	if token != "projected" {
-		return VerifiedWorkloadIdentity{}, "", ErrWorkspaceHelperUnauthorized
+		return VerifiedWorkloadIdentity{}, VerifiedEvidenceRuntime{}, ErrWorkspaceHelperUnauthorized
 	}
-	return identity.identity, identity.runtime, identity.err
+	runtime, err := identity.CheckEvidence(ctx, identity.identity, false, nil)
+	return identity.identity, runtime, err
 }
 
-func (identity *evidenceAuthorityIdentity) CheckEvidence(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (string, error) {
-	return identity.runtime, identity.err
+func (identity *evidenceAuthorityIdentity) CheckEvidence(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (VerifiedEvidenceRuntime, error) {
+	return VerifiedEvidenceRuntime{InstanceID: identity.runtime, LauncherArgsDigest: identity.argsDigest}, identity.err
 }
 
 func TestExecutionEvidenceAuthorityIsScopedAndReauthorizes(t *testing.T) {
@@ -59,7 +64,8 @@ func TestExecutionEvidenceAuthorityIsScopedAndReauthorizes(t *testing.T) {
 	job := activeWorkspaceHelperJob(now)
 	job.ID = uuid.NewString()
 	jobs := &workspaceHelperExecutionJobs{job: job}
-	identity := &evidenceAuthorityIdentity{identity: verifiedWorkspaceHelperIdentity("pod-1", *job.ClaimToken), runtime: "runtime-original"}
+	argsDigest := domain.ExecutionLauncherArgsDigest([]string{"0", "sh"})
+	identity := &evidenceAuthorityIdentity{identity: verifiedWorkspaceHelperIdentity("pod-1", *job.ClaimToken), runtime: "runtime-original", argsDigest: argsDigest}
 	identity.identity.ExecutionJobID = job.ID
 	repo := &evidenceAuthorityRepository{evidence: domain.ExecutionAttemptEvidence{Descriptor: domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}}}
 	caps := &WorkspaceHelperCapabilityService{executionJobs: jobs, signingKey: []byte(strings.Repeat("z", 32)), now: func() time.Time { return now }}
@@ -69,8 +75,12 @@ func TestExecutionEvidenceAuthorityIsScopedAndReauthorizes(t *testing.T) {
 	}
 	roleLaunch, roleObserve := domain.WorkspaceHelperRoleEvidenceLaunch, domain.WorkspaceHelperRoleEvidenceObserve
 	exchange := func(role domain.WorkspaceHelperRole) (string, error) {
-		return authority.Exchange(t.Context(), "projected", job.ID, "pod-1", role)
+		return authority.Exchange(t.Context(), "projected", job.ID, "pod-1", role, false)
 	}
+	if _, unboundErr := exchange(roleLaunch); !errors.Is(unboundErr, repository.ErrWorkloadDenied) {
+		t.Fatalf("attempt without prepared arguments obtained launch capability: %v", unboundErr)
+	}
+	repo.evidence.Descriptor.LauncherArgsDigest = argsDigest
 	if _, prelaunchErr := exchange(roleObserve); !errors.Is(prelaunchErr, ErrWorkspaceHelperUnauthorized) {
 		t.Fatalf("observer authorized before launch: %v", prelaunchErr)
 	}
@@ -89,6 +99,11 @@ func TestExecutionEvidenceAuthorityIsScopedAndReauthorizes(t *testing.T) {
 	if _, wrongIssuerErr := caps.verify(launch); !errors.Is(wrongIssuerErr, ErrWorkspaceHelperUnauthorized) {
 		t.Fatalf("evidence capability authorized legacy service: %v", wrongIssuerErr)
 	}
+	identity.argsDigest = domain.ExecutionLauncherArgsDigest([]string{"90", "sh"})
+	if _, changedArgsErr := authority.GrantLaunch(t.Context(), launch, request); !errors.Is(changedArgsErr, repository.ErrWorkloadDenied) || repo.evidence.Launch != nil {
+		t.Fatalf("issued capability granted launch after arguments changed: %v", changedArgsErr)
+	}
+	identity.argsDigest = argsDigest
 	if _, err = authority.GrantLaunch(t.Context(), launch, request); err != nil {
 		t.Fatal(err)
 	}

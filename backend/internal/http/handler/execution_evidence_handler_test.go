@@ -21,8 +21,10 @@ import (
 
 type evidenceHTTPAuthority struct{ writeErr error }
 
-func (evidenceHTTPAuthority) Exchange(_ context.Context, token, job, pod string, role domain.WorkspaceHelperRole) (string, error) {
-	if token != "projected" || job != "job" || pod != "pod" || role != domain.WorkspaceHelperRoleEvidenceLaunch {
+func (evidenceHTTPAuthority) Exchange(_ context.Context, token, job, pod string, role domain.WorkspaceHelperRole, renewObservation bool) (string, error) {
+	launch := role == domain.WorkspaceHelperRoleEvidenceLaunch && !renewObservation
+	renewal := role == domain.WorkspaceHelperRoleEvidenceObserve && renewObservation
+	if token != "projected" || job != "job" || pod != "pod" || (!launch && !renewal) {
 		return "", service.ErrWorkspaceHelperUnauthorized
 	}
 	return "capability", nil
@@ -65,6 +67,10 @@ func TestExecutionEvidenceHTTPSContract(t *testing.T) {
 	capability, err := client.Exchange(t.Context(), "projected", request)
 	if err != nil || capability != "capability" {
 		t.Fatalf("exchange: %v", err)
+	}
+	renewal := executionprotocol.ExchangeRequest{ExecutionJobID: "job", PodUID: "pod", Role: domain.WorkspaceHelperRoleEvidenceObserve, RenewObservation: true}
+	if renewed, renewErr := client.Exchange(t.Context(), "projected", renewal); renewErr != nil || renewed != "capability" {
+		t.Fatalf("observer renewal: %v", renewErr)
 	}
 	if _, launchErr := client.Launch(t.Context(), capability, executionprotocol.LaunchRequest{RequestID: "request"}); launchErr != nil {
 		t.Fatal(launchErr)

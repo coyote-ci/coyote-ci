@@ -16,8 +16,13 @@ var ErrEvidenceCapabilityExpired = errors.New("execution evidence capability exp
 const executionEvidenceIssuer = "coyote-ci-execution-evidence"
 
 type ExecutionEvidenceIdentityVerifier interface {
-	VerifyEvidence(context.Context, string, string, string, domain.WorkspaceHelperRole) (VerifiedWorkloadIdentity, string, error)
-	CheckEvidence(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (string, error)
+	VerifyEvidence(context.Context, string, string, string, domain.WorkspaceHelperRole, bool) (VerifiedWorkloadIdentity, VerifiedEvidenceRuntime, error)
+	CheckEvidence(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (VerifiedEvidenceRuntime, error)
+}
+
+type VerifiedEvidenceRuntime struct {
+	InstanceID         string
+	LauncherArgsDigest string
 }
 
 type ExecutionEvidenceService struct {
@@ -33,15 +38,15 @@ func NewExecutionEvidenceService(capabilities *WorkspaceHelperCapabilityService,
 	return &ExecutionEvidenceService{capabilities: capabilities, identities: identities, repository: evidence}, nil
 }
 
-func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken, jobID, podUID string, role domain.WorkspaceHelperRole) (string, error) {
+func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken, jobID, podUID string, role domain.WorkspaceHelperRole, renewObservation bool) (string, error) {
 	if (role != domain.WorkspaceHelperRoleEvidenceLaunch && role != domain.WorkspaceHelperRoleEvidenceObserve) || uuid.Validate(jobID) != nil || podUID == "" {
 		return "", ErrWorkspaceHelperUnauthorized
 	}
-	identity, runtime, err := s.identities.VerifyEvidence(ctx, projectedToken, jobID, podUID, role)
+	identity, runtime, err := s.identities.VerifyEvidence(ctx, projectedToken, jobID, podUID, role, renewObservation)
 	if err != nil {
 		return "", err
 	}
-	if identity.ExecutionJobID != jobID || identity.PodUID != podUID || identity.JobUID == "" || identity.Namespace == "" || runtime == "" {
+	if identity.ExecutionJobID != jobID || identity.PodUID != podUID || identity.JobUID == "" || identity.Namespace == "" || runtime.InstanceID == "" {
 		return "", ErrWorkspaceHelperUnauthorized
 	}
 	evidence, err := s.repository.ReadEvidence(ctx, jobID)
@@ -49,8 +54,11 @@ func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken,
 		return "", err
 	}
 	if evidence.Descriptor.Backend != domain.EvidenceBackendKubernetes || evidence.Descriptor.ProtocolVersion != 1 ||
-		(evidence.Launch != nil && evidence.Launch.RuntimeInstanceID != runtime) || (role == domain.WorkspaceHelperRoleEvidenceObserve && evidence.Launch == nil) {
+		(evidence.Launch != nil && evidence.Launch.RuntimeInstanceID != runtime.InstanceID) || (role == domain.WorkspaceHelperRoleEvidenceObserve && evidence.Launch == nil) {
 		return "", ErrWorkspaceHelperUnauthorized
+	}
+	if evidence.Descriptor.LauncherArgsDigest == "" || evidence.Descriptor.LauncherArgsDigest != runtime.LauncherArgsDigest {
+		return "", repository.ErrWorkloadDenied
 	}
 	job, err := s.capabilities.validateActiveExecution(ctx, jobID)
 	if err != nil {
@@ -63,7 +71,7 @@ func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken,
 	return s.capabilities.signCapabilityClaims(workspaceHelperCapabilityClaims{
 		Version: workspaceHelperCapabilityVersion, Issuer: executionEvidenceIssuer, Role: role, ExpiresAt: s.capabilities.now().Add(workspaceHelperCapabilityLifetime).Unix(),
 		Namespace: identity.Namespace, JobUID: identity.JobUID, PodUID: identity.PodUID, PodName: identity.PodName, ExecutionJobID: jobID,
-		ClaimDigest: digest, LaunchDigest: identity.ClaimDigest, Runtime: runtime,
+		ClaimDigest: digest, LaunchDigest: identity.ClaimDigest, Runtime: runtime.InstanceID,
 	})
 }
 
@@ -113,10 +121,11 @@ func (s *ExecutionEvidenceService) authorize(ctx context.Context, token string, 
 	if err != nil {
 		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, err
 	}
-	if runtime != claims.Runtime {
+	if runtime.InstanceID != claims.Runtime {
 		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, repository.ErrWorkloadDenied
 	}
 	return repository.ExecutionEvidenceClaim{JobID: claims.ExecutionJobID, ClaimDigest: claims.ClaimDigest}, repository.ExecutionEvidenceWorkload{
-		Binding: repository.WorkloadBinding{Namespace: claims.Namespace, JobUID: claims.JobUID, PodUID: claims.PodUID}, LaunchDigest: claims.LaunchDigest, RuntimeInstanceID: runtime,
+		Binding: repository.WorkloadBinding{Namespace: claims.Namespace, JobUID: claims.JobUID, PodUID: claims.PodUID}, LaunchDigest: claims.LaunchDigest,
+		RuntimeInstanceID: runtime.InstanceID, LauncherArgsDigest: runtime.LauncherArgsDigest,
 	}, nil
 }

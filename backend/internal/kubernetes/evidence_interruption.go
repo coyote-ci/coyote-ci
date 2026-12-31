@@ -50,6 +50,19 @@ func runtimeInterruption(job *batchv1.Job, pod *corev1.Pod) domain.ExecutionInte
 			return domain.EvidenceNodeLoss
 		}
 	}
+	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed {
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type != corev1.DisruptionTarget || condition.Status != corev1.ConditionTrue {
+				continue
+			}
+			switch condition.Reason {
+			case "PreemptionByScheduler":
+				return domain.EvidencePreempted
+			case "EvictionByEvictionAPI":
+				return domain.EvidencePodEviction
+			}
+		}
+	}
 	for _, condition := range job.Status.Conditions {
 		if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue && condition.Reason == "DeadlineExceeded" {
 			return domain.EvidenceJobDeadline

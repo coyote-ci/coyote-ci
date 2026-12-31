@@ -19,17 +19,17 @@ func TestLauncherIsolation(t *testing.T) {
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "control.sock")
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	address := &net.UnixAddr{Name: filepath.Join(t.TempDir(), "control.sock"), Net: "unix"}
+	listener, err := net.ListenUnix("unix", address)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	connection, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
+	defer func() { _ = listener.Close() }()
+	connection, err := net.DialUnix("unix", nil, address)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	raw, err := connection.SyscallConn()
 	if err != nil {
 		t.Fatal(err)
@@ -71,6 +71,25 @@ func TestLauncherRuntimeGate(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLauncherSignalingCapabilities(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		capabilities  unix.CapUserData
+		wantRejection bool
+	}{
+		{name: "no capabilities"},
+		{name: "UID change with effective kill", capabilities: unix.CapUserData{Permitted: 1<<unix.CAP_SETUID | 1<<unix.CAP_KILL, Effective: 1<<unix.CAP_SETUID | 1<<unix.CAP_KILL}},
+		{name: "UID change without effective kill", capabilities: unix.CapUserData{Permitted: 1<<unix.CAP_SETUID | 1<<unix.CAP_KILL, Effective: 1 << unix.CAP_SETUID}, wantRejection: true},
+		{name: "permitted UID change without kill", capabilities: unix.CapUserData{Permitted: 1 << unix.CAP_SETUID}, wantRejection: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if err := checkSignalingCapabilities(scenario.capabilities); (err != nil) != scenario.wantRejection {
+				t.Fatalf("unexpected capability check result: %v", err)
+			}
+		})
 	}
 }
 

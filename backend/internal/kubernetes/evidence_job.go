@@ -33,7 +33,10 @@ func PrepareEvidenceJob(ctx context.Context, evidence repository.ExecutionEviden
 	}
 	job := renderEvidenceJob(namespace, step, config)
 	claim := repository.ExecutionEvidenceClaim{JobID: step.JobID, ClaimDigest: domain.ExecutionJobClaimDigest(step.ClaimToken)}
-	descriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}
+	descriptor := domain.ExecutionEvidenceDescriptor{
+		ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes,
+		LauncherArgsDigest: domain.ExecutionLauncherArgsDigest(job.Spec.Template.Spec.Containers[0].Args),
+	}
 	if err := evidence.PrepareEvidence(ctx, claim, descriptor); err != nil {
 		return nil, err
 	}

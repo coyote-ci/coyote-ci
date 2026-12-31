@@ -74,6 +74,93 @@ func TestSupervisedCommandFacts(t *testing.T) {
 	}
 }
 
+func TestSuperviseReportsUnknownCommandResultOnWaitFailure(t *testing.T) {
+	if os.Getpid() != 1 {
+		t.Skip("requires its own Linux PID namespace")
+	}
+	var facts []domain.ExecutionEvidenceFact
+	status, err := supervise([]string{"/bin/sh", "-c", "exit 0"}, 0, nil, func(fact domain.ExecutionEvidenceFact) error {
+		facts = append(facts, fact)
+		if fact.Kind == domain.EvidenceCommandStarted {
+			for {
+				_, waitErr := unix.Wait4(-1, nil, 0, nil)
+				if !errors.Is(waitErr, unix.EINTR) {
+					return waitErr
+				}
+			}
+		}
+		return nil
+	})
+	if status != 125 || !errors.Is(err, unix.ECHILD) || len(facts) != 2 || facts[0].Kind != domain.EvidenceCommandStarted {
+		t.Fatalf("status=%d error=%v facts=%+v", status, err, facts)
+	}
+	failure := facts[1]
+	if failure.Kind != domain.EvidenceSupervisorFailed || failure.Phase != domain.EvidenceDuringCommand || !failure.Valid() {
+		t.Fatalf("expected supervisor failure without a command result: %+v", failure)
+	}
+}
+
+func TestWaitForCommandSignalErrors(t *testing.T) {
+	const commandPID = 42
+	for _, scenario := range []struct {
+		name      string
+		forward   bool
+		leaderErr error
+		groupErr  error
+		wantErr   error
+		enforced  bool
+	}{
+		{name: "forward denied", forward: true, groupErr: unix.EPERM, wantErr: unix.EPERM},
+		{name: "forward exit race", forward: true, groupErr: unix.ESRCH},
+		{name: "timeout leader denied", leaderErr: unix.EPERM, wantErr: unix.EPERM},
+		{name: "timeout group denied", groupErr: unix.EPERM, wantErr: unix.EPERM},
+		{name: "timeout leader already done", leaderErr: os.ErrProcessDone, groupErr: unix.ESRCH},
+		{name: "timeout leader exit race", leaderErr: unix.ESRCH, groupErr: unix.ESRCH},
+		{name: "timeout enforced, group gone", groupErr: unix.ESRCH, enforced: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var notices chan os.Signal
+			var deadline chan time.Time
+			wantSignal := unix.SIGKILL
+			if scenario.forward {
+				wantSignal = unix.SIGTERM
+				notices = make(chan os.Signal, 1)
+				notices <- wantSignal
+			} else {
+				deadline = make(chan time.Time, 1)
+				deadline <- time.Now()
+			}
+			waitCalls, groupCalls := 0, 0
+			waitStatus := unix.WaitStatus(unix.SIGKILL)
+			status, enforced, err := waitForCommand(commandPID, notices, deadline, func() error {
+				return scenario.leaderErr
+			}, func(pid int, sig unix.Signal) error {
+				groupCalls++
+				if pid != -commandPID || sig != wantSignal {
+					t.Fatalf("unexpected signal: pid=%d signal=%v", pid, sig)
+				}
+				return scenario.groupErr
+			}, func(_ int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+				waitCalls++
+				if waitCalls == 1 {
+					return 0, nil
+				}
+				*status = waitStatus
+				return commandPID, nil
+			})
+			if !errors.Is(err, scenario.wantErr) || enforced != scenario.enforced {
+				t.Fatalf("status=%v enforced=%t error=%v", status, enforced, err)
+			}
+			if scenario.leaderErr == unix.EPERM && groupCalls != 0 || scenario.leaderErr != unix.EPERM && groupCalls != 1 {
+				t.Fatalf("unexpected group signal count: %d", groupCalls)
+			}
+			if scenario.wantErr != nil && (waitCalls != 1 || status != 0) || scenario.wantErr == nil && (waitCalls != 2 || status != waitStatus) {
+				t.Fatalf("unexpected wait count or status: calls=%d status=%v", waitCalls, status)
+			}
+		})
+	}
+}
+
 func TestLauncherHandoffDoesNotReconnect(t *testing.T) {
 	for _, marker := range []byte{executionprotocol.LocalGrant, 0} {
 		path := filepath.Join(t.TempDir(), "control.sock")
@@ -89,7 +176,7 @@ func TestLauncherHandoffDoesNotReconnect(t *testing.T) {
 				served <- acceptErr
 				return
 			}
-			defer connection.Close()
+			defer func() { _ = connection.Close() }()
 			_, writeErr := connection.Write([]byte{marker})
 			served <- writeErr
 		}()
@@ -138,7 +225,7 @@ func testLauncherPersistenceHandoff(t *testing.T, ack bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	t.Chdir(root)
 	t.Setenv("COYOTE_LAUNCHER_TEST_ENV", "kept")
 	observed := make(chan []domain.ExecutionEvidenceFact, 1)
@@ -149,7 +236,7 @@ func testLauncherPersistenceHandoff(t *testing.T, ack bool) {
 			serverErr <- acceptErr
 			return
 		}
-		defer connection.Close()
+		defer func() { _ = connection.Close() }()
 		if _, writeErr := connection.Write([]byte{executionprotocol.LocalGrant}); writeErr != nil {
 			serverErr <- writeErr
 			return

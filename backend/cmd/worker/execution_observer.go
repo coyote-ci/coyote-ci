@@ -19,6 +19,7 @@ import (
 )
 
 const evidenceTokenRoot = "/var/run/secrets/coyote/execution"
+const evidenceObserverDrain = 20 * time.Second
 
 func runExecutionEvidenceCommand(ctx context.Context, action string) error {
 	switch action {
@@ -100,6 +101,10 @@ func runExecutionObserver(ctx context.Context, path string, observer *executionO
 	if err = os.Chmod(path, 0666); err != nil {
 		return err
 	}
+	// Bound startup in case the launcher exits before connecting.
+	if err = listener.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		return err
+	}
 	connection, err := listener.AcceptUnix()
 	if err != nil {
 		return err
@@ -108,29 +113,50 @@ func runExecutionObserver(ctx context.Context, path string, observer *executionO
 	if err = listener.Close(); err != nil {
 		return err
 	}
-	stopConnection := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stopConnection()
-	return observer.serve(ctx, connection, uuid.NewString())
+	return observer.serve(ctx, connection, uuid.NewString(), evidenceObserverDrain)
 }
 
-func (observer *executionObserver) serve(ctx context.Context, connection net.Conn, requestID string) error {
+func (observer *executionObserver) serve(ctx context.Context, connection net.Conn, requestID string, drainLimit time.Duration) error {
 	handoff, cancelHandoff := context.WithTimeout(ctx, executionprotocol.DeliveryLimit)
 	defer cancelHandoff()
 	launch := executionprotocol.LaunchRequest{RequestID: requestID}
 	var launchCapability, observationCapability string
-	if err := observer.deliver(handoff, domain.WorkspaceHelperRoleEvidenceLaunch, &launchCapability, func(attempt context.Context, token string) error {
+	if err := observer.deliver(handoff, domain.WorkspaceHelperRoleEvidenceLaunch, false, &launchCapability, func(attempt context.Context, token string) error {
 		_, err := observer.client.Launch(attempt, token, launch)
 		return err
 	}); err != nil {
 		return fmt.Errorf("execution launch was not acknowledged: %w", err)
 	}
-	if err := observer.deliver(handoff, domain.WorkspaceHelperRoleEvidenceObserve, &observationCapability, nil); err != nil {
+	if err := observer.deliver(handoff, domain.WorkspaceHelperRoleEvidenceObserve, false, &observationCapability, nil); err != nil {
 		return fmt.Errorf("execution observation could not be authorized before handoff: %w", err)
 	}
-	cancelHandoff()
+	if err := handoff.Err(); err != nil {
+		return err
+	}
+	deadline, _ := handoff.Deadline()
+	if err := connection.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	if _, err := connection.Write([]byte{executionprotocol.LocalGrant}); err != nil {
 		return fmt.Errorf("execution grant committed but launcher handoff failed: %w", err)
 	}
+	cancelHandoff()
+	if err := connection.SetWriteDeadline(time.Time{}); err != nil {
+		return err
+	}
+	observations, cancelObservations := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelObservations()
+	stopDrain := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(drainLimit)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancelObservations()
+			_ = connection.Close()
+		case <-observations.Done():
+		}
+	})
+	defer stopDrain()
 	decoder := json.NewDecoder(io.LimitReader(connection, executionprotocol.MaxLocalFacts*executionprotocol.MaxPayload+1))
 	decoder.DisallowUnknownFields()
 	started, terminal, failed := false, false, false
@@ -154,12 +180,13 @@ func (observer *executionObserver) serve(ctx context.Context, connection net.Con
 			started = true
 		case started && !terminal && fact.IsCommandTerminal():
 			terminal = true
-		case fact.Kind == domain.EvidenceSupervisorFailed && ((!started && fact.Phase == domain.EvidenceBeforeCommand) || (terminal && fact.Phase == domain.EvidenceAfterCommand)):
+		case fact.Kind == domain.EvidenceSupervisorFailed && ((!started && fact.Phase == domain.EvidenceBeforeCommand) ||
+			(started && !terminal && fact.Phase == domain.EvidenceDuringCommand) || (terminal && fact.Phase == domain.EvidenceAfterCommand)):
 			failed = true
 		default:
 			return errors.New("unexpected launcher observation order")
 		}
-		if err = observer.deliver(ctx, domain.WorkspaceHelperRoleEvidenceObserve, &observationCapability, func(attempt context.Context, token string) error {
+		if err = observer.deliver(observations, domain.WorkspaceHelperRoleEvidenceObserve, true, &observationCapability, func(attempt context.Context, token string) error {
 			return observer.client.Observe(attempt, token, fact)
 		}); err != nil {
 			return fmt.Errorf("execution observation was not acknowledged: %w", err)
@@ -167,7 +194,7 @@ func (observer *executionObserver) serve(ctx context.Context, connection net.Con
 	}
 }
 
-func (observer *executionObserver) deliver(parent context.Context, role domain.WorkspaceHelperRole, capability *string, send func(context.Context, string) error) error {
+func (observer *executionObserver) deliver(parent context.Context, role domain.WorkspaceHelperRole, renewObservation bool, capability *string, send func(context.Context, string) error) error {
 	ctx, cancel := context.WithTimeout(parent, executionprotocol.DeliveryLimit)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
@@ -178,7 +205,7 @@ func (observer *executionObserver) deliver(parent context.Context, role domain.W
 				return readErr
 			}
 			var exchanged string
-			exchanged, err = observer.client.Exchange(ctx, projected, executionprotocol.ExchangeRequest{ExecutionJobID: observer.jobID, PodUID: observer.podUID, Role: role})
+			exchanged, err = observer.client.Exchange(ctx, projected, executionprotocol.ExchangeRequest{ExecutionJobID: observer.jobID, PodUID: observer.podUID, Role: role, RenewObservation: renewObservation})
 			if err == nil {
 				*capability = exchanged
 			}

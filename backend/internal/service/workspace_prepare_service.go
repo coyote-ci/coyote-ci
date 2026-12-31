@@ -75,6 +75,10 @@ func (s *WorkspacePrepareService) Open(ctx context.Context, capabilityToken stri
 	if _, err := s.capabilities.Authorize(ctx, capabilityToken, executionJobID, podUID, domain.WorkspaceHelperRolePrepare); err != nil {
 		return WorkspacePreparePayload{}, err
 	}
+	return s.openExecutionInput(ctx, executionJobID)
+}
+
+func (s *WorkspacePrepareService) openExecutionInput(ctx context.Context, executionJobID string) (WorkspacePreparePayload, error) {
 	job, err := s.executionJobs.GetJobByID(ctx, strings.TrimSpace(executionJobID))
 	if err != nil {
 		return WorkspacePreparePayload{}, err

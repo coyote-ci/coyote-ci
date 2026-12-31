@@ -24,6 +24,103 @@ func NewWorkspaceRevisionRepository(db *sql.DB) *WorkspaceRevisionRepository {
 	return &WorkspaceRevisionRepository{db: db}
 }
 
+func (r *WorkspaceRevisionRepository) BeginExecutionWorkspacePublication(ctx context.Context, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload, digest string) (domain.WorkspaceRevision, error) {
+	return r.executionWorkspacePublication(ctx, claim, workload, digest, true, nil)
+}
+
+func (r *WorkspaceRevisionRepository) ReadExecutionWorkspacePublication(ctx context.Context, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload, digest string) (domain.WorkspaceRevision, error) {
+	return r.executionWorkspacePublication(ctx, claim, workload, digest, false, nil)
+}
+
+func (r *WorkspaceRevisionRepository) PublishExecutionWorkspace(ctx context.Context, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload, digest string, publication domain.WorkspaceRevisionPublication) (domain.WorkspaceRevision, error) {
+	if err := publication.Validate(); err != nil {
+		return domain.WorkspaceRevision{}, err
+	}
+	return r.executionWorkspacePublication(ctx, claim, workload, digest, false, &publication)
+}
+
+func (r *WorkspaceRevisionRepository) executionWorkspacePublication(ctx context.Context, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload, digest string, begin bool, publication *domain.WorkspaceRevisionPublication) (domain.WorkspaceRevision, error) {
+	var published domain.WorkspaceRevision
+	jobs := NewExecutionJobRepository(r.db)
+	err := jobs.withExecutionEvidenceTx(ctx, claim, func(tx *sql.Tx, job domain.ExecutionJob, evidence *domain.ExecutionAttemptEvidence, now time.Time) error {
+		if verifyErr := verifyReadyExecutionOperation(ctx, tx, job, evidence, workload, domain.EvidenceWorkspacePublish, now); verifyErr != nil {
+			return verifyErr
+		}
+		fact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceWorkspacePublish, Outcome: domain.EvidenceSucceeded, InputDigest: digest, ObservedAt: now}
+		if publication != nil {
+			fact.OutputDigest = strings.TrimPrefix(publication.ContentDigest, "sha256:")
+			if publication.SizeBytes == nil || *publication.SizeBytes <= 0 || publication.ContentDigest != "sha256:"+fact.OutputDigest {
+				return repository.ErrExecutionEvidenceInvalid
+			}
+		}
+		if digest == "" || !fact.Valid() {
+			return repository.ErrExecutionEvidenceInvalid
+		}
+		receipt, recorded := evidence.Facts[fact.Key()]
+		id := domain.WorkspaceRevisionIDForExecutionJob(claim.JobID)
+		existing, readErr := scanWorkspaceRevision(tx.QueryRowContext(ctx, `SELECT `+workspaceRevisionColumns+` FROM workspace_revisions WHERE producing_execution_job_id=$1 FOR UPDATE`, claim.JobID))
+		if readErr == nil {
+			if existing.ID != id || existing.BuildID != job.BuildID || existing.NodeID != job.NodeID || existing.AttemptNumber != job.AttemptNumber || existing.Status == domain.WorkspaceRevisionStatusDeleted {
+				return repository.ErrWorkspaceRevisionConflict
+			}
+			if existing.Status == domain.WorkspaceRevisionStatusPublished {
+				if receipt.Outcome != domain.EvidenceSucceeded || receipt.InputDigest != digest || receipt.OutputDigest == "" || existing.ContentDigest == nil ||
+					*existing.ContentDigest != "sha256:"+receipt.OutputDigest || (publication != nil && fact.OutputDigest != receipt.OutputDigest) {
+					return repository.ErrWorkspaceRevisionConflict
+				}
+				published = existing
+				return nil
+			}
+		} else if !errors.Is(readErr, sql.ErrNoRows) {
+			return readErr
+		}
+		if recorded {
+			return repository.ErrWorkspaceRevisionConflict
+		}
+		admission := evidence.Facts[string(domain.EvidenceWorkspaceUploadAdmitted)]
+		if begin {
+			if evidence.Facts[string(domain.EvidenceRuntimeInterrupted)].Kind != "" || evidence.Facts[string(domain.EvidenceObservationLost)].Kind != "" {
+				return repository.ErrExecutionEvidenceInactive
+			}
+			if admission.Kind != "" {
+				return repository.ErrWorkspaceRevisionConflict
+			}
+			admission = domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceUploadAdmitted, InputDigest: digest, ClaimDigest: claim.ClaimDigest, ObservedAt: now}
+			if !admission.Valid() {
+				return repository.ErrExecutionEvidenceInvalid
+			}
+			return insertExecutionEvidenceFact(ctx, tx, claim.JobID, admission)
+		}
+		if publication == nil {
+			return repository.ErrWorkspaceRevisionNotFound
+		}
+		if admission.Kind != domain.EvidenceWorkspaceUploadAdmitted || admission.InputDigest != digest || admission.ClaimDigest != claim.ClaimDigest {
+			return repository.ErrExecutionEvidencePrerequisite
+		}
+		const upsert = `INSERT INTO workspace_revisions (id, producing_execution_job_id, build_id, node_id, attempt_number,
+			status, content_digest, storage_key, storage_provider, size_bytes, created_at, published_at)
+			VALUES ($1,$2,$3,$4,$5,'published',$6,$7,$8,$9,$10,$10)
+			ON CONFLICT (producing_execution_job_id) DO UPDATE SET status='published', content_digest=EXCLUDED.content_digest,
+			storage_key=EXCLUDED.storage_key, storage_provider=EXCLUDED.storage_provider, size_bytes=EXCLUDED.size_bytes,
+			published_at=EXCLUDED.published_at WHERE workspace_revisions.status='publishing' AND workspace_revisions.id=EXCLUDED.id
+			RETURNING ` + workspaceRevisionColumns
+		var writeErr error
+		published, writeErr = scanWorkspaceRevision(tx.QueryRowContext(ctx, upsert, id, claim.JobID, job.BuildID, job.NodeID, job.AttemptNumber,
+			publication.ContentDigest, publication.StorageKey, publication.StorageProvider, publication.SizeBytes, now))
+		if errors.Is(writeErr, sql.ErrNoRows) || isWorkspaceRevisionUniqueViolation(writeErr) {
+			return repository.ErrWorkspaceRevisionConflict
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		return insertExecutionEvidenceFact(ctx, tx, claim.JobID, fact)
+	})
+	if err != nil {
+		return domain.WorkspaceRevision{}, err
+	}
+	return published, nil
+}
+
 func (r *WorkspaceRevisionRepository) CreatePublishing(ctx context.Context, revision domain.WorkspaceRevision) (domain.WorkspaceRevision, error) {
 	if err := revision.ValidateForCreate(); err != nil {
 		return domain.WorkspaceRevision{}, err
@@ -84,6 +181,21 @@ func (r *WorkspaceRevisionRepository) MarkPublishedIfClaimed(ctx context.Context
 			_ = tx.Rollback()
 		}
 	}()
+	var jobID string
+	lockErr := tx.QueryRowContext(ctx, `SELECT j.id FROM build_jobs j JOIN workspace_revisions w ON w.producing_execution_job_id=j.id WHERE w.id=$1 FOR UPDATE OF j`, revisionID).Scan(&jobID)
+	if errors.Is(lockErr, sql.ErrNoRows) {
+		return domain.WorkspaceRevision{}, repository.ErrWorkspaceRevisionNotFound
+	}
+	if lockErr != nil {
+		return domain.WorkspaceRevision{}, lockErr
+	}
+	var trusted bool
+	if guardErr := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM execution_attempt_evidence WHERE execution_job_id=$1)`, jobID).Scan(&trusted); guardErr != nil {
+		return domain.WorkspaceRevision{}, guardErr
+	}
+	if trusted {
+		return domain.WorkspaceRevision{}, repository.ErrWorkloadDenied
+	}
 
 	revisionQuery := fmt.Sprintf("SELECT %s FROM workspace_revisions WHERE id = $1 FOR UPDATE", workspaceRevisionColumns)
 	revision, scanErr := scanWorkspaceRevision(tx.QueryRowContext(ctx, revisionQuery, revisionID))

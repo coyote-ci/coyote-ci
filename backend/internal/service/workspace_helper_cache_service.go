@@ -87,6 +87,10 @@ func (s *WorkspaceHelperCacheService) Restore(ctx context.Context, capabilityTok
 	if err != nil {
 		return WorkspaceHelperCachePayload{}, false, err
 	}
+	return s.openCacheArchive(ctx, build, preset, cacheKey)
+}
+
+func (s *WorkspaceHelperCacheService) openCacheArchive(ctx context.Context, build domain.Build, preset, cacheKey string) (WorkspaceHelperCachePayload, bool, error) {
 	started := time.Now()
 	metrics := cacheTransferMetrics{operation: "restore", preset: preset, cacheKey: cacheKey}
 	defer func() { logCacheTransferMetrics(metrics, time.Since(started)) }()
@@ -508,7 +512,32 @@ func (s *WorkspaceHelperCacheService) authorizeAndValidate(ctx context.Context, 
 	if _, err := s.capabilities.Authorize(ctx, token, strings.TrimSpace(executionJobID), strings.TrimSpace(podUID), role); err != nil {
 		return domain.Build{}, domain.BuildStep{}, err
 	}
-	job, err := s.executionJobs.GetJobByID(ctx, strings.TrimSpace(executionJobID))
+	if role == domain.WorkspaceHelperRoleCacheSave {
+		if guardErr := rejectLegacyPublication(ctx, s.executionJobs, strings.TrimSpace(executionJobID)); guardErr != nil {
+			return domain.Build{}, domain.BuildStep{}, guardErr
+		}
+	}
+	build, step, err := s.cacheExecutionStep(ctx, strings.TrimSpace(executionJobID))
+	if err != nil {
+		return domain.Build{}, domain.BuildStep{}, err
+	}
+	resolved, resolveErr := cachepkg.ResolvePreset(step.Cache.Preset, step.WorkingDir)
+	if resolveErr == nil && resolved.Name == strings.TrimSpace(preset) && validCacheKey(resolved.Name, cacheKey) {
+		return build, step, nil
+	}
+	components, componentErr := cachepkg.ResolvePresetComponents(step.Cache.Preset, step.WorkingDir)
+	if componentErr == nil {
+		for _, component := range components {
+			if component.Name == strings.TrimSpace(preset) && validCacheKey(component.Name, cacheKey) {
+				return build, step, nil
+			}
+		}
+	}
+	return domain.Build{}, domain.BuildStep{}, ErrWorkspaceHelperCacheInvalidInput
+}
+
+func (s *WorkspaceHelperCacheService) cacheExecutionStep(ctx context.Context, executionJobID string) (domain.Build, domain.BuildStep, error) {
+	job, err := s.executionJobs.GetJobByID(ctx, executionJobID)
 	if err != nil {
 		return domain.Build{}, domain.BuildStep{}, err
 	}
@@ -521,21 +550,8 @@ func (s *WorkspaceHelperCacheService) authorizeAndValidate(ctx context.Context, 
 		return domain.Build{}, domain.BuildStep{}, err
 	}
 	for _, step := range steps {
-		if step.ID != job.StepID || step.Cache == nil {
-			continue
-		}
-		resolved, resolveErr := cachepkg.ResolvePreset(step.Cache.Preset, step.WorkingDir)
-		if resolveErr == nil && resolved.Name == strings.TrimSpace(preset) && validCacheKey(resolved.Name, cacheKey) {
+		if step.ID == job.StepID && step.Cache != nil {
 			return build, step, nil
-		}
-		components, resolveErr := cachepkg.ResolvePresetComponents(step.Cache.Preset, step.WorkingDir)
-		if resolveErr != nil {
-			continue
-		}
-		for _, component := range components {
-			if component.Name == strings.TrimSpace(preset) && validCacheKey(component.Name, cacheKey) {
-				return build, step, nil
-			}
 		}
 	}
 	return domain.Build{}, domain.BuildStep{}, ErrWorkspaceHelperCacheInvalidInput

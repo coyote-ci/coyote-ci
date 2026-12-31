@@ -173,6 +173,88 @@ func TestAdmittedEvidenceRuntimeBinding(t *testing.T) {
 	}
 }
 
+func TestAdmittedEvidencePreparationAndPublicationDrain(t *testing.T) {
+	step := workersvc.WorkerRunnableStep{JobID: "job-1", ClaimToken: "claim", Command: "sh", Image: "golang:1.27.1", WorkingDir: "src", TimeoutSeconds: 30,
+		Cache: &domain.StepCacheConfig{Preset: "go", ComponentPolicies: map[string]domain.CachePolicy{"go-module": domain.CachePolicyPull}}}
+	config := EvidenceJobConfig{WorkerImage: "managed:version", ServiceAccount: "coyote-workspace-helper", HTTPSOrigin: "https://coyote.internal",
+		WorkspaceEnabled: true, CacheEnabled: true, CommandTimeoutEnabled: true, CAConfigMap: "evidence-trust"}
+	repo := &evidenceJobRepository{}
+	job, err := PrepareEvidenceJob(t.Context(), repo, "ci", step, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range []domain.ExecutionEvidenceOperation{domain.EvidenceTimeoutPrepare, domain.EvidenceWorkspacePrepare, domain.EvidenceWorkspacePublish,
+		domain.EvidenceCacheRestore.ForCacheComponent("go-module"), domain.EvidenceCacheRestore.ForCacheComponent("go-build"), domain.EvidenceCacheSave.ForCacheComponent("go-build")} {
+		if repo.descriptor.Operations[operation] == "" {
+			t.Fatalf("renderer did not freeze %s", operation)
+		}
+	}
+	job.UID = "job-uid"
+	pod := validHelperPod()
+	pod.Spec = *job.Spec.Template.Spec.DeepCopy()
+	pod.Annotations = job.Spec.Template.DeepCopy().Annotations
+	if err = validateEvidencePodLayout(pod, step.JobID, config); err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []struct {
+		name   string
+		mutate func(*corev1.Pod)
+	}{
+		{"working directory", func(pod *corev1.Pod) { pod.Spec.Containers[0].WorkingDir = "/workspace/other" }},
+		{"workspace helper swap", func(pod *corev1.Pod) {
+			pod.Spec.InitContainers[1], pod.Spec.InitContainers[2] = pod.Spec.InitContainers[2], pod.Spec.InitContainers[1]
+		}},
+		{"cache helper environment", func(pod *corev1.Pod) { pod.Spec.InitContainers[2].Env = nil }},
+		{"cache subpath", func(pod *corev1.Pod) { pod.Spec.Containers[0].VolumeMounts[3].SubPath = "other" }},
+		{"observer writes cache", func(pod *corev1.Pod) {
+			for index := range pod.Spec.Containers[1].VolumeMounts {
+				if pod.Spec.Containers[1].VolumeMounts[index].Name == "cache" {
+					pod.Spec.Containers[1].VolumeMounts[index].ReadOnly = false
+				}
+			}
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			drift := pod.DeepCopy()
+			scenario.mutate(drift)
+			if layoutErr := validateEvidencePodLayout(drift, step.JobID, config); !errors.Is(layoutErr, errIncompatibleEvidencePod) {
+				t.Fatalf("mutated layout accepted: %v", layoutErr)
+			}
+		})
+	}
+	client := &evidenceIdentityClient{fakeWorkloadIdentityClient: fakeWorkloadIdentityClient{pod: pod, review: validTokenReview()}, job: job}
+	base, err := NewWorkloadIdentityVerifierWithClient(client, config.ServiceAccount, "ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := EvidenceIdentityVerifier{Workloads: base, Config: config}
+	audience, audienceErr := workspaceHelperAudience(domain.WorkspaceHelperRoleEvidencePrepare)
+	if audienceErr != nil {
+		t.Fatal(audienceErr)
+	}
+	client.review.Status.Audiences = []string{audience}
+	identity, runtime, err := verifier.VerifyEvidence(t.Context(), "projected", step.JobID, "pod-1", domain.WorkspaceHelperRoleEvidencePrepare, false)
+	if err != nil || runtime.LauncherArgsDigest != repo.descriptor.LauncherArgsDigest || runtime.InstanceID != "" {
+		t.Fatalf("admitted init runtime was not bound to plan: %+v, %v", runtime, err)
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue}}
+	if _, startErr := verifier.CheckEvidencePreparation(t.Context(), identity, true, nil); !errors.Is(startErr, service.ErrResourceEvidenceUnavailable) {
+		t.Fatalf("disrupted Pod obtained preparation authority: %v", startErr)
+	}
+	pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "build", ContainerID: "containerd://original", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}}}
+	if _, startErr := verifier.CheckEvidencePostCommand(t.Context(), identity, true, nil); !errors.Is(startErr, ErrWorkloadIdentityUnauthorized) {
+		t.Fatalf("terminating Pod started a new publication: %v", startErr)
+	}
+	if drained, drainErr := verifier.CheckEvidencePostCommand(t.Context(), identity, false, nil); drainErr != nil || drained.InstanceID != "job-uid/pod-1/containerd://original" {
+		t.Fatalf("original runtime failed to drain: %+v, %v", drained, drainErr)
+	}
+	pod.Status.ContainerStatuses = nil
+	if _, drainErr := verifier.CheckEvidencePostCommand(t.Context(), identity, false, nil); !errors.Is(drainErr, service.ErrResourceEvidenceUnavailable) {
+		t.Fatalf("runtime without original container ID could drain: %v", drainErr)
+	}
+}
+
 func TestExecutionEvidenceLaunchAvailability(t *testing.T) {
 	for _, scenario := range []struct {
 		name string
@@ -228,7 +310,7 @@ func TestExecutionEvidenceLaunchAvailability(t *testing.T) {
 				t.Fatal(err)
 			}
 			pod.Spec.Containers[0].Args = append([]string{"90"}, originalArgs[1:]...)
-			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceObserve, false); !errors.Is(exchangeErr, repository.ErrWorkloadDenied) {
+			if _, exchangeErr := exchange(domain.WorkspaceHelperRoleEvidenceObserve, false); !errors.Is(exchangeErr, service.ErrEvidenceIsolation) {
 				t.Fatalf("admitted timeout rewrite authorized observer handoff after durable grant: %v", exchangeErr)
 			}
 			pod.Spec.Containers[0].Args = originalArgs

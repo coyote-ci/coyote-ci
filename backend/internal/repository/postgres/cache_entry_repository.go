@@ -135,6 +135,10 @@ func (r *CacheEntryRepository) MarkAccessed(ctx context.Context, id string, acce
 
 func (r *CacheEntryRepository) TryAcquirePublishClaim(ctx context.Context, jobID, preset, cacheKey, claimant string, now time.Time, lease time.Duration) (domain.CachePublishClaim, bool, error) {
 	claim := domain.CachePublishClaim{JobID: strings.TrimSpace(jobID), Preset: strings.TrimSpace(strings.ToLower(preset)), CacheKey: strings.TrimSpace(cacheKey), ClaimToken: uuid.NewString(), ClaimedBy: strings.TrimSpace(claimant), ClaimedAt: now.UTC(), ExpiresAt: now.UTC().Add(lease)}
+	return acquireCachePublishClaim(ctx, r.db, claim)
+}
+
+func acquireCachePublishClaim(ctx context.Context, queryer cacheEntryQueryer, claim domain.CachePublishClaim) (domain.CachePublishClaim, bool, error) {
 	const query = `
 		INSERT INTO cache_publish_claims (job_id, preset, cache_key, claim_token, claimed_by, claimed_at, claim_expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -145,7 +149,7 @@ func (r *CacheEntryRepository) TryAcquirePublishClaim(ctx context.Context, jobID
 		RETURNING claim_token, (xmax <> 0) AS reclaimed`
 	var token string
 	var reclaimed bool
-	err := r.db.QueryRowContext(ctx, query, claim.JobID, claim.Preset, claim.CacheKey, claim.ClaimToken, claim.ClaimedBy, claim.ClaimedAt, claim.ExpiresAt).Scan(&token, &reclaimed)
+	err := queryer.QueryRowContext(ctx, query, claim.JobID, claim.Preset, claim.CacheKey, claim.ClaimToken, claim.ClaimedBy, claim.ClaimedAt, claim.ExpiresAt).Scan(&token, &reclaimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return claim, false, nil
 	}

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -160,5 +161,267 @@ func TestExecutionEvidenceAuthorityIsScopedAndReauthorizes(t *testing.T) {
 	}
 	if _, expiredErr := authority.GrantLaunch(t.Context(), launch, request); !errors.Is(expiredErr, ErrWorkspaceHelperUnauthorized) || errors.Is(expiredErr, ErrEvidenceCapabilityExpired) {
 		t.Fatalf("expired launch capability did not fail permanently: %v", expiredErr)
+	}
+}
+
+type executionTransferIdentity struct {
+	*evidenceAuthorityIdentity
+	draining bool
+	gone     bool
+}
+
+func (identity *executionTransferIdentity) VerifyEvidence(ctx context.Context, token, _, _ string, role domain.WorkspaceHelperRole, renew bool) (VerifiedWorkloadIdentity, VerifiedEvidenceRuntime, error) {
+	if token != "projected" {
+		return VerifiedWorkloadIdentity{}, VerifiedEvidenceRuntime{}, ErrWorkspaceHelperUnauthorized
+	}
+	check := identity.CheckEvidencePostCommand
+	if role.EvidenceOperation().BeforeLaunch() {
+		check = identity.CheckEvidencePreparation
+	}
+	runtime, err := check(ctx, identity.identity, !renew, nil)
+	return identity.identity, runtime, err
+}
+
+func (identity *executionTransferIdentity) CheckEvidencePreparation(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (VerifiedEvidenceRuntime, error) {
+	return VerifiedEvidenceRuntime{LauncherArgsDigest: identity.argsDigest}, identity.err
+}
+
+func (identity *executionTransferIdentity) CheckEvidencePostCommand(_ context.Context, _ VerifiedWorkloadIdentity, starting bool, _ *domain.ExecutionResources) (VerifiedEvidenceRuntime, error) {
+	if identity.gone || (starting && identity.draining) {
+		return VerifiedEvidenceRuntime{}, ErrResourceEvidenceUnavailable
+	}
+	return VerifiedEvidenceRuntime{InstanceID: identity.runtime, LauncherArgsDigest: identity.argsDigest}, identity.err
+}
+
+type executionTransferRepository struct {
+	*evidenceAuthorityRepository
+	repository.WorkspaceRevisionRepository
+	repository.CacheEntryRepository
+	preparation domain.ExecutionEvidenceOperation
+	beginErr    error
+	workspace   domain.WorkspaceRevision
+	cache       *domain.ExecutionEvidenceFact
+	cacheInput  repository.CacheEntryUpsertInput
+	cacheClaims repository.ExecutionCachePublication
+}
+
+func (repo *executionTransferRepository) BeginExecutionPreparation(_ context.Context, _ repository.ExecutionEvidenceClaim, _ repository.ExecutionEvidenceWorkload, operation domain.ExecutionEvidenceOperation) error {
+	repo.preparation = operation
+	return repo.beginErr
+}
+
+func (repo *executionTransferRepository) BeginExecutionWorkspacePublication(context.Context, repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, string) (domain.WorkspaceRevision, error) {
+	return repo.workspace, repo.beginErr
+}
+
+func (repo *executionTransferRepository) ReadExecutionWorkspacePublication(context.Context, repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, string) (domain.WorkspaceRevision, error) {
+	if repo.workspace.ID == "" {
+		return domain.WorkspaceRevision{}, repository.ErrWorkspaceRevisionNotFound
+	}
+	return repo.workspace, nil
+}
+
+func (repo *executionTransferRepository) PublishExecutionWorkspace(_ context.Context, claim repository.ExecutionEvidenceClaim, _ repository.ExecutionEvidenceWorkload, _ string, input domain.WorkspaceRevisionPublication) (domain.WorkspaceRevision, error) {
+	repo.workspace = domain.WorkspaceRevision{ID: domain.WorkspaceRevisionIDForExecutionJob(claim.JobID), Status: domain.WorkspaceRevisionStatusPublished, ContentDigest: &input.ContentDigest}
+	return repo.workspace, repo.writeErr
+}
+
+func (repo *executionTransferRepository) BeginExecutionCachePublication(_ context.Context, _ repository.ExecutionEvidenceClaim, _ repository.ExecutionEvidenceWorkload, input repository.ExecutionCachePublication, _ time.Duration) (*domain.ExecutionEvidenceFact, error) {
+	repo.cacheClaims = input
+	return repo.cache, repo.beginErr
+}
+
+func (repo *executionTransferRepository) ReadExecutionCachePublication(context.Context, repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, repository.ExecutionCachePublication) (domain.ExecutionEvidenceFact, error) {
+	if repo.cache == nil {
+		return domain.ExecutionEvidenceFact{}, repository.ErrCacheEntryNotFound
+	}
+	return *repo.cache, nil
+}
+
+func (repo *executionTransferRepository) CompleteExecutionCachePublication(_ context.Context, _ repository.ExecutionEvidenceClaim, _ repository.ExecutionEvidenceWorkload, publication repository.ExecutionCachePublication, input repository.CacheEntryUpsertInput, unchanged bool) (domain.ExecutionEvidenceFact, error) {
+	repo.cacheInput = input
+	fact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceCacheSave, Outcome: domain.EvidenceSucceeded, ObservedAt: time.Now().UTC(),
+		Component: publication.CacheClaim.Preset, CacheKey: publication.CacheClaim.CacheKey, CacheClaimDigest: domain.ExecutionJobClaimDigest(publication.CacheClaim.ClaimToken), InputDigest: publication.UploadDigest}
+	if unchanged {
+		fact.Outcome, fact.SkipReason = domain.EvidenceSkipped, domain.EvidenceCacheUnchanged
+	}
+	repo.cache = &fact
+	return fact, repo.writeErr
+}
+
+func newExecutionTransferFixture(t *testing.T) (*ExecutionEvidenceService, *executionTransferIdentity, *executionTransferRepository, domain.ExecutionJob) {
+	t.Helper()
+	now := time.Now().UTC()
+	job := activeWorkspaceHelperJob(now)
+	job.ID = uuid.NewString()
+	identity := &executionTransferIdentity{evidenceAuthorityIdentity: &evidenceAuthorityIdentity{identity: verifiedWorkspaceHelperIdentity("pod-1", *job.ClaimToken),
+		runtime: "original-runtime", argsDigest: domain.ExecutionLauncherArgsDigest([]string{"0", "sh"})}}
+	identity.identity.ExecutionJobID = job.ID
+	repo := &executionTransferRepository{evidenceAuthorityRepository: &evidenceAuthorityRepository{evidence: domain.ExecutionAttemptEvidence{
+		Descriptor: domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes, LauncherArgsDigest: identity.argsDigest,
+			Operations: map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{
+				domain.EvidenceWorkspacePrepare: domain.EvidenceRequired, domain.EvidenceWorkspacePublish: domain.EvidenceConditional, domain.EvidenceTimeoutPrepare: domain.EvidenceRequired,
+				domain.EvidenceCacheRestore.ForCacheComponent("node"): domain.EvidenceConditional, domain.EvidenceCacheSave.ForCacheComponent("node"): domain.EvidenceAdvisory,
+			}}, Facts: make(map[string]domain.ExecutionEvidenceFact)}}}
+	caps := &WorkspaceHelperCapabilityService{executionJobs: &workspaceHelperExecutionJobs{job: job}, signingKey: []byte(strings.Repeat("z", 32)), now: func() time.Time { return now }}
+	authority, err := NewExecutionEvidenceService(caps, identity, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return authority, identity, repo, job
+}
+
+func TestExecutionEvidenceWorkspaceTransferAuthorization(t *testing.T) {
+	ctx := t.Context()
+	authority, identity, repo, job := newExecutionTransferFixture(t)
+	job.ResolvedSpecJSON = `{"version":1,"workspace_input":{"mode":"source"}}`
+	prepare := newWorkspacePrepareServiceForTest(t, job)
+	publish := newWorkspacePublishServiceHarness(t)
+	publish.service.revisions = repo
+	service, err := NewExecutionWorkspaceService(authority, prepare.service, publish.service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareToken, err := authority.Exchange(ctx, "projected", job.ID, "pod-1", domain.WorkspaceHelperRoleEvidencePrepare, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rejectErr := service.OpenPreparation(ctx, "legacy"); !errors.Is(rejectErr, ErrWorkspaceHelperUnauthorized) {
+		t.Fatalf("legacy token authorized preparation: %v", rejectErr)
+	}
+	repo.beginErr = repository.ErrExecutionEvidenceConflict
+	if _, blockedErr := service.OpenPreparation(ctx, prepareToken); !errors.Is(blockedErr, repo.beginErr) || prepare.sources.calls != 0 {
+		t.Fatalf("blocked preparation opened source: %v", blockedErr)
+	}
+	repo.beginErr = nil
+	prepared, err := service.OpenPreparation(ctx, prepareToken)
+	if err != nil || repo.preparation != domain.EvidenceWorkspacePrepare || prepare.sources.calls != 1 {
+		t.Fatalf("preparation not admitted: %v", err)
+	}
+	_ = prepared.Archive.Close()
+	now := time.Now().UTC()
+	prepareFact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceWorkspacePrepare, Outcome: domain.EvidenceSucceeded, ObservedAt: now, InputDigest: strings.Repeat("a", 64)}
+	if reportErr := authority.ReportOperation(ctx, prepareToken, prepareFact); reportErr != nil || repo.report.Fact != prepareFact {
+		t.Fatalf("preparation receipt not delivered: %v", reportErr)
+	}
+	if _, wrongRole := service.Publish(ctx, prepareToken, prepareFact.InputDigest, nil); !errors.Is(wrongRole, ErrWorkspaceHelperUnauthorized) {
+		t.Fatalf("prepare credentials allowed upload: %v", wrongRole)
+	}
+	repo.evidence.Launch = &domain.ExecutionLaunchGrant{RuntimeInstanceID: identity.runtime}
+	code := 0
+	repo.evidence.Facts[string(domain.EvidenceCommandExited)] = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &code, ObservedAt: now}
+	role := domain.WorkspaceHelperRoleEvidencePublish
+	if _, earlyErr := authority.Exchange(ctx, "projected", job.ID, "pod-1", role, false); !errors.Is(earlyErr, repository.ErrExecutionEvidencePrerequisite) {
+		t.Fatalf("terminal-only runtime started upload: %v", earlyErr)
+	}
+	repo.evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)] = domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: now}
+	token, err := authority.Exchange(ctx, "projected", job.ID, "pod-1", role, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := workspacePublishArchiveForTest(t, "output")
+	digest := domain.ExecutionJobClaimDigest(string(archive))
+	if _, missingErr := service.ReadPublication(ctx, token, digest); !errors.Is(missingErr, repository.ErrWorkspaceRevisionNotFound) {
+		t.Fatalf("missing receipt: %v", missingErr)
+	}
+	if _, digestErr := service.Publish(ctx, token, strings.Repeat("b", 64), bytes.NewReader(archive)); !errors.Is(digestErr, ErrWorkspacePublishInvalidArchive) || publish.store.calls != 0 {
+		t.Fatalf("wrong digest reached storage: %v", digestErr)
+	}
+	publish.store.afterPublish = func() { identity.draining = true }
+	first, err := service.Publish(ctx, token, digest, bytes.NewReader(archive))
+	if err != nil || first.ID != domain.WorkspaceRevisionIDForExecutionJob(job.ID) || publish.store.calls != 1 {
+		t.Fatalf("admitted upload did not drain: %+v, %v", first, err)
+	}
+	if _, startErr := service.Publish(ctx, token, digest, bytes.NewReader(archive)); !errors.Is(startErr, ErrResourceEvidenceUnavailable) {
+		t.Fatalf("draining runtime started a new upload: %v", startErr)
+	}
+	recovered, err := service.ReadPublication(ctx, token, digest)
+	if err != nil || recovered.ID != first.ID || publish.store.calls != 1 {
+		t.Fatalf("draining receipt changed publication: %+v, %v", recovered, err)
+	}
+	identity.gone = true
+	if _, goneErr := service.ReadPublication(ctx, token, digest); !errors.Is(goneErr, ErrResourceEvidenceUnavailable) {
+		t.Fatalf("disappeared runtime retained authority: %v", goneErr)
+	}
+}
+
+func TestExecutionEvidenceCacheTransferAuthorization(t *testing.T) {
+	ctx := t.Context()
+	authority, identity, repo, job := newExecutionTransferFixture(t)
+	cache := newWorkspaceHelperCacheServiceTestHarnessForPreset(t, "node")
+	job.BuildID, job.StepID = cache.build.ID, cache.step.ID
+	cache.service.executionJobs = &workspaceHelperCacheExecutionJobFake{job: job}
+	repo.CacheEntryRepository, cache.service.entries = cache.entries, repo
+	service, err := NewExecutionCacheService(authority, cache.service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	component := "node"
+	restore, err := authority.Exchange(ctx, "projected", job.ID, "pod-1", domain.WorkspaceHelperRoleEvidenceCacheRestore, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, invalidErr := service.Restore(ctx, restore, component, "foreign:key"); !errors.Is(invalidErr, repository.ErrExecutionEvidenceInvalid) {
+		t.Fatalf("foreign cache key allowed: %v", invalidErr)
+	}
+	if _, _, unknownErr := service.Restore(ctx, restore, "unknown", cache.cacheKey); !errors.Is(unknownErr, repository.ErrExecutionEvidenceInvalid) {
+		t.Fatalf("foreign component accepted: %v", unknownErr)
+	}
+	if _, found, openErr := service.Restore(ctx, restore, component, cache.cacheKey); openErr != nil || found || repo.preparation != domain.EvidenceCacheRestore.ForCacheComponent(component) {
+		t.Fatalf("restore did not produce an admitted miss: found=%t err=%v", found, openErr)
+	}
+	now := time.Now().UTC()
+	fact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceCacheRestore, Component: component,
+		Outcome: domain.EvidenceSkipped, SkipReason: domain.EvidenceCacheMiss, CacheKey: cache.cacheKey, InputDigest: strings.Repeat("a", 64), ObservedAt: now}
+	if reportErr := service.ReportOperation(ctx, restore, fact); reportErr != nil || repo.report.Fact != fact {
+		t.Fatalf("miss was not recorded: %v", reportErr)
+	}
+	invalid := fact
+	invalid.InputDigest = ""
+	if reportErr := service.ReportOperation(ctx, restore, invalid); !errors.Is(reportErr, repository.ErrExecutionEvidenceInvalid) {
+		t.Fatalf("incomplete preparation receipt accepted: %v", reportErr)
+	}
+	repo.evidence.Launch = &domain.ExecutionLaunchGrant{RuntimeInstanceID: identity.runtime}
+	code := 0
+	repo.evidence.Facts[string(domain.EvidenceCommandExited)] = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &code, ObservedAt: now}
+	repo.evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)] = domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: now}
+	token, err := authority.Exchange(ctx, "projected", job.ID, "pod-1", domain.WorkspaceHelperRoleEvidenceCacheSave, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := workspacePublishArchiveForTest(t, "cache contents")
+	digest := domain.ExecutionJobClaimDigest(string(archive))
+	request := repository.ExecutionCachePublication{CacheClaim: domain.CachePublishClaim{JobID: "untrusted-job", Preset: component, CacheKey: cache.cacheKey, ClaimToken: uuid.NewString()}, UploadDigest: digest}
+	if _, rejectErr := service.Publish(ctx, restore, request, int64(len(archive)), bytes.NewReader(archive)); !errors.Is(rejectErr, ErrWorkspaceHelperUnauthorized) {
+		t.Fatalf("restore credentials allowed save: %v", rejectErr)
+	}
+	if _, missingErr := service.ReadPublication(ctx, token, request); !errors.Is(missingErr, repository.ErrCacheEntryNotFound) {
+		t.Fatalf("missing cache receipt: %v", missingErr)
+	}
+	first, err := service.Publish(ctx, token, request, int64(len(archive)), bytes.NewReader(archive))
+	if err != nil || first.Outcome != domain.EvidenceSucceeded || repo.cacheClaims.CacheClaim.JobID != cacheJobID(cache.build) || cache.store.archivePromoteCalls != 1 {
+		t.Fatalf("cache was not saved under its trusted namespace: %+v, %v", first, err)
+	}
+	if repeated, duplicateErr := service.Publish(ctx, token, request, int64(len(archive)), bytes.NewReader(nil)); duplicateErr != nil || repeated != first || cache.store.archivePromoteCalls != 1 {
+		t.Fatalf("repeat uploaded again: %+v, %v", repeated, duplicateErr)
+	}
+	repo.cache = nil
+	entry := repo.cacheInput
+	entry.JobID, entry.Preset, entry.CacheKey = cacheJobID(cache.build), component, cache.cacheKey
+	entry.CreatedByBuildID, entry.CreatedByStepID = cache.build.ID, cache.step.ID
+	if _, upsertErr := cache.entries.Upsert(ctx, entry); upsertErr != nil {
+		t.Fatal(upsertErr)
+	}
+	request.CacheClaim.ClaimToken = uuid.NewString()
+	if _, invalidErr := service.Publish(ctx, token, request, int64(len(archive)), bytes.NewReader(make([]byte, len(archive)))); !errors.Is(invalidErr, ErrWorkspaceHelperCacheInvalidInput) || repo.cache != nil {
+		t.Fatalf("unchanged receipt skipped archive verification: %v", invalidErr)
+	}
+	unchanged, err := service.Publish(ctx, token, request, int64(len(archive)), bytes.NewReader(archive))
+	if err != nil || unchanged.SkipReason != domain.EvidenceCacheUnchanged || cache.store.archivePromoteCalls != 1 {
+		t.Fatalf("unchanged archive unexpectedly uploaded: %+v, %v", unchanged, err)
+	}
+	identity.draining = true
+	if recovered, readErr := service.ReadPublication(ctx, token, request); readErr != nil || recovered != unchanged {
+		t.Fatalf("read-only recovery changed result: %+v, %v", recovered, readErr)
 	}
 }

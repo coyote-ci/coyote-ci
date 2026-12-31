@@ -56,7 +56,15 @@ func TestSupervisedCommandFacts(t *testing.T) {
 			if status != scenario.status || (err != nil) != (scenario.kind == domain.EvidenceSupervisorFailed) {
 				t.Fatalf("status=%d error=%v facts=%+v", status, err, facts)
 			}
-			fact := facts[len(facts)-1]
+			if scenario.kind != domain.EvidenceSupervisorFailed && (len(facts) != 3 || facts[2].Kind != domain.EvidenceWorkspaceQuiesced ||
+				!facts[2].Valid() || facts[2].ObservedAt.Before(facts[1].ObservedAt)) {
+				t.Fatalf("expected terminal result followed by readiness: %+v", facts)
+			}
+			terminalIndex := 0
+			if scenario.kind != domain.EvidenceSupervisorFailed {
+				terminalIndex = 1
+			}
+			fact := facts[terminalIndex]
 			if fact.Kind != scenario.kind || fact.Signal != scenario.signal || !fact.Valid() {
 				t.Fatalf("wrong terminal observation: %+v", fact)
 			}
@@ -64,7 +72,7 @@ func TestSupervisedCommandFacts(t *testing.T) {
 				if len(facts) != 1 || fact.Phase != domain.EvidenceBeforeCommand {
 					t.Fatalf("invalid pre-start evidence: %+v", facts)
 				}
-			} else if len(facts) != 2 || facts[0].Kind != domain.EvidenceCommandStarted || fact.ObservedAt.Before(facts[0].ObservedAt) {
+			} else if facts[0].Kind != domain.EvidenceCommandStarted || fact.ObservedAt.Before(facts[0].ObservedAt) {
 				t.Fatalf("expected ordered start and terminal evidence: %+v", facts)
 			}
 			if _, waitErr := unix.Wait4(-1, nil, unix.WNOHANG, nil); !errors.Is(waitErr, unix.ECHILD) {
@@ -271,7 +279,7 @@ func testLauncherPersistenceHandoff(t *testing.T, ack bool) {
 		t.Fatal(err)
 	}
 	facts := <-observed
-	if len(facts) != 2 || facts[0].Kind != domain.EvidenceCommandStarted || facts[1].Kind != domain.EvidenceCommandExited || facts[1].ExitCode == nil || *facts[1].ExitCode != 19 {
+	if len(facts) != 3 || facts[0].Kind != domain.EvidenceCommandStarted || facts[1].Kind != domain.EvidenceCommandExited || facts[1].ExitCode == nil || *facts[1].ExitCode != 19 || facts[2].Kind != domain.EvidenceWorkspaceQuiesced {
 		t.Fatalf("unexpected observations: %+v", facts)
 	}
 }

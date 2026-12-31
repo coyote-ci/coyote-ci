@@ -20,6 +20,14 @@ type ExecutionEvidenceIdentityVerifier interface {
 	CheckEvidence(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (VerifiedEvidenceRuntime, error)
 }
 
+type executionPreparationVerifier interface {
+	CheckEvidencePreparation(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (VerifiedEvidenceRuntime, error)
+}
+
+type executionPostCommandVerifier interface {
+	CheckEvidencePostCommand(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (VerifiedEvidenceRuntime, error)
+}
+
 type VerifiedEvidenceRuntime struct {
 	InstanceID         string
 	LauncherArgsDigest string
@@ -39,14 +47,16 @@ func NewExecutionEvidenceService(capabilities *WorkspaceHelperCapabilityService,
 }
 
 func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken, jobID, podUID string, role domain.WorkspaceHelperRole, renewObservation bool) (string, error) {
-	if (role != domain.WorkspaceHelperRoleEvidenceLaunch && role != domain.WorkspaceHelperRoleEvidenceObserve) || uuid.Validate(jobID) != nil || podUID == "" {
+	operation := role.EvidenceOperation()
+	preparing := operation.BeforeLaunch()
+	if (operation == "" && role != domain.WorkspaceHelperRoleEvidenceLaunch && role != domain.WorkspaceHelperRoleEvidenceObserve) || uuid.Validate(jobID) != nil || podUID == "" {
 		return "", ErrWorkspaceHelperUnauthorized
 	}
 	identity, runtime, err := s.identities.VerifyEvidence(ctx, projectedToken, jobID, podUID, role, renewObservation)
 	if err != nil {
 		return "", err
 	}
-	if identity.ExecutionJobID != jobID || identity.PodUID != podUID || identity.JobUID == "" || identity.Namespace == "" || runtime.InstanceID == "" {
+	if identity.ExecutionJobID != jobID || identity.PodUID != podUID || identity.JobUID == "" || identity.Namespace == "" || (!preparing && runtime.InstanceID == "") {
 		return "", ErrWorkspaceHelperUnauthorized
 	}
 	evidence, err := s.repository.ReadEvidence(ctx, jobID)
@@ -54,8 +64,17 @@ func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken,
 		return "", err
 	}
 	if evidence.Descriptor.Backend != domain.EvidenceBackendKubernetes || evidence.Descriptor.ProtocolVersion != 1 ||
-		(evidence.Launch != nil && evidence.Launch.RuntimeInstanceID != runtime.InstanceID) || (role == domain.WorkspaceHelperRoleEvidenceObserve && evidence.Launch == nil) {
+		(!preparing && evidence.Launch != nil && evidence.Launch.RuntimeInstanceID != runtime.InstanceID) || (!preparing && role != domain.WorkspaceHelperRoleEvidenceLaunch && evidence.Launch == nil) ||
+		(operation != "" && !evidence.Descriptor.HasOperation(operation)) || (preparing && evidence.Launch != nil && !renewObservation) {
 		return "", ErrWorkspaceHelperUnauthorized
+	}
+	if operation != "" && !preparing && !renewObservation {
+		if evidence.Facts[string(domain.EvidenceRuntimeInterrupted)].Kind != "" || evidence.Facts[string(domain.EvidenceObservationLost)].Kind != "" {
+			return "", repository.ErrExecutionEvidenceInactive
+		}
+		if !evidence.CommandTerminal().CommandSucceeded() || evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)].Kind != domain.EvidenceWorkspaceQuiesced {
+			return "", repository.ErrExecutionEvidencePrerequisite
+		}
 	}
 	if evidence.Descriptor.LauncherArgsDigest == "" || evidence.Descriptor.LauncherArgsDigest != runtime.LauncherArgsDigest {
 		return "", repository.ErrWorkloadDenied
@@ -66,7 +85,17 @@ func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken,
 	}
 	digest := domain.ExecutionJobClaimDigest(*job.ClaimToken)
 	if evidence.Launch == nil && identity.ClaimDigest != digest {
-		return "", repository.ErrWorkloadDenied
+		verifier, ok := s.repository.(interface {
+			VerifyWorkload(context.Context, string, repository.WorkloadBinding, string) (string, error)
+		})
+		if !ok {
+			return "", repository.ErrWorkloadDenied
+		}
+		binding := repository.WorkloadBinding{Namespace: identity.Namespace, JobUID: identity.JobUID, PodUID: identity.PodUID}
+		verified, verifyErr := verifier.VerifyWorkload(ctx, jobID, binding, identity.ClaimDigest)
+		if verifyErr != nil || verified != digest {
+			return "", errors.Join(repository.ErrWorkloadDenied, verifyErr)
+		}
 	}
 	return s.capabilities.signCapabilityClaims(workspaceHelperCapabilityClaims{
 		Version: workspaceHelperCapabilityVersion, Issuer: executionEvidenceIssuer, Role: role, ExpiresAt: s.capabilities.now().Add(workspaceHelperCapabilityLifetime).Unix(),
@@ -84,7 +113,7 @@ func (s *ExecutionEvidenceService) GrantLaunch(ctx context.Context, token, reque
 }
 
 func (s *ExecutionEvidenceService) ReportObservation(ctx context.Context, token string, fact domain.ExecutionEvidenceFact) error {
-	if !fact.Valid() || (!fact.IsCommandTerminal() && fact.Kind != domain.EvidenceCommandStarted && fact.Kind != domain.EvidenceSupervisorFailed) {
+	if !fact.Valid() || (!fact.IsCommandTerminal() && fact.Kind != domain.EvidenceCommandStarted && fact.Kind != domain.EvidenceWorkspaceQuiesced && fact.Kind != domain.EvidenceSupervisorFailed) {
 		return repository.ErrExecutionEvidenceInvalid
 	}
 	claim, workload, err := s.authorize(ctx, token, domain.WorkspaceHelperRoleEvidenceObserve)
@@ -94,13 +123,46 @@ func (s *ExecutionEvidenceService) ReportObservation(ctx context.Context, token 
 	return s.repository.RecordEvidence(ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver, Fact: fact})
 }
 
+func (s *ExecutionEvidenceService) ReportOperation(ctx context.Context, token string, fact domain.ExecutionEvidenceFact) error {
+	if !fact.Valid() || fact.Kind != domain.EvidenceOperationReceipt {
+		return repository.ErrExecutionEvidenceInvalid
+	}
+	var role domain.WorkspaceHelperRole
+	switch fact.Operation {
+	case domain.EvidenceTimeoutPrepare, domain.EvidenceWorkspacePrepare:
+		if fact.Outcome == domain.EvidenceSucceeded && fact.InputDigest == "" {
+			return repository.ErrExecutionEvidenceInvalid
+		}
+		role = domain.WorkspaceHelperRoleEvidenceTimeout
+		if fact.Operation == domain.EvidenceWorkspacePrepare {
+			role = domain.WorkspaceHelperRoleEvidencePrepare
+		}
+	case domain.EvidenceWorkspacePublish:
+		if fact.SkipReason != domain.EvidenceCommandFailed {
+			return repository.ErrExecutionEvidenceInvalid
+		}
+		role = domain.WorkspaceHelperRoleEvidencePublish
+	default:
+		return repository.ErrExecutionEvidenceInvalid
+	}
+	claim, workload, err := s.authorize(ctx, token, role)
+	if err != nil {
+		return err
+	}
+	return s.repository.RecordEvidence(ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.ExecutionEvidenceProducer(fact.Operation), Fact: fact})
+}
+
 func (s *ExecutionEvidenceService) authorize(ctx context.Context, token string, role domain.WorkspaceHelperRole) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, error) {
+	return s.authorizeEvidence(ctx, token, role, role == domain.WorkspaceHelperRoleEvidenceLaunch)
+}
+
+func (s *ExecutionEvidenceService) authorizeEvidence(ctx context.Context, token string, role domain.WorkspaceHelperRole, starting bool) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, error) {
 	claims, err := s.capabilities.readCapabilityClaims(token)
 	if err != nil || claims.Role != role || claims.Issuer != executionEvidenceIssuer || claims.Version != workspaceHelperCapabilityVersion {
 		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, ErrWorkspaceHelperUnauthorized
 	}
 	if !time.Unix(claims.ExpiresAt, 0).After(s.capabilities.now()) {
-		if role != domain.WorkspaceHelperRoleEvidenceObserve {
+		if role != domain.WorkspaceHelperRoleEvidenceObserve && role.EvidenceOperation() == "" {
 			return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, ErrWorkspaceHelperUnauthorized
 		}
 		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, errors.Join(ErrWorkspaceHelperUnauthorized, ErrEvidenceCapabilityExpired)
@@ -117,7 +179,22 @@ func (s *ExecutionEvidenceService) authorize(ctx context.Context, token string, 
 		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, err
 	}
 	identity := VerifiedWorkloadIdentity{Namespace: claims.Namespace, JobUID: claims.JobUID, PodUID: claims.PodUID, PodName: claims.PodName, ExecutionJobID: claims.ExecutionJobID, ClaimDigest: claims.LaunchDigest}
-	runtime, err := s.identities.CheckEvidence(ctx, identity, role == domain.WorkspaceHelperRoleEvidenceLaunch, resources)
+	var runtime VerifiedEvidenceRuntime
+	if role.EvidenceOperation().BeforeLaunch() {
+		verifier, ok := s.identities.(executionPreparationVerifier)
+		if !ok {
+			return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, ErrWorkspaceHelperUnauthorized
+		}
+		runtime, err = verifier.CheckEvidencePreparation(ctx, identity, starting, resources)
+	} else if role.EvidenceOperation() != "" {
+		verifier, ok := s.identities.(executionPostCommandVerifier)
+		if !ok {
+			return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, ErrWorkspaceHelperUnauthorized
+		}
+		runtime, err = verifier.CheckEvidencePostCommand(ctx, identity, starting, resources)
+	} else {
+		runtime, err = s.identities.CheckEvidence(ctx, identity, starting, resources)
+	}
 	if err != nil {
 		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, err
 	}

@@ -134,6 +134,28 @@ func TestExecutionAttemptEvidencePrepareAndGrant_Postgres(t *testing.T) {
 	requireEvidenceError(t, readEvidenceError(repo, fixture, claim.JobID), repository.ErrExecutionEvidenceNotFound)
 }
 
+func TestExecutionAttemptEvidencePreparationFences_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 1)
+	repo := NewExecutionJobRepository(fixture.db)
+	claim, workload := evidenceAuthority(fixture)
+	descriptor := evidenceDescriptor(workload)
+	descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{domain.EvidenceWorkspacePrepare: domain.EvidenceRequired}
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
+	preparation := workload
+	preparation.RuntimeInstanceID = ""
+	wrong := preparation
+	wrong.LauncherArgsDigest = domain.ExecutionLauncherArgsDigest([]string{"90", "sh"})
+	requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, wrong, domain.EvidenceWorkspacePrepare), repository.ErrWorkloadDenied)
+	requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, preparation, domain.EvidenceWorkspacePrepare), nil)
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Producer: repository.EvidenceController,
+		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceObservationLost, ObservedAt: time.Now().UTC()}}), nil)
+	requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, preparation, domain.EvidenceWorkspacePrepare), repository.ErrExecutionEvidenceConflict)
+	evidence := readEvidence(t, repo, fixture, claim.JobID)
+	if evidence.Launch != nil || len(evidence.Facts) != 1 || evidence.Facts[string(domain.EvidenceObservationLost)].Kind != domain.EvidenceObservationLost {
+		t.Fatalf("denied preparation changed attempt evidence: %+v", evidence)
+	}
+}
+
 func TestExecutionAttemptEvidenceLeaseAndRotation_Postgres(t *testing.T) {
 	fixture := newBuildCompletionFixture(t, 1)
 	repo := NewExecutionJobRepository(fixture.db)
@@ -240,7 +262,11 @@ func TestExecutionAttemptEvidenceReceipts_Postgres(t *testing.T) {
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, publish), repository.ErrExecutionEvidencePrerequisite)
 	fixture.exec(t, `INSERT INTO workspace_revisions (id,producing_execution_job_id,build_id,node_id,attempt_number,status,content_digest,storage_key,storage_provider,size_bytes,created_at,published_at)
 		VALUES ($1,$2,$3,'node-0',1,'published','digest','workspace-key','filesystem',1,now(),now())`, uuid.NewString(), claim.JobID, fixture.buildID)
-	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, publish), nil)
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, publish), repository.ErrExecutionEvidencePrerequisite)
+	ready := exit
+	ready.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: base}
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, ready), nil)
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, publish), repository.ErrExecutionEvidenceInvalid)
 	receipt := publish
 	receipt.Producer = repository.ExecutionEvidenceProducer(domain.EvidenceArtifactCollect)
 	receipt.Fact.Operation, receipt.Fact.Outcome = domain.EvidenceArtifactCollect, domain.EvidenceNoOutputs
@@ -353,12 +379,315 @@ func TestExecutionAttemptEvidenceInvalidAndFailedCommand_Postgres(t *testing.T) 
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), nil)
 	report.Producer = repository.ExecutionEvidenceProducer(domain.EvidenceArtifactCollect)
 	report.Fact.Operation, report.Fact.SkipReason = domain.EvidenceArtifactCollect, domain.EvidenceNotDue
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), repository.ErrExecutionEvidencePrerequisite)
+	ready := repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver,
+		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: now}}
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, ready), nil)
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), nil)
 	report.Fact.Outcome, report.Fact.SkipReason = domain.EvidenceFailed, ""
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), repository.ErrExecutionEvidenceConflict)
-	if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 4 || *evidence.Facts[string(domain.EvidenceCommandExited)].ExitCode != 17 {
+	if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 5 || *evidence.Facts[string(domain.EvidenceCommandExited)].ExitCode != 17 {
 		t.Fatalf("operation reports rewrote command outcome: %+v", evidence)
 	}
+}
+
+func TestExecutionAttemptEvidenceWorkspacePublication_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 1)
+	jobs := NewExecutionJobRepository(fixture.db)
+	revisions := NewWorkspaceRevisionRepository(fixture.db)
+	claim, workload := evidenceAuthority(fixture)
+	descriptor := evidenceDescriptor(workload)
+	descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{domain.EvidenceWorkspacePublish: domain.EvidenceConditional}
+	requireEvidenceError(t, jobs.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
+	_, err := jobs.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
+	requireEvidenceError(t, err, nil)
+	now := time.Now().UTC()
+	code := 0
+	exit := repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver,
+		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ObservedAt: now, ExitCode: &code}}
+	requireEvidenceError(t, jobs.RecordEvidence(fixture.ctx, exit), nil)
+	size := int64(1)
+	uploadDigest := strings.Repeat("b", 64)
+	publication := domain.WorkspaceRevisionPublication{ContentDigest: "sha256:" + strings.Repeat("a", 64), StorageKey: "workspace.tar.gz", StorageProvider: domain.StorageProviderFilesystem, SizeBytes: &size}
+	_, err = revisions.PublishExecutionWorkspace(fixture.ctx, claim, workload, uploadDigest, publication)
+	requireEvidenceError(t, err, repository.ErrExecutionEvidencePrerequisite)
+	revisionID := domain.WorkspaceRevisionIDForExecutionJob(claim.JobID)
+	_, err = revisions.CreatePublishing(fixture.ctx, domain.WorkspaceRevision{ID: revisionID, BuildID: fixture.buildID, ProducingExecutionJobID: claim.JobID, NodeID: "node-0", AttemptNumber: 1, Status: domain.WorkspaceRevisionStatusPublishing, CreatedAt: now})
+	requireEvidenceError(t, err, nil)
+	_, err = revisions.MarkPublishedIfClaimed(fixture.ctx, revisionID, fixture.tokens[0], publication, now)
+	requireEvidenceError(t, err, repository.ErrWorkloadDenied)
+	ready := exit
+	ready.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: now}
+	requireEvidenceError(t, jobs.RecordEvidence(fixture.ctx, ready), nil)
+	_, err = revisions.ReadExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, err, repository.ErrWorkspaceRevisionNotFound)
+	_, err = revisions.PublishExecutionWorkspace(fixture.ctx, claim, workload, uploadDigest, publication)
+	requireEvidenceError(t, err, repository.ErrExecutionEvidencePrerequisite)
+	_, err = revisions.BeginExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, err, nil)
+	_, err = revisions.BeginExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, err, repository.ErrWorkspaceRevisionConflict)
+	_, err = revisions.PublishExecutionWorkspace(fixture.ctx, claim, workload, strings.Repeat("c", 64), publication)
+	requireEvidenceError(t, err, repository.ErrExecutionEvidencePrerequisite)
+	requireEvidenceError(t, jobs.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Producer: repository.EvidenceController,
+		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceObservationLost, ObservedAt: now}}), nil)
+	_, err = revisions.BeginExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, err, repository.ErrExecutionEvidenceInactive)
+	published, publishErr := revisions.PublishExecutionWorkspace(fixture.ctx, claim, workload, uploadDigest, publication)
+	requireEvidenceError(t, publishErr, nil)
+	replay, replayErr := revisions.ReadExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, replayErr, nil)
+	if replay.ID != revisionID || replay.PublishedAt == nil || !replay.PublishedAt.Equal(*published.PublishedAt) {
+		t.Fatalf("recovery changed the publication: %+v", replay)
+	}
+	_, err = revisions.ReadExecutionWorkspacePublication(fixture.ctx, claim, workload, strings.Repeat("c", 64))
+	requireEvidenceError(t, err, repository.ErrWorkspaceRevisionConflict)
+	newToken := uuid.NewString()
+	fixture.exec(t, `UPDATE build_jobs SET claim_token=$2 WHERE id=$1`, claim.JobID, newToken)
+	_, err = revisions.PublishExecutionWorkspace(fixture.ctx, claim, workload, uploadDigest, publication)
+	requireEvidenceError(t, err, repository.ErrExecutionLaunchStaleClaim)
+	_, err = revisions.ReadExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, err, repository.ErrExecutionLaunchStaleClaim)
+	claim.ClaimDigest = domain.ExecutionJobClaimDigest(newToken)
+	rotated, readErr := revisions.ReadExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, readErr, nil)
+	if rotated.ID != replay.ID || rotated.PublishedAt == nil || !rotated.PublishedAt.Equal(*replay.PublishedAt) || rotated.ContentDigest == nil || *rotated.ContentDigest != publication.ContentDigest {
+		t.Fatalf("rotation changed the receipt: %+v", rotated)
+	}
+	workload.RuntimeInstanceID = "containerd://replacement"
+	_, err = revisions.ReadExecutionWorkspacePublication(fixture.ctx, claim, workload, uploadDigest)
+	requireEvidenceError(t, err, repository.ErrWorkloadDenied)
+}
+
+func TestExecutionAttemptEvidenceCachePublication_Postgres(t *testing.T) {
+	for _, disposition := range []string{"saved", "drained", "busy", "replaced", "expired", "unchanged"} {
+		t.Run(disposition, func(t *testing.T) {
+			fixture := newBuildCompletionFixture(t, 1)
+			jobs, entries := NewExecutionJobRepository(fixture.db), NewCacheEntryRepository(fixture.db)
+			claim, workload := evidenceAuthority(fixture)
+			publication, ready := preparePublicationFixture(t, fixture, jobs, claim, workload)
+			ctx := fixture.ctx
+			cacheClaim := publication.CacheClaim
+			input := repository.CacheEntryUpsertInput{JobID: cacheClaim.JobID, Preset: cacheClaim.Preset, CacheKey: cacheClaim.CacheKey,
+				ObjectKey: "original.tar.gz", StorageProvider: domain.StorageProviderFilesystem, SizeBytes: 1, ContentDigest: "sha256:" + publication.UploadDigest,
+				Checksum: publication.UploadDigest, Compression: "tar.gz", Status: domain.CacheEntryStatusReady, CreatedByBuildID: fixture.buildID}
+			requireEvidenceError(t, fixture.db.QueryRowContext(ctx, `SELECT step_id FROM build_jobs WHERE id=$1`, claim.JobID).Scan(&input.CreatedByStepID), nil)
+			begin := func(request repository.ExecutionCachePublication) (*domain.ExecutionEvidenceFact, error) {
+				return entries.BeginExecutionCachePublication(ctx, claim, workload, request, time.Hour)
+			}
+			_, beginErr := begin(publication)
+			requireEvidenceError(t, beginErr, repository.ErrExecutionEvidencePrerequisite)
+			requireEvidenceError(t, jobs.RecordEvidence(ctx, ready), nil)
+			_, completeErr := entries.CompleteExecutionCachePublication(ctx, claim, workload, publication, input, false)
+			requireEvidenceError(t, completeErr, repository.ErrExecutionEvidencePrerequisite)
+			wrong := publication
+			wrong.CacheClaim.CacheKey = "node:" + strings.Repeat("c", 64)
+			_, beginErr = begin(wrong)
+			requireEvidenceError(t, beginErr, repository.ErrExecutionEvidencePrerequisite)
+			acquireOther := func() {
+				t.Helper()
+				_, acquired, acquireErr := entries.TryAcquirePublishClaim(ctx, cacheClaim.JobID, cacheClaim.Preset, cacheClaim.CacheKey, "other", time.Now().UTC(), time.Hour)
+				requireEvidenceError(t, acquireErr, nil)
+				if !acquired {
+					t.Fatal("other publisher could not acquire claim")
+				}
+			}
+			if disposition == "busy" {
+				acquireOther()
+			}
+			result, beginErr := begin(publication)
+			requireEvidenceError(t, beginErr, nil)
+			var receipt domain.ExecutionEvidenceFact
+			if disposition == "busy" {
+				if result == nil {
+					t.Fatal("contention did not return a receipt")
+				}
+				receipt = *result
+			} else {
+				if result != nil {
+					t.Fatalf("admission returned a final receipt: %+v", result)
+				}
+				_, readErr := entries.ReadExecutionCachePublication(ctx, claim, workload, publication)
+				requireEvidenceError(t, readErr, repository.ErrCacheEntryNotFound)
+				wrong = publication
+				wrong.CacheClaim.ClaimToken = uuid.NewString()
+				_, beginErr = begin(wrong)
+				requireEvidenceError(t, beginErr, repository.ErrExecutionEvidenceConflict)
+				wrong = publication
+				wrong.UploadDigest = strings.Repeat("d", 64)
+				_, completeErr = entries.CompleteExecutionCachePublication(ctx, claim, workload, wrong, input, false)
+				requireEvidenceError(t, completeErr, repository.ErrExecutionEvidenceConflict)
+				if disposition == "replaced" || disposition == "expired" {
+					fixture.exec(t, `UPDATE cache_publish_claims SET claim_expires_at=clock_timestamp() WHERE job_id=$1`, cacheClaim.JobID)
+					if disposition == "replaced" {
+						acquireOther()
+					}
+				}
+				if disposition == "unchanged" {
+					_, completeErr = entries.CompleteExecutionCachePublication(ctx, claim, workload, publication, input, true)
+					requireEvidenceError(t, completeErr, repository.ErrExecutionEvidenceConflict)
+					_, upsertErr := entries.Upsert(ctx, input)
+					requireEvidenceError(t, upsertErr, nil)
+				}
+				if disposition == "drained" {
+					requireEvidenceError(t, jobs.RecordEvidence(ctx, repository.ExecutionEvidenceReport{Claim: claim, Producer: repository.EvidenceController,
+						Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceObservationLost, ObservedAt: ready.Fact.ObservedAt}}), nil)
+					_, beginErr = begin(publication)
+					requireEvidenceError(t, beginErr, repository.ErrExecutionEvidenceInactive)
+					_, readErr = entries.ReadExecutionCachePublication(ctx, claim, workload, publication)
+					requireEvidenceError(t, readErr, repository.ErrCacheEntryNotFound)
+				}
+				receipt, completeErr = entries.CompleteExecutionCachePublication(ctx, claim, workload, publication, input, disposition == "unchanged")
+				if disposition == "expired" {
+					requireEvidenceError(t, completeErr, repository.ErrCachePublishClaimStale)
+					_, readErr = entries.ReadExecutionCachePublication(ctx, claim, workload, publication)
+					requireEvidenceError(t, readErr, repository.ErrCacheEntryNotFound)
+					return
+				}
+				requireEvidenceError(t, completeErr, nil)
+			}
+			wantOutcome, wantReason := domain.EvidenceSucceeded, domain.ExecutionEvidenceSkipReason("")
+			switch disposition {
+			case "busy", "replaced":
+				wantOutcome, wantReason = domain.EvidenceSkipped, domain.EvidenceCacheContended
+			case "unchanged":
+				wantOutcome, wantReason = domain.EvidenceSkipped, domain.EvidenceCacheUnchanged
+			}
+			if receipt.Outcome != wantOutcome || receipt.SkipReason != wantReason {
+				t.Fatalf("wrong disposition: %+v", receipt)
+			}
+			_, exists, getErr := entries.FindReadyByKey(ctx, input.JobID, input.Preset, input.CacheKey)
+			requireEvidenceError(t, getErr, nil)
+			if exists != (disposition == "saved" || disposition == "drained" || disposition == "unchanged") {
+				t.Fatalf("publication mutated entry unexpectedly: exists=%t", exists)
+			}
+			input.ObjectKey, input.ContentDigest = "replacement.tar.gz", "sha256:"+strings.Repeat("e", 64)
+			_, upsertErr := entries.Upsert(ctx, input)
+			requireEvidenceError(t, upsertErr, nil)
+			prior, readErr := entries.ReadExecutionCachePublication(ctx, claim, workload, publication)
+			requireEvidenceError(t, readErr, nil)
+			if !prior.ObservedAt.Equal(receipt.ObservedAt) || prior.InputDigest != receipt.InputDigest || prior.CacheClaimDigest != receipt.CacheClaimDigest || prior.Outcome != receipt.Outcome || prior.SkipReason != receipt.SkipReason {
+				t.Fatalf("entry replacement changed receipt: got %+v, want %+v", prior, receipt)
+			}
+			wrong = publication
+			wrong.CacheClaim.ClaimToken = uuid.NewString()
+			_, readErr = entries.ReadExecutionCachePublication(ctx, claim, workload, wrong)
+			requireEvidenceError(t, readErr, repository.ErrExecutionEvidenceConflict)
+			if disposition == "drained" {
+				newToken := uuid.NewString()
+				fixture.exec(t, `UPDATE build_jobs SET claim_token=$2 WHERE id=$1`, claim.JobID, newToken)
+				_, readErr = entries.ReadExecutionCachePublication(ctx, claim, workload, publication)
+				requireEvidenceError(t, readErr, repository.ErrExecutionLaunchStaleClaim)
+				claim.ClaimDigest = domain.ExecutionJobClaimDigest(newToken)
+				rotated, recoverErr := entries.ReadExecutionCachePublication(ctx, claim, workload, publication)
+				requireEvidenceError(t, recoverErr, nil)
+				if rotated != prior {
+					t.Fatalf("rotation changed the cache receipt: got %+v, want %+v", rotated, prior)
+				}
+				workload.RuntimeInstanceID = "containerd://replacement"
+				_, readErr = entries.ReadExecutionCachePublication(ctx, claim, workload, publication)
+				requireEvidenceError(t, readErr, repository.ErrWorkloadDenied)
+			}
+		})
+	}
+}
+
+func TestExecutionAttemptEvidencePublicationFences_Postgres(t *testing.T) {
+	for _, transition := range []string{"cancel", "terminal", "rotate"} {
+		t.Run(transition, func(t *testing.T) {
+			fixture := newBuildCompletionFixture(t, 1)
+			jobs := NewExecutionJobRepository(fixture.db)
+			revisions, entries := NewWorkspaceRevisionRepository(fixture.db), NewCacheEntryRepository(fixture.db)
+			claim, workload := evidenceAuthority(fixture)
+			cache, ready := preparePublicationFixture(t, fixture, jobs, claim, workload)
+			ctx := fixture.ctx
+			requireEvidenceError(t, jobs.RecordEvidence(ctx, ready), nil)
+			digest := strings.Repeat("a", 64)
+			_, beginErr := revisions.BeginExecutionWorkspacePublication(ctx, claim, workload, digest)
+			requireEvidenceError(t, beginErr, nil)
+			_, beginErr = entries.BeginExecutionCachePublication(ctx, claim, workload, cache, time.Hour)
+			requireEvidenceError(t, beginErr, nil)
+			gate, blocker := fixture.lockBuild(t)
+			var transitionResult chan error
+			want := repository.ErrExecutionEvidenceInactive
+			if transition == "rotate" {
+				_, rotateErr := gate.ExecContext(ctx, `UPDATE build_jobs SET claim_token=$2 WHERE id=$1`, claim.JobID, uuid.NewString())
+				requireEvidenceError(t, rotateErr, nil)
+				want = repository.ErrExecutionLaunchStaleClaim
+			} else {
+				transitionResult = make(chan error, 1)
+				go func() {
+					if transition == "cancel" {
+						_, _, cancelErr := NewBuildRepository(fixture.db).CancelBuild(ctx, fixture.buildID, "test cancellation", ready.Fact.ObservedAt)
+						transitionResult <- cancelErr
+						return
+					}
+					transitionResult <- fixture.complete(0, domain.BuildStepStatusSuccess, true, fixture.tokens[0]).err
+				}()
+				fixture.waitBuildWaiters(t, blocker, 1)
+			}
+			result := make(chan error, 2)
+			go func() {
+				size := int64(1)
+				_, publishErr := revisions.PublishExecutionWorkspace(ctx, claim, workload, digest, domain.WorkspaceRevisionPublication{
+					ContentDigest: "sha256:" + digest, StorageKey: "workspace.tar.gz", StorageProvider: domain.StorageProviderFilesystem, SizeBytes: &size})
+				result <- publishErr
+			}()
+			go func() {
+				_, completeErr := entries.CompleteExecutionCachePublication(ctx, claim, workload, cache, repository.CacheEntryUpsertInput{}, false)
+				result <- completeErr
+			}()
+			waiters := 2
+			if transitionResult != nil {
+				waiters++
+			}
+			fixture.waitBuildWaiters(t, blocker, waiters)
+			requireEvidenceError(t, gate.Commit(), nil)
+			if transitionResult != nil {
+				requireEvidenceError(t, <-transitionResult, nil)
+			}
+			requireEvidenceError(t, <-result, want)
+			requireEvidenceError(t, <-result, want)
+			_, revisionErr := revisions.GetByProducingExecutionJob(ctx, claim.JobID)
+			requireEvidenceError(t, revisionErr, repository.ErrWorkspaceRevisionNotFound)
+			_, exists, cacheErr := entries.FindReadyByKey(ctx, cache.CacheClaim.JobID, cache.CacheClaim.Preset, cache.CacheClaim.CacheKey)
+			requireEvidenceError(t, cacheErr, nil)
+			if exists {
+				t.Fatal("fenced publication wrote a ready cache entry")
+			}
+			for _, fact := range readEvidence(t, jobs, fixture, claim.JobID).Facts {
+				if fact.Operation == domain.EvidenceWorkspacePublish || fact.Operation == domain.EvidenceCacheSave {
+					t.Fatalf("fenced publication wrote a receipt: %+v", fact)
+				}
+			}
+		})
+	}
+}
+
+func preparePublicationFixture(t *testing.T, fixture *buildCompletionFixture, jobs *ExecutionJobRepository, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload) (repository.ExecutionCachePublication, repository.ExecutionEvidenceReport) {
+	t.Helper()
+	descriptor := evidenceDescriptor(workload)
+	cache := repository.ExecutionCachePublication{CacheClaim: domain.CachePublishClaim{JobID: claim.JobID, Preset: "node", CacheKey: "node:" + strings.Repeat("a", 64), ClaimToken: uuid.NewString()}, UploadDigest: strings.Repeat("b", 64)}
+	descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{
+		domain.EvidenceWorkspacePublish:                       domain.EvidenceConditional,
+		domain.EvidenceCacheRestore.ForCacheComponent("node"): domain.EvidenceConditional,
+		domain.EvidenceCacheSave.ForCacheComponent("node"):    domain.EvidenceAdvisory,
+	}
+	requireEvidenceError(t, jobs.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
+	prelaunch := workload
+	prelaunch.RuntimeInstanceID = ""
+	now := time.Now().UTC()
+	requireEvidenceError(t, jobs.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: prelaunch, Producer: repository.ExecutionEvidenceProducer(domain.EvidenceCacheRestore),
+		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceCacheRestore, Component: "node", CacheKey: cache.CacheClaim.CacheKey,
+			InputDigest: strings.Repeat("a", 64), Outcome: domain.EvidenceSkipped, SkipReason: domain.EvidenceCacheMiss, ObservedAt: now}}), nil)
+	_, grantErr := jobs.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
+	requireEvidenceError(t, grantErr, nil)
+	code := 0
+	report := repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver,
+		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ObservedAt: now, ExitCode: &code}}
+	requireEvidenceError(t, jobs.RecordEvidence(fixture.ctx, report), nil)
+	report.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: now}
+	return cache, report
 }
 
 func TestExecutionAttemptEvidenceCommitRollback_Postgres(t *testing.T) {

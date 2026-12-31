@@ -15,6 +15,14 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
+const lockWorkspacePublisher = "SELECT j.id FROM build_jobs j JOIN workspace_revisions.*FOR UPDATE OF j"
+
+func expectLegacyWorkspacePublisher(mock sqlmock.Sqlmock) {
+	mock.ExpectBegin()
+	mock.ExpectQuery(lockWorkspacePublisher).WithArgs("revision-1").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("job-1"))
+	mock.ExpectQuery("SELECT EXISTS .*execution_attempt_evidence").WithArgs("job-1").WillReturnRows(sqlmock.NewRows([]string{"trusted"}).AddRow(false))
+}
+
 func TestWorkspaceRevisionRepositoryMarkPublishedIfClaimed(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -26,7 +34,7 @@ func TestWorkspaceRevisionRepositoryMarkPublishedIfClaimed(t *testing.T) {
 	publishing := workspaceRevisionMockRow("revision-1", "job-1", "build-1", "compile", 1, "publishing", nil, nil, nil, now, nil, nil)
 	publishedAt := now.Add(time.Minute)
 	published := workspaceRevisionMockRow("revision-1", "job-1", "build-1", "compile", 1, "published", "sha256:one", "revisions/revision-1", nil, now, publishedAt, nil)
-	mock.ExpectBegin()
+	expectLegacyWorkspacePublisher(mock)
 	mock.ExpectQuery("SELECT id, producing_execution_job_id.*FOR UPDATE").WithArgs("revision-1").WillReturnRows(workspaceRevisionMockRows(publishing))
 	mock.ExpectQuery("SELECT status = 'running' AND claim_token = \\$2.*FROM build_jobs").WithArgs("job-1", "claim-active").WillReturnRows(sqlmock.NewRows([]string{"owned"}).AddRow(true))
 	mock.ExpectQuery("UPDATE workspace_revisions.*status = 'published'").WithArgs("revision-1", "sha256:one", "revisions/revision-1", domain.StorageProviderFilesystem, nil, publishedAt).WillReturnRows(workspaceRevisionMockRows(published))
@@ -51,7 +59,7 @@ func TestWorkspaceRevisionRepositoryMarkPublishedIfClaimedRejectsStaleClaim(t *t
 
 	now := time.Now().UTC()
 	publishing := workspaceRevisionMockRow("revision-1", "job-1", "build-1", "compile", 1, "publishing", nil, nil, nil, now, nil, nil)
-	mock.ExpectBegin()
+	expectLegacyWorkspacePublisher(mock)
 	mock.ExpectQuery("SELECT id, producing_execution_job_id.*FOR UPDATE").WithArgs("revision-1").WillReturnRows(workspaceRevisionMockRows(publishing))
 	mock.ExpectQuery("SELECT status = 'running' AND claim_token = \\$2.*FROM build_jobs").WithArgs("job-1", "claim-stale").WillReturnRows(sqlmock.NewRows([]string{"owned"}).AddRow(false))
 	mock.ExpectRollback()
@@ -109,7 +117,7 @@ func TestWorkspaceRevisionRepositoryPublicationIsIdempotentAndDeletionIsTerminal
 	published := workspaceRevisionMockRow("revision-1", "job-1", "build-1", "compile", 1, "published", "sha256:one", "revisions/revision-1", nil, now, now, nil)
 	deletedAt := now.Add(time.Minute)
 	deleted := workspaceRevisionMockRow("revision-1", "job-1", "build-1", "compile", 1, "deleted", "sha256:one", "revisions/revision-1", nil, now, now, deletedAt)
-	mock.ExpectBegin()
+	expectLegacyWorkspacePublisher(mock)
 	mock.ExpectQuery("SELECT id, producing_execution_job_id.*FOR UPDATE").WithArgs("revision-1").WillReturnRows(workspaceRevisionMockRows(published))
 	mock.ExpectCommit()
 	mock.ExpectQuery("UPDATE workspace_revisions.*status = 'deleted'").WithArgs("revision-1", deletedAt).WillReturnRows(workspaceRevisionMockRows(deleted))
@@ -166,7 +174,7 @@ func TestWorkspaceRevisionRepositoryRejectsConflictingPublishedMetadata(t *testi
 
 	now := time.Now().UTC()
 	published := workspaceRevisionMockRow("revision-1", "job-1", "build-1", "compile", 1, "published", "sha256:one", "revisions/revision-1", nil, now, now, nil)
-	mock.ExpectBegin()
+	expectLegacyWorkspacePublisher(mock)
 	mock.ExpectQuery("SELECT id, producing_execution_job_id.*FOR UPDATE").WithArgs("revision-1").WillReturnRows(workspaceRevisionMockRows(published))
 	mock.ExpectRollback()
 
@@ -202,7 +210,7 @@ func TestWorkspaceRevisionRepositoryRejectsExpiredLease(t *testing.T) {
 
 	now := time.Now().UTC()
 	publishing := workspaceRevisionMockRow("revision-1", "job-1", "build-1", "compile", 1, "publishing", nil, nil, nil, now, nil, nil)
-	mock.ExpectBegin()
+	expectLegacyWorkspacePublisher(mock)
 	mock.ExpectQuery("SELECT id, producing_execution_job_id.*FOR UPDATE").WithArgs("revision-1").WillReturnRows(workspaceRevisionMockRows(publishing))
 	mock.ExpectQuery("claim_expires_at > NOW\\(\\)").WithArgs("job-1", "claim-expired").WillReturnRows(sqlmock.NewRows([]string{"owned"}).AddRow(false))
 	mock.ExpectRollback()
@@ -275,7 +283,7 @@ func TestWorkspaceRevisionRepositoryMapsNotFoundResults(t *testing.T) {
 	mock.ExpectQuery("SELECT id, producing_execution_job_id.*producing_execution_job_id = \\$1").WithArgs("missing-job").WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("SELECT wr.id, wr.producing_execution_job_id.*status = 'published'").WithArgs("build-1", "compile").WillReturnError(sql.ErrNoRows)
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT id, producing_execution_job_id.*FOR UPDATE").WithArgs("missing-revision").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(lockWorkspacePublisher).WithArgs("missing-revision").WillReturnError(sql.ErrNoRows)
 	mock.ExpectRollback()
 
 	repo := NewWorkspaceRevisionRepository(db)

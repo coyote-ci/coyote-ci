@@ -78,6 +78,9 @@ func (s *WorkspacePublishService) Publish(ctx context.Context, capabilityToken s
 	if authorizeErr != nil {
 		return domain.WorkspaceRevision{}, authorizeErr
 	}
+	if guardErr := rejectLegacyPublication(ctx, s.executionJobs, strings.TrimSpace(executionJobID)); guardErr != nil {
+		return domain.WorkspaceRevision{}, guardErr
+	}
 	job, jobErr := s.executionJobs.GetJobByID(ctx, strings.TrimSpace(executionJobID))
 	if jobErr != nil {
 		return domain.WorkspaceRevision{}, jobErr
@@ -94,14 +97,33 @@ func (s *WorkspacePublishService) Publish(ctx context.Context, capabilityToken s
 	if createErr != nil {
 		return domain.WorkspaceRevision{}, fmt.Errorf("creating workspace revision: %w", createErr)
 	}
+	return s.publishArchive(ctx, job.ID, workspacePublishObjectID(revisionID, capability.ClaimDigest), "", archive, func() error {
+		if capability.PodName == "" {
+			return nil
+		}
+		_, verifyErr := s.capabilities.Authorize(ctx, capabilityToken, executionJobID, podUID, domain.WorkspaceHelperRolePublish)
+		return verifyErr
+	}, func(durablePublication domain.WorkspaceRevisionPublication) (domain.WorkspaceRevision, error) {
+		published, markErr := s.revisions.MarkPublishedIfClaimed(ctx, revisionID, claimToken, durablePublication, time.Now().UTC())
+		if errors.Is(markErr, repository.ErrWorkspaceRevisionStaleClaim) {
+			return domain.WorkspaceRevision{}, errors.Join(markErr, repository.ErrWorkloadLeaseTransition)
+		}
+		return published, markErr
+	})
+}
+
+func (s *WorkspacePublishService) publishArchive(ctx context.Context, jobID, objectID, expectedDigest string, archive io.Reader, verify func() error, finish func(domain.WorkspaceRevisionPublication) (domain.WorkspaceRevision, error)) (domain.WorkspaceRevision, error) {
 	archivePath, digest, observedBytes, spoolErr := spoolWorkspacePublishArchive(ctx, archive, s.maxUploadBytes)
 	if spoolErr != nil {
 		if errors.Is(spoolErr, ErrWorkspacePublishArchiveTooLarge) {
-			log.Printf("WARN workspace publish rejected for size execution_job_id=%s observed_upload_bytes=%d max_upload_bytes=%d", job.ID, observedBytes, s.maxUploadBytes)
+			log.Printf("WARN workspace publish rejected for size execution_job_id=%s observed_upload_bytes=%d max_upload_bytes=%d", jobID, observedBytes, s.maxUploadBytes)
 		}
 		return domain.WorkspaceRevision{}, spoolErr
 	}
 	defer func() { _ = os.Remove(archivePath) }()
+	if expectedDigest != "" && digest != "sha256:"+expectedDigest {
+		return domain.WorkspaceRevision{}, ErrWorkspacePublishInvalidArchive
+	}
 	stagingRoot, stagingErr := os.MkdirTemp("", "coyote-workspace-publish-*")
 	if stagingErr != nil {
 		return domain.WorkspaceRevision{}, stagingErr
@@ -118,20 +140,20 @@ func (s *WorkspacePublishService) Publish(ctx context.Context, capabilityToken s
 	if restoreErr != nil {
 		var sizeLimitErr *workspace.WorkspaceRevisionSizeLimitError
 		if errors.As(restoreErr, &sizeLimitErr) {
-			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=expanded_size_limit observed_uncompressed_bytes=%d max_uncompressed_bytes=%d", job.ID, sizeLimitErr.ObservedBytes, sizeLimitErr.MaxBytes)
+			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=expanded_size_limit observed_uncompressed_bytes=%d max_uncompressed_bytes=%d", jobID, sizeLimitErr.ObservedBytes, sizeLimitErr.MaxBytes)
 			return domain.WorkspaceRevision{}, ErrWorkspacePublishExpandedSizeLimit
 		}
 		var entryLimitErr *workspace.WorkspaceRevisionEntryLimitError
 		if errors.As(restoreErr, &entryLimitErr) {
-			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=entry_limit observed_entries=%d max_archive_entries=%d", job.ID, entryLimitErr.ObservedEntries, entryLimitErr.MaxEntries)
+			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=entry_limit observed_entries=%d max_archive_entries=%d", jobID, entryLimitErr.ObservedEntries, entryLimitErr.MaxEntries)
 			return domain.WorkspaceRevision{}, ErrWorkspacePublishEntryLimit
 		}
 		if errors.Is(restoreErr, workspace.ErrWorkspaceRevisionTooLarge) {
-			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=expanded_size_limit max_uncompressed_bytes=%d", job.ID, s.maxUncompressedBytes)
+			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=expanded_size_limit max_uncompressed_bytes=%d", jobID, s.maxUncompressedBytes)
 			return domain.WorkspaceRevision{}, ErrWorkspacePublishExpandedSizeLimit
 		}
 		if errors.Is(restoreErr, workspace.ErrWorkspaceRevisionTooManyEntries) {
-			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=entry_limit max_archive_entries=%d", job.ID, s.maxArchiveEntries)
+			log.Printf("WARN workspace publish rejected for restore execution_job_id=%s rejection=entry_limit max_archive_entries=%d", jobID, s.maxArchiveEntries)
 			return domain.WorkspaceRevision{}, ErrWorkspacePublishEntryLimit
 		}
 		return domain.WorkspaceRevision{}, fmt.Errorf("%w: %v", ErrWorkspacePublishInvalidArchive, restoreErr)
@@ -139,24 +161,17 @@ func (s *WorkspacePublishService) Publish(ctx context.Context, capabilityToken s
 	if closeErr != nil {
 		return domain.WorkspaceRevision{}, closeErr
 	}
-	if capability.PodName != "" {
-		if _, verifyErr := s.capabilities.Authorize(ctx, capabilityToken, executionJobID, podUID, domain.WorkspaceHelperRolePublish); verifyErr != nil {
-			return domain.WorkspaceRevision{}, verifyErr
-		}
+	if verifyErr := verify(); verifyErr != nil {
+		return domain.WorkspaceRevision{}, verifyErr
 	}
-	durablePublication, publishErr := s.store.Publish(ctx, workspacePublishObjectID(revisionID, capability.ClaimDigest), restoredRoot)
+	durablePublication, publishErr := s.store.Publish(ctx, objectID, restoredRoot)
 	if publishErr != nil {
 		return domain.WorkspaceRevision{}, fmt.Errorf("publishing workspace revision: %w", publishErr)
 	}
-	if capability.PodName != "" {
-		if _, verifyErr := s.capabilities.Authorize(ctx, capabilityToken, executionJobID, podUID, domain.WorkspaceHelperRolePublish); verifyErr != nil {
-			return domain.WorkspaceRevision{}, verifyErr
-		}
+	if verifyErr := verify(); verifyErr != nil {
+		return domain.WorkspaceRevision{}, verifyErr
 	}
-	published, markErr := s.revisions.MarkPublishedIfClaimed(ctx, revisionID, claimToken, durablePublication, time.Now().UTC())
-	if errors.Is(markErr, repository.ErrWorkspaceRevisionStaleClaim) {
-		return domain.WorkspaceRevision{}, errors.Join(markErr, repository.ErrWorkloadLeaseTransition)
-	}
+	published, markErr := finish(durablePublication)
 	if markErr != nil {
 		return domain.WorkspaceRevision{}, fmt.Errorf("marking workspace revision published: %w", markErr)
 	}
@@ -165,6 +180,23 @@ func (s *WorkspacePublishService) Publish(ctx context.Context, capabilityToken s
 
 func workspacePublishObjectID(revisionID string, claimDigest string) string {
 	return revisionID + "-" + claimDigest
+}
+
+func rejectLegacyPublication(ctx context.Context, jobs any, executionJobID string) error {
+	reader, ok := jobs.(interface {
+		ReadEvidence(context.Context, string) (domain.ExecutionAttemptEvidence, error)
+	})
+	if !ok {
+		return nil
+	}
+	_, err := reader.ReadEvidence(ctx, executionJobID)
+	if err == nil {
+		return repository.ErrWorkloadDenied
+	}
+	if errors.Is(err, repository.ErrExecutionEvidenceNotFound) {
+		return nil
+	}
+	return err
 }
 
 func spoolWorkspacePublishArchive(ctx context.Context, archive io.Reader, maxBytes int64) (string, string, int64, error) {

@@ -19,3 +19,9 @@ type WorkspaceRevisionRepository interface {
 	GetPublishedByBuildNode(ctx context.Context, buildID string, nodeID string) (domain.WorkspaceRevision, error)
 	MarkDeleted(ctx context.Context, revisionID string, deletedAt time.Time) (domain.WorkspaceRevision, error)
 }
+
+type ExecutionWorkspacePublicationRepository interface {
+	BeginExecutionWorkspacePublication(context.Context, ExecutionEvidenceClaim, ExecutionEvidenceWorkload, string) (domain.WorkspaceRevision, error)
+	ReadExecutionWorkspacePublication(context.Context, ExecutionEvidenceClaim, ExecutionEvidenceWorkload, string) (domain.WorkspaceRevision, error)
+	PublishExecutionWorkspace(context.Context, ExecutionEvidenceClaim, ExecutionEvidenceWorkload, string, domain.WorkspaceRevisionPublication) (domain.WorkspaceRevision, error)
+}

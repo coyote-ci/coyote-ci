@@ -141,6 +141,16 @@ jobs:
           fi
           go test -covermode=atomic -coverpkg=./... -coverprofile=coverage.out "${packages[@]}"
 
+      - name: Run execution launcher PID 1 tests with coverage
+        run: |
+          launcher_test_dir="$RUNNER_TEMP/execution-launcher-test"
+          mkdir -p "$launcher_test_dir"
+          CGO_ENABLED=0 go test -c -covermode=atomic -o "$launcher_test_dir/launcher.test" ./cmd/execution-launcher
+          docker run --rm --network=none --security-opt=no-new-privileges \
+            --mount "type=bind,source=$launcher_test_dir,target=/test" \
+            busybox:1.36.1 /test/launcher.test -test.v -test.timeout=30s -test.coverprofile=/test/coverage.out
+          cp "$launcher_test_dir/coverage.out" execution-launcher-coverage.out
+
       - name: Run PostgreSQL integration tests with coverage
         env:
           COYOTE_TEST_DATABASE_URL: postgres://postgres:coyote-test@localhost:5432/coyote_release_test?sslmode=disable
@@ -158,22 +168,25 @@ jobs:
         run: |
           test -s coverage.out
           test -s release-integration-coverage.out
-          ls -l coverage.out release-integration-coverage.out
+          test -s execution-launcher-coverage.out
+          ls -l coverage.out release-integration-coverage.out execution-launcher-coverage.out
 
       - name: Coverage summary
         run: |
           go tool cover -func=coverage.out
           go tool cover -func=release-integration-coverage.out
+          go tool cover -func=execution-launcher-coverage.out
 
       - name: Build coverage HTML
         run: |
           go tool cover -html=coverage.out -o coverage.html
           go tool cover -html=release-integration-coverage.out -o release-integration-coverage.html
+          go tool cover -html=execution-launcher-coverage.out -o execution-launcher-coverage.html
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
-          files: ./backend/coverage.out,./backend/release-integration-coverage.out
+          files: ./backend/coverage.out,./backend/release-integration-coverage.out,./backend/execution-launcher-coverage.out
           flags: backend
           name: backend
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -190,6 +203,8 @@ jobs:
             backend/coverage.html
             backend/release-integration-coverage.out
             backend/release-integration-coverage.html
+            backend/execution-launcher-coverage.out
+            backend/execution-launcher-coverage.html
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9

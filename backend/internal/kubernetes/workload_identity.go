@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -155,6 +156,10 @@ func workspaceHelperAudience(role domain.WorkspaceHelperRole) (string, error) {
 		return workspaceHelperCacheSaveAudience, nil
 	case domain.WorkspaceHelperRoleArtifactCollect:
 		return workspaceHelperArtifactCollectAudience, nil
+	case domain.WorkspaceHelperRoleEvidenceLaunch:
+		return "coyote-ci-evidence-launch", nil
+	case domain.WorkspaceHelperRoleEvidenceObserve:
+		return "coyote-ci-evidence-observe", nil
 	default:
 		return "", fmt.Errorf("%w: unsupported helper role", ErrWorkloadIdentityUnauthorized)
 	}
@@ -193,6 +198,10 @@ func (c *workloadIdentityClientset) CreateTokenReview(ctx context.Context, revie
 
 func (c *workloadIdentityClientset) GetPod(ctx context.Context, namespace string, name string) (*corev1.Pod, error) {
 	return c.client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+func (c *workloadIdentityClientset) GetJob(ctx context.Context, namespace string, name string) (*batchv1.Job, error) {
+	return c.client.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
 func kubernetesConfig(kubeconfig string) (*rest.Config, error) {

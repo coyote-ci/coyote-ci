@@ -49,6 +49,7 @@ ARG COYOTE_COMMIT=unknown
 ARG COYOTE_BUILD_DATE=
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_SERVER_VERSION:-$COYOTE_APPLICATION_VERSION} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o server ./cmd/server
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Version=${COYOTE_WORKER_VERSION:-$COYOTE_APPLICATION_VERSION} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.Commit=${COYOTE_COMMIT} -X github.com/coyote-ci/coyote-ci/backend/internal/versioninfo.BuildDate=${COYOTE_BUILD_DATE}" -o worker ./cmd/worker
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o execution-launcher ./cmd/execution-launcher
 
 FROM source AS mcp-builder
 
@@ -107,6 +108,7 @@ FROM runtime-base AS source-runtime-worker
 
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=source-builder /app/worker /app/worker
+COPY --from=source-builder /app/execution-launcher /app/execution-launcher
 
 ENTRYPOINT ["/app/worker"]
 
@@ -114,6 +116,7 @@ FROM runtime-base AS source-runtime
 
 COPY --from=source-builder /app/server /app/server
 COPY --from=source-builder /app/worker /app/worker
+COPY --from=source-builder /app/execution-launcher /app/execution-launcher
 
 EXPOSE 8080
 

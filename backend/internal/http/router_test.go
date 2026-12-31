@@ -291,6 +291,19 @@ func TestNewRouter_ServerInfoAndWorkerRoutes(t *testing.T) {
 	}
 }
 
+func TestNewRouterDoesNotRegisterExecutionEvidence(t *testing.T) {
+	router := NewRouter(&handler.BuildHandler{}, nil, &handler.JobHandler{}, nil, nil, nil, nil, "",
+		WithWorkspaceHelperHandler(handler.NewWorkspaceHelperHandler(nil)))
+	for _, suffix := range []string{"capabilities", "launch", "observations"} {
+		path := "/api/internal/execution-evidence/" + suffix
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, nil))
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("path=%s status=%d, want %d", path, response.Code, http.StatusNotFound)
+		}
+	}
+}
+
 func TestNewRouter_SCMRoutes(t *testing.T) {
 	buildRepo := repositorymemory.NewBuildRepository()
 	jobRepo := repositorymemory.NewJobRepository()

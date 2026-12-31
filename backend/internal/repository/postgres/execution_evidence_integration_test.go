@@ -22,6 +22,7 @@ func TestExecutionAttemptEvidenceMigration_Postgres(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 	applyNotificationMigrationFile(t, ctx, conn, "00085_add_execution_attempt_evidence.sql")
+	applyNotificationMigrationFile(t, ctx, conn, "00086_bind_execution_launcher_args.sql")
 	if after := fixture.snapshot(t); before != after {
 		t.Fatal("migration modified legacy execution state")
 	}
@@ -42,7 +43,7 @@ func TestExecutionAttemptEvidenceMigration_Postgres(t *testing.T) {
 	if _, bindErr := repo.BindWorkload(ctx, claim.JobID, workload.Binding, workload.LaunchDigest); bindErr != nil {
 		t.Fatal(bindErr)
 	}
-	descriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}
+	descriptor := evidenceDescriptor(workload)
 	requireEvidenceError(t, repo.PrepareEvidence(ctx, claim, descriptor), repository.ErrExecutionEvidenceConflict)
 	requireEvidenceError(t, readEvidenceError(repo, fixture, claim.JobID), repository.ErrExecutionEvidenceNotFound)
 	completed := fixture.complete(0, domain.BuildStepStatusSuccess, true, legacyClaim.ClaimToken)
@@ -56,18 +57,31 @@ func TestExecutionAttemptEvidencePrepareAndGrant_Postgres(t *testing.T) {
 	fixture := newBuildCompletionFixture(t, 1)
 	repo := NewExecutionJobRepository(fixture.db)
 	claim, workload := evidenceAuthority(fixture)
-	descriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}
-	otherDescriptor := descriptor
-	otherDescriptor.Backend = domain.EvidenceBackendDocker
+	descriptor := evidenceDescriptor(workload)
+	otherDescriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendDocker}
 	request := uuid.NewString()
 	_, grantErr := repo.GrantLaunch(fixture.ctx, claim, workload, request)
 	requireEvidenceError(t, grantErr, repository.ErrExecutionEvidenceNotFound)
 	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, domain.ExecutionEvidenceDescriptor{}), repository.ErrExecutionEvidenceInvalid)
+	unbound := descriptor
+	unbound.LauncherArgsDigest = ""
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, unbound), repository.ErrExecutionEvidenceInvalid)
 	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
 	descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{}
 	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
 	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, otherDescriptor), repository.ErrExecutionEvidenceConflict)
+	differentArgs := domain.ExecutionLauncherArgsDigest([]string{"90", "sh"})
+	changedDescriptor := descriptor
+	changedDescriptor.LauncherArgsDigest = differentArgs
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, changedDescriptor), repository.ErrExecutionEvidenceConflict)
 	wrong := workload
+	wrong.LauncherArgsDigest = differentArgs
+	_, grantErr = repo.GrantLaunch(fixture.ctx, claim, wrong, request)
+	requireEvidenceError(t, grantErr, repository.ErrWorkloadDenied)
+	if evidence := readEvidence(t, repo, fixture, claim.JobID); evidence.Launch != nil || evidence.Descriptor.LauncherArgsDigest != descriptor.LauncherArgsDigest {
+		t.Fatalf("mismatched arguments changed the prepared attempt: %+v", evidence)
+	}
+	wrong = workload
 	wrong.LaunchDigest = strings.Repeat("d", 64)
 	_, grantErr = repo.GrantLaunch(fixture.ctx, claim, wrong, request)
 	requireEvidenceError(t, grantErr, repository.ErrWorkloadDenied)
@@ -101,6 +115,10 @@ func TestExecutionAttemptEvidencePrepareAndGrant_Postgres(t *testing.T) {
 		t.Fatalf("ACK changed: got %+v want %+v", repeated, first.grant)
 	}
 	wrong = workload
+	wrong.LauncherArgsDigest = differentArgs
+	_, grantErr = repo.GrantLaunch(fixture.ctx, claim, wrong, repeated.RequestID)
+	requireEvidenceError(t, grantErr, repository.ErrWorkloadDenied)
+	wrong = workload
 	wrong.Binding.PodUID = uuid.NewString()
 	_, grantErr = repo.GrantLaunch(fixture.ctx, claim, wrong, repeated.RequestID)
 	requireEvidenceError(t, grantErr, repository.ErrWorkloadDenied)
@@ -120,7 +138,7 @@ func TestExecutionAttemptEvidenceLeaseAndRotation_Postgres(t *testing.T) {
 	fixture := newBuildCompletionFixture(t, 1)
 	repo := NewExecutionJobRepository(fixture.db)
 	claim, workload := evidenceAuthority(fixture)
-	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}), nil)
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, evidenceDescriptor(workload)), nil)
 	request := uuid.NewString()
 	gate, blocker := fixture.lockBuild(t)
 	result := make(chan error, 1)
@@ -166,15 +184,15 @@ func TestExecutionAttemptEvidenceReceipts_Postgres(t *testing.T) {
 	fixture := newBuildCompletionFixture(t, 1)
 	repo := NewExecutionJobRepository(fixture.db)
 	claim, workload := evidenceAuthority(fixture)
-	descriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes,
-		Operations: map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{
-			domain.EvidenceWorkspacePrepare: domain.EvidenceRequired,
-			domain.EvidenceTimeoutPrepare:   domain.EvidenceRequired,
-			domain.EvidenceCacheRestore:     domain.EvidenceConditional,
-			domain.EvidenceWorkspacePublish: domain.EvidenceConditional,
-			domain.EvidenceArtifactCollect:  domain.EvidenceConditional,
-			domain.EvidenceCacheSave:        domain.EvidenceAdvisory,
-		}}
+	descriptor := evidenceDescriptor(workload)
+	descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{
+		domain.EvidenceWorkspacePrepare: domain.EvidenceRequired,
+		domain.EvidenceTimeoutPrepare:   domain.EvidenceRequired,
+		domain.EvidenceCacheRestore:     domain.EvidenceConditional,
+		domain.EvidenceWorkspacePublish: domain.EvidenceConditional,
+		domain.EvidenceArtifactCollect:  domain.EvidenceConditional,
+		domain.EvidenceCacheSave:        domain.EvidenceAdvisory,
+	}
 	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
 	request := uuid.NewString()
 	_, err := repo.GrantLaunch(fixture.ctx, claim, workload, request)
@@ -251,8 +269,7 @@ func TestExecutionAttemptEvidenceTerminalRace_Postgres(t *testing.T) {
 			fixture := newBuildCompletionFixture(t, 1)
 			repo := NewExecutionJobRepository(fixture.db)
 			claim, workload := evidenceAuthority(fixture)
-			requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendDocker}), nil)
-			workload.Binding, workload.LaunchDigest = repository.WorkloadBinding{}, ""
+			requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, evidenceDescriptor(workload)), nil)
 			_, err := repo.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
 			requireEvidenceError(t, err, nil)
 			now := time.Now().UTC()
@@ -272,8 +289,7 @@ func TestExecutionAttemptEvidenceTerminalRace_Postgres(t *testing.T) {
 			fixture.waitBuildWaiters(t, blocker, 1)
 			result := make(chan error, 1)
 			go func() {
-				code := 0
-				report.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ObservedAt: now, ExitCode: &code}
+				report.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandSignaled, ObservedAt: now, Signal: 15}
 				result <- repo.RecordEvidence(fixture.ctx, report)
 			}()
 			fixture.waitBuildWaiters(t, blocker, 2)
@@ -291,7 +307,7 @@ func TestExecutionAttemptEvidenceInvalidAndFailedCommand_Postgres(t *testing.T) 
 	fixture := newBuildCompletionFixture(t, 1)
 	repo := NewExecutionJobRepository(fixture.db)
 	claim, workload := evidenceAuthority(fixture)
-	descriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}
+	descriptor := evidenceDescriptor(workload)
 	for operation, policy := range map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{
 		"unrecognized": domain.EvidenceRequired, domain.EvidenceCacheSave: domain.EvidenceRequired,
 	} {
@@ -346,11 +362,11 @@ func TestExecutionAttemptEvidenceInvalidAndFailedCommand_Postgres(t *testing.T) 
 }
 
 func TestExecutionAttemptEvidenceCommitRollback_Postgres(t *testing.T) {
-	db, _, _ := authCatalogTestDB(t, "00085")
+	db, _, _ := authCatalogTestDB(t, "00086")
 	fixture := buildCompletionFixtureForDB(t, db, 1)
 	repo := NewExecutionJobRepository(db)
 	claim, workload := evidenceAuthority(fixture)
-	descriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes}
+	descriptor := evidenceDescriptor(workload)
 	fixture.exec(t, `ALTER TABLE execution_workload_bindings RENAME TO unavailable_workload_bindings`)
 	var lookupError interface{ SQLState() string }
 	if prepareErr := repo.PrepareEvidence(fixture.ctx, claim, descriptor); !errors.As(prepareErr, &lookupError) || lookupError.SQLState() != "42P01" {
@@ -388,11 +404,102 @@ func TestExecutionAttemptEvidenceCommitRollback_Postgres(t *testing.T) {
 	}
 }
 
+func TestExecutionAttemptEvidenceTypedTerminalFacts_Postgres(t *testing.T) {
+	db, _, _ := authCatalogTestDB(t, "00086")
+	fixture := buildCompletionFixtureForDB(t, db, 1)
+	repo := NewExecutionJobRepository(db)
+	claim, workload := evidenceAuthority(fixture)
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, evidenceDescriptor(workload)), nil)
+	_, err := repo.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
+	requireEvidenceError(t, err, nil)
+	now := time.Now().UTC()
+	record := func(fact domain.ExecutionEvidenceFact, want error) {
+		t.Helper()
+		requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver, Fact: fact}), want)
+	}
+	cleanupFailure := domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceAfterCommand, ObservedAt: now.Add(2 * time.Second)}
+	record(cleanupFailure, repository.ErrExecutionEvidencePrerequisite)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted, ObservedAt: now}, nil)
+	record(cleanupFailure, repository.ErrExecutionEvidencePrerequisite)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceBeforeCommand, ObservedAt: now}, repository.ErrExecutionEvidenceConflict)
+	terminal := domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandSignaled, Signal: 15, ObservedAt: now.Add(time.Second)}
+	record(terminal, nil)
+	record(terminal, nil)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceDuringCommand, ObservedAt: terminal.ObservedAt}, repository.ErrExecutionEvidenceConflict)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandTimedOut, Signal: 15, ObservedAt: terminal.ObservedAt}, repository.ErrExecutionEvidenceInvalid)
+	timeout := domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandTimedOut, Signal: 9, ObservedAt: terminal.ObservedAt}
+	record(timeout, repository.ErrExecutionEvidenceConflict)
+	exitCode := 143
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &exitCode, ObservedAt: terminal.ObservedAt}, repository.ErrExecutionEvidenceConflict)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceAfterCommand, ObservedAt: now}, repository.ErrExecutionEvidenceConflict)
+	record(cleanupFailure, nil)
+	record(cleanupFailure, nil)
+	facts := readEvidence(t, repo, fixture, claim.JobID).Facts
+	if facts[terminal.Key()] != terminal || facts[cleanupFailure.Key()] != cleanupFailure || len(facts) != 3 {
+		t.Fatalf("stored command result changed: %+v", facts)
+	}
+}
+
+func TestExecutionAttemptEvidenceSupervisorFailureWithoutCommandResult_Postgres(t *testing.T) {
+	db, _, _ := authCatalogTestDB(t, "00086")
+	fixture := buildCompletionFixtureForDB(t, db, 1)
+	repo := NewExecutionJobRepository(db)
+	claim, workload := evidenceAuthority(fixture)
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, evidenceDescriptor(workload)), nil)
+	_, err := repo.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
+	requireEvidenceError(t, err, nil)
+	record := func(fact domain.ExecutionEvidenceFact, want error) {
+		t.Helper()
+		requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver, Fact: fact}), want)
+	}
+	now := time.Now().UTC()
+	started := domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted, ObservedAt: now}
+	failure := domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceDuringCommand, ObservedAt: now.Add(time.Second)}
+	record(failure, repository.ErrExecutionEvidencePrerequisite)
+	record(started, nil)
+	tooEarly := failure
+	tooEarly.ObservedAt = now.Add(-time.Second)
+	record(tooEarly, repository.ErrExecutionEvidenceConflict)
+	record(failure, nil)
+	record(failure, nil)
+	record(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandSignaled, Signal: 9, ObservedAt: failure.ObservedAt}, repository.ErrExecutionEvidenceConflict)
+	facts := readEvidence(t, repo, fixture, claim.JobID).Facts
+	if len(facts) != 2 || facts[started.Key()] != started || facts[failure.Key()] != failure {
+		t.Fatalf("expected start and supervisor failure without a command result: %+v", facts)
+	}
+}
+
+func TestExecutionAttemptEvidenceMigrationDoesNotAuthorizeUnboundArgs_Postgres(t *testing.T) {
+	db, _, ctx := authCatalogTestDB(t, "00085")
+	fixture := buildCompletionFixtureForDB(t, db, 1)
+	claim, workload := evidenceAuthority(fixture)
+	fixture.exec(t, `INSERT INTO execution_attempt_evidence (execution_job_id, protocol_version, backend, operation_policy) VALUES ($1,1,'kubernetes','{}')`, claim.JobID)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	applyNotificationMigrationFile(t, ctx, conn, "00086_bind_execution_launcher_args.sql")
+	repo := NewExecutionJobRepository(db)
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, evidenceDescriptor(workload)), repository.ErrExecutionEvidenceConflict)
+	_, grantErr := repo.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
+	requireEvidenceError(t, grantErr, repository.ErrWorkloadDenied)
+	evidence := readEvidence(t, repo, fixture, claim.JobID)
+	if evidence.Launch != nil || evidence.Descriptor.LauncherArgsDigest != "" {
+		t.Fatalf("migration authorized a launch without a trusted argument binding: %+v", evidence)
+	}
+}
+
+func evidenceDescriptor(workload repository.ExecutionEvidenceWorkload) domain.ExecutionEvidenceDescriptor {
+	return domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes, LauncherArgsDigest: workload.LauncherArgsDigest}
+}
+
 func evidenceAuthority(fixture *buildCompletionFixture) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload) {
 	digest := domain.ExecutionJobClaimDigest(fixture.tokens[0])
 	return repository.ExecutionEvidenceClaim{JobID: fixture.jobs[0], ClaimDigest: digest}, repository.ExecutionEvidenceWorkload{
 		Binding:      repository.WorkloadBinding{Namespace: "ci", JobUID: uuid.NewString(), PodUID: uuid.NewString()},
 		LaunchDigest: digest, RuntimeInstanceID: "containerd://" + uuid.NewString(),
+		LauncherArgsDigest: domain.ExecutionLauncherArgsDigest([]string{"0", "sh"}),
 	}
 }
 

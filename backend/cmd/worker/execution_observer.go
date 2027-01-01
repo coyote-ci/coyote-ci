@@ -83,6 +83,11 @@ func runExecutionEvidenceCommand(ctx context.Context, action string) error {
 				return publishErr
 			}
 		}
+		if artifactRoot := os.Getenv("COYOTE_EXECUTION_EVIDENCE_ARTIFACT_ROOT"); artifactRoot != "" {
+			observer.afterQuiescence = func(start, drain context.Context) error {
+				return observer.collectArtifacts(start, drain, client, artifactRoot)
+			}
+		}
 		return runExecutionObserver(ctx, executionprotocol.SocketPath, observer)
 	default:
 		return errors.New("unknown execution evidence helper command")
@@ -212,11 +217,12 @@ type executionObserverClient interface {
 }
 
 type executionObserver struct {
-	client       executionObserverClient
-	jobID        string
-	podUID       string
-	readToken    func(domain.WorkspaceHelperRole) (string, error)
-	afterCommand func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error
+	client          executionObserverClient
+	jobID           string
+	podUID          string
+	readToken       func(domain.WorkspaceHelperRole) (string, error)
+	afterCommand    func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error
+	afterQuiescence func(start, drain context.Context) error
 }
 
 func runExecutionObserver(ctx context.Context, path string, observer *executionObserver) error {
@@ -304,9 +310,15 @@ func (observer *executionObserver) serve(ctx context.Context, connection net.Con
 				return errors.New("launcher disconnected without workspace readiness or supervisor failure")
 			}
 			_, err = connection.Write([]byte{executionprotocol.LocalAck})
-			if err == nil && observer.afterCommand != nil && terminal && (quiesced || !commandResult.CommandSucceeded()) {
-				_ = connection.Close()
-				return observer.afterCommand(ctx, observations, commandResult)
+			if err != nil || !terminal {
+				return err
+			}
+			_ = connection.Close()
+			if observer.afterCommand != nil && (quiesced || !commandResult.CommandSucceeded()) {
+				err = observer.afterCommand(ctx, observations, commandResult)
+			}
+			if quiesced && observer.afterQuiescence != nil {
+				err = errors.Join(err, observer.afterQuiescence(ctx, observations))
 			}
 			return err
 		}

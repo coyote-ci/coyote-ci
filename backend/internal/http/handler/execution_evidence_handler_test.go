@@ -22,6 +22,120 @@ import (
 
 type evidenceHTTPAuthority struct{ writeErr error }
 
+type evidenceArtifactHTTP struct{}
+
+func (evidenceArtifactHTTP) FreezePlan(_ context.Context, token string) (domain.ExecutionArtifactPlan, error) {
+	if token != "artifact" {
+		return domain.ExecutionArtifactPlan{}, repository.ErrWorkloadDenied
+	}
+	return domain.ExecutionArtifactPlan{Digest: strings.Repeat("a", 64), ScopeCount: 1}, nil
+}
+
+func (evidenceArtifactHTTP) BeginScope(_ context.Context, token string, request domain.ExecutionArtifactScopeRequest) (domain.ExecutionArtifactScope, error) {
+	pattern := "out/*"
+	if token == "oversized" {
+		pattern = strings.Repeat("a", executionprotocol.MaxArtifactScope)
+	}
+	return domain.ExecutionArtifactScope{ExecutionArtifactScopeRequest: request, ExecutionArtifactDefinition: domain.ExecutionArtifactDefinition{
+		Patterns: []string{pattern}, Declarations: []domain.ArtifactDeclaration{{Path: pattern, Name: "server-only"}},
+	}}, nil
+}
+
+func (evidenceArtifactHTTP) AdmitUpload(_ context.Context, _ string, upload domain.ExecutionArtifactUpload) (domain.ExecutionArtifactAck, error) {
+	if !upload.ExecutionArtifactEntry.Valid() || !upload.ExecutionArtifactScopeRef.Valid() {
+		return domain.ExecutionArtifactAck{}, repository.ErrExecutionEvidenceInvalid
+	}
+	return domain.ExecutionArtifactAck{}, nil
+}
+
+func (evidenceArtifactHTTP) ReadAck(_ context.Context, _ string, upload domain.ExecutionArtifactUpload) (domain.ExecutionArtifactAck, error) {
+	if upload.LogicalPath == "out/missing" {
+		return domain.ExecutionArtifactAck{}, repository.ErrArtifactNotFound
+	}
+	return domain.ExecutionArtifactAck{ExecutionArtifactUpload: upload, ArtifactID: "historical-id"}, nil
+}
+
+func (authority evidenceArtifactHTTP) Upload(ctx context.Context, token string, upload domain.ExecutionArtifactUpload, source io.Reader) (domain.ExecutionArtifactAck, error) {
+	data, err := io.ReadAll(source)
+	if err != nil || int64(len(data)) != upload.Size || (len(data) > 0 && string(data) != "data") {
+		return domain.ExecutionArtifactAck{}, repository.ErrExecutionEvidenceInvalid
+	}
+	return authority.ReadAck(ctx, token, upload)
+}
+
+func (evidenceArtifactHTTP) SealScope(_ context.Context, _ string, seal domain.ExecutionArtifactSeal) error {
+	if !seal.Valid() || seal.Count != 2 {
+		return repository.ErrExecutionEvidenceInvalid
+	}
+	return nil
+}
+
+func (evidenceArtifactHTTP) FailScope(_ context.Context, _ string, ref domain.ExecutionArtifactScopeRef) error {
+	if !ref.Valid() {
+		return repository.ErrExecutionEvidenceInvalid
+	}
+	return nil
+}
+
+func TestExecutionArtifactHTTPSContract(t *testing.T) {
+	handler := ExecutionEvidenceHandler{Authority: evidenceHTTPAuthority{}, Artifacts: evidenceArtifactHTTP{}}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") == "Bearer oversized-peer" {
+			_, _ = io.WriteString(writer, `{"patterns":["`+strings.Repeat("a", executionprotocol.MaxArtifactScope)+`"]}`)
+			return
+		}
+		handler.ServeHTTP(writer, request)
+	}))
+	defer server.Close()
+	root := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	client, err := executionprotocol.NewClient(server.URL, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	plan, err := client.ArtifactPlan(ctx, "artifact")
+	if err != nil || plan.ScopeCount != 1 {
+		t.Fatalf("artifact plan: %+v %v", plan, err)
+	}
+	if _, deniedErr := client.ArtifactPlan(ctx, "legacy"); deniedErr == nil {
+		t.Fatal("legacy token accepted for artifact collection")
+	}
+	request := domain.ExecutionArtifactScopeRequest{PlanDigest: plan.Digest}
+	scope, err := client.ArtifactScope(ctx, "artifact", request)
+	if err != nil || scope.ExecutionArtifactScopeRequest != request || len(scope.Patterns) != 1 || len(scope.Declarations) != 0 {
+		t.Fatalf("unexpected scanner scope: %+v %v", scope, err)
+	}
+	for _, token := range []string{"oversized", "oversized-peer"} {
+		if _, scopeErr := client.ArtifactScope(ctx, token, request); scopeErr == nil {
+			t.Fatalf("oversized scope accepted for %s", token)
+		}
+	}
+	ref := domain.ExecutionArtifactScopeRef{PlanDigest: plan.Digest, ScopeKey: "build"}
+	for ordinal, body := range []string{"", "data"} {
+		upload := domain.ExecutionArtifactUpload{ExecutionArtifactScopeRef: ref, ExecutionArtifactEntry: domain.ExecutionArtifactEntry{
+			Ordinal: int64(ordinal), LogicalPath: "out/file", Checksum: strings.Repeat("b", 64), Size: int64(len(body)),
+		}}
+		if admitErr := client.ArtifactAdmit(ctx, "artifact", upload); admitErr != nil {
+			t.Fatal(admitErr)
+		}
+		ack, uploadErr := client.ArtifactUpload(ctx, "artifact", upload, strings.NewReader(body))
+		recovered, readErr := client.ArtifactAck(ctx, "artifact", upload)
+		if uploadErr != nil || readErr != nil || ack != recovered || ack.ExecutionArtifactUpload != upload || ack.ArtifactID == "" {
+			t.Fatalf("upload/recovery failed: %+v %+v %v %v", ack, recovered, uploadErr, readErr)
+		}
+		upload.LogicalPath = "out/missing"
+		_, missingErr := client.ArtifactAck(ctx, "artifact", upload)
+		requireEvidenceHTTPStatus(t, missingErr, http.StatusNotFound, "publication_not_recorded")
+	}
+	if sealErr := client.ArtifactSeal(ctx, "artifact", domain.ExecutionArtifactSeal{ExecutionArtifactScopeRef: ref, ExecutionArtifactSummary: domain.ExecutionArtifactSummary{Count: 2}}); sealErr != nil {
+		t.Fatal(sealErr)
+	}
+	if failErr := client.ArtifactFail(ctx, "artifact", ref); failErr != nil {
+		t.Fatal(failErr)
+	}
+}
+
 func (evidenceHTTPAuthority) Exchange(_ context.Context, token, job, pod string, role domain.WorkspaceHelperRole, renewObservation bool) (string, error) {
 	launch := role == domain.WorkspaceHelperRoleEvidenceLaunch && !renewObservation
 	renewal := role == domain.WorkspaceHelperRoleEvidenceObserve && renewObservation

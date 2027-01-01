@@ -285,7 +285,7 @@ func TestExecutionAttemptEvidenceReceipts_Postgres(t *testing.T) {
 	receipt := publish
 	receipt.Producer = repository.ExecutionEvidenceProducer(domain.EvidenceArtifactCollect)
 	receipt.Fact.Operation, receipt.Fact.Outcome = domain.EvidenceArtifactCollect, domain.EvidenceNoOutputs
-	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, receipt), nil)
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, receipt), repository.ErrExecutionEvidenceInvalid)
 	receipt.Producer = repository.ExecutionEvidenceProducer(domain.EvidenceCacheSave)
 	receipt.Fact.Operation, receipt.Fact.Outcome = domain.EvidenceCacheSave, domain.EvidenceSkipped
 	receipt.Fact.SkipReason = domain.EvidenceCommandFailed
@@ -295,7 +295,7 @@ func TestExecutionAttemptEvidenceReceipts_Postgres(t *testing.T) {
 	lost := repository.ExecutionEvidenceReport{Claim: claim, Producer: repository.EvidenceController,
 		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceObservationLost, ObservedAt: base}}
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, lost), nil)
-	if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 9 {
+	if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 8 {
 		t.Fatalf("facts did not accumulate monotonically: %+v", evidence.Facts)
 	}
 }
@@ -423,14 +423,14 @@ func TestExecutionAttemptEvidenceInvalidAndFailedCommand_Postgres(t *testing.T) 
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), nil)
 	report.Producer = repository.ExecutionEvidenceProducer(domain.EvidenceArtifactCollect)
 	report.Fact.Operation, report.Fact.SkipReason = domain.EvidenceArtifactCollect, domain.EvidenceNotDue
-	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), repository.ErrExecutionEvidencePrerequisite)
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), repository.ErrExecutionEvidenceInvalid)
 	ready := repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver,
 		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: now}}
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, ready), nil)
-	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), nil)
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), repository.ErrExecutionEvidenceInvalid)
 	report.Fact.Outcome, report.Fact.SkipReason = domain.EvidenceFailed, ""
-	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), repository.ErrExecutionEvidenceConflict)
-	if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 5 || *evidence.Facts[string(domain.EvidenceCommandExited)].ExitCode != 17 {
+	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), repository.ErrExecutionEvidenceInvalid)
+	if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 4 || *evidence.Facts[string(domain.EvidenceCommandExited)].ExitCode != 17 {
 		t.Fatalf("operation reports rewrote command outcome: %+v", evidence)
 	}
 }

@@ -72,7 +72,8 @@ func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken,
 		if evidence.Facts[string(domain.EvidenceRuntimeInterrupted)].Kind != "" || evidence.Facts[string(domain.EvidenceObservationLost)].Kind != "" {
 			return "", repository.ErrExecutionEvidenceInactive
 		}
-		if !evidence.CommandTerminal().CommandSucceeded() || evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)].Kind != domain.EvidenceWorkspaceQuiesced {
+		terminal := evidence.CommandTerminal()
+		if !terminal.IsCommandTerminal() || (operation != domain.EvidenceArtifactCollect && !terminal.CommandSucceeded()) || evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)].Kind != domain.EvidenceWorkspaceQuiesced {
 			return "", repository.ErrExecutionEvidencePrerequisite
 		}
 	}

@@ -17,6 +17,7 @@ const (
 	WorkspaceHelperRoleEvidencePublish      WorkspaceHelperRole = "evidence-workspace-publish"
 	WorkspaceHelperRoleEvidenceCacheRestore WorkspaceHelperRole = "evidence-cache-restore"
 	WorkspaceHelperRoleEvidenceCacheSave    WorkspaceHelperRole = "evidence-cache-save"
+	WorkspaceHelperRoleEvidenceArtifact     WorkspaceHelperRole = "evidence-artifact-collect"
 )
 
 func (r WorkspaceHelperRole) EvidenceOperation() ExecutionEvidenceOperation {
@@ -31,6 +32,8 @@ func (r WorkspaceHelperRole) EvidenceOperation() ExecutionEvidenceOperation {
 		return EvidenceCacheRestore
 	case WorkspaceHelperRoleEvidenceCacheSave:
 		return EvidenceCacheSave
+	case WorkspaceHelperRoleEvidenceArtifact:
+		return EvidenceArtifactCollect
 	default:
 		return ""
 	}

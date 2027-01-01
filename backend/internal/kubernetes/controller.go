@@ -102,6 +102,7 @@ type Controller struct {
 	workspaceHelper             WorkspaceHelperConfig
 	evidenceJobs                *EvidenceJobConfig
 	evidenceActive              map[string]*evidenceProgress
+	pendingEvidenceCleanup      map[string]string
 	testStepNodeNames           []string
 	maxInFlightJobs             int
 	active                      map[string]*workersvc.WorkerRunnableStep
@@ -162,6 +163,9 @@ func (c *Controller) WithTestStepNodeNames(names []string) *Controller {
 
 func (c *Controller) Reconcile(ctx context.Context) error {
 	var reconcileErrors []error
+	if cleanupErr := c.retryEvidenceCleanup(ctx); cleanupErr != nil {
+		reconcileErrors = append(reconcileErrors, cleanupErr)
+	}
 	for _, step := range c.activeSteps() {
 		if err := c.reconcileActive(ctx, step); err != nil {
 			reconcileErrors = append(reconcileErrors, err)
@@ -208,8 +212,8 @@ func (c *Controller) reconcileClaimed(ctx context.Context, step workersvc.Worker
 	if step.EvidenceBacked || freshEvidence {
 		step.EvidenceBacked = true
 		c.active[step.JobID] = &step
-		c.evidenceActive[step.JobID] = &evidenceProgress{}
-		return c.reconcileEvidence(ctx, step, freshEvidence)
+		c.evidenceActive[step.JobID] = &evidenceProgress{canPrepare: freshEvidence}
+		return c.reconcileEvidence(ctx, step)
 	}
 	if step.Resources != nil && (!step.Resources.Valid() || step.ExecutionKind == domain.ExecutionKindImageBuild) {
 		return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: "invalid resource profile or unsupported execution kind", StartedAt: c.now(), FinishedAt: c.now()})
@@ -266,7 +270,7 @@ func (c *Controller) activeImageBuildSteps() []workersvc.WorkerRunnableStep {
 
 func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerRunnableStep) error {
 	if step.EvidenceBacked {
-		return c.reconcileEvidence(ctx, step, false)
+		return c.reconcileEvidence(ctx, step)
 	}
 	defer func() {
 		if _, active := c.active[step.JobID]; !active {
@@ -736,6 +740,9 @@ func (c *Controller) cleanupCanceledJobs(ctx context.Context) error {
 		if _, active := c.active[executionJobID]; active {
 			continue
 		}
+		if c.pendingEvidenceCleanup[executionJobID] != "" {
+			continue
+		}
 		if evidence, ok := c.service.(evidenceExecutionService); ok {
 			state, readErr := evidence.ReadEvidenceReconciliation(ctx, executionJobID)
 			if readErr != nil {
@@ -744,8 +751,10 @@ func (c *Controller) cleanupCanceledJobs(ctx context.Context) error {
 			}
 			if state.Evidence.ExecutionJobID != "" {
 				if domain.IsTerminalExecutionJobStatus(state.Status) {
-					if deleteErr := c.deleteEvidenceJob(ctx, &job, state, ""); deleteErr != nil {
-						cleanupErrors = append(cleanupErrors, deleteErr)
+					cleanupErr := c.cleanupEvidenceJob(ctx, workersvc.WorkerRunnableStep{JobID: executionJobID}, &job, state, "")
+					delete(c.terminalLogsPersisted, executionJobID)
+					if cleanupErr != nil {
+						cleanupErrors = append(cleanupErrors, cleanupErr)
 					}
 				}
 				continue

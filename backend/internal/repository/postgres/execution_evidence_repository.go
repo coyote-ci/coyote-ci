@@ -386,11 +386,19 @@ func evidenceLeaseTime(ctx context.Context, tx *sql.Tx, expires time.Time) (time
 }
 
 func scanExecutionEvidence(row *sql.Row) (domain.ExecutionAttemptEvidence, error) {
+	return scanExecutionEvidenceWithDeadline(row, nil)
+}
+
+func scanExecutionEvidenceWithDeadline(row *sql.Row, deadline *executionReconciliationDeadline) (domain.ExecutionAttemptEvidence, error) {
 	var evidence domain.ExecutionAttemptEvidence
 	var policy, facts []byte
 	var runtimeID, requestID sql.NullString
 	var authorizedAt sql.NullTime
-	err := row.Scan(&evidence.ExecutionJobID, &evidence.Descriptor.ProtocolVersion, &evidence.Descriptor.Backend, &policy, &evidence.Descriptor.LauncherArgsDigest, &runtimeID, &requestID, &authorizedAt, &facts)
+	columns := []any{&evidence.ExecutionJobID, &evidence.Descriptor.ProtocolVersion, &evidence.Descriptor.Backend, &policy, &evidence.Descriptor.LauncherArgsDigest, &runtimeID, &requestID, &authorizedAt, &facts}
+	if deadline != nil {
+		columns = append(columns, &deadline.phase, &deadline.phaseAt, &deadline.interruptionAt)
+	}
+	err := row.Scan(columns...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.ExecutionAttemptEvidence{}, repository.ErrExecutionEvidenceNotFound
 	}

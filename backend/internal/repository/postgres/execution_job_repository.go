@@ -616,7 +616,13 @@ func (r *ExecutionJobRepository) CompleteSuccessfulStepAndJob(ctx context.Contex
 		return repository.CompleteStepResult{}, job, repository.StepCompletionStaleClaim, nil
 	}
 
-	step, updated, stepErr := applyStepCompletionUpdateTx(ctx, tx, request.StepRequest.BuildID, request.StepRequest.StepIndex, &request.ClaimToken, request.StepRequest.Update)
+	if guardErr := rejectLegacyJobEvidenceTx(ctx, tx, job.ID); guardErr != nil {
+		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, guardErr
+	}
+	if job.BuildID != request.StepRequest.BuildID || job.StepIndex != request.StepRequest.StepIndex {
+		return repository.CompleteStepResult{}, job, repository.StepCompletionInvalidTransition, nil
+	}
+	step, updated, stepErr := applyStepCompletionTx(ctx, tx, job.BuildID, job.StepIndex, &request.ClaimToken, request.StepRequest.Update, false)
 	if stepErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, stepErr
 	}
@@ -631,16 +637,7 @@ func (r *ExecutionJobRepository) CompleteSuccessfulStepAndJob(ctx context.Contex
 		return repository.CompleteStepResult{Step: existing, Outcome: outcome}, job, outcome, nil
 	}
 
-	diagnostic, diagnosticErr := json.Marshal(request.Diagnostic)
-	if diagnosticErr != nil {
-		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, diagnosticErr
-	}
-	updatedJob, updateErr := scanExecutionJob(tx.QueryRowContext(ctx, `
-		UPDATE build_jobs
-		SET status = 'success', finished_at = $2, error_message = NULL, failure_kind = NULL, diagnostic_json = NULLIF($4::jsonb, 'null'),
-			exit_code = $3, output_refs_json = '[]'::jsonb, claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL
-		WHERE id = $1
-		RETURNING `+executionJobColumns, request.JobID, request.FinishedAt, request.ExitCode, string(diagnostic)))
+	updatedJob, updateErr := completeSuccessfulJobTx(ctx, tx, request.JobID, request.FinishedAt, request.ExitCode, request.Diagnostic)
 	if updateErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, updateErr
 	}
@@ -653,6 +650,19 @@ func (r *ExecutionJobRepository) CompleteSuccessfulStepAndJob(ctx context.Contex
 	}
 	rollback = false
 	return repository.CompleteStepResult{Step: step, Outcome: repository.StepCompletionCompleted, BuildBecameSuccessful: buildBecameSuccessful}, updatedJob, repository.StepCompletionCompleted, nil
+}
+
+func completeSuccessfulJobTx(ctx context.Context, tx *sql.Tx, jobID string, finishedAt time.Time, exitCode int, diagnostic *domain.ExecutionDiagnostic) (domain.ExecutionJob, error) {
+	encoded, err := json.Marshal(diagnostic)
+	if err != nil {
+		return domain.ExecutionJob{}, err
+	}
+	return scanExecutionJob(tx.QueryRowContext(ctx, `
+		UPDATE build_jobs
+		SET status = 'success', finished_at = $2, error_message = NULL, failure_kind = NULL, diagnostic_json = NULLIF($4::jsonb, 'null'),
+			exit_code = $3, output_refs_json = '[]'::jsonb, claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL
+		WHERE id = $1
+		RETURNING `+executionJobColumns, jobID, finishedAt, exitCode, string(encoded)))
 }
 
 func (r *ExecutionJobRepository) CompleteFailedStepAndJob(ctx context.Context, request repository.CompleteFailedStepAndJobRequest) (repository.CompleteStepResult, domain.ExecutionJob, repository.StepCompletionOutcome, error) {
@@ -693,7 +703,13 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(ctx context.Context, r
 		return repository.CompleteStepResult{}, job, repository.StepCompletionStaleClaim, nil
 	}
 
-	step, updated, stepErr := applyStepCompletionUpdateTx(ctx, tx, request.StepRequest.BuildID, request.StepRequest.StepIndex, &request.ClaimToken, request.StepRequest.Update)
+	if guardErr := rejectLegacyJobEvidenceTx(ctx, tx, job.ID); guardErr != nil {
+		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, guardErr
+	}
+	if job.BuildID != request.StepRequest.BuildID || job.StepIndex != request.StepRequest.StepIndex {
+		return repository.CompleteStepResult{}, job, repository.StepCompletionInvalidTransition, nil
+	}
+	step, updated, stepErr := applyStepCompletionTx(ctx, tx, job.BuildID, job.StepIndex, &request.ClaimToken, request.StepRequest.Update, false)
 	if stepErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, stepErr
 	}
@@ -708,16 +724,7 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(ctx context.Context, r
 		return repository.CompleteStepResult{Step: existing, Outcome: outcome}, job, outcome, nil
 	}
 
-	diagnostic, diagnosticErr := json.Marshal(request.Diagnostic)
-	if diagnosticErr != nil {
-		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, diagnosticErr
-	}
-	updatedJob, updateErr := scanExecutionJob(tx.QueryRowContext(ctx, `
-		UPDATE build_jobs
-		SET status = 'failed', finished_at = $2, error_message = $3, failure_kind = $4, diagnostic_json = NULLIF($6::jsonb, 'null'),
-			exit_code = $5, output_refs_json = '[]'::jsonb, claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL
-		WHERE id = $1
-		RETURNING `+executionJobColumns, request.JobID, request.FinishedAt, request.ErrorMessage, request.FailureKind, request.ExitCode, string(diagnostic)))
+	updatedJob, updateErr := completeFailedJobTx(ctx, tx, job.ID, request.FinishedAt, request.ErrorMessage, request.FailureKind, request.ExitCode, request.Diagnostic)
 	if updateErr != nil {
 		return repository.CompleteStepResult{}, domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, updateErr
 	}
@@ -739,6 +746,30 @@ func (r *ExecutionJobRepository) CompleteFailedStepAndJob(ctx context.Context, r
 	return repository.CompleteStepResult{Step: step, Outcome: repository.StepCompletionCompleted}, updatedJob, repository.StepCompletionCompleted, nil
 }
 
+func completeFailedJobTx(ctx context.Context, tx *sql.Tx, jobID string, finishedAt time.Time, message string, kind domain.ExecutionFailureKind, exitCode *int, diagnostic *domain.ExecutionDiagnostic) (domain.ExecutionJob, error) {
+	encoded, err := json.Marshal(diagnostic)
+	if err != nil {
+		return domain.ExecutionJob{}, err
+	}
+	return scanExecutionJob(tx.QueryRowContext(ctx, `
+		UPDATE build_jobs
+		SET status = 'failed', finished_at = $2, error_message = $3, failure_kind = $4, diagnostic_json = NULLIF($6::jsonb, 'null'),
+			exit_code = $5, output_refs_json = '[]'::jsonb, claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL
+		WHERE id = $1
+		RETURNING `+executionJobColumns, jobID, finishedAt, message, kind, exitCode, string(encoded)))
+}
+
+func rejectLegacyJobEvidenceTx(ctx context.Context, tx *sql.Tx, jobID string) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM execution_attempt_evidence WHERE execution_job_id=$1)`, jobID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return repository.ErrExecutionEvidenceRequired
+	}
+	return nil
+}
+
 func (r *ExecutionJobRepository) CompleteJobFailure(ctx context.Context, jobID string, claimToken string, finishedAt time.Time, errorMessage string, failureKind domain.ExecutionFailureKind, exitCode *int, outputRefs []domain.ArtifactRef) (domain.ExecutionJob, repository.StepCompletionOutcome, error) {
 	msg := strings.TrimSpace(errorMessage)
 	if msg == "" {
@@ -753,6 +784,30 @@ func (r *ExecutionJobRepository) completeJob(ctx context.Context, jobID string, 
 		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, err
 	}
 
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	existing, err := scanExecutionJob(tx.QueryRowContext(ctx, `SELECT `+executionJobColumns+` FROM build_jobs WHERE id = $1 FOR UPDATE`, jobID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, repository.ErrExecutionJobNotFound
+	}
+	if err != nil {
+		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, err
+	}
+	if domain.IsTerminalExecutionJobStatus(existing.Status) {
+		return existing, repository.StepCompletionDuplicateTerminal, nil
+	}
+	if existing.Status != domain.ExecutionJobStatusRunning {
+		return existing, repository.StepCompletionInvalidTransition, nil
+	}
+	if existing.ClaimToken == nil || *existing.ClaimToken != claimToken {
+		return existing, repository.StepCompletionStaleClaim, nil
+	}
+	if err = rejectLegacyJobEvidenceTx(ctx, tx, jobID); err != nil {
+		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, err
+	}
 	const query = `
 		UPDATE build_jobs
 		SET status = $3,
@@ -770,28 +825,14 @@ func (r *ExecutionJobRepository) completeJob(ctx context.Context, jobID string, 
 		RETURNING ` + executionJobColumns + `
 	`
 
-	job, scanErr := scanExecutionJob(r.db.QueryRowContext(ctx, query, jobID, claimToken, string(status), finishedAt, errorMessage, failureKind, exitCode, string(outputRefsJSON)))
-	if scanErr == nil {
-		return job, repository.StepCompletionCompleted, nil
-	}
-	if !errors.Is(scanErr, sql.ErrNoRows) {
+	job, scanErr := scanExecutionJob(tx.QueryRowContext(ctx, query, jobID, claimToken, string(status), finishedAt, errorMessage, failureKind, exitCode, string(outputRefsJSON)))
+	if scanErr != nil {
 		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, scanErr
 	}
-
-	existing, currentErr := r.GetJobByID(ctx, jobID)
-	if currentErr != nil {
-		if errors.Is(currentErr, repository.ErrExecutionJobNotFound) {
-			return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, repository.ErrExecutionJobNotFound
-		}
-		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, currentErr
+	if err = tx.Commit(); err != nil {
+		return domain.ExecutionJob{}, repository.StepCompletionInvalidTransition, err
 	}
-	if domain.IsTerminalExecutionJobStatus(existing.Status) {
-		return existing, repository.StepCompletionDuplicateTerminal, nil
-	}
-	if existing.Status == domain.ExecutionJobStatusRunning {
-		return existing, repository.StepCompletionStaleClaim, nil
-	}
-	return existing, repository.StepCompletionInvalidTransition, nil
+	return job, repository.StepCompletionCompleted, nil
 }
 
 func (r *ExecutionJobRepository) CancelJobsForBuild(ctx context.Context, buildID string, reason string, canceledAt time.Time) (int, error) {

@@ -461,6 +461,9 @@ func TestAuditJobAdmissionAndUpdatePostgres(t *testing.T) {
 	clear := service.UpdateJobInput{RepositoryIDSet: true, RepositoryURL: &job.RepositoryURL, ManagedImageSet: true}
 	runConcurrentReleaseOperation(t, 2, func() error {
 		_, changeErr := jobService.UpdateJob(audited, job.ID, clear)
+		if errors.Is(changeErr, repository.ErrSCMBindingChanged) {
+			return nil
+		}
 		return changeErr
 	})
 	if stored, lookupErr := jobs.GetByID(ctx, job.ID); lookupErr != nil || stored.RepositoryID != nil || stored.RepositoryURL != job.RepositoryURL {

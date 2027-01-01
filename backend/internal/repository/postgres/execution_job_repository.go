@@ -309,17 +309,24 @@ func (r *ExecutionJobRepository) ClaimJobByStepID(ctx context.Context, stepID st
 			WHERE bj.step_id = NULLIF($2, '')::uuid
 			  AND b.status = 'running'
 			  AND (bj.status = 'queued' OR (bj.status = 'running' AND (bj.claim_expires_at <= $1 OR
-			       (b.source_mode IS DISTINCT FROM 'registered_scm' AND b.registered_repository_id IS NULL AND b.scm_connection_id IS NULL AND b.provider_repository_id IS NULL))))`,
+			       (b.source_mode IS DISTINCT FROM 'registered_scm' AND b.registered_repository_id IS NULL AND b.scm_connection_id IS NULL AND b.provider_repository_id IS NULL
+			        AND NOT EXISTS (SELECT 1 FROM execution_attempt_evidence e WHERE e.execution_job_id=bj.id)))))`,
 		`ORDER BY bj.attempt_number DESC, bj.created_at DESC`)
 }
 
+const executionEvidenceClaimEligibility = ` AND NOT EXISTS (
+	SELECT 1 FROM execution_attempt_evidence e WHERE e.execution_job_id=bj.id
+	AND NOT ($4::boolean AND e.backend='kubernetes' AND e.protocol_version=1)
+)`
+
 func (r *ExecutionJobRepository) claimRunnableJob(ctx context.Context, claim repository.StepClaim, stepID, candidates, order string) (domain.ExecutionJob, bool, error) {
+	candidates += executionEvidenceClaimEligibility
 	var skipped []string
 	for {
 		var jobID, buildID string
 		lookupErr := r.db.QueryRowContext(ctx, `SELECT bj.id, bj.build_id `+candidates+
 			` AND bj.id <> ALL(string_to_array($3, ',')::uuid[]) `+order+` LIMIT 1`,
-			claim.ClaimedAt, stepID, strings.Join(skipped, ",")).Scan(&jobID, &buildID)
+			claim.ClaimedAt, stepID, strings.Join(skipped, ","), claim.KubernetesEvidenceV1).Scan(&jobID, &buildID)
 		if errors.Is(lookupErr, sql.ErrNoRows) {
 			return domain.ExecutionJob{}, false, nil
 		}
@@ -368,13 +375,27 @@ func (r *ExecutionJobRepository) claimExecutionCandidate(ctx context.Context, cl
 		}
 	}
 	var prior domain.ExecutionJobStatus
-	readErr := tx.QueryRowContext(ctx, `SELECT bj.status `+candidates+` AND bj.id=$3 FOR UPDATE OF bj SKIP LOCKED`,
-		claim.ClaimedAt, stepID, jobID).Scan(&prior)
+	var evidenceBacked bool
+	readErr := tx.QueryRowContext(ctx, `SELECT bj.status, EXISTS (
+		SELECT 1 FROM execution_attempt_evidence e WHERE e.execution_job_id=bj.id
+	) `+candidates+` AND bj.id=$3 FOR UPDATE OF bj SKIP LOCKED`,
+		claim.ClaimedAt, stepID, jobID, claim.KubernetesEvidenceV1).Scan(&prior, &evidenceBacked)
 	if errors.Is(readErr, sql.ErrNoRows) {
 		return domain.ExecutionJob{}, false, nil
 	}
 	if readErr != nil {
 		return domain.ExecutionJob{}, false, readErr
+	}
+	if evidenceBacked {
+		descriptor := domain.ExecutionEvidenceDescriptor{Backend: domain.EvidenceBackendKubernetes, ProtocolVersion: 1}
+		var policy []byte
+		if descriptorErr := tx.QueryRowContext(ctx, `SELECT operation_policy, launcher_args_digest FROM execution_attempt_evidence WHERE execution_job_id=$1`, jobID).
+			Scan(&policy, &descriptor.LauncherArgsDigest); descriptorErr != nil {
+			return domain.ExecutionJob{}, false, descriptorErr
+		}
+		if decodeErr := json.Unmarshal(policy, &descriptor.Operations); decodeErr != nil || !descriptor.Valid() {
+			return domain.ExecutionJob{}, false, nil
+		}
 	}
 	job, err := scanExecutionJob(tx.QueryRowContext(ctx, `UPDATE build_jobs AS j SET status='running', claimed_by=$2,
 		claim_token=$3, claim_expires_at=$4, started_at=COALESCE(j.started_at, $5) WHERE j.id=$1 RETURNING `+executionJobColumnsQualifiedWithJ,
@@ -387,6 +408,8 @@ func (r *ExecutionJobRepository) claimExecutionCandidate(ctx context.Context, cl
 	} else {
 		job.SCMStartDenied = prior == domain.ExecutionJobStatusQueued
 	}
+	job.FreshClaim = prior == domain.ExecutionJobStatusQueued
+	job.EvidenceBacked = evidenceBacked
 	if commitErr := tx.Commit(); commitErr != nil {
 		return domain.ExecutionJob{}, false, commitErr
 	}

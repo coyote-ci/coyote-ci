@@ -14,6 +14,45 @@ func (s *BuildService) HandleStepResult(ctx context.Context, request runner.RunS
 	return s.handleStepResult(ctx, request, result, false, false)
 }
 
+func (s *BuildService) ReadEvidenceReconciliation(ctx context.Context, jobID string) (repository.ExecutionEvidenceReconciliation, error) {
+	reader, ok := s.executionJobRepo.(repository.ExecutionEvidenceReconciliationRepository)
+	if !ok {
+		return repository.ExecutionEvidenceReconciliation{}, repository.ErrExecutionEvidenceRequired
+	}
+	return reader.ReadEvidenceReconciliation(ctx, jobID)
+}
+
+func (s *BuildService) PrepareEvidence(ctx context.Context, claim repository.ExecutionEvidenceClaim, descriptor domain.ExecutionEvidenceDescriptor) error {
+	store, ok := s.executionJobRepo.(repository.ExecutionEvidenceRepository)
+	if !ok {
+		return repository.ErrExecutionEvidenceRequired
+	}
+	return store.PrepareEvidence(ctx, claim, descriptor)
+}
+
+func (s *BuildService) RecordEvidence(ctx context.Context, report repository.ExecutionEvidenceReport) error {
+	store, ok := s.executionJobRepo.(repository.ExecutionEvidenceRepository)
+	if !ok {
+		return repository.ErrExecutionEvidenceRequired
+	}
+	return store.RecordEvidence(ctx, report)
+}
+
+func (s *BuildService) FinalizeExecutionEvidence(ctx context.Context, request repository.FinalizeExecutionEvidenceRequest) (repository.ExecutionEvidenceFinalization, error) {
+	finalizer, ok := s.executionJobRepo.(repository.ExecutionEvidenceFinalizationRepository)
+	if !ok {
+		return repository.ExecutionEvidenceFinalization{}, repository.ErrExecutionEvidenceRequired
+	}
+	result, err := finalizer.FinalizeExecutionEvidence(ctx, request)
+	if err != nil {
+		return repository.ExecutionEvidenceFinalization{}, mapRepoErr(err)
+	}
+	if result.Step.Outcome == repository.StepCompletionCompleted {
+		return result, s.postTerminalBuildByID(ctx, request.BuildID, result.Step.BuildBecameSuccessful, false)
+	}
+	return result, nil
+}
+
 func (s *BuildService) handleStepResult(ctx context.Context, request runner.RunStepRequest, result runner.RunStepResult, skipLegacyLogWrite bool, deferArtifactTagging bool) (StepCompletionReport, error) {
 	stepStatus := domain.BuildStepStatusSuccess
 	if result.Status == runner.RunStepStatusFailed {

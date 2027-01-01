@@ -26,10 +26,11 @@ type StepUpdate struct {
 }
 
 type StepClaim struct {
-	WorkerID       string
-	ClaimToken     string
-	ClaimedAt      time.Time
-	LeaseExpiresAt time.Time
+	WorkerID             string
+	ClaimToken           string
+	ClaimedAt            time.Time
+	LeaseExpiresAt       time.Time
+	KubernetesEvidenceV1 bool
 }
 
 type StepCompletionOutcome string
@@ -125,7 +126,6 @@ type BuildRepository interface {
 	RenewStepLease(ctx context.Context, buildID string, stepIndex int, claimToken string, leaseExpiresAt time.Time) (domain.BuildStep, StepCompletionOutcome, error)
 	CompleteStep(ctx context.Context, request CompleteStepRequest) (CompleteStepResult, error)
 	ClaimStepIfPending(ctx context.Context, buildID string, stepIndex int, workerID *string, startedAt time.Time) (domain.BuildStep, bool, error)
-	CompleteStepIfRunning(ctx context.Context, buildID string, stepIndex int, update StepUpdate) (domain.BuildStep, bool, error)
 	UpdateStepByIndex(ctx context.Context, buildID string, stepIndex int, update StepUpdate) (domain.BuildStep, error)
 	UpdateCurrentStepIndex(ctx context.Context, id string, currentStepIndex int) (domain.Build, error)
 }

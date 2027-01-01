@@ -100,6 +100,8 @@ type Controller struct {
 	namespace                   string
 	workspacePublicationEnabled bool
 	workspaceHelper             WorkspaceHelperConfig
+	evidenceJobs                *EvidenceJobConfig
+	evidenceActive              map[string]*evidenceProgress
 	testStepNodeNames           []string
 	maxInFlightJobs             int
 	active                      map[string]*workersvc.WorkerRunnableStep
@@ -118,7 +120,12 @@ func (c *Controller) WithImageBuildController(controller imageBuildController) *
 }
 
 func NewController(client Client, service executionService, logSink logs.LogSink, namespace string) *Controller {
-	return &Controller{client: client, service: service, logSink: logSink, namespace: defaultNamespace(namespace), maxInFlightJobs: 1, active: map[string]*workersvc.WorkerRunnableStep{}, activeImageBuilds: map[string]*workersvc.WorkerRunnableStep{}, terminalLogsPersisted: map[string]bool{}, evidenceUnavailableSince: map[string]time.Time{}, observedWorkloads: map[string]workloadObservation{}, now: func() time.Time { return time.Now().UTC() }}
+	return &Controller{client: client, service: service, logSink: logSink, namespace: defaultNamespace(namespace), maxInFlightJobs: 1, active: map[string]*workersvc.WorkerRunnableStep{}, activeImageBuilds: map[string]*workersvc.WorkerRunnableStep{}, evidenceActive: map[string]*evidenceProgress{}, terminalLogsPersisted: map[string]bool{}, evidenceUnavailableSince: map[string]time.Time{}, observedWorkloads: map[string]workloadObservation{}, now: func() time.Time { return time.Now().UTC() }}
+}
+
+func (c *Controller) WithEvidenceJobs(config EvidenceJobConfig) *Controller {
+	c.evidenceJobs = &config
+	return c
 }
 
 func (c *Controller) WithMaxInFlightJobs(maxInFlightJobs int) *Controller {
@@ -173,8 +180,14 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 	if cleanupErr := c.cleanupCanceledJobsIfDue(ctx); cleanupErr != nil {
 		reconcileErrors = append(reconcileErrors, cleanupErr)
 	}
+	claim := c.service.ClaimRunnableStep
+	if evidenceClaimer, ok := c.service.(interface {
+		ClaimKubernetesRunnableStep(context.Context) (workersvc.WorkerRunnableStep, bool, error)
+	}); ok {
+		claim = evidenceClaimer.ClaimKubernetesRunnableStep
+	}
 	for c.inFlightCount() < c.maxInFlightJobs {
-		step, found, err := c.service.ClaimRunnableStep(ctx)
+		step, found, err := claim(ctx)
 		if err != nil {
 			reconcileErrors = append(reconcileErrors, err)
 			break
@@ -191,6 +204,13 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 }
 
 func (c *Controller) reconcileClaimed(ctx context.Context, step workersvc.WorkerRunnableStep) error {
+	freshEvidence := !step.EvidenceBacked && step.FreshClaim && c.evidenceJobs != nil && step.ExecutionKind != domain.ExecutionKindImageBuild
+	if step.EvidenceBacked || freshEvidence {
+		step.EvidenceBacked = true
+		c.active[step.JobID] = &step
+		c.evidenceActive[step.JobID] = &evidenceProgress{}
+		return c.reconcileEvidence(ctx, step, freshEvidence)
+	}
 	if step.Resources != nil && (!step.Resources.Valid() || step.ExecutionKind == domain.ExecutionKindImageBuild) {
 		return c.complete(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: "invalid resource profile or unsupported execution kind", StartedAt: c.now(), FinishedAt: c.now()})
 	}
@@ -245,6 +265,9 @@ func (c *Controller) activeImageBuildSteps() []workersvc.WorkerRunnableStep {
 }
 
 func (c *Controller) reconcileActive(ctx context.Context, step workersvc.WorkerRunnableStep) error {
+	if step.EvidenceBacked {
+		return c.reconcileEvidence(ctx, step, false)
+	}
 	defer func() {
 		if _, active := c.active[step.JobID]; !active {
 			delete(c.evidenceUnavailableSince, step.JobID)
@@ -599,6 +622,10 @@ func (c *Controller) collectTerminalLogs(ctx context.Context, step workersvc.Wor
 		return err
 	}
 	pod := newestPod(pods)
+	return c.collectTerminatedPodLogs(ctx, step, pod)
+}
+
+func (c *Controller) collectTerminatedPodLogs(ctx context.Context, step workersvc.WorkerRunnableStep, pod corev1.Pod) error {
 	if !buildContainerTerminated(pod) {
 		return nil
 	}
@@ -708,6 +735,34 @@ func (c *Controller) cleanupCanceledJobs(ctx context.Context) error {
 		}
 		if _, active := c.active[executionJobID]; active {
 			continue
+		}
+		if evidence, ok := c.service.(evidenceExecutionService); ok {
+			state, readErr := evidence.ReadEvidenceReconciliation(ctx, executionJobID)
+			if readErr != nil {
+				cleanupErrors = append(cleanupErrors, readErr)
+				continue
+			}
+			if state.Evidence.ExecutionJobID != "" {
+				if domain.IsTerminalExecutionJobStatus(state.Status) {
+					if deleteErr := c.deleteEvidenceJob(ctx, &job, state, ""); deleteErr != nil {
+						cleanupErrors = append(cleanupErrors, deleteErr)
+					}
+				}
+				continue
+			}
+			if state.Status == "" {
+				cleanupErrors = append(cleanupErrors, repository.ErrExecutionEvidenceRequired)
+				continue
+			}
+			if state.Status != "" && state.Status != domain.ExecutionJobStatusCanceled && state.Status != domain.ExecutionJobStatusFailed {
+				continue
+			}
+			if state.Status == domain.ExecutionJobStatusCanceled {
+				if deleteErr := c.deleteJob(ctx, job.Name); deleteErr != nil {
+					cleanupErrors = append(cleanupErrors, deleteErr)
+				}
+				continue
+			}
 		}
 		durable, getErr := c.service.GetExecutionJob(ctx, executionJobID)
 		if getErr != nil {

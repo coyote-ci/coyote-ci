@@ -24,6 +24,45 @@ type kubernetesExecutionBoundary interface {
 	HandleStepResult(context.Context, runner.RunStepRequest, runner.RunStepResult) (buildsvc.StepCompletionReport, error)
 }
 
+type kubernetesEvidenceBoundary interface {
+	ReadEvidenceReconciliation(context.Context, string) (repository.ExecutionEvidenceReconciliation, error)
+	PrepareEvidence(context.Context, repository.ExecutionEvidenceClaim, domain.ExecutionEvidenceDescriptor) error
+	RecordEvidence(context.Context, repository.ExecutionEvidenceReport) error
+	FinalizeExecutionEvidence(context.Context, repository.FinalizeExecutionEvidenceRequest) (repository.ExecutionEvidenceFinalization, error)
+}
+
+func (w *ExecutionWorkerService) ReadEvidenceReconciliation(ctx context.Context, jobID string) (repository.ExecutionEvidenceReconciliation, error) {
+	boundary, ok := w.builds.(kubernetesEvidenceBoundary)
+	if !ok {
+		return repository.ExecutionEvidenceReconciliation{}, errKubernetesExecutionCapabilityUnavailable
+	}
+	return boundary.ReadEvidenceReconciliation(ctx, jobID)
+}
+
+func (w *ExecutionWorkerService) PrepareEvidence(ctx context.Context, claim repository.ExecutionEvidenceClaim, descriptor domain.ExecutionEvidenceDescriptor) error {
+	boundary, ok := w.builds.(kubernetesEvidenceBoundary)
+	if !ok {
+		return errKubernetesExecutionCapabilityUnavailable
+	}
+	return boundary.PrepareEvidence(ctx, claim, descriptor)
+}
+
+func (w *ExecutionWorkerService) RecordEvidence(ctx context.Context, report repository.ExecutionEvidenceReport) error {
+	boundary, ok := w.builds.(kubernetesEvidenceBoundary)
+	if !ok {
+		return errKubernetesExecutionCapabilityUnavailable
+	}
+	return boundary.RecordEvidence(ctx, report)
+}
+
+func (w *ExecutionWorkerService) FinalizeExecutionEvidence(ctx context.Context, request repository.FinalizeExecutionEvidenceRequest) (repository.ExecutionEvidenceFinalization, error) {
+	boundary, ok := w.builds.(kubernetesEvidenceBoundary)
+	if !ok {
+		return repository.ExecutionEvidenceFinalization{}, errKubernetesExecutionCapabilityUnavailable
+	}
+	return boundary.FinalizeExecutionEvidence(ctx, request)
+}
+
 // KubernetesExecutionCapabilityError identifies execution semantics that the
 // initial Kubernetes backend cannot yet preserve.
 type KubernetesExecutionCapabilityError struct {
@@ -169,6 +208,9 @@ func (w *ExecutionWorkerService) GetBuildSteps(ctx context.Context, buildID stri
 }
 
 func (w *ExecutionWorkerService) CompleteKubernetesRunnableStep(ctx context.Context, step WorkerRunnableStep, result runner.RunStepResult) (repository.StepCompletionOutcome, error) {
+	if step.EvidenceBacked {
+		return repository.StepCompletionInvalidTransition, repository.ErrExecutionEvidenceRequired
+	}
 	boundary, ok := w.builds.(kubernetesExecutionBoundary)
 	if !ok {
 		step.logLifecycle("ERROR", "execution_failed", observability.LifecycleValue("reason", "completion_unavailable"))

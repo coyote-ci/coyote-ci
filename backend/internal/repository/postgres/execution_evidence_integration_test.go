@@ -197,7 +197,7 @@ func TestExecutionAttemptEvidenceLeaseAndRotation_Postgres(t *testing.T) {
 	fixture.exec(t, `UPDATE build_jobs SET claim_expires_at=clock_timestamp() WHERE id=$1`, claim.JobID)
 	newToken := uuid.NewString()
 	now := time.Now().UTC()
-	job, claimed, claimErr := repo.ClaimNextRunnableJob(fixture.ctx, repository.StepClaim{WorkerID: "recovery", ClaimToken: newToken, ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)})
+	job, claimed, claimErr := repo.ClaimNextRunnableJob(fixture.ctx, repository.StepClaim{WorkerID: "recovery", ClaimToken: newToken, ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour), KubernetesEvidenceV1: true})
 	if claimErr != nil || !claimed || job.ID != claim.JobID {
 		t.Fatalf("reclaim failed: claimed=%t job=%s error=%v", claimed, job.ID, claimErr)
 	}

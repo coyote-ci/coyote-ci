@@ -75,11 +75,11 @@ func reclaimFinalizationClaim(t *testing.T, fixture *finalizationFixture, reques
 		t.Fatalf("expired owner was accepted: %+v", stale)
 	}
 	now := time.Now().UTC()
-	claim := repository.StepClaim{WorkerID: "reclaimer", ClaimToken: uuid.NewString(), ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour)}
+	claim := repository.StepClaim{WorkerID: "reclaimer", ClaimToken: uuid.NewString(), ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour), KubernetesEvidenceV1: true}
 	job, claimed, err := fixture.repo.ClaimNextRunnableJob(fixture.ctx, claim)
 	requireEvidenceError(t, err, nil)
-	if !claimed || job.ID != request.JobID {
-		t.Fatalf("reclaim returned %s, %t", job.ID, claimed)
+	if !claimed || job.ID != request.JobID || job.FreshClaim || !job.EvidenceBacked {
+		t.Fatalf("reclaim returned %s, claimed=%t fresh=%t evidence=%t", job.ID, claimed, job.FreshClaim, job.EvidenceBacked)
 	}
 	_, claimed, err = NewBuildRepository(fixture.db).ReclaimExpiredStep(fixture.ctx, request.BuildID, job.StepIndex, now, claim)
 	requireEvidenceError(t, err, nil)
@@ -88,6 +88,95 @@ func reclaimFinalizationClaim(t *testing.T, fixture *finalizationFixture, reques
 	}
 	request.ClaimToken = claim.ClaimToken
 	return request
+}
+
+func TestExecutionAttemptEvidenceReconciliationSnapshot_Postgres(t *testing.T) {
+	fixture := newFinalizationFixture(t, 2, map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{domain.EvidenceArtifactCollect: domain.EvidenceConditional})
+	legacy, legacyErr := fixture.repo.ReadEvidenceReconciliation(t.Context(), fixture.jobs[1])
+	requireEvidenceError(t, legacyErr, nil)
+	if legacy.Status == "" || legacy.Evidence.ExecutionJobID != "" {
+		t.Fatalf("legacy attempt is not distinguishable: %+v", legacy)
+	}
+	_, missingErr := fixture.repo.ReadEvidenceReconciliation(t.Context(), uuid.NewString())
+	requireEvidenceError(t, missingErr, repository.ErrExecutionJobNotFound)
+	fixture.launch(t)
+	fixture.exit(t, 0)
+	request := finalizationRequest(fixture.buildCompletionFixture)
+	first := fixture.finalize(t, request)
+	state, err := fixture.repo.ReadEvidenceReconciliation(t.Context(), request.JobID)
+	requireEvidenceError(t, err, nil)
+	if state.Binding != fixture.workload.Binding || state.ClaimToken == nil || *state.ClaimToken != request.ClaimToken || state.ClaimExpiresAt == nil ||
+		state.Evidence.Launch == nil || !state.Evidence.CommandTerminal().CommandSucceeded() || state.Deadline == nil || first.Deadline == nil || !state.Deadline.Equal(*first.Deadline) || state.ArtifactFailed {
+		t.Fatalf("incomplete reconciliation snapshot: %+v", state)
+	}
+	fixture.exec(t, `INSERT INTO execution_artifact_plans (execution_job_id, digest, scope_count) VALUES ($1,$2,1)`, request.JobID, fixture.claim.ClaimDigest)
+	fixture.exec(t, `INSERT INTO execution_artifact_scopes (execution_job_id, position, scope_key, definition, claim_digest, failed) VALUES ($1,0,'build','{}',$2,true)`, request.JobID, fixture.claim.ClaimDigest)
+	state, err = fixture.repo.ReadEvidenceReconciliation(t.Context(), request.JobID)
+	requireEvidenceError(t, err, nil)
+	if !state.ArtifactFailed {
+		t.Fatal("failed artifact scope did not invalidate the snapshot")
+	}
+	result := fixture.finalize(t, request)
+	if result.Step.Outcome != repository.StepCompletionCompleted || result.Job.ExitCode == nil || *result.Job.ExitCode != 0 ||
+		result.Job.Diagnostic == nil || !result.Job.Diagnostic.Authoritative || result.Job.Diagnostic.Code != domain.DiagnosticArtifactCollect {
+		t.Fatalf("artifact failure replaced the authoritative command result: %+v", result)
+	}
+}
+
+func TestExecutionAttemptEvidenceClaimAdmission_Postgres(t *testing.T) {
+	fixture := newFinalizationFixture(t, 1, nil)
+	jobID := fixture.jobs[0]
+	job, err := fixture.repo.GetJobByID(t.Context(), jobID)
+	requireEvidenceError(t, err, nil)
+	now := time.Now().UTC()
+	claim := repository.StepClaim{WorkerID: "recovery", ClaimToken: uuid.NewString(), ClaimedAt: now, LeaseExpiresAt: now.Add(time.Hour), KubernetesEvidenceV1: true}
+	if _, claimed, claimErr := fixture.repo.ClaimJobByStepID(t.Context(), job.StepID, claim); claimed || claimErr != nil {
+		t.Fatalf("step-targeted claim rotated a live evidence lease: %t %v", claimed, claimErr)
+	}
+	fixture.exec(t, `UPDATE build_jobs SET claim_expires_at=clock_timestamp() - INTERVAL '1 second' WHERE id=$1`, jobID)
+	fixture.exec(t, `UPDATE build_steps SET lease_expires_at=clock_timestamp() - INTERVAL '1 second' WHERE id=$1`, job.StepID)
+	now = time.Now().UTC()
+	claim.ClaimedAt, claim.KubernetesEvidenceV1 = now, false
+	steps := NewBuildRepository(fixture.db)
+	fixture.exec(t, `UPDATE build_steps SET status='pending' WHERE id=$1`, job.StepID)
+	if _, claimed, claimErr := steps.ClaimPendingStep(t.Context(), fixture.buildID, job.StepIndex, claim); claimed || claimErr != nil {
+		t.Fatalf("legacy pending-step claim: claimed=%t err=%v", claimed, claimErr)
+	}
+	if _, claimed, claimErr := steps.ClaimStepIfPending(t.Context(), fixture.buildID, job.StepIndex, nil, now); claimed || claimErr != nil {
+		t.Fatalf("unleased pending-step claim: claimed=%t err=%v", claimed, claimErr)
+	}
+	fixture.exec(t, `UPDATE build_steps SET status='running' WHERE id=$1`, job.StepID)
+	assertRejected := func() {
+		t.Helper()
+		if _, claimed, claimErr := fixture.repo.ClaimNextRunnableJob(t.Context(), claim); claimed || claimErr != nil {
+			t.Fatalf("queue claim: claimed=%t err=%v", claimed, claimErr)
+		}
+		if _, claimed, claimErr := fixture.repo.ClaimJobByStepID(t.Context(), job.StepID, claim); claimed || claimErr != nil {
+			t.Fatalf("step-targeted job claim: claimed=%t err=%v", claimed, claimErr)
+		}
+		if _, claimed, claimErr := steps.ReclaimExpiredStep(t.Context(), fixture.buildID, job.StepIndex, now, claim); claimed || claimErr != nil {
+			t.Fatalf("legacy step reclaim: claimed=%t err=%v", claimed, claimErr)
+		}
+		var jobClaim, stepClaim string
+		readErr := fixture.db.QueryRowContext(t.Context(), `SELECT j.claim_token, s.claim_token FROM build_jobs j JOIN build_steps s ON s.id=j.step_id WHERE j.id=$1`, jobID).Scan(&jobClaim, &stepClaim)
+		requireEvidenceError(t, readErr, nil)
+		if jobClaim != fixture.tokens[0] || stepClaim != fixture.tokens[0] {
+			t.Fatal("a rejected claim rotated a lease")
+		}
+	}
+	assertRejected()
+	claim.KubernetesEvidenceV1 = true
+	fixture.exec(t, `UPDATE execution_attempt_evidence SET protocol_version=2 WHERE execution_job_id=$1`, jobID)
+	assertRejected()
+	fixture.exec(t, `UPDATE execution_attempt_evidence SET protocol_version=1, operation_policy='{"new-operation":"required"}' WHERE execution_job_id=$1`, jobID)
+	assertRejected()
+	fixture.exec(t, `UPDATE execution_attempt_evidence SET operation_policy='{}' WHERE execution_job_id=$1`, jobID)
+	if recovered, claimed, claimErr := fixture.repo.ClaimNextRunnableJob(t.Context(), claim); !claimed || claimErr != nil || !recovered.EvidenceBacked || recovered.FreshClaim {
+		t.Fatalf("v1 recovery: job=%+v claimed=%t err=%v", recovered, claimed, claimErr)
+	}
+	if _, claimed, mirrorErr := steps.ReclaimExpiredStep(t.Context(), fixture.buildID, job.StepIndex, now, claim); !claimed || mirrorErr != nil {
+		t.Fatalf("matching job claim did not mirror to step: %t %v", claimed, mirrorErr)
+	}
 }
 
 func TestExecutionAttemptEvidenceFinalizationStartup_Postgres(t *testing.T) {

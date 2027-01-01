@@ -26,6 +26,7 @@ const (
 )
 
 type ExecutionDiagnostic struct {
+	Authoritative  bool                      `json:"authoritative,omitempty"`
 	Code           ExecutionDiagnosticCode   `json:"code,omitempty"`
 	ExitCode       *int                      `json:"exit_code,omitempty"`
 	CommandStarted bool                      `json:"command_started,omitempty"`

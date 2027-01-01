@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
@@ -48,4 +49,18 @@ type ExecutionEvidenceRepository interface {
 	GrantLaunch(context.Context, ExecutionEvidenceClaim, ExecutionEvidenceWorkload, string) (domain.ExecutionLaunchGrant, error)
 	RecordEvidence(context.Context, ExecutionEvidenceReport) error
 	ReadEvidence(context.Context, string) (domain.ExecutionAttemptEvidence, error)
+}
+
+type ExecutionEvidenceReconciliation struct {
+	Status         domain.ExecutionJobStatus
+	ClaimToken     *string
+	ClaimExpiresAt *time.Time
+	Evidence       domain.ExecutionAttemptEvidence
+	Binding        WorkloadBinding
+	ArtifactFailed bool
+	Deadline       *time.Time
+}
+
+type ExecutionEvidenceReconciliationRepository interface {
+	ReadEvidenceReconciliation(context.Context, string) (ExecutionEvidenceReconciliation, error)
 }

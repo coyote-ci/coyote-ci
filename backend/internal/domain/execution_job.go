@@ -98,6 +98,8 @@ func (s ExecutionJobSpec) ToJSON() (string, error) {
 type ExecutionJob struct {
 	SCMGrantIncarnation string `json:"-"`
 	SCMStartDenied      bool   `json:"-"`
+	FreshClaim          bool   `json:"-"`
+	EvidenceBacked      bool   `json:"-"`
 	ID                  string
 	BuildID             string
 	StepID              string

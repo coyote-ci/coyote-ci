@@ -29,6 +29,17 @@ type CacheEntryUpsertInput struct {
 	CreatedByStepID      string
 }
 
+type ExecutionCachePublication struct {
+	CacheClaim   domain.CachePublishClaim
+	UploadDigest string
+}
+
+type ExecutionCachePublicationRepository interface {
+	BeginExecutionCachePublication(context.Context, ExecutionEvidenceClaim, ExecutionEvidenceWorkload, ExecutionCachePublication, time.Duration) (*domain.ExecutionEvidenceFact, error)
+	ReadExecutionCachePublication(context.Context, ExecutionEvidenceClaim, ExecutionEvidenceWorkload, ExecutionCachePublication) (domain.ExecutionEvidenceFact, error)
+	CompleteExecutionCachePublication(context.Context, ExecutionEvidenceClaim, ExecutionEvidenceWorkload, ExecutionCachePublication, CacheEntryUpsertInput, bool) (domain.ExecutionEvidenceFact, error)
+}
+
 type CacheEntryRepository interface {
 	FindReadyByKey(ctx context.Context, jobID string, preset string, cacheKey string) (domain.CacheEntry, bool, error)
 	Upsert(ctx context.Context, input CacheEntryUpsertInput) (domain.CacheEntry, error)

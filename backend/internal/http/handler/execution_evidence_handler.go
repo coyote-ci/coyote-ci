@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/executionprotocol"
@@ -22,6 +23,21 @@ type executionEvidenceAuthority interface {
 
 type ExecutionEvidenceHandler struct {
 	Authority executionEvidenceAuthority
+	Workspace executionWorkspaceAuthority
+	Cache     executionCacheAuthority
+}
+
+type executionWorkspaceAuthority interface {
+	OpenPreparation(context.Context, string) (service.WorkspacePreparePayload, error)
+	ReadPublication(context.Context, string, string) (domain.WorkspaceRevision, error)
+	Publish(context.Context, string, string, io.Reader) (domain.WorkspaceRevision, error)
+}
+
+type executionCacheAuthority interface {
+	Restore(context.Context, string, string, string) (service.WorkspaceHelperCachePayload, bool, error)
+	ReadPublication(context.Context, string, repository.ExecutionCachePublication) (domain.ExecutionEvidenceFact, error)
+	Publish(context.Context, string, repository.ExecutionCachePublication, int64, io.Reader) (domain.ExecutionEvidenceFact, error)
+	ReportOperation(context.Context, string, domain.ExecutionEvidenceFact) error
 }
 
 func (h ExecutionEvidenceHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -36,6 +52,12 @@ func (h ExecutionEvidenceHandler) ServeHTTP(writer http.ResponseWriter, request 
 	token, ok := strings.CutPrefix(request.Header.Get("Authorization"), "Bearer ")
 	if !ok || token == "" || len(token) > 8192 {
 		writeEvidenceError(writer, http.StatusUnauthorized, "authorization_required", "")
+		return
+	}
+	switch request.URL.Path {
+	case executionprotocol.WorkspacePreparePath, executionprotocol.WorkspacePublishPath, executionprotocol.WorkspaceReceiptPath,
+		executionprotocol.CacheRestorePath, executionprotocol.CacheSavePath, executionprotocol.CacheReceiptPath:
+		h.serveTransfer(writer, request, token)
 		return
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, executionprotocol.MaxPayload))
@@ -69,6 +91,24 @@ func (h ExecutionEvidenceHandler) ServeHTTP(writer http.ResponseWriter, request 
 				writer.WriteHeader(http.StatusNoContent)
 			}
 		}
+	case executionprotocol.OperationPath:
+		var payload domain.ExecutionEvidenceFact
+		if err = decodeEvidenceRequest(decoder, &payload); err == nil {
+			authority, supported := h.Authority.(interface {
+				ReportOperation(context.Context, string, domain.ExecutionEvidenceFact) error
+			})
+			if payload.Operation == domain.EvidenceCacheRestore || payload.Operation == domain.EvidenceCacheSave {
+				authority, supported = h.Cache, h.Cache != nil
+			}
+			if !supported {
+				http.NotFound(writer, request)
+				return
+			}
+			err = authority.ReportOperation(ctx, token, payload)
+			if err == nil {
+				writer.WriteHeader(http.StatusNoContent)
+			}
+		}
 	default:
 		http.NotFound(writer, request)
 		return
@@ -76,6 +116,106 @@ func (h ExecutionEvidenceHandler) ServeHTTP(writer http.ResponseWriter, request 
 	if err != nil {
 		reportEvidenceError(writer, err)
 	}
+}
+
+func (h ExecutionEvidenceHandler) serveTransfer(writer http.ResponseWriter, request *http.Request, token string) {
+	ctx, cancel := context.WithTimeout(request.Context(), executionprotocol.TransferLimit)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	controller := http.NewResponseController(writer)
+	_ = controller.SetReadDeadline(deadline)
+	_ = controller.SetWriteDeadline(deadline)
+	defer func() {
+		_ = controller.SetReadDeadline(time.Time{})
+		_ = controller.SetWriteDeadline(time.Time{})
+	}()
+	switch request.URL.Path {
+	case executionprotocol.CacheRestorePath, executionprotocol.CacheSavePath, executionprotocol.CacheReceiptPath:
+		if h.Cache == nil {
+			http.NotFound(writer, request)
+			return
+		}
+		h.serveCache(ctx, writer, request, token)
+	default:
+		if h.Workspace == nil {
+			http.NotFound(writer, request)
+			return
+		}
+		h.serveWorkspace(ctx, writer, request, token)
+	}
+}
+
+func (h ExecutionEvidenceHandler) serveWorkspace(ctx context.Context, writer http.ResponseWriter, request *http.Request, token string) {
+	if request.URL.Path == executionprotocol.WorkspacePreparePath {
+		payload, err := h.Workspace.OpenPreparation(ctx, token)
+		if err != nil {
+			reportEvidenceError(writer, err)
+			return
+		}
+		writeEvidenceArchive(writer, payload.Archive, payload.Publication)
+		return
+	}
+	digest := request.Header.Get(executionprotocol.UploadDigestHeader)
+	var revision domain.WorkspaceRevision
+	var err error
+	if request.URL.Path == executionprotocol.WorkspaceReceiptPath {
+		revision, err = h.Workspace.ReadPublication(ctx, token, digest)
+	} else {
+		revision, err = h.Workspace.Publish(ctx, token, digest, request.Body)
+	}
+	if err != nil {
+		reportEvidenceError(writer, err)
+		return
+	}
+	writeEvidenceJSON(writer, http.StatusOK, revision)
+}
+
+func (h ExecutionEvidenceHandler) serveCache(ctx context.Context, writer http.ResponseWriter, request *http.Request, token string) {
+	var payload executionprotocol.CacheRequest
+	header := request.Header.Get(executionprotocol.CacheRequestHeader)
+	if len(header) > executionprotocol.MaxPayload || json.Unmarshal([]byte(header), &payload) != nil {
+		reportEvidenceError(writer, repository.ErrExecutionEvidenceInvalid)
+		return
+	}
+	if request.URL.Path == executionprotocol.CacheRestorePath {
+		archive, found, err := h.Cache.Restore(ctx, token, payload.Component, payload.Key)
+		if err != nil {
+			reportEvidenceError(writer, err)
+			return
+		}
+		if !found {
+			writeEvidenceError(writer, http.StatusNotFound, "cache_miss", "")
+			return
+		}
+		writeEvidenceArchive(writer, archive.Archive, archive.Publication)
+		return
+	}
+	publication := repository.ExecutionCachePublication{CacheClaim: domain.CachePublishClaim{Preset: payload.Component, CacheKey: payload.Key, ClaimToken: payload.PublicationID}, UploadDigest: payload.Digest}
+	var fact domain.ExecutionEvidenceFact
+	var err error
+	if request.URL.Path == executionprotocol.CacheReceiptPath {
+		fact, err = h.Cache.ReadPublication(ctx, token, publication)
+	} else {
+		fact, err = h.Cache.Publish(ctx, token, publication, payload.Size, request.Body)
+	}
+	if err != nil {
+		reportEvidenceError(writer, err)
+		return
+	}
+	writeEvidenceJSON(writer, http.StatusOK, fact)
+}
+
+func writeEvidenceArchive(writer http.ResponseWriter, archive io.ReadCloser, publication domain.WorkspaceRevisionPublication) {
+	defer func() { _ = archive.Close() }()
+	metadata, err := json.Marshal(publication)
+	if err != nil || len(metadata) > executionprotocol.MaxPayload {
+		reportEvidenceError(writer, service.ErrWorkspacePrepareRevisionIncomplete)
+		return
+	}
+	writer.Header().Set(executionprotocol.ArchiveMetadataHeader, string(metadata))
+	writer.Header().Set("Content-Type", "application/octet-stream")
+	writer.Header().Set("Cache-Control", "no-store")
+	_, _ = io.Copy(writer, archive)
 }
 
 func decodeEvidenceRequest(decoder *json.Decoder, pointer any) error {
@@ -98,9 +238,13 @@ func reportEvidenceError(writer http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrWorkspaceHelperUnauthorized), errors.Is(err, repository.ErrWorkloadDenied), errors.Is(err, repository.ErrExecutionEvidenceInactive),
 		errors.Is(err, repository.ErrExecutionEvidenceNotFound), errors.Is(err, repository.ErrExecutionJobNotFound):
 		writeEvidenceError(writer, http.StatusUnauthorized, "workload_rejected", "")
-	case errors.Is(err, repository.ErrExecutionEvidenceInvalid):
+	case errors.Is(err, repository.ErrWorkspaceRevisionNotFound), errors.Is(err, repository.ErrCacheEntryNotFound):
+		writeEvidenceError(writer, http.StatusNotFound, "publication_not_recorded", "")
+	case errors.Is(err, service.ErrWorkspacePublishArchiveTooLarge):
+		writeEvidenceError(writer, http.StatusRequestEntityTooLarge, "archive_limit", "")
+	case errors.Is(err, repository.ErrExecutionEvidenceInvalid), errors.Is(err, service.ErrWorkspacePublishInvalidArchive), errors.Is(err, service.ErrWorkspaceHelperCacheInvalidInput):
 		writeEvidenceError(writer, http.StatusBadRequest, "invalid_evidence", "")
-	case errors.Is(err, repository.ErrExecutionEvidenceConflict), errors.Is(err, repository.ErrExecutionEvidencePrerequisite):
+	case errors.Is(err, repository.ErrExecutionEvidenceConflict), errors.Is(err, repository.ErrExecutionEvidencePrerequisite), errors.Is(err, repository.ErrWorkspaceRevisionConflict):
 		writeEvidenceError(writer, http.StatusConflict, "evidence_conflict", "")
 	default:
 		writeEvidenceError(writer, http.StatusServiceUnavailable, "evidence_unavailable", "")

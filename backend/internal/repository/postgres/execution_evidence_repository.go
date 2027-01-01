@@ -84,13 +84,17 @@ func (r *ExecutionJobRepository) GrantLaunch(ctx context.Context, claim reposito
 			grant = *evidence.Launch
 			return nil
 		}
+		if evidence.Facts[string(domain.EvidenceRuntimeInterrupted)].Kind != "" || evidence.Facts[string(domain.EvidenceObservationLost)].Kind != "" {
+			return repository.ErrExecutionEvidenceInactive
+		}
 		for operation := range evidence.Descriptor.Operations {
 			if !operation.BeforeLaunch() {
 				continue
 			}
-			fact := evidence.Facts[(domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: operation}).Key()]
-			if fact.Outcome != domain.EvidenceSucceeded && fact.Outcome != domain.EvidenceSkipped &&
-				(operation != domain.EvidenceCacheRestore || fact.Outcome != domain.EvidenceFailed) {
+			base, component := operation.CacheComponent()
+			fact := evidence.Facts[(domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: base, Component: component}).Key()]
+			if fact.Outcome != domain.EvidenceSucceeded && (base != domain.EvidenceCacheRestore ||
+				(fact.Outcome != domain.EvidenceSkipped && fact.Outcome != domain.EvidenceWarning)) {
 				return repository.ErrExecutionEvidencePrerequisite
 			}
 		}
@@ -107,7 +111,7 @@ func (r *ExecutionJobRepository) GrantLaunch(ctx context.Context, claim reposito
 
 func (r *ExecutionJobRepository) RecordEvidence(ctx context.Context, report repository.ExecutionEvidenceReport) error {
 	fact := report.Fact
-	if !fact.Valid() {
+	if fact.Kind == domain.EvidenceWorkspaceUploadAdmitted || fact.Kind == domain.EvidenceCacheUploadAdmitted || !fact.Valid() {
 		return repository.ErrExecutionEvidenceInvalid
 	}
 	fact.ObservedAt = fact.ObservedAt.UTC()
@@ -133,29 +137,49 @@ func (r *ExecutionJobRepository) RecordEvidence(ctx context.Context, report repo
 		if prerequisiteErr := checkEvidencePrerequisites(ctx, tx, *evidence, fact); prerequisiteErr != nil {
 			return prerequisiteErr
 		}
-		encoded, err := json.Marshal(fact)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE execution_attempt_evidence SET facts=facts || jsonb_build_object($2::text,$3::jsonb) WHERE execution_job_id=$1`, report.Claim.JobID, fact.Key(), string(encoded))
-		return err
+		return insertExecutionEvidenceFact(ctx, tx, report.Claim.JobID, fact)
 	})
+}
+
+func (r *ExecutionJobRepository) BeginExecutionPreparation(ctx context.Context, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload, operation domain.ExecutionEvidenceOperation) error {
+	return r.withExecutionEvidenceTx(ctx, claim, func(tx *sql.Tx, job domain.ExecutionJob, evidence *domain.ExecutionAttemptEvidence, now time.Time) error {
+		if evidence == nil || evidence.Descriptor.Backend != domain.EvidenceBackendKubernetes || !operation.BeforeLaunch() ||
+			evidence.Descriptor.Operations[operation] == "" || workload.RuntimeInstanceID != "" || evidence.Descriptor.LauncherArgsDigest != workload.LauncherArgsDigest {
+			return repository.ErrWorkloadDenied
+		}
+		if evidence.Launch != nil || evidence.Facts[string(domain.EvidenceRuntimeInterrupted)].Kind != "" || evidence.Facts[string(domain.EvidenceObservationLost)].Kind != "" {
+			return repository.ErrExecutionEvidenceConflict
+		}
+		return verifyEvidenceWorkload(ctx, tx, job, claim.JobID, evidence.Descriptor.Backend, workload, now, true)
+	})
+}
+
+func insertExecutionEvidenceFact(ctx context.Context, tx *sql.Tx, jobID string, fact domain.ExecutionEvidenceFact) error {
+	encoded, err := json.Marshal(fact)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE execution_attempt_evidence SET facts=facts || jsonb_build_object($2::text,$3::jsonb) WHERE execution_job_id=$1`, jobID, fact.Key(), string(encoded))
+	return err
 }
 
 func validateEvidenceReport(report repository.ExecutionEvidenceReport, evidence domain.ExecutionAttemptEvidence) error {
 	fact := report.Fact
 	switch fact.Kind {
 	case domain.EvidenceOperationReceipt:
-		if report.Producer != repository.ExecutionEvidenceProducer(fact.Operation) || evidence.Descriptor.Operations[fact.Operation] == "" {
+		if report.Producer != repository.ExecutionEvidenceProducer(fact.Operation) || evidence.Descriptor.Operations[fact.Operation.ForCacheComponent(fact.Component)] == "" {
 			return repository.ErrExecutionEvidenceInvalid
 		}
 		if fact.Operation.BeforeLaunch() {
 			if report.Workload.RuntimeInstanceID != "" {
 				return repository.ErrWorkloadDenied
 			}
+			if evidence.Descriptor.Backend == domain.EvidenceBackendKubernetes && report.Workload.LauncherArgsDigest != evidence.Descriptor.LauncherArgsDigest {
+				return repository.ErrWorkloadDenied
+			}
 			return nil
 		}
-	case domain.EvidenceCommandStarted, domain.EvidenceCommandExited, domain.EvidenceCommandSignaled, domain.EvidenceCommandTimedOut, domain.EvidenceSupervisorFailed:
+	case domain.EvidenceCommandStarted, domain.EvidenceCommandExited, domain.EvidenceCommandSignaled, domain.EvidenceCommandTimedOut, domain.EvidenceWorkspaceQuiesced, domain.EvidenceSupervisorFailed:
 		if report.Producer != repository.EvidenceRuntimeObserver {
 			return repository.ErrExecutionEvidenceInvalid
 		}
@@ -176,13 +200,17 @@ func validateEvidenceReport(report repository.ExecutionEvidenceReport, evidence 
 	if evidence.Launch.RuntimeInstanceID != report.Workload.RuntimeInstanceID {
 		return repository.ErrWorkloadDenied
 	}
+	if fact.Kind == domain.EvidenceOperationReceipt && evidence.Descriptor.Backend == domain.EvidenceBackendKubernetes && evidence.Descriptor.LauncherArgsDigest != report.Workload.LauncherArgsDigest {
+		return repository.ErrWorkloadDenied
+	}
 	return nil
 }
 
 func checkEvidencePrerequisites(ctx context.Context, tx *sql.Tx, evidence domain.ExecutionAttemptEvidence, fact domain.ExecutionEvidenceFact) error {
 	started := evidence.Facts[string(domain.EvidenceCommandStarted)]
-	exited := evidence.Facts[string(domain.EvidenceCommandExited)]
+	exited := evidence.CommandTerminal()
 	supervisor := evidence.Facts[string(domain.EvidenceSupervisorFailed)]
+	quiesced := evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)]
 	switch fact.Kind {
 	case domain.EvidenceCommandStarted:
 		if supervisor.Phase == domain.EvidenceBeforeCommand || (!exited.ObservedAt.IsZero() && fact.ObservedAt.After(exited.ObservedAt)) {
@@ -193,7 +221,17 @@ func checkEvidencePrerequisites(ctx context.Context, tx *sql.Tx, evidence domain
 			(supervisor.Phase == domain.EvidenceAfterCommand && fact.ObservedAt.After(supervisor.ObservedAt)) {
 			return repository.ErrExecutionEvidenceConflict
 		}
+	case domain.EvidenceWorkspaceQuiesced:
+		if !exited.IsCommandTerminal() {
+			return repository.ErrExecutionEvidencePrerequisite
+		}
+		if !supervisor.ObservedAt.IsZero() || fact.ObservedAt.Before(exited.ObservedAt) {
+			return repository.ErrExecutionEvidenceConflict
+		}
 	case domain.EvidenceSupervisorFailed:
+		if !quiesced.ObservedAt.IsZero() {
+			return repository.ErrExecutionEvidenceConflict
+		}
 		if fact.Phase == domain.EvidenceDuringCommand {
 			if started.ObservedAt.IsZero() {
 				return repository.ErrExecutionEvidencePrerequisite
@@ -211,17 +249,26 @@ func checkEvidencePrerequisites(ctx context.Context, tx *sql.Tx, evidence domain
 		}
 	case domain.EvidenceOperationReceipt:
 		if fact.Operation.BeforeLaunch() {
+			if evidence.Launch != nil {
+				return repository.ErrExecutionEvidenceConflict
+			}
 			return nil
 		}
-		if exited.ExitCode == nil {
+		if !exited.IsCommandTerminal() {
 			return repository.ErrExecutionEvidencePrerequisite
 		}
 		if fact.Operation == domain.EvidenceWorkspacePublish || fact.Operation == domain.EvidenceCacheSave {
-			if (*exited.ExitCode != 0 && fact.SkipReason != domain.EvidenceCommandFailed) || (*exited.ExitCode == 0 && fact.SkipReason == domain.EvidenceCommandFailed) {
+			if (fact.SkipReason == domain.EvidenceCommandFailed) == exited.CommandSucceeded() {
 				return repository.ErrExecutionEvidenceInvalid
 			}
 		}
+		if fact.SkipReason != domain.EvidenceCommandFailed && quiesced.Kind != domain.EvidenceWorkspaceQuiesced {
+			return repository.ErrExecutionEvidencePrerequisite
+		}
 		if fact.Operation == domain.EvidenceWorkspacePublish && fact.Outcome == domain.EvidenceSucceeded {
+			if evidence.Descriptor.Backend == domain.EvidenceBackendKubernetes {
+				return repository.ErrExecutionEvidenceInvalid
+			}
 			var published bool
 			err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM workspace_revisions WHERE producing_execution_job_id=$1 AND status='published')`, evidence.ExecutionJobID).Scan(&published)
 			if err != nil {
@@ -230,6 +277,10 @@ func checkEvidencePrerequisites(ctx context.Context, tx *sql.Tx, evidence domain
 			if !published {
 				return repository.ErrExecutionEvidencePrerequisite
 			}
+		}
+		if fact.Operation == domain.EvidenceCacheSave && fact.Component != "" && (fact.Outcome == domain.EvidenceSucceeded || fact.CacheClaimDigest != "" ||
+			fact.SkipReason == domain.EvidenceCacheContended || fact.SkipReason == domain.EvidenceCacheUnchanged) {
+			return repository.ErrExecutionEvidenceInvalid
 		}
 	}
 	return nil
@@ -262,6 +313,17 @@ func verifyEvidenceWorkload(ctx context.Context, tx *sql.Tx, job domain.Executio
 	return insertWorkloadBinding(ctx, tx, jobID, identity)
 }
 
+func verifyReadyExecutionOperation(ctx context.Context, tx *sql.Tx, job domain.ExecutionJob, evidence *domain.ExecutionAttemptEvidence, workload repository.ExecutionEvidenceWorkload, operation domain.ExecutionEvidenceOperation, now time.Time) error {
+	if evidence == nil || evidence.Descriptor.Backend != domain.EvidenceBackendKubernetes || evidence.Descriptor.Operations[operation] == "" ||
+		evidence.Launch == nil || evidence.Launch.RuntimeInstanceID != workload.RuntimeInstanceID || evidence.Descriptor.LauncherArgsDigest != workload.LauncherArgsDigest {
+		return repository.ErrWorkloadDenied
+	}
+	if !evidence.CommandTerminal().CommandSucceeded() || evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)].Kind != domain.EvidenceWorkspaceQuiesced {
+		return repository.ErrExecutionEvidencePrerequisite
+	}
+	return verifyEvidenceWorkload(ctx, tx, job, evidence.ExecutionJobID, evidence.Descriptor.Backend, workload, now, false)
+}
+
 func (r *ExecutionJobRepository) withExecutionEvidenceTx(ctx context.Context, claim repository.ExecutionEvidenceClaim, write func(*sql.Tx, domain.ExecutionJob, *domain.ExecutionAttemptEvidence, time.Time) error) error {
 	if uuid.Validate(claim.JobID) != nil || claim.ClaimDigest == "" {
 		return repository.ErrExecutionEvidenceInvalid
@@ -280,7 +342,8 @@ func (r *ExecutionJobRepository) withExecutionEvidenceTx(ctx context.Context, cl
 		return err
 	}
 	var job domain.ExecutionJob
-	err = tx.QueryRowContext(ctx, `SELECT status, claim_token, claim_expires_at FROM build_jobs WHERE id=$1 FOR UPDATE`, claim.JobID).Scan(&job.Status, &job.ClaimToken, &job.ClaimExpiresAt)
+	err = tx.QueryRowContext(ctx, `SELECT status, claim_token, claim_expires_at, build_id, step_id, node_id, attempt_number FROM build_jobs WHERE id=$1 FOR UPDATE`, claim.JobID).
+		Scan(&job.Status, &job.ClaimToken, &job.ClaimExpiresAt, &job.BuildID, &job.StepID, &job.NodeID, &job.AttemptNumber)
 	if err != nil {
 		return err
 	}

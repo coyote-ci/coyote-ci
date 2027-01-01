@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +27,7 @@ func runExecutionEvidenceCommand(ctx context.Context, action string) error {
 	switch action {
 	case "install":
 		return installEvidenceLauncher("/app/execution-launcher", executionprotocol.LauncherPath)
-	case "observe":
+	case "observe", "install-timed", "prepare-workspace", "prepare-cache":
 		endpoint := os.Getenv("COYOTE_EXECUTION_EVIDENCE_ORIGIN")
 		var trust []byte
 		if path := os.Getenv("COYOTE_EXECUTION_EVIDENCE_CA_FILE"); path != "" {
@@ -42,16 +44,145 @@ func runExecutionEvidenceCommand(ctx context.Context, action string) error {
 		if err != nil {
 			return err
 		}
-		return runExecutionObserver(ctx, executionprotocol.SocketPath, &executionObserver{
+		observer := &executionObserver{
 			client: client, jobID: os.Getenv(workspaceHelperExecutionJobID), podUID: os.Getenv(workspaceHelperPodUID),
 			readToken: func(role domain.WorkspaceHelperRole) (string, error) {
 				token, readErr := os.ReadFile(filepath.Join(evidenceTokenRoot, string(role), "token"))
 				return strings.TrimSpace(string(token)), readErr
 			},
-		})
+		}
+		if action == "install-timed" {
+			return observer.prepareTimedLauncher(ctx, client, "/app/execution-launcher", executionprotocol.LauncherPath)
+		}
+		if action == "prepare-workspace" {
+			return observer.prepareWorkspace(ctx, client, "/workspace", "/coyote-execution-preparation/workspace.json")
+		}
+		var cache *executionCacheHelper
+		if encoded := os.Getenv("COYOTE_EXECUTION_CACHE_PLAN"); encoded != "" {
+			cache, err = newExecutionCacheHelper(encoded, "/workspace", "/coyote-cache", "/coyote-cache-state")
+			if err != nil {
+				return err
+			}
+		}
+		if action == "prepare-cache" {
+			if cache == nil {
+				return errors.New("execution cache preparation requires a cache plan")
+			}
+			return cache.prepare(ctx, observer, client)
+		}
+		root := os.Getenv("COYOTE_EXECUTION_EVIDENCE_WORKSPACE")
+		if root != "" || cache != nil {
+			observer.afterCommand = func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error {
+				var publishErr error
+				if root != "" {
+					publishErr = observer.publishWorkspace(start, drain, client, root, terminal)
+				}
+				if cache != nil {
+					_ = reportCacheSideEffectError(drain, "save", cache.save(start, drain, observer, client, terminal))
+				}
+				return publishErr
+			}
+		}
+		return runExecutionObserver(ctx, executionprotocol.SocketPath, observer)
 	default:
 		return errors.New("unknown execution evidence helper command")
 	}
+}
+
+type launcherCheckpoint struct {
+	JobID  string
+	PodUID string
+	Fact   domain.ExecutionEvidenceFact
+}
+
+func (observer *executionObserver) prepareTimedLauncher(ctx context.Context, client *executionprotocol.Client, source, destination string) error {
+	role := domain.WorkspaceHelperRoleEvidenceTimeout
+	var capability string
+	fact, err := timedLauncherReceipt(observer.jobID, observer.podUID, source, destination, func() error {
+		if startErr := observer.deliver(ctx, role, false, &capability, nil); startErr != nil {
+			return startErr
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
+	}
+	return observer.deliver(ctx, role, true, &capability, func(attempt context.Context, token string) error {
+		return client.ReportOperation(attempt, token, fact)
+	})
+}
+
+func timedLauncherReceipt(jobID, podUID, source, destination string, admit func() error) (domain.ExecutionEvidenceFact, error) {
+	var empty domain.ExecutionEvidenceFact
+	if uuid.Validate(jobID) != nil || podUID == "" {
+		return empty, errors.New("timed launcher preparation requires job and Pod identity")
+	}
+	digest, err := launcherFileDigest(source, false)
+	if err != nil {
+		return empty, err
+	}
+	checkpointPath := destination + ".receipt"
+	verify := func() error {
+		actual, digestErr := launcherFileDigest(destination, true)
+		if digestErr != nil || actual != digest {
+			return errors.Join(errors.New("installed launcher does not match its trusted source"), digestErr)
+		}
+		return nil
+	}
+	if encoded, readErr := readEvidenceCheckpoint(checkpointPath); readErr == nil {
+		var checkpoint launcherCheckpoint
+		if json.Unmarshal(encoded, &checkpoint) != nil || checkpoint.JobID != jobID || checkpoint.PodUID != podUID ||
+			!checkpoint.Fact.Valid() || checkpoint.Fact.Kind != domain.EvidenceOperationReceipt || checkpoint.Fact.Operation != domain.EvidenceTimeoutPrepare ||
+			checkpoint.Fact.Outcome != domain.EvidenceSucceeded || checkpoint.Fact.InputDigest != digest {
+			return empty, errors.New("invalid timed launcher preparation checkpoint")
+		}
+		return checkpoint.Fact, verify()
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return empty, readErr
+	}
+	if _, statErr := os.Lstat(destination); !errors.Is(statErr, os.ErrNotExist) {
+		return empty, errors.Join(errors.New("installed launcher exists without a preparation checkpoint"), statErr)
+	}
+	if admitErr := admit(); admitErr != nil {
+		return empty, admitErr
+	}
+	if installErr := installEvidenceLauncher(source, destination); installErr != nil {
+		return empty, installErr
+	}
+	if verifyErr := verify(); verifyErr != nil {
+		return empty, verifyErr
+	}
+	fact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceTimeoutPrepare, Outcome: domain.EvidenceSucceeded, InputDigest: digest, ObservedAt: time.Now().UTC()}
+	staging, err := os.CreateTemp(filepath.Dir(destination), ".launcher-receipt-*")
+	if err != nil {
+		return empty, err
+	}
+	defer func() { _ = os.Remove(staging.Name()) }()
+	checkpoint := launcherCheckpoint{JobID: jobID, PodUID: podUID, Fact: fact}
+	if writeErr := errors.Join(json.NewEncoder(staging).Encode(checkpoint), staging.Close()); writeErr != nil {
+		return empty, writeErr
+	}
+	if renameErr := os.Rename(staging.Name(), checkpointPath); renameErr != nil {
+		return empty, renameErr
+	}
+	return fact, nil
+}
+
+func launcherFileDigest(path string, installed bool) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || (installed && info.Mode() != 0555) {
+		return "", errors.New("unexpected launcher file type or mode")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	hasher := sha256.New()
+	_, hashErr := io.Copy(hasher, file)
+	return hex.EncodeToString(hasher.Sum(nil)), errors.Join(hashErr, file.Close())
 }
 
 func installEvidenceLauncher(source, destination string) error {
@@ -81,10 +212,11 @@ type executionObserverClient interface {
 }
 
 type executionObserver struct {
-	client    executionObserverClient
-	jobID     string
-	podUID    string
-	readToken func(domain.WorkspaceHelperRole) (string, error)
+	client       executionObserverClient
+	jobID        string
+	podUID       string
+	readToken    func(domain.WorkspaceHelperRole) (string, error)
+	afterCommand func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error
 }
 
 func runExecutionObserver(ctx context.Context, path string, observer *executionObserver) error {
@@ -159,7 +291,8 @@ func (observer *executionObserver) serve(ctx context.Context, connection net.Con
 	defer stopDrain()
 	decoder := json.NewDecoder(io.LimitReader(connection, executionprotocol.MaxLocalFacts*executionprotocol.MaxPayload+1))
 	decoder.DisallowUnknownFields()
-	started, terminal, failed := false, false, false
+	started, terminal, quiesced, failed := false, false, false, false
+	var commandResult domain.ExecutionEvidenceFact
 	for {
 		var fact domain.ExecutionEvidenceFact
 		err := decoder.Decode(&fact)
@@ -167,19 +300,29 @@ func (observer *executionObserver) serve(ctx context.Context, connection net.Con
 			if !terminal && !failed {
 				return errors.New("launcher disconnected without an authoritative command result")
 			}
+			if !quiesced && !failed {
+				return errors.New("launcher disconnected without workspace readiness or supervisor failure")
+			}
 			_, err = connection.Write([]byte{executionprotocol.LocalAck})
+			if err == nil && observer.afterCommand != nil && terminal && (quiesced || !commandResult.CommandSucceeded()) {
+				_ = connection.Close()
+				return observer.afterCommand(ctx, observations, commandResult)
+			}
 			return err
 		}
 		if err != nil {
 			return err
 		}
 		switch {
-		case !fact.Valid() || failed:
+		case !fact.Valid() || failed || quiesced:
 			return errors.New("invalid launcher observation")
 		case !started && fact.Kind == domain.EvidenceCommandStarted:
 			started = true
 		case started && !terminal && fact.IsCommandTerminal():
 			terminal = true
+			commandResult = fact
+		case terminal && fact.Kind == domain.EvidenceWorkspaceQuiesced:
+			quiesced = true
 		case fact.Kind == domain.EvidenceSupervisorFailed && ((!started && fact.Phase == domain.EvidenceBeforeCommand) ||
 			(started && !terminal && fact.Phase == domain.EvidenceDuringCommand) || (terminal && fact.Phase == domain.EvidenceAfterCommand)):
 			failed = true
@@ -220,7 +363,7 @@ func (observer *executionObserver) deliver(parent context.Context, role domain.W
 		var network *net.OpError
 		switch {
 		case errors.As(err, &status):
-			expired := *capability != "" && role == domain.WorkspaceHelperRoleEvidenceObserve && status.Status == http.StatusUnauthorized && status.Code == executionprotocol.CapabilityExpiredCode
+			expired := *capability != "" && (role == domain.WorkspaceHelperRoleEvidenceObserve || role.EvidenceOperation() != "") && status.Status == http.StatusUnauthorized && status.Code == executionprotocol.CapabilityExpiredCode
 			if expired || (status.Status == http.StatusTooEarly && status.Code == "execution_claim_transition") {
 				*capability = ""
 			}

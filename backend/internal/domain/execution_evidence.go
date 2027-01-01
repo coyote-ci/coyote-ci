@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -62,8 +63,12 @@ func (descriptor ExecutionEvidenceDescriptor) Valid() bool {
 		return false
 	}
 	for operation, policy := range descriptor.Operations {
+		base, component := operation.CacheComponent()
+		if component != "" && !validEvidenceCacheComponent(component) {
+			return false
+		}
 		var expected ExecutionEvidencePolicy
-		switch operation {
+		switch base {
 		case EvidenceWorkspacePrepare, EvidenceTimeoutPrepare:
 			expected = EvidenceRequired
 		case EvidenceCacheRestore, EvidenceWorkspacePublish, EvidenceArtifactCollect:
@@ -80,8 +85,43 @@ func (descriptor ExecutionEvidenceDescriptor) Valid() bool {
 	return true
 }
 
+func (descriptor ExecutionEvidenceDescriptor) HasOperation(operation ExecutionEvidenceOperation) bool {
+	for key := range descriptor.Operations {
+		base, _ := key.CacheComponent()
+		if base == operation {
+			return true
+		}
+	}
+	return false
+}
+
 func (operation ExecutionEvidenceOperation) BeforeLaunch() bool {
-	return operation == EvidenceWorkspacePrepare || operation == EvidenceTimeoutPrepare || operation == EvidenceCacheRestore
+	base, _ := operation.CacheComponent()
+	return base == EvidenceWorkspacePrepare || base == EvidenceTimeoutPrepare || base == EvidenceCacheRestore
+}
+
+func (operation ExecutionEvidenceOperation) ForCacheComponent(component string) ExecutionEvidenceOperation {
+	if component == "" {
+		return operation
+	}
+	return operation + ":" + ExecutionEvidenceOperation(component)
+}
+
+func (operation ExecutionEvidenceOperation) CacheComponent() (ExecutionEvidenceOperation, string) {
+	base, component, split := strings.Cut(string(operation), ":")
+	if split && component != "" && (base == string(EvidenceCacheRestore) || base == string(EvidenceCacheSave)) {
+		return ExecutionEvidenceOperation(base), component
+	}
+	return operation, ""
+}
+
+func validEvidenceCacheComponent(component string) bool {
+	switch component {
+	case "node", "python-uv", "go-module", "go-build":
+		return true
+	default:
+		return false
+	}
 }
 
 type ExecutionLaunchGrant struct {
@@ -93,14 +133,17 @@ type ExecutionLaunchGrant struct {
 type ExecutionEvidenceKind string
 
 const (
-	EvidenceCommandStarted     ExecutionEvidenceKind = "command_started"
-	EvidenceCommandExited      ExecutionEvidenceKind = "command_exited"
-	EvidenceCommandSignaled    ExecutionEvidenceKind = "command_signaled"
-	EvidenceCommandTimedOut    ExecutionEvidenceKind = "command_timed_out"
-	EvidenceSupervisorFailed   ExecutionEvidenceKind = "supervisor_failed"
-	EvidenceRuntimeInterrupted ExecutionEvidenceKind = "runtime_interrupted"
-	EvidenceObservationLost    ExecutionEvidenceKind = "observation_lost"
-	EvidenceOperationReceipt   ExecutionEvidenceKind = "operation"
+	EvidenceCommandStarted          ExecutionEvidenceKind = "command_started"
+	EvidenceCommandExited           ExecutionEvidenceKind = "command_exited"
+	EvidenceCommandSignaled         ExecutionEvidenceKind = "command_signaled"
+	EvidenceCommandTimedOut         ExecutionEvidenceKind = "command_timed_out"
+	EvidenceWorkspaceQuiesced       ExecutionEvidenceKind = "workspace_quiesced"
+	EvidenceSupervisorFailed        ExecutionEvidenceKind = "supervisor_failed"
+	EvidenceRuntimeInterrupted      ExecutionEvidenceKind = "runtime_interrupted"
+	EvidenceObservationLost         ExecutionEvidenceKind = "observation_lost"
+	EvidenceOperationReceipt        ExecutionEvidenceKind = "operation"
+	EvidenceWorkspaceUploadAdmitted ExecutionEvidenceKind = "workspace_upload_admitted"
+	EvidenceCacheUploadAdmitted     ExecutionEvidenceKind = "cache_upload_admitted"
 )
 
 type ExecutionEvidenceOutcome string
@@ -108,6 +151,7 @@ type ExecutionEvidenceOutcome string
 const (
 	EvidenceSucceeded ExecutionEvidenceOutcome = "succeeded"
 	EvidenceFailed    ExecutionEvidenceOutcome = "failed"
+	EvidenceWarning   ExecutionEvidenceOutcome = "warning"
 	EvidenceSkipped   ExecutionEvidenceOutcome = "skipped"
 	EvidenceNoOutputs ExecutionEvidenceOutcome = "no_outputs"
 )
@@ -115,10 +159,13 @@ const (
 type ExecutionEvidenceSkipReason string
 
 const (
-	EvidenceNotDue        ExecutionEvidenceSkipReason = "not_due"
-	EvidenceCommandFailed ExecutionEvidenceSkipReason = "command_failed"
-	EvidenceCacheMiss     ExecutionEvidenceSkipReason = "cache_miss"
-	EvidencePolicySkip    ExecutionEvidenceSkipReason = "policy"
+	EvidenceNotDue                  ExecutionEvidenceSkipReason = "not_due"
+	EvidenceCommandFailed           ExecutionEvidenceSkipReason = "command_failed"
+	EvidenceCacheMiss               ExecutionEvidenceSkipReason = "cache_miss"
+	EvidenceCacheFingerprintMissing ExecutionEvidenceSkipReason = "cache_fingerprint_missing"
+	EvidencePolicySkip              ExecutionEvidenceSkipReason = "policy"
+	EvidenceCacheContended          ExecutionEvidenceSkipReason = "cache_publication_contended"
+	EvidenceCacheUnchanged          ExecutionEvidenceSkipReason = "cache_unchanged"
 )
 
 type ExecutionSupervisorPhase string
@@ -139,20 +186,29 @@ const (
 )
 
 type ExecutionEvidenceFact struct {
-	Kind         ExecutionEvidenceKind       `json:"kind"`
-	Operation    ExecutionEvidenceOperation  `json:"operation,omitempty"`
-	Outcome      ExecutionEvidenceOutcome    `json:"outcome,omitempty"`
-	SkipReason   ExecutionEvidenceSkipReason `json:"skip_reason,omitempty"`
-	ObservedAt   time.Time                   `json:"observed_at"`
-	ExitCode     *int                        `json:"exit_code,omitempty"`
-	Signal       int                         `json:"signal,omitempty"`
-	Phase        ExecutionSupervisorPhase    `json:"phase,omitempty"`
-	Interruption ExecutionInterruptionReason `json:"interruption,omitempty"`
+	Kind             ExecutionEvidenceKind       `json:"kind"`
+	Operation        ExecutionEvidenceOperation  `json:"operation,omitempty"`
+	Outcome          ExecutionEvidenceOutcome    `json:"outcome,omitempty"`
+	SkipReason       ExecutionEvidenceSkipReason `json:"skip_reason,omitempty"`
+	ObservedAt       time.Time                   `json:"observed_at"`
+	ExitCode         *int                        `json:"exit_code,omitempty"`
+	Signal           int                         `json:"signal,omitempty"`
+	Phase            ExecutionSupervisorPhase    `json:"phase,omitempty"`
+	Interruption     ExecutionInterruptionReason `json:"interruption,omitempty"`
+	InputDigest      string                      `json:"input_digest,omitempty"`
+	Component        string                      `json:"component,omitempty"`
+	CacheKey         string                      `json:"cache_key,omitempty"`
+	CacheClaimDigest string                      `json:"cache_claim_digest,omitempty"`
+	OutputDigest     string                      `json:"output_digest,omitempty"`
+	ClaimDigest      string                      `json:"claim_digest,omitempty"`
 }
 
 func (fact ExecutionEvidenceFact) Key() string {
+	if fact.Kind == EvidenceCacheUploadAdmitted {
+		return string(fact.Kind) + ":" + fact.Component
+	}
 	if fact.Kind == EvidenceOperationReceipt {
-		return string(fact.Kind) + ":" + string(fact.Operation)
+		return string(fact.Kind) + ":" + string(fact.Operation.ForCacheComponent(fact.Component))
 	}
 	if fact.IsCommandTerminal() {
 		return string(EvidenceCommandExited)
@@ -168,8 +224,37 @@ func (fact ExecutionEvidenceFact) Valid() bool {
 	if fact.ObservedAt.IsZero() || fact.ObservedAt.Year() < 1 || fact.ObservedAt.Year() > 9999 {
 		return false
 	}
+	if fact.Kind == EvidenceWorkspaceUploadAdmitted {
+		return executionLauncherArgsDigestPattern.MatchString(fact.InputDigest) && executionLauncherArgsDigestPattern.MatchString(fact.ClaimDigest) &&
+			fact == (ExecutionEvidenceFact{Kind: fact.Kind, ObservedAt: fact.ObservedAt, InputDigest: fact.InputDigest, ClaimDigest: fact.ClaimDigest})
+	}
+	if fact.Kind == EvidenceCacheUploadAdmitted {
+		return executionLauncherArgsDigestPattern.MatchString(fact.ClaimDigest) && fact.CacheClaimDigest != "" &&
+			fact == (ExecutionEvidenceFact{Kind: fact.Kind, ObservedAt: fact.ObservedAt, InputDigest: fact.InputDigest, ClaimDigest: fact.ClaimDigest, Component: fact.Component, CacheKey: fact.CacheKey, CacheClaimDigest: fact.CacheClaimDigest}) &&
+			(ExecutionEvidenceFact{Kind: EvidenceOperationReceipt, Operation: EvidenceCacheSave, Outcome: EvidenceSucceeded, ObservedAt: fact.ObservedAt, InputDigest: fact.InputDigest, Component: fact.Component, CacheKey: fact.CacheKey, CacheClaimDigest: fact.CacheClaimDigest}).Valid()
+	}
+	if fact.ClaimDigest != "" {
+		return false
+	}
 	if fact.Kind != EvidenceSupervisorFailed && fact.Phase != "" {
 		return false
+	}
+	if fact.InputDigest != "" && (fact.Kind != EvidenceOperationReceipt || (!fact.Operation.BeforeLaunch() && fact.Operation != EvidenceWorkspacePublish && fact.Operation != EvidenceCacheSave) || !executionLauncherArgsDigestPattern.MatchString(fact.InputDigest)) {
+		return false
+	}
+	if fact.OutputDigest != "" && (fact.Kind != EvidenceOperationReceipt || fact.Operation != EvidenceWorkspacePublish || fact.Outcome != EvidenceSucceeded || !executionLauncherArgsDigestPattern.MatchString(fact.OutputDigest)) {
+		return false
+	}
+	if fact.Component != "" || fact.CacheKey != "" || fact.CacheClaimDigest != "" {
+		if fact.Kind != EvidenceOperationReceipt || (fact.Operation != EvidenceCacheRestore && fact.Operation != EvidenceCacheSave) || !validEvidenceCacheComponent(fact.Component) {
+			return false
+		}
+		if fact.CacheKey != "" && (!strings.HasPrefix(fact.CacheKey, fact.Component+":") || !executionLauncherArgsDigestPattern.MatchString(strings.TrimPrefix(fact.CacheKey, fact.Component+":"))) {
+			return false
+		}
+		if fact.CacheClaimDigest != "" && (fact.Operation != EvidenceCacheSave || fact.CacheKey == "" || fact.InputDigest == "" || !executionLauncherArgsDigestPattern.MatchString(fact.CacheClaimDigest)) {
+			return false
+		}
 	}
 	if fact.Interruption != "" {
 		if fact.Kind != EvidenceRuntimeInterrupted {
@@ -185,7 +270,7 @@ func (fact ExecutionEvidenceFact) Valid() bool {
 		return false
 	}
 	switch fact.Kind {
-	case EvidenceCommandStarted, EvidenceCommandExited, EvidenceCommandSignaled, EvidenceCommandTimedOut, EvidenceSupervisorFailed, EvidenceRuntimeInterrupted, EvidenceObservationLost:
+	case EvidenceCommandStarted, EvidenceCommandExited, EvidenceCommandSignaled, EvidenceCommandTimedOut, EvidenceWorkspaceQuiesced, EvidenceSupervisorFailed, EvidenceRuntimeInterrupted, EvidenceObservationLost:
 		if fact.Operation != "" || fact.Outcome != "" || fact.SkipReason != "" {
 			return false
 		}
@@ -202,12 +287,14 @@ func (fact ExecutionEvidenceFact) Valid() bool {
 			return fact.ExitCode == nil
 		}
 	case EvidenceOperationReceipt:
-		if fact.Operation == "" || fact.ExitCode != nil {
+		if fact.Operation == "" || strings.Contains(string(fact.Operation), ":") || fact.ExitCode != nil {
 			return false
 		}
 		switch fact.Outcome {
 		case EvidenceSucceeded, EvidenceFailed:
 			return fact.SkipReason == ""
+		case EvidenceWarning:
+			return (fact.Operation == EvidenceCacheRestore || fact.Operation == EvidenceCacheSave) && fact.SkipReason == ""
 		case EvidenceNoOutputs:
 			return fact.Operation == EvidenceArtifactCollect && fact.SkipReason == ""
 		case EvidenceSkipped:
@@ -218,8 +305,13 @@ func (fact ExecutionEvidenceFact) Valid() bool {
 				return fact.Operation == EvidenceWorkspacePublish || fact.Operation == EvidenceCacheSave
 			case EvidenceCacheMiss:
 				return fact.Operation == EvidenceCacheRestore
+			case EvidenceCacheFingerprintMissing:
+				return fact.Component != "" && fact.CacheKey == "" &&
+					((fact.Operation == EvidenceCacheRestore && fact.InputDigest != "") || (fact.Operation == EvidenceCacheSave && fact.InputDigest == ""))
 			case EvidencePolicySkip:
 				return fact.Operation == EvidenceCacheRestore || fact.Operation == EvidenceCacheSave
+			case EvidenceCacheContended, EvidenceCacheUnchanged:
+				return fact.Operation == EvidenceCacheSave
 			}
 		}
 	}
@@ -231,4 +323,12 @@ type ExecutionAttemptEvidence struct {
 	Descriptor     ExecutionEvidenceDescriptor
 	Launch         *ExecutionLaunchGrant
 	Facts          map[string]ExecutionEvidenceFact
+}
+
+func (evidence ExecutionAttemptEvidence) CommandTerminal() ExecutionEvidenceFact {
+	return evidence.Facts[string(EvidenceCommandExited)]
+}
+
+func (fact ExecutionEvidenceFact) CommandSucceeded() bool {
+	return fact.Kind == EvidenceCommandExited && fact.ExitCode != nil && *fact.ExitCode == 0
 }

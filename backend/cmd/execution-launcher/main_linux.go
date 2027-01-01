@@ -167,7 +167,8 @@ func supervise(args []string, timeout time.Duration, notices <-chan os.Signal, r
 		failureErr := report(domain.ExecutionEvidenceFact{Kind: domain.EvidenceSupervisorFailed, Phase: domain.EvidenceAfterCommand, ObservedAt: time.Now().UTC()})
 		return 125, errors.Join(startErr, resultErr, reapErr, failureErr)
 	}
-	return result, errors.Join(startErr, resultErr)
+	readyErr := report(domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: time.Now().UTC()})
+	return result, errors.Join(startErr, resultErr, readyErr)
 }
 
 func waitCommand(process *os.Process, notices <-chan os.Signal, deadline <-chan time.Time) (unix.WaitStatus, bool, error) {

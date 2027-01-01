@@ -186,7 +186,7 @@ func applyExecutionEvidenceDecision(ctx context.Context, tx *sql.Tx, result *rep
 	update := repository.StepUpdate{Status: domain.BuildStepStatus(decision.Status), ExitCode: decision.Command.ExitCode, FinishedAt: &finished}
 	var diagnostic *domain.ExecutionDiagnostic
 	if decision.Code != "" || len(decision.Notices) != 0 {
-		diagnostic = &domain.ExecutionDiagnostic{Code: decision.Code, ExitCode: decision.Command.ExitCode,
+		diagnostic = &domain.ExecutionDiagnostic{Authoritative: true, Code: decision.Code, ExitCode: decision.Command.ExitCode,
 			CommandStarted: decision.StartedAt != nil || decision.Command.IsCommandTerminal(), Notices: decision.Notices}
 	}
 	if decision.Status == domain.ExecutionJobStatusFailed {

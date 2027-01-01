@@ -563,7 +563,7 @@ func (r *fakeBuildRepository) UpdateStepByIndex(_ context.Context, _ string, ste
 	return domain.BuildStep{}, repository.ErrBuildNotFound
 }
 
-func (r *fakeBuildRepository) CompleteStepIfRunning(_ context.Context, _ string, stepIndex int, update repository.StepUpdate) (domain.BuildStep, bool, error) {
+func (r *fakeBuildRepository) completeRunningStep(stepIndex int, update repository.StepUpdate) (domain.BuildStep, bool, error) {
 	if r.updateErr != nil {
 		return domain.BuildStep{}, false, r.updateErr
 	}
@@ -609,7 +609,6 @@ func (r *fakeBuildRepository) CompleteStep(_ context.Context, request repository
 	if r.onCompleteStep != nil {
 		r.onCompleteStep()
 	}
-	buildID := request.BuildID
 	stepIndex := request.StepIndex
 	update := request.Update
 
@@ -633,7 +632,7 @@ func (r *fakeBuildRepository) CompleteStep(_ context.Context, request repository
 		}
 	}
 
-	step, completed, err := r.CompleteStepIfRunning(context.Background(), buildID, stepIndex, update)
+	step, completed, err := r.completeRunningStep(stepIndex, update)
 	if err != nil {
 		return repository.CompleteStepResult{Outcome: repository.StepCompletionInvalidTransition}, err
 	}

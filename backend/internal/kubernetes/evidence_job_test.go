@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
@@ -18,6 +19,332 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+type controllerEvidenceFixture struct {
+	fakeExecutionService
+	state        repository.ExecutionEvidenceReconciliation
+	readErr      error
+	prepareErr   error
+	finalizeErr  error
+	beforeCreate func()
+	requests     []repository.FinalizeExecutionEvidenceRequest
+	reports      []repository.ExecutionEvidenceReport
+	now          time.Time
+}
+
+func (fixture *controllerEvidenceFixture) AuthorizeFreshLaunch(ctx context.Context, step workersvc.WorkerRunnableStep) error {
+	if fixture.beforeCreate != nil {
+		fixture.beforeCreate()
+	}
+	return fixture.fakeExecutionService.AuthorizeFreshLaunch(ctx, step)
+}
+
+func (fixture *controllerEvidenceFixture) ReadEvidenceReconciliation(context.Context, string) (repository.ExecutionEvidenceReconciliation, error) {
+	state := fixture.state
+	state.Evidence.Facts = maps.Clone(state.Evidence.Facts)
+	return state, fixture.readErr
+}
+
+func (fixture *controllerEvidenceFixture) PrepareEvidence(_ context.Context, claim repository.ExecutionEvidenceClaim, descriptor domain.ExecutionEvidenceDescriptor) error {
+	fixture.state.Evidence = domain.ExecutionAttemptEvidence{ExecutionJobID: claim.JobID, Descriptor: descriptor, Facts: map[string]domain.ExecutionEvidenceFact{}}
+	return fixture.prepareErr
+}
+
+func (fixture *controllerEvidenceFixture) RecordEvidence(_ context.Context, report repository.ExecutionEvidenceReport) error {
+	fixture.reports = append(fixture.reports, report)
+	fixture.state.Evidence.Facts[report.Fact.Key()] = report.Fact
+	return nil
+}
+
+func (fixture *controllerEvidenceFixture) FinalizeExecutionEvidence(_ context.Context, request repository.FinalizeExecutionEvidenceRequest) (repository.ExecutionEvidenceFinalization, error) {
+	fixture.requests = append(fixture.requests, request)
+	state := &fixture.state
+	phase := state.Evidence.ReconciliationPhase()
+	expired := state.Deadline != nil && !fixture.now.Before(*state.Deadline)
+	decision := domain.EvaluateExecutionEvidence(state.Evidence, state.ArtifactFailed, expired)
+	result := repository.ExecutionEvidenceFinalization{Phase: phase, Deadline: state.Deadline, Decision: decision}
+	if decision.Status != "" {
+		state.Status = decision.Status
+		result.Step.Outcome = repository.StepCompletionCompleted
+	}
+	return result, fixture.finalizeErr
+}
+
+type evidenceCleanupClient struct {
+	*fakeClient
+	deletedUID string
+	getCalls   int
+}
+
+func (client *evidenceCleanupClient) GetJob(ctx context.Context, namespace, name string) (*batchv1.Job, error) {
+	client.getCalls++
+	return client.fakeClient.GetJob(ctx, namespace, name)
+}
+
+func (client *evidenceCleanupClient) DeleteJob(ctx context.Context, namespace, name, expectedUID string) error {
+	client.deletedUID = expectedUID
+	return client.fakeClient.DeleteJob(ctx, namespace, name, expectedUID)
+}
+
+func newControllerEvidenceFixture() (*controllerEvidenceFixture, *evidenceCleanupClient, EvidenceJobConfig) {
+	now := time.Now().UTC()
+	step := workersvc.WorkerRunnableStep{JobID: "evidence-job", BuildID: "build", ClaimToken: "claim", FreshClaim: true, Image: "busybox", Command: "sh"}
+	expires := now.Add(time.Hour)
+	state := repository.ExecutionEvidenceReconciliation{Status: domain.ExecutionJobStatusRunning, ClaimToken: &step.ClaimToken, ClaimExpiresAt: &expires}
+	fixture := &controllerEvidenceFixture{fakeExecutionService: fakeExecutionService{step: step, found: true}, state: state, now: now}
+	config := EvidenceJobConfig{WorkerImage: "trusted:version", ServiceAccount: "execution", HTTPSOrigin: "https://coyote.internal"}
+	return fixture, &evidenceCleanupClient{fakeClient: newFakeClient()}, config
+}
+
+func (fixture *controllerEvidenceFixture) bindWorkload(t *testing.T, client *evidenceCleanupClient, config EvidenceJobConfig) (*batchv1.Job, *corev1.Pod) {
+	t.Helper()
+	step := fixture.step
+	job, err := PrepareEvidenceJob(t.Context(), fixture, "ci", step, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.UID = "bound-job"
+	pod := corev1.Pod{ObjectMeta: *job.Spec.Template.ObjectMeta.DeepCopy(), Spec: *job.Spec.Template.Spec.DeepCopy()}
+	pod.Name, pod.Namespace, pod.UID = "pod", job.Namespace, "bound-pod"
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))}
+	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "build", ContainerID: "containerd://original"}}}
+	fixture.state.Binding = repository.WorkloadBinding{Namespace: "ci", JobUID: string(job.UID), PodUID: string(pod.UID)}
+	fixture.state.Evidence.Launch = &domain.ExecutionLaunchGrant{RequestID: "original", RuntimeInstanceID: "bound-job/bound-pod/containerd://original"}
+	fixture.step.EvidenceBacked, fixture.step.FreshClaim = true, false
+	client.jobs[job.Name], client.pods = job, []corev1.Pod{pod}
+	return job, &client.pods[0]
+}
+
+func (fixture *controllerEvidenceFixture) observe(fact domain.ExecutionEvidenceFact) {
+	fact.ObservedAt = fixture.now
+	fixture.state.Evidence.Facts[fact.Key()] = fact
+}
+
+func (fixture *controllerEvidenceFixture) controller(client *evidenceCleanupClient) *Controller {
+	controller := NewController(client, fixture, nil, "ci")
+	controller.now = func() time.Time { return fixture.now }
+	return controller
+}
+
+func TestEvidenceControllerNeverRepeatsFirstCreate(t *testing.T) {
+	for _, failure := range []string{"create response lost", "descriptor response lost", "lookup unavailable", "SCM denied"} {
+		t.Run(failure, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			transient := errors.New("unavailable")
+			switch failure {
+			case "create response lost":
+				client.createErr = transient
+			case "descriptor response lost":
+				fixture.prepareErr = transient
+			case "lookup unavailable":
+				client.getErr = transient
+			case "SCM denied":
+				fixture.launchErr = repository.ErrSCMProjectAccessDenied
+			}
+			controller := fixture.controller(client).WithEvidenceJobs(config)
+			if err := controller.Reconcile(t.Context()); err == nil || fixture.state.Evidence.ExecutionJobID == "" {
+				t.Fatalf("first create did not leave a recoverable descriptor: %v", err)
+			}
+			wantCreates := client.createCalls
+			if (failure == "create response lost") != (wantCreates == 1) {
+				t.Fatalf("unexpected first create calls: %d", wantCreates)
+			}
+			client.getErr, client.createErr = nil, nil
+			if err := controller.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			fixture.claimUsed = false
+			fixture.step.ClaimToken, fixture.step.FreshClaim, fixture.step.EvidenceBacked = "rotated", false, true
+			fixture.state.ClaimToken = &fixture.step.ClaimToken
+			if err := fixture.controller(client).WithEvidenceJobs(config).Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if client.createCalls != wantCreates || fixture.completeCalls != 0 || len(fixture.requests) != 2 || fixture.requests[1].ClaimToken != "rotated" {
+				t.Fatalf("recovery relaunched or used legacy completion: creates=%d legacy=%d requests=%+v", client.createCalls, fixture.completeCalls, fixture.requests)
+			}
+		})
+	}
+}
+
+func TestEvidenceControllerRechecksPreCreateAuthority(t *testing.T) {
+	for _, scenario := range []string{"claim rotated", "canceled", "read failed", "launch already granted"} {
+		t.Run(scenario, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			want := repository.ErrExecutionLaunchStaleClaim
+			fixture.beforeCreate = func() {
+				switch scenario {
+				case "claim rotated":
+					rotated := "rotated"
+					fixture.state.ClaimToken = &rotated
+				case "canceled":
+					fixture.state.Status = domain.ExecutionJobStatusCanceled
+				case "read failed":
+					fixture.readErr = errors.New("snapshot unavailable")
+					want = fixture.readErr
+				case "launch already granted":
+					fixture.state.Evidence.Launch = &domain.ExecutionLaunchGrant{}
+					want = repository.ErrExecutionEvidenceConflict
+				}
+			}
+			if err := fixture.controller(client).WithEvidenceJobs(config).Reconcile(t.Context()); !errors.Is(err, want) || client.createCalls != 0 {
+				t.Fatalf("stale launch authority allowed create: err=%v want=%v creates=%d", err, want, client.createCalls)
+			}
+		})
+	}
+}
+
+func TestEvidenceControllerEvidenceWinsWithoutKubernetes(t *testing.T) {
+	for _, scenario := range []string{"pod deleted", "backoff", "API unavailable", "resource mismatch"} {
+		t.Run(scenario, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			config.WorkspaceEnabled = true
+			job, _ := fixture.bindWorkload(t, client, config)
+			zero := 0
+			fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &zero})
+			fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced})
+			fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceWorkspacePrepare, Outcome: domain.EvidenceSucceeded})
+			fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceWorkspacePublish, Outcome: domain.EvidenceSucceeded})
+			switch scenario {
+			case "pod deleted":
+				client.pods = nil
+			case "backoff":
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"}}
+			case "API unavailable":
+				client.getErr = errors.New("API unavailable")
+			case "resource mismatch":
+				fixture.step.EvidenceWorkloadError = errors.New("admitted resource profile changed")
+			}
+			if err := fixture.controller(client).Reconcile(t.Context()); (err != nil) != (client.getErr != nil) {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+			if fixture.state.Status != domain.ExecutionJobStatusSuccess || len(fixture.requests) != 1 || len(fixture.reports) != 0 || client.createCalls != 0 || fixture.completeCalls != 0 {
+				t.Fatalf("durable result lost: state=%s requests=%d reports=%d", fixture.state.Status, len(fixture.requests), len(fixture.reports))
+			}
+			if client.getErr == nil && client.deletedUID != string(job.UID) {
+				t.Fatalf("cleanup did not use the bound UID: %q", client.deletedUID)
+			}
+		})
+	}
+}
+
+func TestEvidenceControllerReconcilesChangesAndDeadlines(t *testing.T) {
+	fixture, client, config := newControllerEvidenceFixture()
+	config.ArtifactEnabled = true
+	job, pod := fixture.bindWorkload(t, client, config)
+	fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted})
+	controller := fixture.controller(client)
+	if err := controller.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fixture.now = fixture.now.Add(30 * time.Minute)
+	for _, failList := range []bool{false, true} {
+		failure := errors.New("transient Kubernetes API failure")
+		if failList {
+			client.listPodsErr = failure
+		} else {
+			client.getErr = failure
+		}
+		if err := controller.Reconcile(t.Context()); !errors.Is(err, failure) {
+			t.Fatalf("expected retryable API error: %v", err)
+		}
+		client.getErr, client.listPodsErr = nil, nil
+	}
+	if len(fixture.requests) != 1 || len(fixture.reports) != 0 || fixture.renewCalls != 3 || fixture.state.Status != domain.ExecutionJobStatusRunning || job.Spec.ActiveDeadlineSeconds != nil {
+		t.Fatalf("healthy untimed execution changed state: %+v", fixture)
+	}
+	zero := 0
+	fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &zero})
+	fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced})
+	if err := controller.Reconcile(t.Context()); err != nil || len(fixture.requests) != 2 {
+		t.Fatalf("command evidence change ignored: %v", err)
+	}
+	pod.Status.Phase, pod.Status.Reason = corev1.PodFailed, "Evicted"
+	if err := controller.Reconcile(t.Context()); err != nil || len(fixture.reports) != 1 || fixture.reports[0].Fact.Interruption != domain.EvidencePodEviction {
+		t.Fatalf("verified interruption not recorded: %v %+v", err, fixture.reports)
+	}
+	fixture.state.ArtifactFailed = true
+	if err := controller.Reconcile(t.Context()); err != nil || len(fixture.requests) != 3 || fixture.state.Status != domain.ExecutionJobStatusFailed {
+		t.Fatalf("failed artifact scope did not reconcile: %v %+v", err, fixture.state)
+	}
+}
+
+func TestEvidenceControllerConsumedGrantAndCleanupFences(t *testing.T) {
+	for _, scenario := range []string{"missing pod", "canceled replacement", "canceled bound", "canceled without binding"} {
+		t.Run(scenario, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			job, _ := fixture.bindWorkload(t, client, config)
+			controller := fixture.controller(client).WithEvidenceJobs(config)
+			switch scenario {
+			case "missing pod":
+				client.pods = nil
+				if err := controller.Reconcile(t.Context()); err != nil || len(fixture.reports) != 1 || fixture.reports[0].Fact.Kind != domain.EvidenceObservationLost {
+					t.Fatalf("bound Pod disappearance did not record loss: %v %+v", err, fixture.reports)
+				}
+				if err := controller.Reconcile(t.Context()); err != nil || len(fixture.requests) != 2 {
+					t.Fatalf("changed loss fact was not evaluated: %v", err)
+				}
+				fixture.state.Deadline = &fixture.now
+				if err := controller.Reconcile(t.Context()); err != nil || len(fixture.requests) != 3 || fixture.state.Status != domain.ExecutionJobStatusFailed {
+					t.Fatalf("persisted deadline was ignored: %v %+v", err, fixture.state)
+				}
+			case "canceled replacement", "canceled bound", "canceled without binding":
+				fixture.state.Status = domain.ExecutionJobStatusCanceled
+				fixture.found = false
+				switch scenario {
+				case "canceled replacement":
+					job.UID = "replacement"
+				case "canceled without binding":
+					fixture.state.Binding = repository.WorkloadBinding{}
+				}
+				if err := controller.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantDeletion := scenario == "missing pod" || scenario == "canceled bound"
+			if client.createCalls != 0 || fixture.completeCalls != 0 || (client.deleteCalls == 1) != wantDeletion || (wantDeletion && client.deletedUID != "bound-job") {
+				t.Fatalf("incorrect recovery or cleanup: creates=%d deletes=%d uid=%q legacy=%d", client.createCalls, client.deleteCalls, client.deletedUID, fixture.completeCalls)
+			}
+		})
+	}
+}
+
+func TestEvidenceControllerFailsClosed(t *testing.T) {
+	for _, lookupFails := range []bool{false, true} {
+		fixture, client, config := newControllerEvidenceFixture()
+		fixture.bindWorkload(t, client, config)
+		fixture.state.Evidence.Descriptor.ProtocolVersion++
+		wantErr := repository.ErrExecutionEvidenceInvalid
+		if lookupFails {
+			fixture.readErr = errors.New("evidence read unavailable")
+			wantErr = fixture.readErr
+		}
+		err := fixture.controller(client).Reconcile(t.Context())
+		if !errors.Is(err, wantErr) || client.getCalls != 0 || client.createCalls != 0 || client.deleteCalls != 0 || fixture.completeCalls != 0 || len(fixture.requests) != 0 {
+			t.Fatalf("failed evidence lookup or descriptor authorized work: %v", err)
+		}
+	}
+}
+
+func TestEvidenceControllerUnavailableSnapshotDoesNotDeleteByName(t *testing.T) {
+	for _, readErr := range []error{repository.ErrExecutionEvidenceRequired, nil} {
+		fixture, client, config := newControllerEvidenceFixture()
+		fixture.bindWorkload(t, client, config)
+		fixture.state = repository.ExecutionEvidenceReconciliation{}
+		fixture.readErr = readErr
+		if err := fixture.controller(client).cleanupCanceledJobs(t.Context()); !errors.Is(err, repository.ErrExecutionEvidenceRequired) || client.deleteCalls != 0 {
+			t.Fatalf("unavailable snapshot authorized cleanup: %v deletes=%d", err, client.deleteCalls)
+		}
+	}
+}
+
+func TestEvidenceControllerResourceMismatchDoesNotAdoptWorkload(t *testing.T) {
+	fixture, client, config := newControllerEvidenceFixture()
+	fixture.bindWorkload(t, client, config)
+	fixture.step.EvidenceWorkloadError = errors.New("admitted resource profile changed")
+	if err := fixture.controller(client).reconcileClaimed(t.Context(), fixture.step); !errors.Is(err, fixture.step.EvidenceWorkloadError) || client.getCalls != 0 || len(fixture.requests) != 1 {
+		t.Fatalf("resource mismatch reached workload observation or blocked reconciliation: %v", err)
+	}
+}
 
 type evidenceJobRepository struct {
 	repository.ExecutionEvidenceRepository

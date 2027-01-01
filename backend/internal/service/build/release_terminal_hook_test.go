@@ -190,6 +190,62 @@ type recordingReleaseSnapshotter struct {
 	failedBuilds []domain.Build
 }
 
+type terminalEvidenceRepository struct {
+	repository.ExecutionJobRepository
+	result repository.ExecutionEvidenceFinalization
+	err    error
+}
+
+func TestBuildService_EvidenceReadRequiresReconciliationSupport(t *testing.T) {
+	service := NewBuildServiceFromConfig(&fakeBuildRepository{}, nil, nil, BuildServiceConfig{ExecutionJobRepo: &terminalEvidenceRepository{}})
+	if _, err := service.ReadEvidenceReconciliation(t.Context(), "job"); !errors.Is(err, repository.ErrExecutionEvidenceRequired) {
+		t.Fatalf("unsupported reconciliation looked like authoritative absence: %v", err)
+	}
+}
+
+func (repo *terminalEvidenceRepository) FinalizeExecutionEvidence(context.Context, repository.FinalizeExecutionEvidenceRequest) (repository.ExecutionEvidenceFinalization, error) {
+	return repo.result, repo.err
+}
+
+func TestBuildService_EvidenceCompletionHooksRequireCommit(t *testing.T) {
+	transactionErr := errors.New("transaction failed")
+	for _, test := range []struct {
+		name    string
+		outcome repository.StepCompletionOutcome
+		txErr   error
+		lookup  bool
+		calls   int
+	}{
+		{"pending", "", nil, false, 0},
+		{"duplicate", repository.StepCompletionDuplicateTerminal, nil, false, 0},
+		{"stale", repository.StepCompletionStaleClaim, nil, false, 0},
+		{"rollback", repository.StepCompletionCompleted, transactionErr, false, 0},
+		{"committed", repository.StepCompletionCompleted, nil, false, 1},
+		{"committed hook error", repository.StepCompletionCompleted, nil, true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			build := &fakeBuildRepository{build: domain.Build{ID: "build", Status: domain.BuildStatusFailed}}
+			if test.lookup {
+				build.getErr = repository.ErrBuildNotFound
+			}
+			snapshotter := &recordingReleaseSnapshotter{}
+			jobs := &terminalEvidenceRepository{result: repository.ExecutionEvidenceFinalization{Step: repository.CompleteStepResult{Outcome: test.outcome}}, err: test.txErr}
+			service := NewBuildServiceFromConfig(build, nil, nil, BuildServiceConfig{ExecutionJobRepo: jobs, ReleaseSnapshotter: snapshotter})
+			result, err := service.FinalizeExecutionEvidence(t.Context(), repository.FinalizeExecutionEvidenceRequest{BuildID: build.build.ID})
+			wantOutcome := test.outcome
+			wantErr := test.txErr
+			if wantErr != nil {
+				wantOutcome = ""
+			} else if test.lookup {
+				wantErr = build.getErr
+			}
+			if !errors.Is(err, wantErr) || result.Step.Outcome != wantOutcome || len(snapshotter.failedBuilds) != test.calls {
+				t.Fatalf("commit=%+v hooks=%d err=%v", result.Step, len(snapshotter.failedBuilds), err)
+			}
+		})
+	}
+}
+
 func TestBuildService_ReconcileArtifactVersions(t *testing.T) {
 	for _, status := range []domain.BuildStatus{domain.BuildStatusRunning, domain.BuildStatusFailed, domain.BuildStatusCanceled, domain.BuildStatusSuccess} {
 		t.Run(string(status), func(t *testing.T) {

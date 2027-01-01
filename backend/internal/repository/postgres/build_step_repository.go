@@ -61,6 +61,10 @@ func (r *BuildRepository) ClaimStepIfPending(ctx context.Context, buildID string
 		WHERE build_id = $1
 		  AND step_index = $2
 		  AND status = 'pending'
+		  AND NOT EXISTS (
+			SELECT 1 FROM build_jobs j JOIN execution_attempt_evidence e ON e.execution_job_id=j.id
+			WHERE j.step_id=bs.id AND j.status IN ('queued','running')
+		  )
 		  AND (
 				(
 					NULLIF(BTRIM(COALESCE(bs.node_id, '')), '') IS NOT NULL
@@ -109,6 +113,10 @@ func (r *BuildRepository) ClaimPendingStep(ctx context.Context, buildID string, 
 		WHERE build_id = $1
 		  AND step_index = $2
 		  AND status = 'pending'
+		  AND NOT EXISTS (
+			SELECT 1 FROM build_jobs j JOIN execution_attempt_evidence e ON e.execution_job_id=j.id
+			WHERE j.step_id=bs.id AND j.status IN ('queued','running') AND j.claim_token IS DISTINCT FROM $4
+		  )
 		  AND (
 				(
 					NULLIF(BTRIM(COALESCE(bs.node_id, '')), '') IS NOT NULL
@@ -147,7 +155,7 @@ func (r *BuildRepository) ClaimPendingStep(ctx context.Context, buildID string, 
 
 func (r *BuildRepository) ReclaimExpiredStep(ctx context.Context, buildID string, stepIndex int, reclaimBefore time.Time, claim repository.StepClaim) (domain.BuildStep, bool, error) {
 	query := `
-		UPDATE build_steps
+		UPDATE build_steps AS bs
 		SET worker_id = $4,
 			claim_token = $5,
 			claimed_at = $6,
@@ -157,6 +165,10 @@ func (r *BuildRepository) ReclaimExpiredStep(ctx context.Context, buildID string
 		  AND status = 'running'
 		  AND lease_expires_at IS NOT NULL
 		  AND lease_expires_at <= $3
+		  AND NOT EXISTS (
+			SELECT 1 FROM build_jobs j JOIN execution_attempt_evidence e ON e.execution_job_id=j.id
+			WHERE j.step_id=bs.id AND j.status IN ('queued','running') AND j.claim_token IS DISTINCT FROM $5
+		  )
 		RETURNING ` + stepColumns
 
 	step, err := scanStep(r.db.QueryRowContext(ctx, query, buildID, stepIndex, reclaimBefore, claim.WorkerID, claim.ClaimToken, claim.ClaimedAt, claim.LeaseExpiresAt))
@@ -239,40 +251,4 @@ func (r *BuildRepository) UpdateStepByIndex(ctx context.Context, buildID string,
 	}
 
 	return step, nil
-}
-
-func (r *BuildRepository) CompleteStepIfRunning(ctx context.Context, buildID string, stepIndex int, update repository.StepUpdate) (domain.BuildStep, bool, error) {
-	if !domain.CanTransitionStep(domain.BuildStepStatusRunning, update.Status) {
-		return domain.BuildStep{}, false, repository.ErrInvalidBuildStepTransition
-	}
-
-	const query = `
-		UPDATE build_steps
-		SET status = $3,
-			worker_id = COALESCE($4, worker_id),
-			started_at = COALESCE($5, started_at),
-			finished_at = COALESCE($6, finished_at),
-			exit_code = COALESCE($7, exit_code),
-			stdout = COALESCE($8, stdout),
-			stderr = COALESCE($9, stderr),
-			error_message = CASE
-				WHEN $3 = 'failed' THEN COALESCE($10, error_message)
-				WHEN $10 IS NOT NULL THEN $10
-				ELSE NULL
-			END
-		WHERE build_id = $1
-		  AND step_index = $2
-		  AND status = 'running'
-		RETURNING ` + stepColumns + `
-	`
-
-	step, err := scanStep(r.db.QueryRowContext(ctx, query, buildID, stepIndex, string(update.Status), update.WorkerID, update.StartedAt, update.FinishedAt, update.ExitCode, update.Stdout, update.Stderr, update.ErrorMessage))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.BuildStep{}, false, nil
-		}
-		return domain.BuildStep{}, false, err
-	}
-
-	return step, true, nil
 }

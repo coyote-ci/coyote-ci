@@ -205,6 +205,38 @@ func TestExecutionDiagnosticAttribution(t *testing.T) {
 	}
 }
 
+func TestAuthoritativeExecutionDiagnostic(t *testing.T) {
+	zero, nonzero := 0, 123
+	for _, test := range []struct {
+		code                   domain.ExecutionDiagnosticCode
+		category, commandState string
+		started                bool
+		exit                   *int
+	}{
+		{domain.DiagnosticWorkspacePublish, "infrastructure", "started", true, &zero},
+		{domain.DiagnosticArtifactCollect, "infrastructure", "started", true, &zero},
+		{domain.DiagnosticCommandFailed, "command", "started", true, &nonzero},
+		{domain.DiagnosticCommandSignaled, "command", "started", true, nil},
+		{domain.DiagnosticExecutionDeadline, "timeout", "started", true, nil},
+		{domain.DiagnosticExecutionEvicted, "infrastructure", "unknown", false, nil},
+		{domain.DiagnosticExecutionEvidenceInvalid, "infrastructure", "unknown", false, nil},
+		{domain.DiagnosticExecutionEvidenceMissing, "infrastructure", "unknown", false, nil},
+		{domain.DiagnosticExecutionSupervisor, "infrastructure", "started", true, nil},
+		{domain.DiagnosticExecutionInterrupted, "infrastructure", "unknown", false, nil},
+	} {
+		t.Run(string(test.code), func(t *testing.T) {
+			job := domain.ExecutionJob{Status: domain.ExecutionJobStatusFailed, Diagnostic: &domain.ExecutionDiagnostic{
+				Authoritative: true, Code: test.code, CommandStarted: test.started, ExitCode: test.exit,
+			}}
+			got := toExecutionDiagnosticResponse(&job)
+			if got.Code != string(test.code) || got.Category != test.category || got.CommandState != test.commandState ||
+				got.CommandExitCode != test.exit || got.HelperExitCode != nil || (test.exit != nil && strings.Contains(got.Message, "could not be confirmed")) {
+				t.Fatalf("unexpected authoritative diagnostic: %+v", got)
+			}
+		})
+	}
+}
+
 func TestExecutionDeadlineCommandStartEvidence(t *testing.T) {
 	for _, test := range []struct {
 		name           string

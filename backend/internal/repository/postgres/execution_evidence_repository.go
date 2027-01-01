@@ -17,6 +17,7 @@ import (
 )
 
 var _ repository.ExecutionEvidenceRepository = (*ExecutionJobRepository)(nil)
+var _ repository.ExecutionEvidenceReconciliationRepository = (*ExecutionJobRepository)(nil)
 
 var executionRuntimeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:/_.-]{0,255}$`)
 
@@ -25,6 +26,31 @@ const selectExecutionEvidence = `SELECT execution_job_id, protocol_version, back
 
 func (r *ExecutionJobRepository) ReadEvidence(ctx context.Context, jobID string) (domain.ExecutionAttemptEvidence, error) {
 	return scanExecutionEvidence(r.db.QueryRowContext(ctx, selectExecutionEvidence, jobID))
+}
+
+func (r *ExecutionJobRepository) ReadEvidenceReconciliation(ctx context.Context, jobID string) (repository.ExecutionEvidenceReconciliation, error) {
+	const query = `SELECT COALESCE(e.execution_job_id::text, ''), COALESCE(e.protocol_version, 0), COALESCE(e.backend, ''),
+		COALESCE(e.operation_policy, '{}'::jsonb), COALESCE(e.launcher_args_digest, ''),
+		e.runtime_instance_id, e.launch_request_id, e.launch_authorized_at, COALESCE(e.facts, '{}'::jsonb),
+		e.reconciliation_phase, e.reconciliation_deadline, e.reconciliation_interruption_deadline,
+		j.status, j.claim_token, j.claim_expires_at,
+		COALESCE(w.namespace, ''), COALESCE(w.job_uid, ''), COALESCE(w.pod_uid, ''),
+		CASE WHEN e.operation_policy ? 'artifact_collect' THEN EXISTS (
+			SELECT 1 FROM execution_artifact_scopes a WHERE a.execution_job_id=e.execution_job_id AND a.failed
+		) ELSE false END
+		FROM build_jobs j
+		LEFT JOIN execution_attempt_evidence e ON e.execution_job_id=j.id
+		LEFT JOIN execution_workload_bindings w ON w.execution_job_id=e.execution_job_id
+		WHERE j.id=$1`
+	var state repository.ExecutionEvidenceReconciliation
+	var deadline executionReconciliationDeadline
+	evidence, err := scanExecutionEvidenceWithDeadline(r.db.QueryRowContext(ctx, query, jobID), &deadline,
+		&state.Status, &state.ClaimToken, &state.ClaimExpiresAt, &state.Binding.Namespace, &state.Binding.JobUID, &state.Binding.PodUID, &state.ArtifactFailed)
+	if errors.Is(err, repository.ErrExecutionEvidenceNotFound) {
+		return state, repository.ErrExecutionJobNotFound
+	}
+	state.Evidence, state.Deadline = evidence, deadline.effective()
+	return state, err
 }
 
 func (r *ExecutionJobRepository) PrepareEvidence(ctx context.Context, claim repository.ExecutionEvidenceClaim, descriptor domain.ExecutionEvidenceDescriptor) error {
@@ -389,7 +415,7 @@ func scanExecutionEvidence(row *sql.Row) (domain.ExecutionAttemptEvidence, error
 	return scanExecutionEvidenceWithDeadline(row, nil)
 }
 
-func scanExecutionEvidenceWithDeadline(row *sql.Row, deadline *executionReconciliationDeadline) (domain.ExecutionAttemptEvidence, error) {
+func scanExecutionEvidenceWithDeadline(row *sql.Row, deadline *executionReconciliationDeadline, additional ...any) (domain.ExecutionAttemptEvidence, error) {
 	var evidence domain.ExecutionAttemptEvidence
 	var policy, facts []byte
 	var runtimeID, requestID sql.NullString
@@ -398,7 +424,7 @@ func scanExecutionEvidenceWithDeadline(row *sql.Row, deadline *executionReconcil
 	if deadline != nil {
 		columns = append(columns, &deadline.phase, &deadline.phaseAt, &deadline.interruptionAt)
 	}
-	err := row.Scan(columns...)
+	err := row.Scan(append(columns, additional...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.ExecutionAttemptEvidence{}, repository.ErrExecutionEvidenceNotFound
 	}

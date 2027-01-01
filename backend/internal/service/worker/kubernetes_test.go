@@ -77,6 +77,117 @@ func TestCorruptClaimFailsWithoutDispatch(t *testing.T) {
 	}
 }
 
+type evidenceWorkerBoundary struct {
+	*kubernetesBoundary
+	claim   repository.StepClaim
+	state   repository.ExecutionEvidenceReconciliation
+	desc    domain.ExecutionEvidenceDescriptor
+	report  repository.ExecutionEvidenceReport
+	request repository.FinalizeExecutionEvidenceRequest
+}
+
+func (boundary *evidenceWorkerBoundary) ClaimNextRunnableJob(ctx context.Context, claim repository.StepClaim) (domain.ExecutionJob, bool, error) {
+	boundary.claim = claim
+	return boundary.kubernetesBoundary.ClaimNextRunnableJob(ctx, claim)
+}
+
+func (boundary *evidenceWorkerBoundary) ReadEvidenceReconciliation(context.Context, string) (repository.ExecutionEvidenceReconciliation, error) {
+	return boundary.state, nil
+}
+
+func (boundary *evidenceWorkerBoundary) PrepareEvidence(_ context.Context, _ repository.ExecutionEvidenceClaim, descriptor domain.ExecutionEvidenceDescriptor) error {
+	boundary.desc = descriptor
+	return nil
+}
+
+func (boundary *evidenceWorkerBoundary) RecordEvidence(_ context.Context, report repository.ExecutionEvidenceReport) error {
+	boundary.report = report
+	return nil
+}
+
+func (boundary *evidenceWorkerBoundary) FinalizeExecutionEvidence(_ context.Context, request repository.FinalizeExecutionEvidenceRequest) (repository.ExecutionEvidenceFinalization, error) {
+	boundary.request = request
+	return repository.ExecutionEvidenceFinalization{Step: repository.CompleteStepResult{Outcome: repository.StepCompletionCompleted}}, nil
+}
+
+func TestEvidenceWorkerReclaimsWithoutLegacyCompletion(t *testing.T) {
+	build := domain.Build{ID: "build", Status: domain.BuildStatusRunning}
+	job := domain.ExecutionJob{ID: "job", BuildID: build.ID, StepID: "step", Status: domain.ExecutionJobStatusRunning, EvidenceBacked: true}
+	base := &kubernetesBoundary{fakeExecutionWorkerBoundary: &fakeExecutionWorkerBoundary{
+		listBuildsResp: []domain.Build{build}, jobsQueue: []domain.ExecutionJob{job},
+		stepsByBuildID: map[string][]domain.BuildStep{build.ID: {{ID: "step", BuildID: build.ID, Status: domain.BuildStepStatusPending}}},
+	}}
+	boundary := &evidenceWorkerBoundary{kubernetesBoundary: base, state: repository.ExecutionEvidenceReconciliation{Status: job.Status}}
+	worker := NewExecutionWorkerServiceWithLease(boundary, "worker", time.Minute)
+	step, found, claimErr := worker.ClaimKubernetesRunnableStep(t.Context())
+	if claimErr != nil || !found || !step.EvidenceBacked || step.FreshClaim || step.JobID != job.ID || !boundary.claim.KubernetesEvidenceV1 {
+		t.Fatalf("unexpected recovery claim: %+v %t %v", step, found, claimErr)
+	}
+	if _, completeErr := worker.CompleteKubernetesRunnableStep(t.Context(), step, runner.RunStepResult{}); !errors.Is(completeErr, repository.ErrExecutionEvidenceRequired) {
+		t.Fatalf("legacy completion was not fenced: %v", completeErr)
+	}
+	if state, readErr := worker.ReadEvidenceReconciliation(t.Context(), job.ID); readErr != nil || state.Status != job.Status {
+		t.Fatalf("read evidence snapshot: %+v %v", state, readErr)
+	}
+	desc := domain.ExecutionEvidenceDescriptor{Backend: domain.EvidenceBackendKubernetes, ProtocolVersion: 1}
+	if prepareErr := worker.PrepareEvidence(t.Context(), repository.ExecutionEvidenceClaim{JobID: job.ID}, desc); prepareErr != nil || boundary.desc.Backend != desc.Backend {
+		t.Fatalf("prepare evidence: %v", prepareErr)
+	}
+	report := repository.ExecutionEvidenceReport{Producer: repository.EvidenceController}
+	if recordErr := worker.RecordEvidence(t.Context(), report); recordErr != nil || boundary.report.Producer != report.Producer {
+		t.Fatalf("record evidence: %v", recordErr)
+	}
+	request := repository.FinalizeExecutionEvidenceRequest{JobID: job.ID, ClaimToken: step.ClaimToken}
+	if result, finalizeErr := worker.FinalizeExecutionEvidence(t.Context(), request); finalizeErr != nil || result.Step.Outcome != repository.StepCompletionCompleted || boundary.request != request {
+		t.Fatalf("finalize evidence: %+v %v", result, finalizeErr)
+	}
+	unsupported := NewExecutionWorkerServiceWithLease(base, "worker", time.Minute)
+	_, readErr := unsupported.ReadEvidenceReconciliation(t.Context(), job.ID)
+	prepareErr := unsupported.PrepareEvidence(t.Context(), repository.ExecutionEvidenceClaim{}, desc)
+	recordErr := unsupported.RecordEvidence(t.Context(), report)
+	_, finalizeErr := unsupported.FinalizeExecutionEvidence(t.Context(), request)
+	for _, capabilityErr := range []error{readErr, prepareErr, recordErr, finalizeErr} {
+		if !IsKubernetesExecutionCapabilityError(capabilityErr) {
+			t.Fatalf("unsupported evidence capability did not fail closed: %v", capabilityErr)
+		}
+	}
+}
+
+func TestEvidenceWorkerDeniesGenericDispatch(t *testing.T) {
+	job := domain.ExecutionJob{ID: "job", BuildID: "build", StepID: "step", EvidenceBacked: true}
+	base := &kubernetesBoundary{fakeExecutionWorkerBoundary: &fakeExecutionWorkerBoundary{
+		jobsQueue: []domain.ExecutionJob{job}, jobsByStepID: map[string]domain.ExecutionJob{job.StepID: job},
+	}}
+	boundary := &evidenceWorkerBoundary{kubernetesBoundary: base}
+	worker := NewExecutionWorkerServiceWithLease(boundary, "worker", time.Minute)
+	if _, found, claimErr := worker.ClaimRunnableStep(t.Context()); found || !errors.Is(claimErr, repository.ErrExecutionEvidenceRequired) || boundary.claim.KubernetesEvidenceV1 {
+		t.Fatalf("generic dispatch accepted an evidence job: found=%t err=%v", found, claimErr)
+	}
+	step := WorkerRunnableStep{StepID: job.StepID, EvidenceBacked: true}
+	if _, bindErr := worker.bindRunnableStepFromJob(t.Context(), step, repository.StepClaim{}); !errors.Is(bindErr, repository.ErrExecutionEvidenceRequired) {
+		t.Fatalf("legacy fallback accepted an evidence job: %v", bindErr)
+	}
+	if _, runErr := worker.ExecuteRunnableStep(t.Context(), step); !errors.Is(runErr, repository.ErrExecutionEvidenceRequired) {
+		t.Fatalf("generic executor accepted an evidence job: %v", runErr)
+	}
+}
+
+func TestEvidenceWorkerRetainsRecoveryOnResourceMismatch(t *testing.T) {
+	source := "version: 1\npipeline: {image: alpine}\nsteps:\n  - {name: test, run: echo, resource_profile: large}\n"
+	build := domain.Build{ID: "build", Status: domain.BuildStatusRunning, PipelineConfigYAML: &source}
+	step := domain.BuildStep{ID: "step", BuildID: build.ID, NodeID: "node-000", Status: domain.BuildStepStatusPending}
+	job := domain.ExecutionJob{ID: "job", BuildID: build.ID, StepID: step.ID, NodeID: step.NodeID, EvidenceBacked: true}
+	base := &kubernetesBoundary{fakeExecutionWorkerBoundary: &fakeExecutionWorkerBoundary{
+		listBuildsResp: []domain.Build{build}, jobsQueue: []domain.ExecutionJob{job}, stepsByBuildID: map[string][]domain.BuildStep{build.ID: {step}},
+	}}
+	worker := NewExecutionWorkerServiceWithLease(&evidenceWorkerBoundary{kubernetesBoundary: base}, "worker", time.Minute)
+	recovered, found, err := worker.ClaimKubernetesRunnableStep(t.Context())
+	if err != nil || !found || !recovered.EvidenceBacked || recovered.EvidenceWorkloadError == nil ||
+		!strings.Contains(recovered.EvidenceWorkloadError.Error(), "does not match the admitted resource profile") || base.result.Status != "" {
+		t.Fatalf("resource mismatch lost its fence or recovery claim: %+v, found=%t, err=%v", recovered, found, err)
+	}
+}
+
 func TestLocalExecutionCannotRunProfiledSource(t *testing.T) {
 	source := "version: 1\npipeline: {image: alpine}\nsteps:\n  - {name: test, run: echo, resource_profile: large}\n"
 	build := domain.Build{ID: "build", Status: domain.BuildStatusRunning, PipelineConfigYAML: &source}

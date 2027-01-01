@@ -22,6 +22,15 @@ import (
 var errSCMStartRejected = errors.New("SCM execution start rejected and completed")
 
 func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerRunnableStep, bool, error) {
+	return w.claimRunnableStep(ctx, false)
+}
+
+func (w *ExecutionWorkerService) ClaimKubernetesRunnableStep(ctx context.Context) (WorkerRunnableStep, bool, error) {
+	_, evidenceCapable := w.builds.(kubernetesEvidenceBoundary)
+	return w.claimRunnableStep(ctx, evidenceCapable)
+}
+
+func (w *ExecutionWorkerService) claimRunnableStep(ctx context.Context, evidenceCapable bool) (WorkerRunnableStep, bool, error) {
 	w.recordHeartbeat(ctx, false)
 
 	builds, err := w.prepareQueuedBuilds(ctx)
@@ -30,7 +39,7 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 	}
 
 	for {
-		runnable, found, claimJobErr := w.claimRunnableStepFromJobs(ctx)
+		runnable, found, claimJobErr := w.claimRunnableStepFromJobs(ctx, evidenceCapable)
 		if claimJobErr == errSCMStartRejected {
 			continue
 		}
@@ -185,8 +194,9 @@ func (w *ExecutionWorkerService) ClaimRunnableStep(ctx context.Context) (WorkerR
 	return WorkerRunnableStep{}, false, nil
 }
 
-func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) (WorkerRunnableStep, bool, error) {
+func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context, evidenceCapable bool) (WorkerRunnableStep, bool, error) {
 	claim := w.newStepClaim()
+	claim.KubernetesEvidenceV1 = evidenceCapable
 	job, claimed, err := w.builds.ClaimNextRunnableJob(ctx, claim)
 	if err != nil {
 		WorkerRunnableStep{WorkerID: claim.WorkerID}.logLifecycle("ERROR", "execution_claim_failed", observability.LifecycleValue("reason", "claim_persist_failed"))
@@ -194,6 +204,9 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 	}
 	if !claimed {
 		return WorkerRunnableStep{}, false, nil
+	}
+	if job.EvidenceBacked && !evidenceCapable {
+		return WorkerRunnableStep{}, false, repository.ErrExecutionEvidenceRequired
 	}
 
 	identity := WorkerRunnableStep{BuildID: job.BuildID, StepID: job.StepID, JobID: job.ID, StepIndex: job.StepIndex, AttemptNumber: job.AttemptNumber, WorkerID: claim.WorkerID}
@@ -206,9 +219,15 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 
 	atomic.AddInt64(&w.claimsWon, 1)
 
+	identity.StepID, identity.StepName, identity.ClaimToken = claimedStep.ID, job.Name, claim.ClaimToken
+	identity.FreshClaim, identity.EvidenceBacked = job.FreshClaim, job.EvidenceBacked
+
 	reject := func(cause error) (WorkerRunnableStep, bool, error) {
+		if job.EvidenceBacked {
+			identity.EvidenceWorkloadError = cause
+			return identity, true, nil
+		}
 		step := identity
-		step.StepID, step.StepName, step.ClaimToken = claimedStep.ID, job.Name, claim.ClaimToken
 		now := w.clock().UTC()
 		outcome, completeErr := w.CompleteKubernetesRunnableStep(ctx, step, runner.RunStepResult{Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: cause.Error(), StartedAt: now, FinishedAt: now})
 		if completeErr == nil {
@@ -238,6 +257,10 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 	if (snapshot == nil && requested != "") || (snapshot != nil && (snapshot.Profile != requested || job.StepID != claimedStep.ID || job.NodeID != claimedStep.NodeID)) {
 		return reject(fmt.Errorf("execution %s does not match the admitted resource profile of step %s", job.ID, claimedStep.ID))
 	}
+	if job.EvidenceBacked {
+		identity.Resources = snapshot
+		return identity, true, nil
+	}
 	if strings.TrimSpace(job.ResolvedSpecJSON) != "" {
 		if unmarshalErr := json.Unmarshal([]byte(job.ResolvedSpecJSON), &spec); unmarshalErr != nil {
 			return WorkerRunnableStep{}, false, unmarshalErr
@@ -253,6 +276,7 @@ func (w *ExecutionWorkerService) claimRunnableStepFromJobs(ctx context.Context) 
 	}
 	runnable := WorkerRunnableStep{
 		SCMGrantIncarnation: job.SCMGrantIncarnation,
+		FreshClaim:          job.FreshClaim,
 		BuildID:             job.BuildID,
 		JobID:               job.ID,
 		StepID:              job.StepID,
@@ -388,6 +412,9 @@ func (w *ExecutionWorkerService) bindRunnableStepFromJob(ctx context.Context, st
 	job, claimed, err := w.builds.ClaimJobByStepID(ctx, step.StepID, claim)
 	if err != nil || !claimed {
 		return step, nil
+	}
+	if job.EvidenceBacked {
+		return WorkerRunnableStep{}, repository.ErrExecutionEvidenceRequired
 	}
 	environment, envErr := w.environmentFromDurableBuild(ctx, job.BuildID, workerEnvFromJob(job))
 	if envErr != nil {

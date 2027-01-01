@@ -15,6 +15,9 @@ import (
 )
 
 func (w *ExecutionWorkerService) ExecuteRunnableStep(ctx context.Context, step WorkerRunnableStep) (WorkerStepExecutionReport, error) {
+	if step.EvidenceBacked {
+		return WorkerStepExecutionReport{}, repository.ErrExecutionEvidenceRequired
+	}
 	w.recordHeartbeat(ctx, true)
 
 	report := WorkerStepExecutionReport{

@@ -12,7 +12,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func RecordEvidenceInterruption(ctx context.Context, evidence repository.ExecutionEvidenceRepository, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload, job *batchv1.Job, pod *corev1.Pod, observedAt time.Time) (bool, error) {
+type evidenceRecorder interface {
+	RecordEvidence(context.Context, repository.ExecutionEvidenceReport) error
+}
+
+func RecordEvidenceInterruption(ctx context.Context, evidence evidenceRecorder, claim repository.ExecutionEvidenceClaim, workload repository.ExecutionEvidenceWorkload, job *batchv1.Job, pod *corev1.Pod, observedAt time.Time) (bool, error) {
 	if job == nil || pod == nil || evidence == nil || job.Name != jobName(claim.JobID) || job.Namespace != workload.Binding.Namespace || pod.Namespace != job.Namespace ||
 		string(job.UID) != workload.Binding.JobUID || string(pod.UID) != workload.Binding.PodUID || pod.Annotations[executionClaimDigestAnnotation] != workload.LaunchDigest {
 		return false, repository.ErrWorkloadDenied

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
+	"strings"
 
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
@@ -75,6 +77,9 @@ func validCacheDisposition(fact domain.ExecutionEvidenceFact, policy domain.Cach
 		if fact.Outcome == domain.EvidenceFailed {
 			return true
 		}
+		if fact.SkipReason == domain.EvidenceCacheFingerprintMissing {
+			return policy != domain.CachePolicyOff
+		}
 		if fact.InputDigest == "" || (policy != domain.CachePolicyOff && fact.CacheKey == "") {
 			return false
 		}
@@ -89,7 +94,7 @@ func validCacheDisposition(fact domain.ExecutionEvidenceFact, policy domain.Cach
 	if policy == domain.CachePolicyPull || policy == domain.CachePolicyOff {
 		return fact.SkipReason == domain.EvidencePolicySkip
 	}
-	return fact.Outcome == domain.EvidenceWarning
+	return fact.Outcome == domain.EvidenceWarning || fact.SkipReason == domain.EvidenceCacheFingerprintMissing
 }
 
 func (s *ExecutionCacheService) ReadPublication(ctx context.Context, token string, requested repository.ExecutionCachePublication) (domain.ExecutionEvidenceFact, error) {
@@ -151,7 +156,19 @@ func (s *ExecutionCacheService) Publish(ctx context.Context, token string, reque
 	if _, verifyErr := verify(); verifyErr != nil {
 		return empty, verifyErr
 	}
-	return s.publication.CompleteExecutionCachePublication(ctx, claim, workload, publication, input, unchanged)
+	completed, err := s.publication.CompleteExecutionCachePublication(ctx, claim, workload, publication, input, unchanged)
+	if err != nil || completed.Outcome != domain.EvidenceSucceeded || unchanged || !existed || previous.StorageProvider != input.StorageProvider || previous.ObjectKey == input.ObjectKey {
+		return completed, err
+	}
+	previousBase := cacheObjectKey(cacheClaim.JobID, cacheClaim.Preset, cacheClaim.CacheKey, previous.ContentDigest)
+	if suffix, scoped := strings.CutPrefix(previous.ObjectKey, previousBase+"."); scoped && len(suffix) == 64 {
+		if archiveStore, ok := s.cache.store.(cachepkg.ArchiveStore); ok {
+			if deleteErr := archiveStore.DeleteArchive(ctx, previous.ObjectKey); deleteErr != nil {
+				log.Printf("WARN cache archive replacement cleanup failed execution_job_id=%s", claim.JobID)
+			}
+		}
+	}
+	return completed, nil
 }
 
 func (s *ExecutionCacheService) authorizePublication(ctx context.Context, token string, requested repository.ExecutionCachePublication, starting bool) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, repository.ExecutionCachePublication, error) {

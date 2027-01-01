@@ -182,7 +182,10 @@ func (identity *executionTransferIdentity) VerifyEvidence(ctx context.Context, t
 	return identity.identity, runtime, err
 }
 
-func (identity *executionTransferIdentity) CheckEvidencePreparation(context.Context, VerifiedWorkloadIdentity, bool, *domain.ExecutionResources) (VerifiedEvidenceRuntime, error) {
+func (identity *executionTransferIdentity) CheckEvidencePreparation(_ context.Context, _ VerifiedWorkloadIdentity, starting bool, _ *domain.ExecutionResources) (VerifiedEvidenceRuntime, error) {
+	if identity.gone || (starting && identity.draining) {
+		return VerifiedEvidenceRuntime{}, ErrResourceEvidenceUnavailable
+	}
 	return VerifiedEvidenceRuntime{LauncherArgsDigest: identity.argsDigest}, identity.err
 }
 
@@ -269,6 +272,44 @@ func newExecutionTransferFixture(t *testing.T) (*ExecutionEvidenceService, *exec
 		t.Fatal(err)
 	}
 	return authority, identity, repo, job
+}
+
+func TestExecutionEvidenceTimeoutPreparationAdmission(t *testing.T) {
+	authority, identity, repo, job := newExecutionTransferFixture(t)
+	ctx := t.Context()
+	role := domain.WorkspaceHelperRoleEvidenceTimeout
+	exchange := func(renewal bool) (string, error) {
+		return authority.Exchange(ctx, "projected", job.ID, "pod-1", role, renewal)
+	}
+	identity.draining = true
+	if token, err := exchange(false); token != "" || !errors.Is(err, ErrResourceEvidenceUnavailable) || repo.preparation != "" {
+		t.Fatalf("terminating Pod passed start checks: token issued=%t, admission=%s, err=%v", token != "", repo.preparation, err)
+	}
+	identity.draining = false
+	repo.beginErr = repository.ErrExecutionEvidenceConflict
+	if token, err := exchange(false); token != "" || !errors.Is(err, repo.beginErr) || repo.preparation != domain.EvidenceTimeoutPrepare {
+		t.Fatalf("repository denial did not fence timeout start: token issued=%t, admission=%s, err=%v", token != "", repo.preparation, err)
+	}
+	repo.beginErr = nil
+	if token, err := exchange(false); token == "" || err != nil {
+		t.Fatalf("timeout preparation did not receive admitted start authority: %v", err)
+	}
+	identity.draining = true
+	repo.preparation, repo.beginErr = "", repository.ErrExecutionEvidenceConflict
+	token, err := exchange(true)
+	if err != nil || token == "" || repo.preparation != "" {
+		t.Fatalf("receipt redelivery attempted new admission: admission=%s, err=%v", repo.preparation, err)
+	}
+	fact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceTimeoutPrepare, Outcome: domain.EvidenceSucceeded,
+		InputDigest: strings.Repeat("a", 64), ObservedAt: time.Now().UTC()}
+	if reportErr := authority.ReportOperation(ctx, token, fact); reportErr != nil || repo.report.Fact != fact {
+		t.Fatalf("admitted launcher receipt could not be redelivered: %v", reportErr)
+	}
+	identity.draining = false
+	authority.repository = repo.evidenceAuthorityRepository
+	if token, exchangeErr := exchange(false); token != "" || !errors.Is(exchangeErr, ErrWorkspaceHelperUnauthorized) {
+		t.Fatalf("timeout preparation bypassed missing repository admission: %v", exchangeErr)
+	}
 }
 
 func TestExecutionEvidenceWorkspaceTransferAuthorization(t *testing.T) {
@@ -381,6 +422,15 @@ func TestExecutionEvidenceCacheTransferAuthorization(t *testing.T) {
 	if reportErr := service.ReportOperation(ctx, restore, invalid); !errors.Is(reportErr, repository.ErrExecutionEvidenceInvalid) {
 		t.Fatalf("incomplete preparation receipt accepted: %v", reportErr)
 	}
+	missing := fact
+	missing.SkipReason = domain.EvidenceCacheFingerprintMissing
+	if reportErr := service.ReportOperation(ctx, restore, missing); !errors.Is(reportErr, repository.ErrExecutionEvidenceInvalid) {
+		t.Fatalf("missing fingerprint allowed a cache key: %v", reportErr)
+	}
+	missing.CacheKey = ""
+	if reportErr := service.ReportOperation(ctx, restore, missing); reportErr != nil || repo.report.Fact != missing {
+		t.Fatalf("missing fingerprint restore skip was not recorded: %v", reportErr)
+	}
 	repo.evidence.Launch = &domain.ExecutionLaunchGrant{RuntimeInstanceID: identity.runtime}
 	code := 0
 	repo.evidence.Facts[string(domain.EvidenceCommandExited)] = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &code, ObservedAt: now}
@@ -388,6 +438,10 @@ func TestExecutionEvidenceCacheTransferAuthorization(t *testing.T) {
 	token, err := authority.Exchange(ctx, "projected", job.ID, "pod-1", domain.WorkspaceHelperRoleEvidenceCacheSave, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	missing.Operation, missing.InputDigest = domain.EvidenceCacheSave, ""
+	if reportErr := service.ReportOperation(ctx, token, missing); reportErr != nil || repo.report.Fact != missing {
+		t.Fatalf("missing fingerprint save skip was not recorded: %v", reportErr)
 	}
 	archive := workspacePublishArchiveForTest(t, "cache contents")
 	digest := domain.ExecutionJobClaimDigest(string(archive))
@@ -423,5 +477,23 @@ func TestExecutionEvidenceCacheTransferAuthorization(t *testing.T) {
 	identity.draining = true
 	if recovered, readErr := service.ReadPublication(ctx, token, request); readErr != nil || recovered != unchanged {
 		t.Fatalf("read-only recovery changed result: %+v, %v", recovered, readErr)
+	}
+	identity.draining = false
+	repo.cache = nil
+	replacement := workspacePublishArchiveForTest(t, "replacement cache contents")
+	request.CacheClaim.ClaimToken = uuid.NewString()
+	request.UploadDigest = domain.ExecutionJobClaimDigest(string(replacement))
+	replaced, replaceErr := service.Publish(ctx, token, request, int64(len(replacement)), bytes.NewReader(replacement))
+	if replaceErr != nil || replaced.Outcome != domain.EvidenceSucceeded || repo.cacheInput.ObjectKey == entry.ObjectKey {
+		t.Fatalf("replacement failed: %+v, %v", replaced, replaceErr)
+	}
+	for key, wantHit := range map[string]bool{entry.ObjectKey: false, repo.cacheInput.ObjectKey: true} {
+		reader, result, openErr := cache.store.inner.Open(ctx, key)
+		if reader != nil {
+			_ = reader.Close()
+		}
+		if openErr != nil || result.Hit != wantHit {
+			t.Fatalf("archive %s: hit=%t, want %t, err=%v", key, result.Hit, wantHit, openErr)
+		}
 	}
 }

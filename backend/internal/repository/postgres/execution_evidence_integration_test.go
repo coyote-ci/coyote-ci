@@ -135,24 +135,39 @@ func TestExecutionAttemptEvidencePrepareAndGrant_Postgres(t *testing.T) {
 }
 
 func TestExecutionAttemptEvidencePreparationFences_Postgres(t *testing.T) {
-	fixture := newBuildCompletionFixture(t, 1)
-	repo := NewExecutionJobRepository(fixture.db)
-	claim, workload := evidenceAuthority(fixture)
-	descriptor := evidenceDescriptor(workload)
-	descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{domain.EvidenceWorkspacePrepare: domain.EvidenceRequired}
-	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
-	preparation := workload
-	preparation.RuntimeInstanceID = ""
-	wrong := preparation
-	wrong.LauncherArgsDigest = domain.ExecutionLauncherArgsDigest([]string{"90", "sh"})
-	requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, wrong, domain.EvidenceWorkspacePrepare), repository.ErrWorkloadDenied)
-	requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, preparation, domain.EvidenceWorkspacePrepare), nil)
-	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Producer: repository.EvidenceController,
-		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceObservationLost, ObservedAt: time.Now().UTC()}}), nil)
-	requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, preparation, domain.EvidenceWorkspacePrepare), repository.ErrExecutionEvidenceConflict)
-	evidence := readEvidence(t, repo, fixture, claim.JobID)
-	if evidence.Launch != nil || len(evidence.Facts) != 1 || evidence.Facts[string(domain.EvidenceObservationLost)].Kind != domain.EvidenceObservationLost {
-		t.Fatalf("denied preparation changed attempt evidence: %+v", evidence)
+	for _, kind := range []domain.ExecutionEvidenceKind{domain.EvidenceObservationLost, domain.EvidenceRuntimeInterrupted} {
+		t.Run(string(kind), func(t *testing.T) {
+			fixture := newBuildCompletionFixture(t, 1)
+			repo := NewExecutionJobRepository(fixture.db)
+			claim, workload := evidenceAuthority(fixture)
+			descriptor := evidenceDescriptor(workload)
+			descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{
+				domain.EvidenceWorkspacePrepare: domain.EvidenceRequired, domain.EvidenceTimeoutPrepare: domain.EvidenceRequired,
+			}
+			requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
+			preparation := workload
+			preparation.RuntimeInstanceID = ""
+			wrong := preparation
+			wrong.LauncherArgsDigest = domain.ExecutionLauncherArgsDigest([]string{"90", "sh"})
+			for _, operation := range []domain.ExecutionEvidenceOperation{domain.EvidenceWorkspacePrepare, domain.EvidenceTimeoutPrepare} {
+				requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, wrong, operation), repository.ErrWorkloadDenied)
+				requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, preparation, operation), nil)
+			}
+			report := repository.ExecutionEvidenceReport{Claim: claim, Producer: repository.EvidenceController,
+				Fact: domain.ExecutionEvidenceFact{Kind: kind, ObservedAt: time.Now().UTC()}}
+			if kind == domain.EvidenceRuntimeInterrupted {
+				report.Workload = preparation
+				report.Fact.Interruption = domain.EvidencePodEviction
+			}
+			requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), nil)
+			for _, operation := range []domain.ExecutionEvidenceOperation{domain.EvidenceWorkspacePrepare, domain.EvidenceTimeoutPrepare} {
+				requireEvidenceError(t, repo.BeginExecutionPreparation(fixture.ctx, claim, preparation, operation), repository.ErrExecutionEvidenceConflict)
+			}
+			evidence := readEvidence(t, repo, fixture, claim.JobID)
+			if evidence.Launch != nil || len(evidence.Facts) != 1 || evidence.Facts[string(kind)].Kind != kind {
+				t.Fatalf("denied preparation changed attempt evidence: %+v", evidence)
+			}
+		})
 	}
 }
 
@@ -282,6 +297,35 @@ func TestExecutionAttemptEvidenceReceipts_Postgres(t *testing.T) {
 	requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, lost), nil)
 	if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 9 {
 		t.Fatalf("facts did not accumulate monotonically: %+v", evidence.Facts)
+	}
+}
+
+func TestExecutionAttemptEvidenceCacheFingerprintMissingAllowsLaunch_Postgres(t *testing.T) {
+	fixture := newBuildCompletionFixture(t, 1)
+	repo := NewExecutionJobRepository(fixture.db)
+	claim, workload := evidenceAuthority(fixture)
+	descriptor := evidenceDescriptor(workload)
+	descriptor.Operations = map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy{
+		domain.EvidenceCacheRestore.ForCacheComponent("go-module"): domain.EvidenceConditional,
+		domain.EvidenceCacheRestore.ForCacheComponent("go-build"):  domain.EvidenceConditional,
+	}
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, descriptor), nil)
+	request := uuid.NewString()
+	prelaunch := workload
+	prelaunch.RuntimeInstanceID = ""
+	for _, component := range []string{"go-module", "go-build"} {
+		_, grantErr := repo.GrantLaunch(fixture.ctx, claim, workload, request)
+		requireEvidenceError(t, grantErr, repository.ErrExecutionEvidencePrerequisite)
+		fact := domain.ExecutionEvidenceFact{Kind: domain.EvidenceOperationReceipt, Operation: domain.EvidenceCacheRestore,
+			Component: component, Outcome: domain.EvidenceSkipped, SkipReason: domain.EvidenceCacheFingerprintMissing,
+			InputDigest: strings.Repeat("a", 64), ObservedAt: time.Now().UTC()}
+		requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: prelaunch,
+			Producer: repository.ExecutionEvidenceProducer(fact.Operation), Fact: fact}), nil)
+	}
+	grant, grantErr := repo.GrantLaunch(fixture.ctx, claim, workload, request)
+	requireEvidenceError(t, grantErr, nil)
+	if grant.RequestID != request || grant.RuntimeInstanceID != workload.RuntimeInstanceID {
+		t.Fatalf("launch grant does not match original request and runtime: %+v", grant)
 	}
 }
 

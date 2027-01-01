@@ -544,21 +544,36 @@ func TestTimedLauncherReceiptVerifiesCheckpointAndOutput(t *testing.T) {
 		t.Fatal(writeErr)
 	}
 	jobID := uuid.NewString()
-	first, err := timedLauncherReceipt(jobID, "pod-1", source, destination)
+	denied := errors.New("preparation denied")
+	if _, err := timedLauncherReceipt(jobID, "pod-1", source, destination, func() error { return denied }); !errors.Is(err, denied) {
+		t.Fatalf("expected preparation denial, got %v", err)
+	}
+	for _, path := range []string{destination, destination + ".receipt"} {
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("denied preparation touched %s: %v", path, statErr)
+		}
+	}
+	first, err := timedLauncherReceipt(jobID, "pod-1", source, destination, func() error { return nil })
 	if err != nil || first.Outcome != domain.EvidenceSucceeded || !first.Valid() {
 		t.Fatalf("first receipt = %+v, %v", first, err)
 	}
-	repeated, repeatErr := timedLauncherReceipt(jobID, "pod-1", source, destination)
+	replay := func(podUID string) (domain.ExecutionEvidenceFact, error) {
+		return timedLauncherReceipt(jobID, podUID, source, destination, func() error {
+			t.Fatal("checkpoint replay requested new preparation admission")
+			return denied
+		})
+	}
+	repeated, repeatErr := replay("pod-1")
 	if repeatErr != nil || repeated != first {
 		t.Fatalf("repeat changed the receipt: %+v, %v", repeated, repeatErr)
 	}
-	if _, wrongPodErr := timedLauncherReceipt(jobID, "pod-2", source, destination); wrongPodErr == nil {
+	if _, wrongPodErr := replay("pod-2"); wrongPodErr == nil {
 		t.Fatal("another Pod reused a checkpoint")
 	}
 	if chmodErr := os.Chmod(destination, 0755); chmodErr != nil {
 		t.Fatal(chmodErr)
 	}
-	if _, wrongModeErr := timedLauncherReceipt(jobID, "pod-1", source, destination); wrongModeErr == nil {
+	if _, wrongModeErr := replay("pod-1"); wrongModeErr == nil {
 		t.Fatal("checkpoint masked an invalid executable mode")
 	}
 	if writeErr := os.WriteFile(destination, []byte("wrong launcher"), 0755); writeErr != nil {
@@ -567,14 +582,81 @@ func TestTimedLauncherReceiptVerifiesCheckpointAndOutput(t *testing.T) {
 	if chmodErr := os.Chmod(destination, 0555); chmodErr != nil {
 		t.Fatal(chmodErr)
 	}
-	if _, wrongDigestErr := timedLauncherReceipt(jobID, "pod-1", source, destination); wrongDigestErr == nil {
+	if _, wrongDigestErr := replay("pod-1"); wrongDigestErr == nil {
 		t.Fatal("checkpoint masked unexpected executable bytes")
 	}
 	if removeErr := os.Remove(destination + ".receipt"); removeErr != nil {
 		t.Fatal(removeErr)
 	}
-	if _, missingErr := timedLauncherReceipt(jobID, "pod-1", source, destination); missingErr == nil {
+	if _, missingErr := replay("pod-1"); missingErr == nil {
 		t.Fatal("existing launcher was reinstalled without a checkpoint")
+	}
+}
+
+func TestTimedLauncherPreparationAuthorizesBeforeInstall(t *testing.T) {
+	root := t.TempDir()
+	source, destination := filepath.Join(root, "managed"), filepath.Join(root, "launcher")
+	if writeErr := os.WriteFile(source, []byte("trusted launcher"), 0755); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	var starts atomic.Int32
+	exchanges := make(chan executionprotocol.ExchangeRequest, 8)
+	reports := make(chan domain.ExecutionEvidenceFact, 8)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case executionprotocol.ExchangePath:
+			var exchange executionprotocol.ExchangeRequest
+			if decodeErr := json.NewDecoder(request.Body).Decode(&exchange); decodeErr != nil {
+				t.Error(decodeErr)
+			}
+			exchanges <- exchange
+			if !exchange.RenewObservation {
+				if _, statErr := os.Lstat(destination); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("launcher present before starting authorization: %v", statErr)
+				}
+				if starts.Add(1) == 1 {
+					writer.WriteHeader(http.StatusConflict)
+					return
+				}
+			}
+			_ = json.NewEncoder(writer).Encode(executionprotocol.ExchangeResponse{Capability: "timeout"})
+		case executionprotocol.OperationPath:
+			var fact domain.ExecutionEvidenceFact
+			if decodeErr := json.NewDecoder(request.Body).Decode(&fact); decodeErr != nil {
+				t.Error(decodeErr)
+			}
+			reports <- fact
+			writer.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	trust := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	client, err := executionprotocol.NewClient(server.URL, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := &executionObserver{client: client, jobID: uuid.NewString(), podUID: "pod-1", readToken: func(role domain.WorkspaceHelperRole) (string, error) { return string(role), nil }}
+	if prepareErr := observer.prepareTimedLauncher(t.Context(), client, source, destination); prepareErr == nil || len(reports) != 0 {
+		t.Fatalf("denied preparation reported a receipt: %v", prepareErr)
+	}
+	for range 2 {
+		if prepareErr := observer.prepareTimedLauncher(t.Context(), client, source, destination); prepareErr != nil {
+			t.Fatal(prepareErr)
+		}
+	}
+	if len(exchanges) != 3 || len(reports) != 2 {
+		t.Fatalf("unexpected exchanges or reports: %d, %d", len(exchanges), len(reports))
+	}
+	for _, renewal := range []bool{false, false, true} {
+		if exchange := <-exchanges; exchange.Role != domain.WorkspaceHelperRoleEvidenceTimeout || exchange.RenewObservation != renewal {
+			t.Fatalf("unexpected timeout exchange: %+v", exchange)
+		}
+	}
+	first, replay := <-reports, <-reports
+	if first != replay || first.Operation != domain.EvidenceTimeoutPrepare || first.Outcome != domain.EvidenceSucceeded || !first.Valid() {
+		t.Fatalf("unexpected or changed timeout receipt: %+v, %+v", first, replay)
 	}
 }
 
@@ -675,6 +757,57 @@ func TestExecutionCachePreparationCheckpoint(t *testing.T) {
 	}
 }
 
+func TestExecutionCachePreparationWithoutGoSum(t *testing.T) {
+	workspace, cache, state := t.TempDir(), t.TempDir(), t.TempDir()
+	if writeErr := os.WriteFile(filepath.Join(workspace, "go.mod"), []byte("module example.com/project\n\ngo 1.27\n"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	helper, err := newExecutionCacheHelper(`{"config":{"preset":"go"},"working_dir":".","image":"golang:1.27"}`, workspace, cache, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	component := helper.components[0]
+	if component.Name != "go-module" {
+		t.Fatalf("expected go-module component, got %s", component.Name)
+	}
+	root, checkpoint := helper.paths(0, component.Name)
+	jobID, podUID := uuid.NewString(), "pod"
+	prepare := func() (domain.ExecutionEvidenceFact, error) {
+		return helper.prepareComponent(t.Context(), jobID, podUID, component, root, checkpoint, func(key string) (domain.ExecutionEvidenceFact, error) {
+			t.Fatalf("cache restore requested without go.sum: %q", key)
+			return domain.ExecutionEvidenceFact{}, nil
+		})
+	}
+	fact, prepareErr := prepare()
+	if prepareErr != nil || fact.Outcome != domain.EvidenceSkipped || fact.SkipReason != domain.EvidenceCacheFingerprintMissing || fact.CacheKey != "" || fact.InputDigest == "" || !fact.Valid() {
+		t.Fatalf("missing fingerprint did not produce a nonfatal receipt: %+v, %v", fact, prepareErr)
+	}
+	entries, listErr := os.ReadDir(root)
+	if listErr != nil || len(entries) != 0 {
+		t.Fatalf("expected an empty cache mount, got %v, %v", entries, listErr)
+	}
+	if replay, replayErr := prepare(); replayErr != nil || replay != fact {
+		t.Fatalf("skip receipt changed on replay: %+v, %v", replay, replayErr)
+	}
+	fingerprint := filepath.Join(workspace, "go.sum")
+	if mkdirErr := os.Mkdir(fingerprint, 0700); mkdirErr != nil {
+		t.Fatal(mkdirErr)
+	}
+	var pathErr *os.PathError
+	if _, replayErr := prepare(); !errors.As(replayErr, &pathErr) || pathErr.Path != fingerprint {
+		t.Fatalf("fingerprint read error was not preserved: %v", replayErr)
+	}
+	if removeErr := os.Remove(fingerprint); removeErr != nil {
+		t.Fatal(removeErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(root, "unexpected"), []byte("content"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if _, replayErr := prepare(); replayErr == nil {
+		t.Fatal("checkpoint replay accepted a changed cache mount")
+	}
+}
+
 func TestExecutionPublicationLostAcknowledgmentDoesNotReplayUpload(t *testing.T) {
 	for _, cache := range []bool{false, true} {
 		name, uploadPath, receiptPath, role := "workspace", executionprotocol.WorkspacePublishPath, executionprotocol.WorkspaceReceiptPath, domain.WorkspaceHelperRoleEvidencePublish
@@ -764,6 +897,9 @@ func TestExecutionInitTransfersAndReceiptsHTTPS(t *testing.T) {
 	if writeErr := os.WriteFile(filepath.Join(source, "package-lock.json"), []byte("workspace fingerprint"), 0600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
+	if writeErr := os.WriteFile(filepath.Join(source, "go.mod"), []byte("module example.com/project\n\ngo 1.27\n"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
 	archive, publication, err := workspacepkg.ArchiveDirectory(t.Context(), source)
 	if err != nil {
 		t.Fatal(err)
@@ -783,7 +919,7 @@ func TestExecutionInitTransfersAndReceiptsHTTPS(t *testing.T) {
 	}{
 		{"hit", http.StatusOK, domain.EvidenceSucceeded}, {"miss", http.StatusNotFound, domain.EvidenceSkipped},
 		{"unavailable", http.StatusServiceUnavailable, domain.EvidenceWarning}, {"invalid archive", http.StatusOK, domain.EvidenceWarning},
-		{"denied", http.StatusForbidden, domain.EvidenceFailed},
+		{"denied", http.StatusForbidden, domain.EvidenceFailed}, {"no go.sum", http.StatusNotFound, domain.EvidenceSkipped},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var workspaceOpens, cacheOpens, cacheSaves atomic.Int32
@@ -856,7 +992,11 @@ func TestExecutionInitTransfersAndReceiptsHTTPS(t *testing.T) {
 			if first != replay || workspaceOpens.Load() != 1 || first.InputDigest != strings.TrimPrefix(publication.ContentDigest, "sha256:") {
 				t.Fatalf("workspace replay changed receipt: first=%+v replay=%+v prepares=%d", first, replay, workspaceOpens.Load())
 			}
-			helper, createErr := newExecutionCacheHelper(`{"config":{"preset":"node"},"working_dir":"."}`, workspace, cacheRoot, state)
+			plan := `{"config":{"preset":"node"},"working_dir":"."}`
+			if scenario.name == "no go.sum" {
+				plan = `{"config":{"preset":"go"},"working_dir":".","image":"golang:1.27"}`
+			}
+			helper, createErr := newExecutionCacheHelper(plan, workspace, cacheRoot, state)
 			if createErr != nil {
 				t.Fatal(createErr)
 			}
@@ -864,6 +1004,37 @@ func TestExecutionInitTransfersAndReceiptsHTTPS(t *testing.T) {
 				if prepareErr := helper.prepare(ctx, observer, client); (prepareErr != nil) != (scenario.outcome == domain.EvidenceFailed) {
 					t.Fatalf("cache preparation error=%v for %s", prepareErr, scenario.outcome)
 				}
+			}
+			if scenario.name == "no go.sum" {
+				if len(reports) != 4 || cacheOpens.Load() != 0 {
+					t.Fatalf("expected four preparation reports and no restores, got %d reports and %d restores", len(reports), cacheOpens.Load())
+				}
+				module, build := <-reports, <-reports
+				if module != <-reports || build != <-reports {
+					t.Fatal("missing-fingerprint preparation receipts changed on replay")
+				}
+				for index, fact := range []domain.ExecutionEvidenceFact{module, build} {
+					root, _ := helper.paths(index, fact.Component)
+					entries, listErr := os.ReadDir(root)
+					if fact.Operation != domain.EvidenceCacheRestore || fact.Component != helper.components[index].Name ||
+						fact.Outcome != domain.EvidenceSkipped || fact.SkipReason != domain.EvidenceCacheFingerprintMissing || !fact.Valid() || listErr != nil || len(entries) != 0 {
+						t.Fatalf("invalid empty-mount receipt: %+v, entries=%v, err=%v", fact, entries, listErr)
+					}
+				}
+				code := 0
+				if saveErr := helper.save(ctx, ctx, observer, client, domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &code, ObservedAt: time.Now().UTC()}); saveErr != nil {
+					t.Fatal(saveErr)
+				}
+				if len(reports) != 2 || cacheSaves.Load() != 0 {
+					t.Fatalf("expected two save skips and no uploads, got %d reports and %d uploads", len(reports), cacheSaves.Load())
+				}
+				for _, component := range helper.components {
+					if fact := <-reports; fact.Operation != domain.EvidenceCacheSave || fact.Component != component.Name ||
+						fact.Outcome != domain.EvidenceSkipped || fact.SkipReason != domain.EvidenceCacheFingerprintMissing || !fact.Valid() {
+						t.Fatalf("invalid save skip: %+v", fact)
+					}
+				}
+				return
 			}
 			first, replay = <-reports, <-reports
 			if first != replay || cacheOpens.Load() != 1 || first.Outcome != scenario.outcome {

@@ -52,14 +52,7 @@ func runExecutionEvidenceCommand(ctx context.Context, action string) error {
 			},
 		}
 		if action == "install-timed" {
-			fact, prepareErr := timedLauncherReceipt(observer.jobID, observer.podUID, "/app/execution-launcher", executionprotocol.LauncherPath)
-			if prepareErr != nil {
-				return prepareErr
-			}
-			var capability string
-			return observer.deliver(ctx, domain.WorkspaceHelperRoleEvidenceTimeout, true, &capability, func(attempt context.Context, token string) error {
-				return client.ReportOperation(attempt, token, fact)
-			})
+			return observer.prepareTimedLauncher(ctx, client, "/app/execution-launcher", executionprotocol.LauncherPath)
 		}
 		if action == "prepare-workspace" {
 			return observer.prepareWorkspace(ctx, client, "/workspace", "/coyote-execution-preparation/workspace.json")
@@ -102,7 +95,24 @@ type launcherCheckpoint struct {
 	Fact   domain.ExecutionEvidenceFact
 }
 
-func timedLauncherReceipt(jobID, podUID, source, destination string) (domain.ExecutionEvidenceFact, error) {
+func (observer *executionObserver) prepareTimedLauncher(ctx context.Context, client *executionprotocol.Client, source, destination string) error {
+	role := domain.WorkspaceHelperRoleEvidenceTimeout
+	var capability string
+	fact, err := timedLauncherReceipt(observer.jobID, observer.podUID, source, destination, func() error {
+		if startErr := observer.deliver(ctx, role, false, &capability, nil); startErr != nil {
+			return startErr
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
+	}
+	return observer.deliver(ctx, role, true, &capability, func(attempt context.Context, token string) error {
+		return client.ReportOperation(attempt, token, fact)
+	})
+}
+
+func timedLauncherReceipt(jobID, podUID, source, destination string, admit func() error) (domain.ExecutionEvidenceFact, error) {
 	var empty domain.ExecutionEvidenceFact
 	if uuid.Validate(jobID) != nil || podUID == "" {
 		return empty, errors.New("timed launcher preparation requires job and Pod identity")
@@ -132,6 +142,9 @@ func timedLauncherReceipt(jobID, podUID, source, destination string) (domain.Exe
 	}
 	if _, statErr := os.Lstat(destination); !errors.Is(statErr, os.ErrNotExist) {
 		return empty, errors.Join(errors.New("installed launcher exists without a preparation checkpoint"), statErr)
+	}
+	if admitErr := admit(); admitErr != nil {
+		return empty, admitErr
 	}
 	if installErr := installEvidenceLauncher(source, destination); installErr != nil {
 		return empty, installErr

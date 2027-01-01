@@ -112,12 +112,14 @@ func (h *executionCacheHelper) prepareComponent(ctx context.Context, jobID, podU
 		return empty, readErr
 	}
 	key, err := h.preparedKey(component)
-	if err != nil {
+	missingFingerprint := errors.Is(err, cachepkg.ErrNoFingerprintFilesFound)
+	if err != nil && !missingFingerprint {
 		return empty, err
 	}
 	if readErr == nil {
 		actual, verifyErr := verifiedCacheMountDigest(ctx, root)
-		if verifyErr != nil || actual != prior.OutputDigest || key != prior.Fact.CacheKey {
+		if verifyErr != nil || actual != prior.OutputDigest || key != prior.Fact.CacheKey ||
+			missingFingerprint != (prior.Fact.SkipReason == domain.EvidenceCacheFingerprintMissing) {
 			return empty, errors.Join(errors.New("cache preparation output or key differs from its checkpoint"), verifyErr)
 		}
 		return prior.Fact, nil
@@ -135,7 +137,9 @@ func (h *executionCacheHelper) prepareComponent(ctx context.Context, jobID, podU
 		return empty, err
 	}
 	fact := domain.ExecutionEvidenceFact{Outcome: domain.EvidenceSkipped, SkipReason: domain.EvidencePolicySkip}
-	if cachePolicyAllowsRestore(h.policy(component.Name)) {
+	if missingFingerprint {
+		fact.SkipReason = domain.EvidenceCacheFingerprintMissing
+	} else if cachePolicyAllowsRestore(h.policy(component.Name)) {
 		fact, err = restore(key)
 		if err != nil {
 			return empty, err
@@ -233,6 +237,10 @@ func (h *executionCacheHelper) save(start, drain context.Context, observer *exec
 		default:
 			root, path := h.paths(index, component.Name)
 			checkpoint, err := readExecutionCacheCheckpoint(path, observer.jobID, observer.podUID, component.Name)
+			if err == nil && checkpoint.Fact.SkipReason == domain.EvidenceCacheFingerprintMissing {
+				fact.SkipReason = domain.EvidenceCacheFingerprintMissing
+				break
+			}
 			if err == nil && checkpoint.Fact.CacheKey != "" {
 				if err = start.Err(); err != nil {
 					return errors.Join(result, err)

@@ -97,6 +97,20 @@ func (s *ExecutionEvidenceService) Exchange(ctx context.Context, projectedToken,
 			return "", errors.Join(repository.ErrWorkloadDenied, verifyErr)
 		}
 	}
+	if role == domain.WorkspaceHelperRoleEvidenceTimeout && !renewObservation {
+		preparation, ok := s.repository.(executionPreparationRepository)
+		if !ok {
+			return "", ErrWorkspaceHelperUnauthorized
+		}
+		claim := repository.ExecutionEvidenceClaim{JobID: jobID, ClaimDigest: digest}
+		workload := repository.ExecutionEvidenceWorkload{
+			Binding:      repository.WorkloadBinding{Namespace: identity.Namespace, JobUID: identity.JobUID, PodUID: identity.PodUID},
+			LaunchDigest: identity.ClaimDigest, RuntimeInstanceID: runtime.InstanceID, LauncherArgsDigest: runtime.LauncherArgsDigest,
+		}
+		if beginErr := preparation.BeginExecutionPreparation(ctx, claim, workload, operation); beginErr != nil {
+			return "", beginErr
+		}
+	}
 	return s.capabilities.signCapabilityClaims(workspaceHelperCapabilityClaims{
 		Version: workspaceHelperCapabilityVersion, Issuer: executionEvidenceIssuer, Role: role, ExpiresAt: s.capabilities.now().Add(workspaceHelperCapabilityLifetime).Unix(),
 		Namespace: identity.Namespace, JobUID: identity.JobUID, PodUID: identity.PodUID, PodName: identity.PodName, ExecutionJobID: jobID,

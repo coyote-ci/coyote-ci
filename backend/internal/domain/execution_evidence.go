@@ -159,12 +159,13 @@ const (
 type ExecutionEvidenceSkipReason string
 
 const (
-	EvidenceNotDue         ExecutionEvidenceSkipReason = "not_due"
-	EvidenceCommandFailed  ExecutionEvidenceSkipReason = "command_failed"
-	EvidenceCacheMiss      ExecutionEvidenceSkipReason = "cache_miss"
-	EvidencePolicySkip     ExecutionEvidenceSkipReason = "policy"
-	EvidenceCacheContended ExecutionEvidenceSkipReason = "cache_publication_contended"
-	EvidenceCacheUnchanged ExecutionEvidenceSkipReason = "cache_unchanged"
+	EvidenceNotDue                  ExecutionEvidenceSkipReason = "not_due"
+	EvidenceCommandFailed           ExecutionEvidenceSkipReason = "command_failed"
+	EvidenceCacheMiss               ExecutionEvidenceSkipReason = "cache_miss"
+	EvidenceCacheFingerprintMissing ExecutionEvidenceSkipReason = "cache_fingerprint_missing"
+	EvidencePolicySkip              ExecutionEvidenceSkipReason = "policy"
+	EvidenceCacheContended          ExecutionEvidenceSkipReason = "cache_publication_contended"
+	EvidenceCacheUnchanged          ExecutionEvidenceSkipReason = "cache_unchanged"
 )
 
 type ExecutionSupervisorPhase string
@@ -304,6 +305,9 @@ func (fact ExecutionEvidenceFact) Valid() bool {
 				return fact.Operation == EvidenceWorkspacePublish || fact.Operation == EvidenceCacheSave
 			case EvidenceCacheMiss:
 				return fact.Operation == EvidenceCacheRestore
+			case EvidenceCacheFingerprintMissing:
+				return fact.Component != "" && fact.CacheKey == "" &&
+					((fact.Operation == EvidenceCacheRestore && fact.InputDigest != "") || (fact.Operation == EvidenceCacheSave && fact.InputDigest == ""))
 			case EvidencePolicySkip:
 				return fact.Operation == EvidenceCacheRestore || fact.Operation == EvidenceCacheSave
 			case EvidenceCacheContended, EvidenceCacheUnchanged:

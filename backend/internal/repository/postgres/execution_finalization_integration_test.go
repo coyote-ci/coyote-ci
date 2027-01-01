@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -166,6 +167,77 @@ func TestExecutionAttemptEvidenceFinalizationDeadlines_Postgres(t *testing.T) {
 	if timing == nil || len(timing.Phases) != 1 || timing.Phases[0].Name != "command" || timing.Phases[0].StartedAt != nil ||
 		timing.Phases[0].FinishedAt == nil || !timing.Phases[0].FinishedAt.Equal(fixture.observed) || result.Job.FinishedAt == nil || !result.Job.FinishedAt.After(fixture.observed) {
 		t.Fatalf("command and lifecycle timing were not separated: timing=%+v result=%+v", timing, result)
+	}
+}
+
+func TestExecutionAttemptEvidenceFinalizationCommandTiming_Postgres(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		observed bool
+	}{
+		{name: "replace provider command with observed finish", observed: true},
+		{name: "remove provider command when neither boundary was observed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newFinalizationFixture(t, 1, nil)
+			request := finalizationRequest(fixture.buildCompletionFixture)
+			providerStart := fixture.observed.Add(-2 * time.Second)
+			providerFinish := fixture.observed.Add(-time.Second)
+			provider := domain.ExecutionTiming{
+				EvidenceUnavailableSince: &providerStart,
+				ObservedAllocation:       &domain.ObservedExecutionAllocation{PodUID: "pod", CPUMillis: 250, ObservedAt: providerStart},
+				Phases: []domain.ExecutionPhaseTiming{
+					{Name: "setup", FinishedAt: &providerStart},
+					{Name: "command", StartedAt: &providerStart, FinishedAt: &providerFinish},
+					{Name: "cleanup", StartedAt: &providerFinish},
+				},
+			}
+			_, outcome, err := fixture.repo.UpdateJobTiming(fixture.ctx, request.JobID, request.ClaimToken, provider)
+			requireEvidenceError(t, err, nil)
+			if outcome != repository.StepCompletionCompleted {
+				t.Fatalf("provider timing was not saved: %s", outcome)
+			}
+			before, beforeErr := fixture.repo.GetJobTiming(fixture.ctx, request.JobID)
+			requireEvidenceError(t, beforeErr, nil)
+			if before == nil || len(before.Phases) != 3 {
+				t.Fatalf("missing seeded provider timing: %+v", before)
+			}
+			fixture.launch(t)
+			if test.observed {
+				fixture.exit(t, 0)
+			} else {
+				fixture.finalize(t, request)
+				expireFinalizationDeadline(t, fixture.buildCompletionFixture)
+			}
+			if result := fixture.finalize(t, request); result.Step.Outcome != repository.StepCompletionCompleted || result.Step.BuildBecameSuccessful != test.observed {
+				t.Fatalf("unexpected finalization result: %+v", result)
+			}
+			after, afterErr := fixture.repo.GetJobTiming(fixture.ctx, request.JobID)
+			requireEvidenceError(t, afterErr, nil)
+			if after == nil {
+				t.Fatal("provider timing metadata was lost")
+			}
+			var preserved []domain.ExecutionPhaseTiming
+			commandCount := 0
+			for _, phase := range after.Phases {
+				if phase.Name != "command" {
+					preserved = append(preserved, phase)
+					continue
+				}
+				commandCount++
+				if !test.observed || phase.StartedAt != nil || phase.FinishedAt == nil || !phase.FinishedAt.Equal(fixture.observed) {
+					t.Fatalf("unexpected command phase: %+v", phase)
+				}
+			}
+			if test.observed && commandCount != 1 {
+				t.Fatalf("expected one authoritative command phase, got %d", commandCount)
+			}
+			after.Phases = preserved
+			before.Phases = []domain.ExecutionPhaseTiming{before.Phases[0], before.Phases[2]}
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("changed non-command timing: before %+v, after %+v", before, after)
+			}
+		})
 	}
 }
 

@@ -227,15 +227,17 @@ func persistCommandTiming(ctx context.Context, tx *sql.Tx, jobID string, decisio
 	if decision.Command.IsCommandTerminal() {
 		ended = &decision.Command.ObservedAt
 	}
-	if decision.StartedAt == nil && ended == nil {
-		return nil
-	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO execution_job_timings (execution_job_id, timing_json, updated_at)
-		VALUES ($1, jsonb_build_object('phases', jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
-			'name', 'command', 'started_at', $2::timestamptz, 'finished_at', $3::timestamptz)))), clock_timestamp())
+		SELECT $1, jsonb_build_object('phases', CASE WHEN $2::timestamptz IS NULL AND $3::timestamptz IS NULL THEN '[]'::jsonb
+			ELSE jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('name', 'command', 'started_at', $2, 'finished_at', $3))) END), clock_timestamp()
+		WHERE $2 IS NOT NULL OR $3 IS NOT NULL OR EXISTS (
+			SELECT 1 FROM execution_job_timings WHERE execution_job_id = $1 AND timing_json->'phases' @> '[{"name":"command"}]'::jsonb)
 		ON CONFLICT (execution_job_id) DO UPDATE SET
 			timing_json = jsonb_set(execution_job_timings.timing_json, '{phases}',
-				COALESCE(NULLIF(execution_job_timings.timing_json->'phases', 'null'::jsonb), '[]'::jsonb) || (EXCLUDED.timing_json->'phases')),
+				COALESCE((SELECT jsonb_agg(phase ORDER BY position)
+					FROM jsonb_array_elements(COALESCE(NULLIF(execution_job_timings.timing_json->'phases', 'null'::jsonb), '[]'::jsonb))
+					WITH ORDINALITY AS existing(phase, position) WHERE phase->>'name' IS DISTINCT FROM 'command'), '[]'::jsonb)
+				|| (EXCLUDED.timing_json->'phases')),
 			updated_at = EXCLUDED.updated_at`, jobID, decision.StartedAt, ended)
 	return err
 }

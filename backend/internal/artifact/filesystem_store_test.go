@@ -46,11 +46,35 @@ func TestFilesystemStore_RejectsInvalidKey(t *testing.T) {
 	}
 }
 
+func TestFilesystemStoreDeleteValidatesKeyAndToleratesMissingBlob(t *testing.T) {
+	root := t.TempDir()
+	store := NewFilesystemStore(root)
+	if err := store.Delete(t.Context(), "../escape.txt"); !errors.Is(err, ErrInvalidStorageKey) {
+		t.Fatalf("expected invalid key error, got %v", err)
+	}
+	if err := store.Delete(t.Context(), "missing.txt"); err != nil {
+		t.Fatalf("delete missing blob: %v", err)
+	}
+	if err := NewFilesystemStore(filepath.Join(root, "missing")).Delete(t.Context(), "missing.txt"); err != nil {
+		t.Fatalf("delete from missing store: %v", err)
+	}
+}
+
 func TestFilesystemStoreRejectsSymlinkEscape(t *testing.T) {
 	root := t.TempDir()
 	outsideRoot := t.TempDir()
 	if symlinkErr := os.Symlink(outsideRoot, filepath.Join(root, "linked")); symlinkErr != nil {
 		t.Skipf("symlinks are unavailable: %v", symlinkErr)
+	}
+	outside := filepath.Join(outsideRoot, "existing.txt")
+	if writeErr := os.WriteFile(outside, []byte("outside"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if deleteErr := NewFilesystemStore(root).Delete(t.Context(), "linked/existing.txt"); deleteErr == nil {
+		t.Fatal("expected deletion through symlink escape to be rejected")
+	}
+	if _, statErr := os.Stat(outside); statErr != nil {
+		t.Fatalf("outside artifact did not survive: %v", statErr)
 	}
 
 	_, saveErr := NewFilesystemStore(root).Save(context.Background(), "linked/escape.txt", strings.NewReader("escape"))

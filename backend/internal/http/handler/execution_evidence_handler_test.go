@@ -25,6 +25,9 @@ type evidenceHTTPAuthority struct{ writeErr error }
 type evidenceArtifactHTTP struct{}
 
 func (evidenceArtifactHTTP) FreezePlan(_ context.Context, token string) (domain.ExecutionArtifactPlan, error) {
+	if token == "oversized" {
+		return domain.ExecutionArtifactPlan{}, repository.ErrExecutionArtifactScopeTooLarge
+	}
 	if token != "artifact" {
 		return domain.ExecutionArtifactPlan{}, repository.ErrWorkloadDenied
 	}
@@ -106,10 +109,12 @@ func TestExecutionArtifactHTTPSContract(t *testing.T) {
 	if err != nil || scope.ExecutionArtifactScopeRequest != request || len(scope.Patterns) != 1 || len(scope.Declarations) != 0 {
 		t.Fatalf("unexpected scanner scope: %+v %v", scope, err)
 	}
-	for _, token := range []string{"oversized", "oversized-peer"} {
-		if _, scopeErr := client.ArtifactScope(ctx, token, request); scopeErr == nil {
-			t.Fatalf("oversized scope accepted for %s", token)
-		}
+	_, freezeErr := client.ArtifactPlan(ctx, "oversized")
+	requireEvidenceHTTPStatus(t, freezeErr, http.StatusRequestEntityTooLarge, "artifact_scope_too_large")
+	_, oversizedErr := client.ArtifactScope(ctx, "oversized", request)
+	requireEvidenceHTTPStatus(t, oversizedErr, http.StatusRequestEntityTooLarge, "artifact_scope_too_large")
+	if _, scopeErr := client.ArtifactScope(ctx, "oversized-peer", request); scopeErr == nil {
+		t.Fatal("oversized scope accepted from peer")
 	}
 	ref := domain.ExecutionArtifactScopeRef{PlanDigest: plan.Digest, ScopeKey: "build"}
 	for ordinal, body := range []string{"", "data"} {

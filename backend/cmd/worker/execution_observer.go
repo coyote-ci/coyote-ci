@@ -71,16 +71,14 @@ func runExecutionEvidenceCommand(ctx context.Context, action string) error {
 			return cache.prepare(ctx, observer, client)
 		}
 		root := os.Getenv("COYOTE_EXECUTION_EVIDENCE_WORKSPACE")
-		if root != "" || cache != nil {
+		if root != "" {
 			observer.afterCommand = func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error {
-				var publishErr error
-				if root != "" {
-					publishErr = observer.publishWorkspace(start, drain, client, root, terminal)
-				}
-				if cache != nil {
-					_ = reportCacheSideEffectError(drain, "save", cache.save(start, drain, observer, client, terminal))
-				}
-				return publishErr
+				return observer.publishWorkspace(start, drain, client, root, terminal)
+			}
+		}
+		if cache != nil {
+			observer.afterArtifacts = func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) {
+				_ = reportCacheSideEffectError(drain, "save", cache.save(start, drain, observer, client, terminal))
 			}
 		}
 		if artifactRoot := os.Getenv("COYOTE_EXECUTION_EVIDENCE_ARTIFACT_ROOT"); artifactRoot != "" {
@@ -223,6 +221,7 @@ type executionObserver struct {
 	readToken       func(domain.WorkspaceHelperRole) (string, error)
 	afterCommand    func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error
 	afterQuiescence func(start, drain context.Context) error
+	afterArtifacts  func(start, drain context.Context, terminal domain.ExecutionEvidenceFact)
 }
 
 func runExecutionObserver(ctx context.Context, path string, observer *executionObserver) error {
@@ -319,6 +318,9 @@ func (observer *executionObserver) serve(ctx context.Context, connection net.Con
 			}
 			if quiesced && observer.afterQuiescence != nil {
 				err = errors.Join(err, observer.afterQuiescence(ctx, observations))
+			}
+			if observer.afterArtifacts != nil && (quiesced || !commandResult.CommandSucceeded()) {
+				observer.afterArtifacts(ctx, observations, commandResult)
 			}
 			return err
 		}

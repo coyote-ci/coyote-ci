@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"database/sql"
+	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +81,40 @@ func (fixture *artifactCollectionFixture) upload(ref domain.ExecutionArtifactSco
 	entry := domain.ExecutionArtifactEntry{Ordinal: ordinal, LogicalPath: path, Checksum: strings.Repeat("a", 64), Size: 5}
 	return domain.ExecutionArtifactUpload{ExecutionArtifactScopeRef: ref, ExecutionArtifactEntry: entry}, domain.BuildArtifact{
 		ID: uuid.NewString(), BuildID: fixture.buildID, LogicalPath: path, StorageKey: "verified-blob", SizeBytes: entry.Size, ChecksumSHA256: &entry.Checksum, CreatedAt: time.Now().UTC(),
+	}
+}
+
+func TestExecutionAttemptEvidenceArtifactCollectionScopeLimit_Postgres(t *testing.T) {
+	fixture := newArtifactCollectionFixture(t, 0)
+	requireEvidenceError(t, fixture.repo.RecordEvidence(fixture.ctx, fixture.ready), nil)
+	digest := strings.Repeat("a", 64)
+	scope := domain.ExecutionArtifactScope{
+		ExecutionArtifactScopeRequest: domain.ExecutionArtifactScopeRequest{PlanDigest: digest, Position: 1},
+		ExecutionArtifactDefinition:   domain.ExecutionArtifactDefinition{Patterns: []string{"<"}},
+		Seal:                          &domain.ExecutionArtifactSummary{Count: math.MaxInt64, Digest: digest},
+	}
+	encoded, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pattern := "<" + strings.Repeat("a", domain.MaxExecutionArtifactScopeBytes-len(encoded)-1)
+	planWithPattern := func(pattern string) repository.ExecutionArtifactPlanner {
+		return func(domain.Build, domain.ExecutionJob, []domain.BuildStep, bool) ([]domain.ExecutionArtifactDefinition, error) {
+			return []domain.ExecutionArtifactDefinition{{StepID: fixture.steps[0], Patterns: []string{"out"}}, {Patterns: []string{pattern}}}, nil
+		}
+	}
+	_, freezeErr := fixture.repo.FreezeExecutionArtifactPlan(fixture.ctx, fixture.claim, fixture.workload, planWithPattern(pattern+"a"))
+	requireEvidenceError(t, freezeErr, repository.ErrExecutionArtifactScopeTooLarge)
+	assertLocalRecoveryCount(t, fixture.db, fixture.ctx, `SELECT (SELECT count(*) FROM execution_artifact_plans)+(SELECT count(*) FROM execution_artifact_scopes)`, 0)
+	if fixture.receipt(t).Kind != "" {
+		t.Fatal("oversized plan left a receipt")
+	}
+	plan, retryErr := fixture.repo.FreezeExecutionArtifactPlan(fixture.ctx, fixture.claim, fixture.workload, planWithPattern(pattern))
+	requireEvidenceError(t, retryErr, nil)
+	admitted, admitErr := fixture.repo.BeginExecutionArtifactScope(fixture.ctx, fixture.claim, fixture.workload, domain.ExecutionArtifactScopeRequest{PlanDigest: plan.Digest, Position: 1})
+	requireEvidenceError(t, admitErr, nil)
+	if len(admitted.Patterns) != 1 || admitted.Patterns[0] != pattern {
+		t.Fatal("scope at the wire limit did not round-trip")
 	}
 }
 

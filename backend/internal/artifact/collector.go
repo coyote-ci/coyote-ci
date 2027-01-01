@@ -62,6 +62,16 @@ func NewCollector(store Store) *Collector {
 	return &Collector{store: store}
 }
 
+func (c *Collector) DiscardStaged(ctx context.Context, collected CollectedArtifact) error {
+	store, ok := c.store.(interface {
+		Delete(context.Context, string) error
+	})
+	if !ok {
+		return errors.New("artifact store does not support staged cleanup")
+	}
+	return store.Delete(ctx, collected.StorageKey)
+}
+
 func (c *Collector) Collect(ctx context.Context, request CollectRequest) (CollectResult, error) {
 	if c.store == nil {
 		return CollectResult{}, fmt.Errorf("artifact store is required")

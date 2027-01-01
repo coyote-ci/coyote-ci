@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -114,6 +115,60 @@ func TestExecutionArtifactScannerAccountsForItsOwnObservations(t *testing.T) {
 	}
 }
 
+func TestExecutionArtifactScannerSpillsLargeDirectoryInOrdinalOrder(t *testing.T) {
+	workspace := t.TempDir()
+	scratch := t.TempDir()
+	t.Setenv("TMPDIR", scratch)
+	const fileCount = 3*artifactDirectoryChunk + 1
+	for index := fileCount - 1; index >= 0; index-- {
+		artifactScanFile(t, workspace, fmt.Sprintf("file-%04d", index), "")
+	}
+	if err := os.Mkdir(filepath.Join(workspace, "out"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	artifactScanFile(t, workspace, "a\nb", "")
+	artifactScanFile(t, workspace, "out/z", "")
+	artifactScanFile(t, workspace, "out.txt", "")
+	want := []string{"a\nb"}
+	for index := range fileCount {
+		want = append(want, fmt.Sprintf("file-%04d", index))
+	}
+	want = append(want, "out/z", "out.txt")
+	for _, abort := range []bool{false, true} {
+		observer, client := newArtifactScannerFixture()
+		client.upload = func(_ context.Context, upload domain.ExecutionArtifactUpload, _ io.Reader) (domain.ExecutionArtifactAck, error) {
+			if upload.Ordinal == 0 {
+				entries, err := os.ReadDir(scratch)
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("expected a private spill directory during upload: %v, %v", entries, err)
+				}
+			}
+			if abort {
+				return domain.ExecutionArtifactAck{}, &executionprotocol.StatusError{Status: http.StatusConflict}
+			}
+			return domain.ExecutionArtifactAck{ExecutionArtifactUpload: upload, ArtifactID: uuid.NewString()}, nil
+		}
+		scanErr := observer.collectArtifacts(t.Context(), t.Context(), client, workspace)
+		if entries, scratchErr := os.ReadDir(scratch); scratchErr != nil || len(entries) != 0 {
+			t.Fatalf("spill files were not cleaned up: %v, %v", entries, scratchErr)
+		}
+		if abort {
+			if scanErr == nil || len(client.seals) != 0 || len(client.failures) != 1 || len(client.admissions) != 1 {
+				t.Fatalf("failed upload did not abort traversal: %v, admissions=%d, seals=%v, failures=%v", scanErr, len(client.admissions), client.seals, client.failures)
+			}
+			continue
+		}
+		if scanErr != nil || len(client.seals) != 1 || client.seals[0].Count != int64(len(want)) || len(client.admissions) != len(want) {
+			t.Fatalf("large directory did not seal: %v, admissions=%d, seals=%v", scanErr, len(client.admissions), client.seals)
+		}
+		for index, upload := range client.admissions {
+			if upload.Ordinal != int64(index) || upload.LogicalPath != want[index] {
+				t.Fatalf("entry %d: got (%d, %q), want %q", index, upload.Ordinal, upload.LogicalPath, want[index])
+			}
+		}
+	}
+}
+
 func TestExecutionArtifactScannerOnlySealsCleanTraversal(t *testing.T) {
 	for _, name := range []string{"empty plan", "empty scope", "prior seal", "bad scope", "missing root", "invalid path", "mismatched ack", "denied upload", "interrupted"} {
 		t.Run(name, func(t *testing.T) {
@@ -200,11 +255,20 @@ func TestExecutionArtifactObserverRequiresDurableQuiescenceAfterFailure(t *testi
 			if !ok {
 				t.Fatalf("unexpected observer client type: %T", observer.client)
 			}
+			var stages []string
+			observer.afterCommand = func(_, _ context.Context, _ domain.ExecutionEvidenceFact) error {
+				stages = append(stages, "workspace")
+				return nil
+			}
 			observer.afterQuiescence = func(start, drain context.Context) error {
+				stages = append(stages, "artifacts")
 				if last := observations.observed[len(observations.observed)-1]; last.Kind != domain.EvidenceWorkspaceQuiesced {
 					return errors.New("collection ran without durable quiescence")
 				}
 				return observer.collectArtifacts(start, drain, scanner, root)
+			}
+			observer.afterArtifacts = func(_, _ context.Context, _ domain.ExecutionEvidenceFact) {
+				stages = append(stages, "cache")
 			}
 			result := make(chan error, 1)
 			go func() {
@@ -235,6 +299,16 @@ func TestExecutionArtifactObserverRequiresDurableQuiescenceAfterFailure(t *testi
 			}
 			if runErr := <-result; (runErr != nil) != (readiness == "") || (len(scanner.seals) == 1) != (readiness == domain.EvidenceWorkspaceQuiesced) {
 				t.Fatalf("unexpected collection outcome: seals=%+v err=%v", scanner.seals, runErr)
+			}
+			wantStages := ""
+			switch readiness {
+			case domain.EvidenceWorkspaceQuiesced:
+				wantStages = "workspace,artifacts,cache"
+			case domain.EvidenceSupervisorFailed:
+				wantStages = "workspace,cache"
+			}
+			if got := strings.Join(stages, ","); got != wantStages {
+				t.Fatalf("post-command order: got %q, want %q", got, wantStages)
 			}
 		})
 	}

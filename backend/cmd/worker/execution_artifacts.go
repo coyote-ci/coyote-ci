@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"slices"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
@@ -135,22 +136,27 @@ func walkExecutionArtifacts(ctx context.Context, workspace string, patterns []st
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	return fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return cancelErr
-		}
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !slices.ContainsFunc(patterns, func(pattern string) bool { return artifact.MatchPathPattern(pattern, name) }) {
-			return nil
-		}
-		info, infoErr := entry.Info()
-		if infoErr != nil || !info.Mode().IsRegular() {
-			return infoErr
-		}
-		return readExecutionArtifact(ctx, root, name, info, visit)
-	})
+	var walk func(string) error
+	walk = func(dir string) error {
+		return visitSortedArtifactDirectory(ctx, root, dir, func(base string) error {
+			name := path.Join(dir, base)
+			if cancelErr := ctx.Err(); cancelErr != nil {
+				return cancelErr
+			}
+			info, infoErr := root.Lstat(name)
+			if infoErr != nil {
+				return infoErr
+			}
+			if info.IsDir() {
+				return walk(name)
+			}
+			if !info.Mode().IsRegular() || !slices.ContainsFunc(patterns, func(pattern string) bool { return artifact.MatchPathPattern(pattern, name) }) {
+				return nil
+			}
+			return readExecutionArtifact(ctx, root, name, info, visit)
+		})
+	}
+	return walk(".")
 }
 
 func readExecutionArtifact(ctx context.Context, root *os.Root, name string, info fs.FileInfo, visit func(domain.ExecutionArtifactEntry, io.Reader) error) (err error) {

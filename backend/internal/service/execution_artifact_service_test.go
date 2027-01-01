@@ -108,24 +108,13 @@ artifacts:
 	}
 }
 
-type artifactUploadAuthority struct {
-	claim repository.ExecutionEvidenceClaim
-	err   error
-}
-
-func (authority *artifactUploadAuthority) authorizeEvidence(_ context.Context, token string, role domain.WorkspaceHelperRole, start bool) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, error) {
-	if token != "artifact" || role != domain.WorkspaceHelperRoleEvidenceArtifact || start {
-		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, repository.ErrWorkloadDenied
-	}
-	return authority.claim, repository.ExecutionEvidenceWorkload{}, authority.err
-}
-
 type artifactUploadRepository struct {
 	repository.ExecutionArtifactCollectionRepository
 	target       repository.ExecutionArtifactUploadTarget
 	ack          domain.ExecutionArtifactAck
 	candidates   []domain.BuildArtifact
 	commitErr    error
+	afterCommit  func()
 	readAckCalls int
 }
 
@@ -143,35 +132,56 @@ func (repo *artifactUploadRepository) CommitExecutionArtifactUpload(_ context.Co
 	if repo.commitErr != nil {
 		return domain.ExecutionArtifactAck{}, repo.commitErr
 	}
+	if repo.afterCommit != nil {
+		repo.afterCommit()
+	}
 	return domain.ExecutionArtifactAck{ExecutionArtifactUpload: upload, ArtifactID: repo.candidates[0].ID}, nil
 }
 
 func TestExecutionArtifactUploadValidatesReplayAndIsolatesStorage(t *testing.T) {
 	for _, test := range []struct {
-		name, body                string
-		changeSize                int64
-		replay, fence, rotate     bool
-		commitErr, wantErr        error
-		wantCandidates, wantReads int
+		name, body                    string
+		changeSize                    int64
+		replay, fence, rotate, expire bool
+		cancelAfterCommit             bool
+		commitErr, wantErr            error
+		wantCandidates, wantReads     int
 	}{
 		{name: "exact replay", body: "data", replay: true, wantReads: 1},
+		{name: "capability expires during replay", body: "data", replay: true, expire: true, wantReads: 1},
+		{name: "capability expires during upload", body: "data", expire: true, wantCandidates: 1},
 		{name: "conflicting replay body", body: "evil", replay: true, wantErr: repository.ErrExecutionEvidenceInvalid},
 		{name: "short replay body", body: "dat", replay: true, wantErr: repository.ErrExecutionEvidenceInvalid},
 		{name: "duplicate in flight", body: "data", wantCandidates: 1},
+		{name: "request canceled after commit", body: "data", cancelAfterCommit: true, wantCandidates: 1},
+		{name: "uncertain commit", body: "data", commitErr: io.ErrUnexpectedEOF, wantErr: io.ErrUnexpectedEOF, wantCandidates: 1},
 		{name: "valid bytes for conflicting publication", body: "evil", commitErr: repository.ErrExecutionEvidenceConflict, wantErr: repository.ErrExecutionEvidenceConflict, wantCandidates: 1},
 		{name: "wrong checksum", body: "evil", wantErr: repository.ErrExecutionEvidenceInvalid},
 		{name: "short stream", body: "data", changeSize: 1, wantErr: repository.ErrExecutionEvidenceInvalid},
 		{name: "long stream", body: "data", changeSize: -1, wantErr: repository.ErrExecutionEvidenceInvalid},
 		{name: "identity lost while streaming", body: "data", fence: true, wantErr: ErrResourceMismatch},
-		{name: "claim rotated while streaming", body: "data", rotate: true, wantErr: repository.ErrWorkloadDenied},
+		{name: "claim rotated while streaming", body: "data", rotate: true, expire: true, wantErr: repository.ErrWorkloadLeaseTransition},
+		{name: "workload lost during replay", body: "data", replay: true, fence: true, expire: true, wantErr: ErrResourceMismatch},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := artifact.NewFilesystemStore(t.TempDir())
-			authority := &artifactUploadAuthority{}
+			authority, identity, evidence, job := newExecutionTransferFixture(t)
+			now := authority.capabilities.now()
+			authority.capabilities.now = func() time.Time { return now }
+			*job.ClaimExpiresAt = now.Add(2 * workspaceHelperCapabilityLifetime)
+			evidence.evidence.Descriptor.Operations[domain.EvidenceArtifactCollect] = domain.EvidenceConditional
+			evidence.evidence.Launch = &domain.ExecutionLaunchGrant{RuntimeInstanceID: identity.runtime}
+			code := 0
+			evidence.evidence.Facts[string(domain.EvidenceCommandExited)] = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ExitCode: &code, ObservedAt: now}
+			evidence.evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)] = domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: now}
+			token, err := authority.Exchange(t.Context(), "projected", job.ID, "pod-1", domain.WorkspaceHelperRoleEvidenceArtifact, false)
+			if err != nil {
+				t.Fatal(err)
+			}
 			repo := &artifactUploadRepository{target: repository.ExecutionArtifactUploadTarget{BuildID: "build-id", Definition: domain.ExecutionArtifactDefinition{Declarations: []domain.ArtifactDeclaration{{Path: "out.txt", Name: "name"}}}}}
 			service := &ExecutionArtifactService{authority: authority, repository: repo, collector: artifact.NewCollector(store)}
 			upload := domain.ExecutionArtifactUpload{ExecutionArtifactScopeRef: domain.ExecutionArtifactScopeRef{PlanDigest: strings.Repeat("a", 64), ScopeKey: "build"}, ExecutionArtifactEntry: domain.ExecutionArtifactEntry{LogicalPath: "out.txt", Size: 4, Checksum: fmt.Sprintf("%x", sha256.Sum256([]byte("data")))}}
-			ack, err := service.Upload(t.Context(), "artifact", upload, strings.NewReader("data"))
+			ack, err := service.Upload(t.Context(), token, upload, strings.NewReader("data"))
 			if err != nil || len(repo.candidates) != 1 || repo.candidates[0].Name != "name" {
 				t.Fatalf("initial publication: %+v %v", repo.candidates, err)
 			}
@@ -184,20 +194,40 @@ func TestExecutionArtifactUploadValidatesReplayAndIsolatesStorage(t *testing.T) 
 			}
 			upload.Size += test.changeSize
 			source := &rotationReader{source: strings.NewReader(test.body), rotate: func() {
+				if test.expire {
+					now = now.Add(workspaceHelperCapabilityLifetime)
+				}
 				if test.fence {
-					authority.err = ErrResourceMismatch
+					identity.err = ErrResourceMismatch
 				}
 				if test.rotate {
-					authority.claim.ClaimDigest = "rotated"
+					*job.ClaimToken = "rotated"
 				}
 			}}
-			actual, uploadErr := service.Upload(t.Context(), "artifact", upload, source)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if test.cancelAfterCommit {
+				repo.afterCommit = cancel
+			}
+			actual, uploadErr := service.Upload(ctx, token, upload, source)
 			if !errors.Is(uploadErr, test.wantErr) || (uploadErr == nil && actual != ack) || len(repo.candidates) != 1+test.wantCandidates || repo.readAckCalls != test.wantReads {
 				t.Fatalf("upload result=%+v err=%v pushes=%d ack reads=%d", actual, uploadErr, len(repo.candidates), repo.readAckCalls)
 			}
+			if test.expire {
+				unread := &rotationReader{source: strings.NewReader(test.body), rotate: func() { t.Error("expired request read the body") }}
+				if _, expiredErr := service.Upload(t.Context(), token, upload, unread); !errors.Is(expiredErr, ErrEvidenceCapabilityExpired) {
+					t.Fatalf("expired capability started a fresh upload: %v", expiredErr)
+				}
+			}
 			published := repo.candidates[0]
-			if len(repo.candidates) > 1 && repo.candidates[1].StorageKey == published.StorageKey {
-				t.Fatal("candidate storage key reused published key")
+			if len(repo.candidates) > 1 {
+				staged := repo.candidates[1].StorageKey
+				if staged == published.StorageKey {
+					t.Fatal("candidate storage key reused published key")
+				}
+				if exists, existsErr := store.Exists(t.Context(), staged); existsErr != nil || exists != (test.commitErr != nil) {
+					t.Fatalf("unexpected staged blob state: exists=%v, err=%v", exists, existsErr)
+				}
 			}
 			file, openErr := store.Open(t.Context(), published.StorageKey)
 			if openErr != nil {

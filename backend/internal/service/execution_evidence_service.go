@@ -172,16 +172,29 @@ func (s *ExecutionEvidenceService) authorize(ctx context.Context, token string, 
 }
 
 func (s *ExecutionEvidenceService) authorizeEvidence(ctx context.Context, token string, role domain.WorkspaceHelperRole, starting bool) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, error) {
+	claims, err := s.readEvidenceClaims(token, role)
+	if err != nil {
+		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, err
+	}
+	return s.verifyEvidenceClaims(ctx, claims, starting)
+}
+
+func (s *ExecutionEvidenceService) readEvidenceClaims(token string, role domain.WorkspaceHelperRole) (workspaceHelperCapabilityClaims, error) {
 	claims, err := s.capabilities.readCapabilityClaims(token)
 	if err != nil || claims.Role != role || claims.Issuer != executionEvidenceIssuer || claims.Version != workspaceHelperCapabilityVersion {
-		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, ErrWorkspaceHelperUnauthorized
+		return workspaceHelperCapabilityClaims{}, ErrWorkspaceHelperUnauthorized
 	}
 	if !time.Unix(claims.ExpiresAt, 0).After(s.capabilities.now()) {
 		if role != domain.WorkspaceHelperRoleEvidenceObserve && role.EvidenceOperation() == "" {
-			return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, ErrWorkspaceHelperUnauthorized
+			return workspaceHelperCapabilityClaims{}, ErrWorkspaceHelperUnauthorized
 		}
-		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, errors.Join(ErrWorkspaceHelperUnauthorized, ErrEvidenceCapabilityExpired)
+		return workspaceHelperCapabilityClaims{}, errors.Join(ErrWorkspaceHelperUnauthorized, ErrEvidenceCapabilityExpired)
 	}
+	return claims, nil
+}
+
+func (s *ExecutionEvidenceService) verifyEvidenceClaims(ctx context.Context, claims workspaceHelperCapabilityClaims, starting bool) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, error) {
+	role := claims.Role
 	job, err := s.capabilities.validateActiveExecution(ctx, claims.ExecutionJobID)
 	if err != nil {
 		return repository.ExecutionEvidenceClaim{}, repository.ExecutionEvidenceWorkload{}, err

@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const MaxExecutionArtifactScopeBytes = 1024 * 1024
+
 type ExecutionArtifactPlan struct {
 	Digest     string `json:"digest"`
 	ScopeCount int    `json:"scope_count"`

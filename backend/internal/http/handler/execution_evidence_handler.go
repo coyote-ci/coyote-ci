@@ -192,7 +192,7 @@ func (h ExecutionEvidenceHandler) serveArtifactControl(writer http.ResponseWrite
 				encoded, err = json.Marshal(scope)
 				if err == nil {
 					if len(encoded) >= executionprotocol.MaxArtifactScope {
-						err = repository.ErrExecutionEvidenceInvalid
+						err = repository.ErrExecutionArtifactScopeTooLarge
 					} else {
 						response = json.RawMessage(encoded)
 					}
@@ -343,6 +343,8 @@ func reportEvidenceError(writer http.ResponseWriter, err error) {
 		writeEvidenceError(writer, http.StatusNotFound, "publication_not_recorded", "")
 	case errors.Is(err, service.ErrWorkspacePublishArchiveTooLarge):
 		writeEvidenceError(writer, http.StatusRequestEntityTooLarge, "archive_limit", "")
+	case errors.Is(err, repository.ErrExecutionArtifactScopeTooLarge):
+		writeEvidenceError(writer, http.StatusRequestEntityTooLarge, "artifact_scope_too_large", err.Error())
 	case errors.Is(err, repository.ErrExecutionEvidenceInvalid), errors.Is(err, service.ErrWorkspacePublishInvalidArchive), errors.Is(err, service.ErrWorkspaceHelperCacheInvalidInput):
 		writeEvidenceError(writer, http.StatusBadRequest, "invalid_evidence", "")
 	case errors.Is(err, repository.ErrExecutionEvidenceConflict), errors.Is(err, repository.ErrExecutionEvidencePrerequisite), errors.Is(err, repository.ErrWorkspaceRevisionConflict):

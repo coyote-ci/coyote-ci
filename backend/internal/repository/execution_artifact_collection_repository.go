@@ -2,9 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 )
+
+var ErrExecutionArtifactScopeTooLarge = errors.New("execution artifact scope exceeds response size limit")
 
 type ExecutionArtifactPlanner func(domain.Build, domain.ExecutionJob, []domain.BuildStep, bool) ([]domain.ExecutionArtifactDefinition, error)
 

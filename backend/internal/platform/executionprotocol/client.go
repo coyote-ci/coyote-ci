@@ -36,7 +36,7 @@ const (
 	ArtifactFailPath      = "/api/internal/execution-evidence/artifacts/fail"
 	ArtifactUploadHeader  = "Coyote-Artifact-Upload"
 	MaxArtifactMetadata   = 32 * 1024
-	MaxArtifactScope      = 1024 * 1024
+	MaxArtifactScope      = domain.MaxExecutionArtifactScopeBytes
 	CacheRequestHeader    = "Coyote-Cache-Request"
 	UploadDigestHeader    = "Coyote-Upload-Sha256"
 	ArchiveMetadataHeader = "Coyote-Archive-Metadata"

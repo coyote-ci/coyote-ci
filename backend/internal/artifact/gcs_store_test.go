@@ -2,9 +2,43 @@ package artifact
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"cloud.google.com/go/storage"
+	"google.golang.org/api/option"
 )
+
+func TestGCSStoreDeletesResolvedStagedKey(t *testing.T) {
+	requests := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests <- request.Method + " " + request.URL.EscapedPath()
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := storage.NewClient(t.Context(), option.WithEndpoint(server.URL+"/storage/v1/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	store, err := NewGCSStore(client, GCSStoreConfig{Bucket: "bucket", Prefix: "prefix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleteErr := store.Delete(t.Context(), "prefix/builds/staged"); deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	select {
+	case request := <-requests:
+		if request != "DELETE /storage/v1/b/bucket/o/prefix%2Fbuilds%2Fstaged" {
+			t.Fatalf("unexpected GCS delete request: %q", request)
+		}
+	default:
+		t.Fatal("no GCS delete request")
+	}
+}
 
 func TestNewGCSStore_RequiresClient(t *testing.T) {
 	_, err := NewGCSStore(nil, GCSStoreConfig{Bucket: "bucket"})

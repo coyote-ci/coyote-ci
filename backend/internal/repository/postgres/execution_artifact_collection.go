@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -61,10 +62,23 @@ func (r *ExecutionJobRepository) FreezeExecutionArtifactPlan(ctx context.Context
 			return planErr
 		}
 		digest := domain.NewExecutionArtifactDigest("plan")
+		fixedWidthDigest := domain.ExecutionArtifactDigestHex(digest)
 		encoder := json.NewEncoder(digest)
-		for _, definition := range definitions {
+		for position, definition := range definitions {
 			if len(definition.Patterns) == 0 || (definition.StepID != "" && !slices.ContainsFunc(steps, func(step domain.BuildStep) bool { return step.ID == definition.StepID })) {
 				return repository.ErrExecutionEvidenceInvalid
+			}
+			wireScope := domain.ExecutionArtifactScope{
+				ExecutionArtifactScopeRequest: domain.ExecutionArtifactScopeRequest{PlanDigest: fixedWidthDigest, Position: position},
+				ExecutionArtifactDefinition:   domain.ExecutionArtifactDefinition{StepID: definition.StepID, Patterns: definition.Patterns},
+				Seal:                          &domain.ExecutionArtifactSummary{Count: math.MaxInt64, Digest: fixedWidthDigest},
+			}
+			encoded, encodeErr := json.Marshal(wireScope)
+			if encodeErr != nil {
+				return encodeErr
+			}
+			if len(encoded)+1 > domain.MaxExecutionArtifactScopeBytes {
+				return repository.ErrExecutionArtifactScopeTooLarge
 			}
 			if encodeErr := encoder.Encode(definition); encodeErr != nil {
 				return encodeErr

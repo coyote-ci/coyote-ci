@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"log/slog"
 	"time"
 
 	"github.com/coyote-ci/coyote-ci/backend/internal/artifact"
@@ -12,12 +13,8 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 )
 
-type executionArtifactAuthority interface {
-	authorizeEvidence(context.Context, string, domain.WorkspaceHelperRole, bool) (repository.ExecutionEvidenceClaim, repository.ExecutionEvidenceWorkload, error)
-}
-
 type ExecutionArtifactService struct {
-	authority  executionArtifactAuthority
+	authority  *ExecutionEvidenceService
 	repository repository.ExecutionArtifactCollectionRepository
 	collector  *artifact.Collector
 	provider   domain.StorageProvider
@@ -91,9 +88,23 @@ func (s *ExecutionArtifactService) Upload(ctx context.Context, token string, upl
 	if source == nil || !upload.ExecutionArtifactEntry.Valid() || !upload.ExecutionArtifactScopeRef.Valid() {
 		return domain.ExecutionArtifactAck{}, repository.ErrExecutionEvidenceInvalid
 	}
-	claim, workload, err := s.authorize(ctx, token, false)
+	claims, err := s.authority.readEvidenceClaims(token, domain.WorkspaceHelperRoleEvidenceArtifact)
 	if err != nil {
 		return domain.ExecutionArtifactAck{}, err
+	}
+	claim, workload, err := s.authority.verifyEvidenceClaims(ctx, claims, false)
+	if err != nil {
+		return domain.ExecutionArtifactAck{}, err
+	}
+	revalidate := func() error {
+		current, verified, verifyErr := s.authority.verifyEvidenceClaims(ctx, claims, false)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		if current != claim || verified != workload {
+			return repository.ErrWorkloadDenied
+		}
+		return nil
 	}
 	ack, target, err := s.repository.ReadExecutionArtifactAdmission(ctx, claim, workload, upload)
 	if err != nil {
@@ -109,7 +120,10 @@ func (s *ExecutionArtifactService) Upload(ctx context.Context, token string, upl
 		if size != upload.Size || domain.ExecutionArtifactDigestHex(digest) != upload.Checksum {
 			return domain.ExecutionArtifactAck{}, repository.ErrExecutionEvidenceInvalid
 		}
-		return s.ReadAck(ctx, token, upload)
+		if verifyErr := revalidate(); verifyErr != nil {
+			return domain.ExecutionArtifactAck{}, verifyErr
+		}
+		return s.repository.ReadExecutionArtifactAck(ctx, claim, workload, upload)
 	}
 	collected, err := s.collector.CollectReader(ctx, artifact.CollectReaderRequest{BuildID: target.BuildID, StepID: target.Definition.StepID,
 		LogicalPath: upload.LogicalPath, Source: source})
@@ -119,23 +133,27 @@ func (s *ExecutionArtifactService) Upload(ctx context.Context, token string, upl
 	if collected.SizeBytes != upload.Size || collected.ChecksumSHA256 == nil || *collected.ChecksumSHA256 != upload.Checksum {
 		return domain.ExecutionArtifactAck{}, repository.ErrExecutionEvidenceInvalid
 	}
-	current, verified, err := s.authorize(ctx, token, false)
-	if err != nil {
-		return domain.ExecutionArtifactAck{}, err
-	}
-	if current != claim || verified != workload {
-		return domain.ExecutionArtifactAck{}, repository.ErrWorkloadDenied
+	if verifyErr := revalidate(); verifyErr != nil {
+		return domain.ExecutionArtifactAck{}, verifyErr
 	}
 	declaration := matchingArtifactDeclaration(target.Definition.Declarations, upload.LogicalPath)
 	artifactType := declaration.Type
 	if artifactType == "" {
 		artifactType = domain.InferArtifactType(collected.LogicalPath, collected.ContentType)
 	}
-	return s.repository.CommitExecutionArtifactUpload(ctx, claim, workload, upload, domain.BuildArtifact{
+	ack, err = s.repository.CommitExecutionArtifactUpload(ctx, claim, workload, upload, domain.BuildArtifact{
 		ID: collected.GeneratedID, BuildID: target.BuildID, LogicalPath: collected.LogicalPath, Name: declaration.Name, TargetPlatform: declaration.Platform,
 		ArtifactType: artifactType, StorageKey: collected.StorageKey, StorageProvider: s.provider, SizeBytes: collected.SizeBytes,
 		ContentType: collected.ContentType, ChecksumSHA256: collected.ChecksumSHA256, CreatedAt: time.Now().UTC(),
 	})
+	if err == nil && ack.ArtifactID != "" && ack.ArtifactID != collected.GeneratedID {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if discardErr := s.collector.DiscardStaged(cleanup, collected); discardErr != nil {
+			slog.WarnContext(ctx, "discard staged execution artifact", "artifact_id", collected.GeneratedID, "error", discardErr)
+		}
+	}
+	return ack, err
 }
 
 func (s *ExecutionArtifactService) SealScope(ctx context.Context, token string, seal domain.ExecutionArtifactSeal) error {

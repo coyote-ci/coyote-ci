@@ -25,13 +25,7 @@ func RecordEvidenceInterruption(ctx context.Context, evidence evidenceRecorder, 
 	if owner == nil || owner.APIVersion != "batch/v1" || owner.Kind != "Job" || owner.Name != job.Name || owner.UID != job.UID {
 		return false, repository.ErrWorkloadDenied
 	}
-	var runtime string
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == "build" && status.RestartCount == 0 && evidenceContainerID.MatchString(status.ContainerID) {
-			runtime = fmt.Sprintf("%s/%s/%s", job.UID, pod.UID, status.ContainerID)
-		}
-	}
-	if runtime == "" || runtime != workload.RuntimeInstanceID {
+	if !matchesEvidenceRuntime(job, pod, workload.RuntimeInstanceID) {
 		return false, repository.ErrWorkloadDenied
 	}
 	reason := runtimeInterruption(job, pod)
@@ -41,6 +35,15 @@ func RecordEvidenceInterruption(ctx context.Context, evidence evidenceRecorder, 
 	err := evidence.RecordEvidence(ctx, repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceController,
 		Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceRuntimeInterrupted, ObservedAt: observedAt, Interruption: reason}})
 	return err == nil, err
+}
+
+func matchesEvidenceRuntime(job *batchv1.Job, pod *corev1.Pod, instanceID string) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "build" && status.RestartCount == 0 && evidenceContainerID.MatchString(status.ContainerID) {
+			return fmt.Sprintf("%s/%s/%s", job.UID, pod.UID, status.ContainerID) == instanceID
+		}
+	}
+	return false
 }
 
 func runtimeInterruption(job *batchv1.Job, pod *corev1.Pod) domain.ExecutionInterruptionReason {

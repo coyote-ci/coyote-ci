@@ -14,6 +14,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/observability"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/executionprotocol"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -49,6 +50,7 @@ type evidenceExecutionService interface {
 }
 
 type evidenceProgress struct {
+	canPrepare     bool
 	evidence       *domain.ExecutionAttemptEvidence
 	artifactFailed bool
 	jobUID         string
@@ -56,17 +58,17 @@ type evidenceProgress struct {
 
 func PrepareEvidenceJob(ctx context.Context, evidence evidencePreparer, namespace string, step workersvc.WorkerRunnableStep, config EvidenceJobConfig) (*batchv1.Job, error) {
 	if evidence == nil || step.ClaimToken == "" || step.Command == "" || config.WorkerImage == "" || config.ServiceAccount == "" {
-		return nil, errors.New("evidence Job requires a claimed command, trusted worker image, service account and durable repository")
+		return nil, fmt.Errorf("evidence Job requires a claimed command, trusted worker image, service account and durable repository: %w", repository.ErrExecutionEvidenceInvalid)
 	}
 	if _, err := executionprotocol.NewClient(config.HTTPSOrigin, nil); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", repository.ErrExecutionEvidenceInvalid, err)
 	}
 	var components []cachepkg.Component
 	if config.CacheEnabled && step.Cache != nil {
 		var err error
 		components, err = cachepkg.ResolvePresetComponents(step.Cache.Preset, step.WorkingDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", repository.ErrExecutionEvidenceInvalid, err)
 		}
 	}
 	job := renderEvidenceJob(namespace, step, config)
@@ -96,7 +98,7 @@ func PrepareEvidenceJob(ctx context.Context, evidence evidencePreparer, namespac
 	return job, nil
 }
 
-func (c *Controller) reconcileEvidence(ctx context.Context, step workersvc.WorkerRunnableStep, fresh bool) error {
+func (c *Controller) reconcileEvidence(ctx context.Context, step workersvc.WorkerRunnableStep) error {
 	progress := c.evidenceActive[step.JobID]
 	defer func() {
 		if _, active := c.active[step.JobID]; !active {
@@ -107,11 +109,17 @@ func (c *Controller) reconcileEvidence(ctx context.Context, step workersvc.Worke
 	}()
 	service, ok := c.service.(evidenceExecutionService)
 	if !ok {
+		if progress.canPrepare {
+			return c.rejectEvidencePreparation(ctx, step, repository.ErrExecutionEvidenceRequired)
+		}
 		delete(c.active, step.JobID)
 		return repository.ErrExecutionEvidenceRequired
 	}
 	state, err := service.ReadEvidenceReconciliation(ctx, step.JobID)
 	if err != nil {
+		if progress.canPrepare && isPermanentEvidencePreparationError(err) {
+			return c.rejectEvidencePreparation(ctx, step, err)
+		}
 		return c.renewEvidenceClaim(ctx, step, err)
 	}
 	if domain.IsTerminalExecutionJobStatus(state.Status) {
@@ -123,12 +131,17 @@ func (c *Controller) reconcileEvidence(ctx context.Context, step workersvc.Worke
 		return nil
 	}
 	if state.Evidence.ExecutionJobID == "" {
-		if !fresh {
+		if !progress.canPrepare {
 			delete(c.active, step.JobID)
 			return repository.ErrExecutionEvidenceNotFound
 		}
-		return c.renewEvidenceClaim(ctx, step, c.createEvidenceJob(ctx, service, step, progress))
+		createErr := c.createEvidenceJob(ctx, service, step, progress)
+		if progress.canPrepare && isPermanentEvidencePreparationError(createErr) {
+			return c.rejectEvidencePreparation(ctx, step, createErr)
+		}
+		return c.renewEvidenceClaim(ctx, step, createErr)
 	}
+	progress.canPrepare = false
 	if state.Evidence.ExecutionJobID != step.JobID || !supportedEvidenceDescriptor(state.Evidence.Descriptor) {
 		delete(c.active, step.JobID)
 		return repository.ErrExecutionEvidenceInvalid
@@ -160,6 +173,23 @@ func (c *Controller) reconcileEvidence(ctx context.Context, step workersvc.Worke
 
 func supportedEvidenceDescriptor(descriptor domain.ExecutionEvidenceDescriptor) bool {
 	return descriptor.Backend == domain.EvidenceBackendKubernetes && descriptor.Valid()
+}
+
+func isPermanentEvidencePreparationError(err error) bool {
+	return errors.Is(err, repository.ErrExecutionEvidenceInvalid) || errors.Is(err, repository.ErrExecutionEvidenceRequired) || workersvc.IsKubernetesExecutionCapabilityError(err)
+}
+
+func (c *Controller) rejectEvidencePreparation(ctx context.Context, step workersvc.WorkerRunnableStep, cause error) error {
+	step.EvidenceBacked = false
+	now := c.now()
+	result := runner.RunStepResult{
+		Status: runner.RunStepStatusFailed, ExitCode: -1, Stderr: cause.Error(), StartedAt: now, FinishedAt: now,
+	}
+	setExecutionDiagnostic(&result, domain.DiagnosticExecutionConfiguration, nil)
+	if err := c.complete(ctx, step, result); err != nil {
+		return c.renewEvidenceClaim(ctx, step, err)
+	}
+	return nil
 }
 
 func (c *Controller) isCurrentEvidenceClaim(step workersvc.WorkerRunnableStep, state repository.ExecutionEvidenceReconciliation) bool {
@@ -196,6 +226,7 @@ func (c *Controller) createEvidenceJob(ctx context.Context, service evidenceExec
 	if err != nil {
 		return err
 	}
+	progress.canPrepare = false
 	job.Spec.Template.Spec.NodeName = c.testStepNodeName(step.StepIndex)
 	if _, lookupErr := c.client.GetJob(ctx, c.namespace, job.Name); !apierrors.IsNotFound(lookupErr) {
 		return lookupErr
@@ -280,6 +311,9 @@ func (c *Controller) observeEvidenceJob(ctx context.Context, service evidenceRec
 	c.observePod(step, job, pod)
 	if runtimeInterruption(job, pod) != "" && state.Evidence.Launch != nil {
 		workload := repository.ExecutionEvidenceWorkload{Binding: state.Binding, LaunchDigest: launchDigest, RuntimeInstanceID: state.Evidence.Launch.RuntimeInstanceID}
+		if !matchesEvidenceRuntime(job, pod, workload.RuntimeInstanceID) {
+			return c.recordEvidenceLoss(ctx, service, step)
+		}
 		_, recordErr := RecordEvidenceInterruption(ctx, service, evidenceClaim(step), workload, job, pod, c.now())
 		return recordErr
 	}
@@ -351,19 +385,44 @@ func (c *Controller) cleanupEvidence(ctx context.Context, step workersvc.WorkerR
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
-	if err != nil {
-		return err
+	if err == nil {
+		err = c.cleanupEvidenceJob(ctx, step, job, state, observedUID)
 	}
-	if c.logSink != nil && state.Status != domain.ExecutionJobStatusCanceled && c.matchesEvidenceCleanup(job, state, observedUID) && state.Binding.PodUID != "" {
-		pod, listErr := c.boundEvidencePod(ctx, job, state.Binding)
-		if listErr == nil && pod != nil {
-			listErr = c.collectTerminatedPodLogs(ctx, step, *pod)
+	if err != nil && state.Binding.JobUID == "" && observedUID != "" {
+		if c.pendingEvidenceCleanup == nil {
+			c.pendingEvidenceCleanup = make(map[string]string)
 		}
-		if listErr != nil {
-			logWorkloadLifecycle("WARN", "k8s_log_persistence_failed", step, job, nil, observability.LifecycleValue("reason", "terminal_log_collection_failed"))
-		}
+		c.pendingEvidenceCleanup[step.JobID] = observedUID
 	}
-	return c.deleteEvidenceJob(ctx, job, state, observedUID)
+	return err
+}
+
+func (c *Controller) retryEvidenceCleanup(ctx context.Context) error {
+	if len(c.pendingEvidenceCleanup) == 0 {
+		return nil
+	}
+	service, ok := c.service.(evidenceExecutionService)
+	if !ok {
+		return repository.ErrExecutionEvidenceRequired
+	}
+	var cleanupErrors []error
+	for jobID, observedUID := range c.pendingEvidenceCleanup {
+		state, err := service.ReadEvidenceReconciliation(ctx, jobID)
+		if err == nil {
+			if state.Evidence.ExecutionJobID != jobID || !supportedEvidenceDescriptor(state.Evidence.Descriptor) || !domain.IsTerminalExecutionJobStatus(state.Status) {
+				err = repository.ErrExecutionEvidenceInvalid
+			} else {
+				err = c.cleanupEvidence(ctx, workersvc.WorkerRunnableStep{JobID: jobID}, state, observedUID)
+				delete(c.terminalLogsPersisted, jobID)
+			}
+		}
+		if err != nil {
+			cleanupErrors = append(cleanupErrors, err)
+			continue
+		}
+		delete(c.pendingEvidenceCleanup, jobID)
+	}
+	return errors.Join(cleanupErrors...)
 }
 
 func (c *Controller) matchesEvidenceCleanup(job *batchv1.Job, state repository.ExecutionEvidenceReconciliation, observedUID string) bool {
@@ -372,15 +431,39 @@ func (c *Controller) matchesEvidenceCleanup(job *batchv1.Job, state repository.E
 		job.Name == jobName(state.Evidence.ExecutionJobID) && matchesEvidenceJob(job, state.Evidence)
 }
 
-func (c *Controller) deleteEvidenceJob(ctx context.Context, job *batchv1.Job, state repository.ExecutionEvidenceReconciliation, observedUID string) error {
+func (c *Controller) cleanupEvidenceJob(ctx context.Context, step workersvc.WorkerRunnableStep, job *batchv1.Job, state repository.ExecutionEvidenceReconciliation, observedUID string) error {
 	if !supportedEvidenceDescriptor(state.Evidence.Descriptor) || !c.matchesEvidenceCleanup(job, state, observedUID) || job.DeletionTimestamp != nil {
 		return nil
+	}
+	if c.logSink != nil && state.Status != domain.ExecutionJobStatusCanceled && state.Binding.PodUID != "" {
+		if logErr := c.collectEvidenceTerminalLogs(ctx, step, job, state.Binding); logErr != nil {
+			logWorkloadLifecycle("WARN", "k8s_log_persistence_failed", step, job, nil, observability.LifecycleValue("reason", "terminal_log_collection_failed"))
+			return logErr
+		}
 	}
 	err := c.client.DeleteJob(ctx, c.namespace, job.Name, string(job.UID))
 	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 		return nil
 	}
 	return err
+}
+
+func (c *Controller) collectEvidenceTerminalLogs(ctx context.Context, step workersvc.WorkerRunnableStep, job *batchv1.Job, binding repository.WorkloadBinding) error {
+	pod, err := c.boundEvidencePod(ctx, job, binding)
+	if err != nil || pod == nil || !buildContainerTerminated(*pod) {
+		return err
+	}
+	if step.StepID == "" {
+		durable, readErr := c.service.GetExecutionJob(ctx, step.JobID)
+		if readErr != nil {
+			return readErr
+		}
+		if durable.ID != step.JobID || durable.BuildID == "" || durable.StepID == "" {
+			return fmt.Errorf("execution job %q has no valid step log identity", step.JobID)
+		}
+		step.BuildID, step.StepID, step.StepIndex, step.StepName = durable.BuildID, durable.StepID, durable.StepIndex, durable.Name
+	}
+	return c.collectTerminatedPodLogs(ctx, step, *pod)
 }
 
 func evidenceWorkloadDigest(args []string, cachePlan string) string {

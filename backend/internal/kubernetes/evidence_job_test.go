@@ -12,6 +12,7 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
+	"github.com/coyote-ci/coyote-ci/backend/internal/runner"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	workersvc "github.com/coyote-ci/coyote-ci/backend/internal/service/worker"
 	"github.com/google/uuid"
@@ -22,14 +23,23 @@ import (
 
 type controllerEvidenceFixture struct {
 	fakeExecutionService
-	state        repository.ExecutionEvidenceReconciliation
-	readErr      error
-	prepareErr   error
-	finalizeErr  error
-	beforeCreate func()
-	requests     []repository.FinalizeExecutionEvidenceRequest
-	reports      []repository.ExecutionEvidenceReport
-	now          time.Time
+	state                repository.ExecutionEvidenceReconciliation
+	durableJob           domain.ExecutionJob
+	readErr              error
+	prepareErr           error
+	prepareWithoutCommit bool
+	finalizeErr          error
+	beforeCreate         func()
+	requests             []repository.FinalizeExecutionEvidenceRequest
+	reports              []repository.ExecutionEvidenceReport
+	now                  time.Time
+}
+
+func (fixture *controllerEvidenceFixture) GetExecutionJob(ctx context.Context, jobID string) (domain.ExecutionJob, error) {
+	if fixture.durableJob.ID != "" && fixture.getErr == nil {
+		return fixture.durableJob, nil
+	}
+	return fixture.fakeExecutionService.GetExecutionJob(ctx, jobID)
 }
 
 func (fixture *controllerEvidenceFixture) AuthorizeFreshLaunch(ctx context.Context, step workersvc.WorkerRunnableStep) error {
@@ -46,7 +56,9 @@ func (fixture *controllerEvidenceFixture) ReadEvidenceReconciliation(context.Con
 }
 
 func (fixture *controllerEvidenceFixture) PrepareEvidence(_ context.Context, claim repository.ExecutionEvidenceClaim, descriptor domain.ExecutionEvidenceDescriptor) error {
-	fixture.state.Evidence = domain.ExecutionAttemptEvidence{ExecutionJobID: claim.JobID, Descriptor: descriptor, Facts: map[string]domain.ExecutionEvidenceFact{}}
+	if !fixture.prepareWithoutCommit {
+		fixture.state.Evidence = domain.ExecutionAttemptEvidence{ExecutionJobID: claim.JobID, Descriptor: descriptor, Facts: map[string]domain.ExecutionEvidenceFact{}}
+	}
 	return fixture.prepareErr
 }
 
@@ -72,8 +84,9 @@ func (fixture *controllerEvidenceFixture) FinalizeExecutionEvidence(_ context.Co
 
 type evidenceCleanupClient struct {
 	*fakeClient
-	deletedUID string
-	getCalls   int
+	deletedUID   string
+	getCalls     int
+	beforeDelete func()
 }
 
 func (client *evidenceCleanupClient) GetJob(ctx context.Context, namespace, name string) (*batchv1.Job, error) {
@@ -82,6 +95,9 @@ func (client *evidenceCleanupClient) GetJob(ctx context.Context, namespace, name
 }
 
 func (client *evidenceCleanupClient) DeleteJob(ctx context.Context, namespace, name, expectedUID string) error {
+	if client.beforeDelete != nil {
+		client.beforeDelete()
+	}
 	client.deletedUID = expectedUID
 	return client.fakeClient.DeleteJob(ctx, namespace, name, expectedUID)
 }
@@ -124,6 +140,73 @@ func (fixture *controllerEvidenceFixture) controller(client *evidenceCleanupClie
 	controller := NewController(client, fixture, nil, "ci")
 	controller.now = func() time.Time { return fixture.now }
 	return controller
+}
+
+func TestEvidenceControllerRetriesFreshPreparationBeforeCommit(t *testing.T) {
+	for _, scenario := range []string{"read", "validation dependency", "prepare"} {
+		t.Run(scenario, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			transient := errors.New("temporarily unavailable")
+			switch scenario {
+			case "read":
+				fixture.readErr = transient
+			case "validation dependency":
+				fixture.validateErr = transient
+			case "prepare":
+				fixture.prepareErr, fixture.prepareWithoutCommit = transient, true
+			}
+			controller := fixture.controller(client).WithEvidenceJobs(config)
+			if err := controller.Reconcile(t.Context()); !errors.Is(err, transient) || fixture.state.Evidence.ExecutionJobID != "" ||
+				fixture.renewCalls != 1 || fixture.completeCalls != 0 || client.createCalls != 0 || len(controller.active) != 1 {
+				t.Fatalf("transient failure did not retain the descriptor-less claim: %v", err)
+			}
+			fixture.readErr, fixture.validateErr, fixture.prepareErr, fixture.prepareWithoutCommit = nil, nil, nil, false
+			if err := controller.Reconcile(t.Context()); err != nil || fixture.state.Evidence.ExecutionJobID != fixture.step.JobID ||
+				client.createCalls != 1 || fixture.completeCalls != 0 || fixture.claimCalls != 1 {
+				t.Fatalf("retry did not prepare and create under the original claim: %v", err)
+			}
+			client.jobs[jobName(fixture.step.JobID)].UID = "created-job"
+			if err := controller.Reconcile(t.Context()); err != nil || client.createCalls != 1 {
+				t.Fatalf("descriptor allowed a second create: %v", err)
+			}
+		})
+	}
+}
+
+func TestEvidenceControllerPermanentlyRejectsFreshPreparation(t *testing.T) {
+	for _, scenario := range []string{"service unavailable", "read capability", "prepare capability", "invalid capabilities", "invalid origin", "validation"} {
+		t.Run(scenario, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			var service executionService = fixture
+			switch scenario {
+			case "service unavailable":
+				service = &fixture.fakeExecutionService
+			case "read capability":
+				fixture.readErr = repository.ErrExecutionEvidenceRequired
+			case "prepare capability":
+				fixture.prepareErr, fixture.prepareWithoutCommit = repository.ErrExecutionEvidenceRequired, true
+			case "invalid capabilities":
+				fixture.step.TimeoutSeconds = 1
+			case "invalid origin":
+				config.HTTPSOrigin = "http://coyote.internal"
+			case "validation":
+				fixture.validateErr = &workersvc.KubernetesExecutionCapabilityError{Feature: "the requested execution"}
+			}
+			controller := NewController(client, service, nil, "ci").WithEvidenceJobs(config)
+			controller.now = func() time.Time { return fixture.now }
+			writeErr := errors.New("completion write unavailable")
+			fixture.completeErr = writeErr
+			if err := controller.Reconcile(t.Context()); !errors.Is(err, writeErr) || fixture.renewCalls != 1 || len(controller.active) != 1 {
+				t.Fatalf("failed rejection write did not retain the claim: %v", err)
+			}
+			fixture.completeErr = nil
+			if err := controller.Reconcile(t.Context()); err != nil || fixture.completeCalls != 2 || fixture.result.Status != runner.RunStepStatusFailed ||
+				fixture.result.Diagnostic == nil || fixture.result.Diagnostic.Code != domain.DiagnosticExecutionConfiguration ||
+				fixture.state.Evidence.ExecutionJobID != "" || client.createCalls != 0 || len(controller.active) != 0 {
+				t.Fatalf("permanent preflight error did not complete the attempt as failed: %v %+v", err, fixture.result)
+			}
+		})
+	}
 }
 
 func TestEvidenceControllerNeverRepeatsFirstCreate(t *testing.T) {
@@ -268,6 +351,41 @@ func TestEvidenceControllerReconcilesChangesAndDeadlines(t *testing.T) {
 	}
 }
 
+func TestEvidenceControllerRecordsLossWhenEvictedRuntimeCannotBeVerified(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		containerID  string
+		restartCount int32
+	}{
+		{name: "missing container ID"},
+		{name: "restarted container", containerID: "containerd://original", restartCount: 1},
+		{name: "replacement container ID", containerID: "containerd://replacement"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			_, pod := fixture.bindWorkload(t, client, config)
+			fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted})
+			pod.Status.ContainerStatuses[0].ContainerID = scenario.containerID
+			pod.Status.ContainerStatuses[0].RestartCount = scenario.restartCount
+			controller := fixture.controller(client).WithEvidenceJobs(config)
+			if err := controller.Reconcile(t.Context()); err != nil || len(fixture.reports) != 0 || fixture.state.Deadline != nil {
+				t.Fatalf("running Pod status should not imply loss: %v %+v", err, fixture.reports)
+			}
+			pod.Status.Phase, pod.Status.Reason = corev1.PodFailed, "Evicted"
+			if err := controller.Reconcile(t.Context()); err != nil || len(fixture.reports) != 1 || fixture.reports[0].Fact.Kind != domain.EvidenceObservationLost {
+				t.Fatalf("eviction without the granted runtime should record only observation loss: %v %+v", err, fixture.reports)
+			}
+			if err := controller.Reconcile(t.Context()); err != nil || len(fixture.requests) != 2 || len(fixture.reports) != 1 {
+				t.Fatalf("observation loss was not reconciled once: %v, finalizer calls: %d, reports: %+v", err, len(fixture.requests), fixture.reports)
+			}
+			fixture.state.Deadline = &fixture.now
+			if err := controller.Reconcile(t.Context()); err != nil || fixture.state.Status != domain.ExecutionJobStatusFailed {
+				t.Fatalf("attempt did not fail after the interruption drain deadline: %v %+v", err, fixture.state)
+			}
+		})
+	}
+}
+
 func TestEvidenceControllerConsumedGrantAndCleanupFences(t *testing.T) {
 	for _, scenario := range []string{"missing pod", "canceled replacement", "canceled bound", "canceled without binding"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -303,6 +421,117 @@ func TestEvidenceControllerConsumedGrantAndCleanupFences(t *testing.T) {
 			wantDeletion := scenario == "missing pod" || scenario == "canceled bound"
 			if client.createCalls != 0 || fixture.completeCalls != 0 || (client.deleteCalls == 1) != wantDeletion || (wantDeletion && client.deletedUID != "bound-job") {
 				t.Fatalf("incorrect recovery or cleanup: creates=%d deletes=%d uid=%q legacy=%d", client.createCalls, client.deleteCalls, client.deletedUID, fixture.completeCalls)
+			}
+		})
+	}
+}
+
+func TestEvidenceControllerRetriesUnboundTerminalCleanup(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		finalize    bool
+		lookupFails bool
+		replace     bool
+	}{
+		{name: "canceled Job lookup fails", lookupFails: true},
+		{name: "finalized Job delete fails", finalize: true},
+		{name: "Job replaced before retry", replace: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			controller := fixture.controller(client).WithEvidenceJobs(config)
+			if err := controller.Reconcile(t.Context()); err != nil || client.createCalls != 1 {
+				t.Fatalf("failed to create evidence Job: %v", err)
+			}
+			jobID := fixture.step.JobID
+			name := jobName(jobID)
+			job := client.jobs[name]
+			job.UID = "created-job"
+			if err := controller.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			fixture.found = false
+			transient := errors.New("Kubernetes unavailable")
+			if scenario.finalize {
+				fixture.state.Deadline = &fixture.now
+			} else {
+				fixture.state.Status = domain.ExecutionJobStatusCanceled
+			}
+			if scenario.lookupFails {
+				client.getErr = transient
+			} else {
+				client.deleteErr = transient
+			}
+			renewals := fixture.renewCalls
+			if err := controller.Reconcile(t.Context()); !errors.Is(err, transient) || controller.inFlightCount() != 0 || controller.pendingEvidenceCleanup[jobID] != string(job.UID) {
+				t.Fatalf("failed cleanup lost the verified UID or kept the claim active: %v", err)
+			}
+			client.getErr, client.deleteErr = nil, nil
+			deletes := client.deleteCalls
+			if scenario.replace {
+				replacement := job.DeepCopy()
+				replacement.UID = "replacement"
+				client.jobs[name] = replacement
+			}
+			fixture.readErr = transient
+			if err := controller.Reconcile(t.Context()); !errors.Is(err, transient) || client.deleteCalls != deletes || controller.pendingEvidenceCleanup[jobID] != string(job.UID) {
+				t.Fatalf("failed evidence read lost the cleanup retry or allowed deletion: %v", err)
+			}
+			fixture.readErr = nil
+			if err := controller.Reconcile(t.Context()); err != nil || len(controller.pendingEvidenceCleanup) != 0 || fixture.renewCalls != renewals || client.createCalls != 1 {
+				t.Fatalf("terminal cleanup retry did not finish without renewing or relaunching: %v", err)
+			}
+			if scenario.replace {
+				if client.deleteCalls != deletes || client.jobs[name] == nil || client.jobs[name].UID != "replacement" {
+					t.Fatal("cleanup retry touched a same-name replacement")
+				}
+			} else if client.deleteCalls != deletes+1 || client.deletedUID != string(job.UID) || client.jobs[name] != nil {
+				t.Fatal("cleanup retry did not delete the original Job with its verified UID")
+			}
+		})
+	}
+}
+
+func TestEvidenceControllerRecoversTerminalLogsBeforeCleanup(t *testing.T) {
+	for _, status := range []domain.ExecutionJobStatus{domain.ExecutionJobStatusSuccess, domain.ExecutionJobStatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			job, pod := fixture.bindWorkload(t, client, config)
+			pod.Status = terminatedBuildPod(0, "Completed", "").Status
+			fixture.found = false
+			fixture.state.Status = status
+			fixture.state.ClaimToken, fixture.state.ClaimExpiresAt = nil, nil
+			durable := domain.ExecutionJob{ID: fixture.step.JobID, BuildID: "durable-build", StepID: "durable-step", StepIndex: 3, Name: "durable step", Status: status}
+			fixture.durableJob = durable
+			client.logs = "terminal stdout and stderr\n"
+			sink := &recordingLogSink{}
+			controller := fixture.controller(client)
+			controller.logSink = sink
+			client.beforeDelete = func() {
+				if len(sink.chunks) != 1 {
+					t.Fatalf("deleted before persisting terminal logs: %+v", sink.chunks)
+				}
+				chunk := sink.chunks[0]
+				if chunk.BuildID != durable.BuildID || chunk.StepID != durable.StepID || chunk.StepIndex != durable.StepIndex || chunk.StepName != durable.Name || chunk.ChunkText != client.logs {
+					t.Fatalf("terminal logs used the wrong step identity or contents: %+v", chunk)
+				}
+			}
+			transient := errors.New("temporarily unavailable")
+			fixture.getErr = transient
+			if err := controller.Reconcile(t.Context()); !errors.Is(err, transient) || client.deleteCalls != 0 {
+				t.Fatalf("durable identity lookup failure allowed deletion: %v", err)
+			}
+			fixture.getErr, client.getLogsErr = nil, transient
+			if err := controller.Reconcile(t.Context()); !errors.Is(err, transient) || client.deleteCalls != 0 {
+				t.Fatalf("Pod log retrieval failure allowed deletion: %v", err)
+			}
+			client.getLogsErr, sink.err = nil, transient
+			if err := controller.Reconcile(t.Context()); !errors.Is(err, transient) || client.deleteCalls != 0 {
+				t.Fatalf("log persistence failure allowed deletion: %v", err)
+			}
+			sink.err = nil
+			if err := controller.Reconcile(t.Context()); err != nil || client.deleteCalls != 1 || client.deletedUID != string(job.UID) || client.logContainer != "build" || len(fixture.requests) != 0 || fixture.completeCalls != 0 {
+				t.Fatalf("restart cleanup did not persist then delete the bound workload: %v", err)
 			}
 		})
 	}

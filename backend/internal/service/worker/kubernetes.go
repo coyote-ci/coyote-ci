@@ -132,7 +132,7 @@ func (w *ExecutionWorkerService) ValidateKubernetesRunnableStep(ctx context.Cont
 	if build.PipelineConfigYAML != nil && strings.TrimSpace(*build.PipelineConfigYAML) != "" {
 		resolved, loadErr := pipeline.LoadAndResolve([]byte(*build.PipelineConfigYAML))
 		if loadErr != nil {
-			return fmt.Errorf("loading pipeline for kubernetes capability validation: %w", loadErr)
+			return fmt.Errorf("loading pipeline for kubernetes capability validation: %w: %w", repository.ErrExecutionEvidenceInvalid, loadErr)
 		}
 		if len(resolved.Artifacts.Paths) > 0 && !w.kubernetesArtifactLifecycleEnabled {
 			return &KubernetesExecutionCapabilityError{Feature: "artifact collection"}

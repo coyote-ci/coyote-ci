@@ -239,10 +239,16 @@ func (fact ExecutionEvidenceFact) Valid() bool {
 	if fact.Kind != EvidenceSupervisorFailed && fact.Phase != "" {
 		return false
 	}
-	if fact.InputDigest != "" && (fact.Kind != EvidenceOperationReceipt || (!fact.Operation.BeforeLaunch() && fact.Operation != EvidenceWorkspacePublish && fact.Operation != EvidenceCacheSave) || !executionLauncherArgsDigestPattern.MatchString(fact.InputDigest)) {
+	if fact.Kind == EvidenceOperationReceipt && fact.Operation == EvidenceArtifactCollect {
+		if !ValidArtifactEvidenceDigest(fact.InputDigest) || !ValidArtifactEvidenceDigest(fact.OutputDigest) ||
+			(fact.Outcome != EvidenceSucceeded && fact.Outcome != EvidenceNoOutputs && (fact.Outcome != EvidenceSkipped || fact.SkipReason != EvidenceNotDue)) {
+			return false
+		}
+	}
+	if fact.InputDigest != "" && (fact.Kind != EvidenceOperationReceipt || (!fact.Operation.BeforeLaunch() && fact.Operation != EvidenceWorkspacePublish && fact.Operation != EvidenceCacheSave && fact.Operation != EvidenceArtifactCollect) || !executionLauncherArgsDigestPattern.MatchString(fact.InputDigest)) {
 		return false
 	}
-	if fact.OutputDigest != "" && (fact.Kind != EvidenceOperationReceipt || fact.Operation != EvidenceWorkspacePublish || fact.Outcome != EvidenceSucceeded || !executionLauncherArgsDigestPattern.MatchString(fact.OutputDigest)) {
+	if fact.OutputDigest != "" && (fact.Kind != EvidenceOperationReceipt || (fact.Operation != EvidenceArtifactCollect && (fact.Operation != EvidenceWorkspacePublish || fact.Outcome != EvidenceSucceeded)) || !executionLauncherArgsDigestPattern.MatchString(fact.OutputDigest)) {
 		return false
 	}
 	if fact.Component != "" || fact.CacheKey != "" || fact.CacheClaimDigest != "" {

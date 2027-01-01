@@ -25,6 +25,17 @@ type ExecutionEvidenceHandler struct {
 	Authority executionEvidenceAuthority
 	Workspace executionWorkspaceAuthority
 	Cache     executionCacheAuthority
+	Artifacts executionArtifactAuthority
+}
+
+type executionArtifactAuthority interface {
+	FreezePlan(context.Context, string) (domain.ExecutionArtifactPlan, error)
+	BeginScope(context.Context, string, domain.ExecutionArtifactScopeRequest) (domain.ExecutionArtifactScope, error)
+	AdmitUpload(context.Context, string, domain.ExecutionArtifactUpload) (domain.ExecutionArtifactAck, error)
+	ReadAck(context.Context, string, domain.ExecutionArtifactUpload) (domain.ExecutionArtifactAck, error)
+	Upload(context.Context, string, domain.ExecutionArtifactUpload, io.Reader) (domain.ExecutionArtifactAck, error)
+	SealScope(context.Context, string, domain.ExecutionArtifactSeal) error
+	FailScope(context.Context, string, domain.ExecutionArtifactScopeRef) error
 }
 
 type executionWorkspaceAuthority interface {
@@ -56,8 +67,16 @@ func (h ExecutionEvidenceHandler) ServeHTTP(writer http.ResponseWriter, request 
 	}
 	switch request.URL.Path {
 	case executionprotocol.WorkspacePreparePath, executionprotocol.WorkspacePublishPath, executionprotocol.WorkspaceReceiptPath,
-		executionprotocol.CacheRestorePath, executionprotocol.CacheSavePath, executionprotocol.CacheReceiptPath:
+		executionprotocol.CacheRestorePath, executionprotocol.CacheSavePath, executionprotocol.CacheReceiptPath, executionprotocol.ArtifactUploadPath:
 		h.serveTransfer(writer, request, token)
+		return
+	case executionprotocol.ArtifactPlanPath, executionprotocol.ArtifactScopePath, executionprotocol.ArtifactAdmitPath,
+		executionprotocol.ArtifactAckPath, executionprotocol.ArtifactSealPath, executionprotocol.ArtifactFailPath:
+		if h.Artifacts == nil {
+			http.NotFound(writer, request)
+			return
+		}
+		h.serveArtifactControl(writer, request, token)
 		return
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, executionprotocol.MaxPayload))
@@ -130,6 +149,12 @@ func (h ExecutionEvidenceHandler) serveTransfer(writer http.ResponseWriter, requ
 		_ = controller.SetWriteDeadline(time.Time{})
 	}()
 	switch request.URL.Path {
+	case executionprotocol.ArtifactUploadPath:
+		if h.Artifacts == nil {
+			http.NotFound(writer, request)
+			return
+		}
+		h.serveArtifactUpload(ctx, writer, request, token)
 	case executionprotocol.CacheRestorePath, executionprotocol.CacheSavePath, executionprotocol.CacheReceiptPath:
 		if h.Cache == nil {
 			http.NotFound(writer, request)
@@ -143,6 +168,82 @@ func (h ExecutionEvidenceHandler) serveTransfer(writer http.ResponseWriter, requ
 		}
 		h.serveWorkspace(ctx, writer, request, token)
 	}
+}
+
+func (h ExecutionEvidenceHandler) serveArtifactControl(writer http.ResponseWriter, request *http.Request, token string) {
+	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, executionprotocol.MaxArtifactMetadata))
+	decoder.DisallowUnknownFields()
+	ctx := request.Context()
+	var err error
+	var response any
+	switch request.URL.Path {
+	case executionprotocol.ArtifactPlanPath:
+		if err = decodeEvidenceRequest(decoder, &struct{}{}); err == nil {
+			response, err = h.Artifacts.FreezePlan(ctx, token)
+		}
+	case executionprotocol.ArtifactScopePath:
+		var payload domain.ExecutionArtifactScopeRequest
+		if err = decodeEvidenceRequest(decoder, &payload); err == nil {
+			var scope domain.ExecutionArtifactScope
+			scope, err = h.Artifacts.BeginScope(ctx, token, payload)
+			if err == nil {
+				scope.Declarations = nil
+				var encoded []byte
+				encoded, err = json.Marshal(scope)
+				if err == nil {
+					if len(encoded) >= executionprotocol.MaxArtifactScope {
+						err = repository.ErrExecutionArtifactScopeTooLarge
+					} else {
+						response = json.RawMessage(encoded)
+					}
+				}
+			}
+		}
+	case executionprotocol.ArtifactAdmitPath, executionprotocol.ArtifactAckPath:
+		var payload domain.ExecutionArtifactUpload
+		if err = decodeEvidenceRequest(decoder, &payload); err == nil {
+			if request.URL.Path == executionprotocol.ArtifactAckPath {
+				response, err = h.Artifacts.ReadAck(ctx, token, payload)
+			} else {
+				_, err = h.Artifacts.AdmitUpload(ctx, token, payload)
+			}
+		}
+	case executionprotocol.ArtifactSealPath:
+		var payload domain.ExecutionArtifactSeal
+		if err = decodeEvidenceRequest(decoder, &payload); err == nil {
+			err = h.Artifacts.SealScope(ctx, token, payload)
+		}
+	case executionprotocol.ArtifactFailPath:
+		var payload domain.ExecutionArtifactScopeRef
+		if err = decodeEvidenceRequest(decoder, &payload); err == nil {
+			err = h.Artifacts.FailScope(ctx, token, payload)
+		}
+	}
+	if err != nil {
+		reportEvidenceError(writer, err)
+	} else if response == nil {
+		writer.WriteHeader(http.StatusNoContent)
+	} else {
+		writeEvidenceJSON(writer, http.StatusOK, response)
+	}
+}
+
+func (h ExecutionEvidenceHandler) serveArtifactUpload(ctx context.Context, writer http.ResponseWriter, request *http.Request, token string) {
+	var payload domain.ExecutionArtifactUpload
+	header := request.Header.Get(executionprotocol.ArtifactUploadHeader)
+	decoder := json.NewDecoder(strings.NewReader(header))
+	decoder.DisallowUnknownFields()
+	if len(header) > executionprotocol.MaxArtifactMetadata || decodeEvidenceRequest(decoder, &payload) != nil ||
+		(request.ContentLength >= 0 && request.ContentLength != payload.Size) {
+		reportEvidenceError(writer, repository.ErrExecutionEvidenceInvalid)
+		return
+	}
+	ack, err := h.Artifacts.Upload(ctx, token, payload, request.Body)
+	if err != nil {
+		reportEvidenceError(writer, err)
+		return
+	}
+	writeEvidenceJSON(writer, http.StatusOK, ack)
 }
 
 func (h ExecutionEvidenceHandler) serveWorkspace(ctx context.Context, writer http.ResponseWriter, request *http.Request, token string) {
@@ -238,10 +339,12 @@ func reportEvidenceError(writer http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrWorkspaceHelperUnauthorized), errors.Is(err, repository.ErrWorkloadDenied), errors.Is(err, repository.ErrExecutionEvidenceInactive),
 		errors.Is(err, repository.ErrExecutionEvidenceNotFound), errors.Is(err, repository.ErrExecutionJobNotFound):
 		writeEvidenceError(writer, http.StatusUnauthorized, "workload_rejected", "")
-	case errors.Is(err, repository.ErrWorkspaceRevisionNotFound), errors.Is(err, repository.ErrCacheEntryNotFound):
+	case errors.Is(err, repository.ErrWorkspaceRevisionNotFound), errors.Is(err, repository.ErrCacheEntryNotFound), errors.Is(err, repository.ErrArtifactNotFound):
 		writeEvidenceError(writer, http.StatusNotFound, "publication_not_recorded", "")
 	case errors.Is(err, service.ErrWorkspacePublishArchiveTooLarge):
 		writeEvidenceError(writer, http.StatusRequestEntityTooLarge, "archive_limit", "")
+	case errors.Is(err, repository.ErrExecutionArtifactScopeTooLarge):
+		writeEvidenceError(writer, http.StatusRequestEntityTooLarge, "artifact_scope_too_large", err.Error())
 	case errors.Is(err, repository.ErrExecutionEvidenceInvalid), errors.Is(err, service.ErrWorkspacePublishInvalidArchive), errors.Is(err, service.ErrWorkspaceHelperCacheInvalidInput):
 		writeEvidenceError(writer, http.StatusBadRequest, "invalid_evidence", "")
 	case errors.Is(err, repository.ErrExecutionEvidenceConflict), errors.Is(err, repository.ErrExecutionEvidencePrerequisite), errors.Is(err, repository.ErrWorkspaceRevisionConflict):

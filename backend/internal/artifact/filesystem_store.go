@@ -100,6 +100,29 @@ func (s *FilesystemStore) Open(_ context.Context, key string) (io.ReadCloser, er
 	return &rootFile{File: file, root: root}, nil
 }
 
+func (s *FilesystemStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	storageKey, err := validateStorageKey(key)
+	if err != nil {
+		return err
+	}
+	root, openErr := s.openRoot()
+	if errors.Is(openErr, fs.ErrNotExist) {
+		return nil
+	}
+	if openErr != nil {
+		return openErr
+	}
+	defer func() { _ = root.Close() }()
+	removeErr := root.Remove(storageKey)
+	if errors.Is(removeErr, fs.ErrNotExist) {
+		return nil
+	}
+	return removeErr
+}
+
 func (s *FilesystemStore) Exists(_ context.Context, key string) (bool, error) {
 	storageKey, err := validateStorageKey(key)
 	if err != nil {

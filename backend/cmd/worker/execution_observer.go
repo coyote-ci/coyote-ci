@@ -71,16 +71,19 @@ func runExecutionEvidenceCommand(ctx context.Context, action string) error {
 			return cache.prepare(ctx, observer, client)
 		}
 		root := os.Getenv("COYOTE_EXECUTION_EVIDENCE_WORKSPACE")
-		if root != "" || cache != nil {
+		if root != "" {
 			observer.afterCommand = func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error {
-				var publishErr error
-				if root != "" {
-					publishErr = observer.publishWorkspace(start, drain, client, root, terminal)
-				}
-				if cache != nil {
-					_ = reportCacheSideEffectError(drain, "save", cache.save(start, drain, observer, client, terminal))
-				}
-				return publishErr
+				return observer.publishWorkspace(start, drain, client, root, terminal)
+			}
+		}
+		if cache != nil {
+			observer.afterArtifacts = func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) {
+				_ = reportCacheSideEffectError(drain, "save", cache.save(start, drain, observer, client, terminal))
+			}
+		}
+		if artifactRoot := os.Getenv("COYOTE_EXECUTION_EVIDENCE_ARTIFACT_ROOT"); artifactRoot != "" {
+			observer.afterQuiescence = func(start, drain context.Context) error {
+				return observer.collectArtifacts(start, drain, client, artifactRoot)
 			}
 		}
 		return runExecutionObserver(ctx, executionprotocol.SocketPath, observer)
@@ -212,11 +215,13 @@ type executionObserverClient interface {
 }
 
 type executionObserver struct {
-	client       executionObserverClient
-	jobID        string
-	podUID       string
-	readToken    func(domain.WorkspaceHelperRole) (string, error)
-	afterCommand func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error
+	client          executionObserverClient
+	jobID           string
+	podUID          string
+	readToken       func(domain.WorkspaceHelperRole) (string, error)
+	afterCommand    func(start, drain context.Context, terminal domain.ExecutionEvidenceFact) error
+	afterQuiescence func(start, drain context.Context) error
+	afterArtifacts  func(start, drain context.Context, terminal domain.ExecutionEvidenceFact)
 }
 
 func runExecutionObserver(ctx context.Context, path string, observer *executionObserver) error {
@@ -304,9 +309,18 @@ func (observer *executionObserver) serve(ctx context.Context, connection net.Con
 				return errors.New("launcher disconnected without workspace readiness or supervisor failure")
 			}
 			_, err = connection.Write([]byte{executionprotocol.LocalAck})
-			if err == nil && observer.afterCommand != nil && terminal && (quiesced || !commandResult.CommandSucceeded()) {
-				_ = connection.Close()
-				return observer.afterCommand(ctx, observations, commandResult)
+			if err != nil || !terminal {
+				return err
+			}
+			_ = connection.Close()
+			if observer.afterCommand != nil && (quiesced || !commandResult.CommandSucceeded()) {
+				err = observer.afterCommand(ctx, observations, commandResult)
+			}
+			if quiesced && observer.afterQuiescence != nil {
+				err = errors.Join(err, observer.afterQuiescence(ctx, observations))
+			}
+			if observer.afterArtifacts != nil && (quiesced || !commandResult.CommandSucceeded()) {
+				observer.afterArtifacts(ctx, observations, commandResult)
 			}
 			return err
 		}

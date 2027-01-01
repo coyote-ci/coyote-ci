@@ -35,6 +35,35 @@ func (r *ArtifactRepository) CreateIfClaimed(ctx context.Context, artifact domai
 }
 
 func (r *ArtifactRepository) create(ctx context.Context, artifact domain.BuildArtifact, executionID, digest string) (domain.BuildArtifact, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.BuildArtifact{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if executionID != "" {
+		var claim string
+		claimErr := tx.QueryRowContext(ctx, `SELECT claim_token FROM build_jobs WHERE id=$1 AND build_id=$2 AND status='running' AND claim_expires_at > clock_timestamp() AND claim_token IS NOT NULL FOR UPDATE`, executionID, artifact.BuildID).Scan(&claim)
+		if errors.Is(claimErr, sql.ErrNoRows) {
+			return domain.BuildArtifact{}, repository.ErrWorkloadLeaseTransition
+		}
+		if claimErr != nil {
+			return domain.BuildArtifact{}, claimErr
+		}
+		if domain.ExecutionJobClaimDigest(claim) != digest {
+			return domain.BuildArtifact{}, repository.ErrWorkloadLeaseTransition
+		}
+	}
+	created, err := insertArtifactWithDeliveries(ctx, tx, artifact)
+	if err != nil {
+		return domain.BuildArtifact{}, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return domain.BuildArtifact{}, commitErr
+	}
+	return created, nil
+}
+
+func insertArtifactWithDeliveries(ctx context.Context, tx *sql.Tx, artifact domain.BuildArtifact) (domain.BuildArtifact, error) {
 	const buildScopeQuery = `
 		SELECT project_id::text, job_id
 		FROM builds
@@ -87,28 +116,7 @@ func (r *ArtifactRepository) create(ctx context.Context, artifact domain.BuildAr
 		artifactType = string(artifact.ArtifactType)
 	}
 
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return domain.BuildArtifact{}, err
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
 	var projectID string
-	if executionID != "" {
-		var claim string
-		claimErr := tx.QueryRowContext(ctx, `SELECT claim_token FROM build_jobs WHERE id=$1 AND build_id=$2 AND status='running' AND claim_expires_at > clock_timestamp() AND claim_token IS NOT NULL FOR UPDATE`, executionID, artifact.BuildID).Scan(&claim)
-		if errors.Is(claimErr, sql.ErrNoRows) {
-			return domain.BuildArtifact{}, repository.ErrWorkloadLeaseTransition
-		}
-		if claimErr != nil {
-			return domain.BuildArtifact{}, claimErr
-		}
-		if domain.ExecutionJobClaimDigest(claim) != digest {
-			return domain.BuildArtifact{}, repository.ErrWorkloadLeaseTransition
-		}
-	}
 	var jobID sql.NullString
 	if queryErr := tx.QueryRowContext(ctx, buildScopeQuery, artifact.BuildID).Scan(&projectID, &jobID); queryErr != nil {
 		if errors.Is(queryErr, sql.ErrNoRows) {
@@ -167,9 +175,6 @@ func (r *ArtifactRepository) create(ctx context.Context, artifact domain.BuildAr
 		AND j.artifact_triggers @> jsonb_build_array(jsonb_build_object('ProducerJobID', b.job_id::text, 'Path', $3::text))`,
 		created.ID, created.BuildID, created.LogicalPath); intentErr != nil {
 		return domain.BuildArtifact{}, intentErr
-	}
-	if err := tx.Commit(); err != nil {
-		return domain.BuildArtifact{}, err
 	}
 	return created, nil
 }

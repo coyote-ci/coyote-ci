@@ -133,6 +133,17 @@ func (s *WorkspaceHelperArtifactService) artifactDeclarationForJob(ctx context.C
 	if stepsErr != nil {
 		return domain.ArtifactDeclaration{}, stepsErr
 	}
+	declarations, err := artifactDeclarationsForJob(build, job, steps)
+	if err != nil {
+		return domain.ArtifactDeclaration{}, err
+	}
+	return matchingArtifactDeclaration(declarations, logicalPath), nil
+}
+
+func artifactDeclarationsForJob(build domain.Build, job domain.ExecutionJob, steps []domain.BuildStep) ([]domain.ArtifactDeclaration, error) {
+	if build.PipelineConfigYAML == nil || strings.TrimSpace(*build.PipelineConfigYAML) == "" {
+		return nil, nil
+	}
 	workingDir := ""
 	for _, buildStep := range steps {
 		if buildStep.ID == job.StepID {
@@ -142,8 +153,9 @@ func (s *WorkspaceHelperArtifactService) artifactDeclarationForJob(ctx context.C
 	}
 	resolved, err := pipeline.LoadAndResolve([]byte(*build.PipelineConfigYAML))
 	if err != nil {
-		return domain.ArtifactDeclaration{}, err
+		return nil, err
 	}
+	var declarations []domain.ArtifactDeclaration
 	for _, step := range resolved.Steps {
 		if step.NodeID != job.NodeID {
 			continue
@@ -151,14 +163,22 @@ func (s *WorkspaceHelperArtifactService) artifactDeclarationForJob(ctx context.C
 		for _, declaration := range step.ArtifactDecls {
 			declarationPath, pathErr := workspaceArtifactPath(workingDir, declaration.Path)
 			if pathErr != nil {
-				return domain.ArtifactDeclaration{}, pathErr
+				return nil, pathErr
 			}
-			if artifact.MatchPathPattern(declarationPath, logicalPath) {
-				return declaration, nil
-			}
+			declaration.Path = declarationPath
+			declarations = append(declarations, declaration)
 		}
 	}
-	return domain.ArtifactDeclaration{}, nil
+	return declarations, nil
+}
+
+func matchingArtifactDeclaration(declarations []domain.ArtifactDeclaration, logicalPath string) domain.ArtifactDeclaration {
+	for _, declaration := range declarations {
+		if artifact.MatchPathPattern(declaration.Path, logicalPath) {
+			return declaration
+		}
+	}
+	return domain.ArtifactDeclaration{}
 }
 
 func (s *WorkspaceHelperArtifactService) authorizeAndResolve(ctx context.Context, token, executionJobID, podUID string, buildSucceeded bool) (domain.Build, domain.ExecutionJob, bool, error) {
@@ -177,18 +197,22 @@ func (s *WorkspaceHelperArtifactService) authorizeAndResolve(ctx context.Context
 	if err != nil {
 		return domain.Build{}, domain.ExecutionJob{}, false, err
 	}
+	return build, job, artifactCollectionDue(steps, job, buildSucceeded), nil
+}
+
+func artifactCollectionDue(steps []domain.BuildStep, job domain.ExecutionJob, buildSucceeded bool) bool {
 	if buildSucceeded {
-		return build, job, true, nil
+		return true
 	}
 	for _, step := range steps {
 		if step.ID == job.StepID || domain.IsTerminalStepStatus(step.Status) {
 			continue
 		}
 		if step.StepIndex < job.StepIndex {
-			return build, job, false, nil
+			return false
 		}
 	}
-	return build, job, true, nil
+	return true
 }
 
 func artifactPlanForJob(build domain.Build, job domain.ExecutionJob, builds workspaceHelperCacheBuildRepository, ctx context.Context, buildSucceeded bool) (WorkspaceHelperArtifactPlan, error) {
@@ -200,30 +224,31 @@ func artifactPlanForJob(build domain.Build, job domain.ExecutionJob, builds work
 }
 
 func artifactScopesForJob(build domain.Build, job domain.ExecutionJob, builds workspaceHelperCacheBuildRepository, ctx context.Context, buildSucceeded bool) ([]WorkspaceHelperArtifactScope, error) {
-	scopes, err := artifactScopesForBuild(build, builds, ctx)
+	steps, err := builds.GetStepsByBuildID(ctx, build.ID)
 	if err != nil {
 		return nil, err
 	}
-	if buildSucceeded {
-		return scopesForSuccessfulJob(scopes, job, build, builds, ctx)
-	}
-	return scopes, nil
+	return artifactScopesForSnapshot(build, job, steps, buildSucceeded)
 }
 
-func scopesForSuccessfulJob(scopes []WorkspaceHelperArtifactScope, job domain.ExecutionJob, build domain.Build, builds workspaceHelperCacheBuildRepository, ctx context.Context) ([]WorkspaceHelperArtifactScope, error) {
+func artifactScopesForSnapshot(build domain.Build, job domain.ExecutionJob, steps []domain.BuildStep, buildSucceeded bool) ([]WorkspaceHelperArtifactScope, error) {
+	scopes, err := artifactScopesForSteps(build, steps)
+	if err == nil && buildSucceeded {
+		scopes = scopesForSuccessfulJob(scopes, job, steps)
+	}
+	return scopes, err
+}
+
+func scopesForSuccessfulJob(scopes []WorkspaceHelperArtifactScope, job domain.ExecutionJob, steps []domain.BuildStep) []WorkspaceHelperArtifactScope {
 	filtered := make([]WorkspaceHelperArtifactScope, 0, len(scopes))
 	for _, scope := range scopes {
 		if scope.StepID == job.StepID {
 			filtered = append(filtered, scope)
 		}
 	}
-	steps, err := builds.GetStepsByBuildID(ctx, build.ID)
-	if err != nil {
-		return nil, err
-	}
 	for _, step := range steps {
 		if step.ID != job.StepID && (step.StepIndex > job.StepIndex || !domain.IsTerminalStepStatus(step.Status)) {
-			return filtered, nil
+			return filtered
 		}
 	}
 	for _, scope := range scopes {
@@ -231,14 +256,10 @@ func scopesForSuccessfulJob(scopes []WorkspaceHelperArtifactScope, job domain.Ex
 			filtered = append(filtered, scope)
 		}
 	}
-	return filtered, nil
+	return filtered
 }
 
-func artifactScopesForBuild(build domain.Build, builds workspaceHelperCacheBuildRepository, ctx context.Context) ([]WorkspaceHelperArtifactScope, error) {
-	steps, err := builds.GetStepsByBuildID(ctx, build.ID)
-	if err != nil {
-		return nil, err
-	}
+func artifactScopesForSteps(build domain.Build, steps []domain.BuildStep) ([]WorkspaceHelperArtifactScope, error) {
 	scopes := make([]WorkspaceHelperArtifactScope, 0, len(steps)+1)
 	for _, step := range steps {
 		if len(step.ArtifactPaths) > 0 {

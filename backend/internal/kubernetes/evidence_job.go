@@ -27,6 +27,7 @@ type EvidenceJobConfig struct {
 	CommandTimeoutEnabled bool
 	WorkspaceEnabled      bool
 	CacheEnabled          bool
+	ArtifactEnabled       bool
 }
 
 func PrepareEvidenceJob(ctx context.Context, evidence repository.ExecutionEvidenceRepository, namespace string, step workersvc.WorkerRunnableStep, config EvidenceJobConfig) (*batchv1.Job, error) {
@@ -57,6 +58,9 @@ func PrepareEvidenceJob(ctx context.Context, evidence repository.ExecutionEviden
 	if config.WorkspaceEnabled {
 		descriptor.Operations[domain.EvidenceWorkspacePrepare] = domain.EvidenceRequired
 		descriptor.Operations[domain.EvidenceWorkspacePublish] = domain.EvidenceConditional
+	}
+	if config.ArtifactEnabled {
+		descriptor.Operations[domain.EvidenceArtifactCollect] = domain.EvidenceConditional
 	}
 	for _, component := range components {
 		descriptor.Operations[domain.EvidenceCacheRestore.ForCacheComponent(component.Name)] = domain.EvidenceConditional
@@ -174,10 +178,16 @@ func evidenceObserverSpec(jobID string, config EvidenceJobConfig) (corev1.Contai
 	for _, role := range []domain.WorkspaceHelperRole{domain.WorkspaceHelperRoleEvidenceLaunch, domain.WorkspaceHelperRoleEvidenceObserve} {
 		volumes = append(volumes, mountEvidenceRole(&observer, role))
 	}
+	if config.WorkspaceEnabled || config.ArtifactEnabled {
+		observer.VolumeMounts = append(observer.VolumeMounts, corev1.VolumeMount{Name: "workspace", MountPath: "/workspace", ReadOnly: true})
+	}
 	if config.WorkspaceEnabled {
 		observer.Env = append(observer.Env, corev1.EnvVar{Name: "COYOTE_EXECUTION_EVIDENCE_WORKSPACE", Value: "/workspace"})
-		observer.VolumeMounts = append(observer.VolumeMounts, corev1.VolumeMount{Name: "workspace", MountPath: "/workspace", ReadOnly: true})
 		volumes = append(volumes, mountEvidenceRole(&observer, domain.WorkspaceHelperRoleEvidencePublish))
+	}
+	if config.ArtifactEnabled {
+		observer.Env = append(observer.Env, corev1.EnvVar{Name: "COYOTE_EXECUTION_EVIDENCE_ARTIFACT_ROOT", Value: "/workspace"})
+		volumes = append(volumes, mountEvidenceRole(&observer, domain.WorkspaceHelperRoleEvidenceArtifact))
 	}
 	if config.CAConfigMap != "" {
 		volumes = append(volumes, corev1.Volume{Name: "execution-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: config.CAConfigMap}}}})

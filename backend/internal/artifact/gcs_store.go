@@ -69,6 +69,17 @@ func (s *GCSStore) Save(ctx context.Context, key string, src io.Reader) (int64, 
 	return written, nil
 }
 
+func (s *GCSStore) Delete(ctx context.Context, key string) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	err := s.client.Bucket(s.bucket).Object(s.objectName(key)).Delete(ctx)
+	if err != nil && !errors.Is(err, storage.ErrObjectNotExist) {
+		return fmt.Errorf("deleting staged artifact from GCS: %w", err)
+	}
+	return nil
+}
+
 func (s *GCSStore) Exists(ctx context.Context, key string) (bool, error) {
 	if err := validateKey(key); err != nil {
 		return false, err

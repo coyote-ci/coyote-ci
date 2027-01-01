@@ -111,7 +111,7 @@ func (r *ExecutionJobRepository) GrantLaunch(ctx context.Context, claim reposito
 
 func (r *ExecutionJobRepository) RecordEvidence(ctx context.Context, report repository.ExecutionEvidenceReport) error {
 	fact := report.Fact
-	if fact.Kind == domain.EvidenceWorkspaceUploadAdmitted || fact.Kind == domain.EvidenceCacheUploadAdmitted || !fact.Valid() {
+	if fact.Kind == domain.EvidenceWorkspaceUploadAdmitted || fact.Kind == domain.EvidenceCacheUploadAdmitted || fact.Operation == domain.EvidenceArtifactCollect || !fact.Valid() {
 		return repository.ErrExecutionEvidenceInvalid
 	}
 	fact.ObservedAt = fact.ObservedAt.UTC()
@@ -318,7 +318,8 @@ func verifyReadyExecutionOperation(ctx context.Context, tx *sql.Tx, job domain.E
 		evidence.Launch == nil || evidence.Launch.RuntimeInstanceID != workload.RuntimeInstanceID || evidence.Descriptor.LauncherArgsDigest != workload.LauncherArgsDigest {
 		return repository.ErrWorkloadDenied
 	}
-	if !evidence.CommandTerminal().CommandSucceeded() || evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)].Kind != domain.EvidenceWorkspaceQuiesced {
+	terminal := evidence.CommandTerminal()
+	if !terminal.IsCommandTerminal() || (operation != domain.EvidenceArtifactCollect && !terminal.CommandSucceeded()) || evidence.Facts[string(domain.EvidenceWorkspaceQuiesced)].Kind != domain.EvidenceWorkspaceQuiesced {
 		return repository.ErrExecutionEvidencePrerequisite
 	}
 	return verifyEvidenceWorkload(ctx, tx, job, evidence.ExecutionJobID, evidence.Descriptor.Backend, workload, now, false)

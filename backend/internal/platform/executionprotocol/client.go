@@ -27,6 +27,16 @@ const (
 	CacheRestorePath      = "/api/internal/execution-evidence/cache/restore"
 	CacheSavePath         = "/api/internal/execution-evidence/cache/save"
 	CacheReceiptPath      = "/api/internal/execution-evidence/cache/receipt"
+	ArtifactPlanPath      = "/api/internal/execution-evidence/artifacts/plan"
+	ArtifactScopePath     = "/api/internal/execution-evidence/artifacts/scope"
+	ArtifactAdmitPath     = "/api/internal/execution-evidence/artifacts/admit"
+	ArtifactUploadPath    = "/api/internal/execution-evidence/artifacts/upload"
+	ArtifactAckPath       = "/api/internal/execution-evidence/artifacts/ack"
+	ArtifactSealPath      = "/api/internal/execution-evidence/artifacts/seal"
+	ArtifactFailPath      = "/api/internal/execution-evidence/artifacts/fail"
+	ArtifactUploadHeader  = "Coyote-Artifact-Upload"
+	MaxArtifactMetadata   = 32 * 1024
+	MaxArtifactScope      = domain.MaxExecutionArtifactScopeBytes
 	CacheRequestHeader    = "Coyote-Cache-Request"
 	UploadDigestHeader    = "Coyote-Upload-Sha256"
 	ArchiveMetadataHeader = "Coyote-Archive-Metadata"
@@ -173,6 +183,57 @@ func (c *Client) CachePublication(ctx context.Context, capability string, payloa
 }
 
 func (c *Client) transfer(ctx context.Context, path, token, digest string, body io.Reader, cache *CacheRequest) (*http.Response, error) {
+	if cache != nil {
+		return c.transferWithMetadata(ctx, path, token, digest, body, CacheRequestHeader, cache, cache.Size)
+	}
+	return c.transferWithMetadata(ctx, path, token, digest, body, "", nil, 0)
+}
+
+func (c *Client) ArtifactPlan(ctx context.Context, token string) (domain.ExecutionArtifactPlan, error) {
+	var plan domain.ExecutionArtifactPlan
+	err := c.post(ctx, ArtifactPlanPath, token, struct{}{}, &plan)
+	return plan, err
+}
+
+func (c *Client) ArtifactScope(ctx context.Context, token string, request domain.ExecutionArtifactScopeRequest) (domain.ExecutionArtifactScope, error) {
+	var scope domain.ExecutionArtifactScope
+	err := c.postJSON(ctx, ArtifactScopePath, token, request, &scope, MaxArtifactScope)
+	return scope, err
+}
+
+func (c *Client) ArtifactAdmit(ctx context.Context, token string, upload domain.ExecutionArtifactUpload) error {
+	return c.post(ctx, ArtifactAdmitPath, token, upload, nil)
+}
+
+func (c *Client) ArtifactAck(ctx context.Context, token string, upload domain.ExecutionArtifactUpload) (domain.ExecutionArtifactAck, error) {
+	var ack domain.ExecutionArtifactAck
+	err := c.postJSON(ctx, ArtifactAckPath, token, upload, &ack, MaxArtifactMetadata)
+	return ack, err
+}
+
+func (c *Client) ArtifactUpload(ctx context.Context, token string, upload domain.ExecutionArtifactUpload, source io.Reader) (domain.ExecutionArtifactAck, error) {
+	var ack domain.ExecutionArtifactAck
+	if upload.Size == 0 {
+		source = http.NoBody
+	}
+	response, err := c.transferWithMetadata(ctx, ArtifactUploadPath, token, "", source, ArtifactUploadHeader, upload, upload.Size)
+	if err != nil {
+		return ack, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	err = json.NewDecoder(io.LimitReader(response.Body, MaxArtifactMetadata)).Decode(&ack)
+	return ack, err
+}
+
+func (c *Client) ArtifactSeal(ctx context.Context, token string, seal domain.ExecutionArtifactSeal) error {
+	return c.post(ctx, ArtifactSealPath, token, seal, nil)
+}
+
+func (c *Client) ArtifactFail(ctx context.Context, token string, scope domain.ExecutionArtifactScopeRef) error {
+	return c.post(ctx, ArtifactFailPath, token, scope, nil)
+}
+
+func (c *Client) transferWithMetadata(ctx context.Context, path, token, digest string, body io.Reader, header string, metadata any, size int64) (*http.Response, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, errors.New("execution evidence transfer requires a deadline")
 	}
@@ -183,14 +244,14 @@ func (c *Client) transfer(ctx context.Context, path, token, digest string, body 
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set(UploadDigestHeader, digest)
 	request.Header.Set("Content-Type", "application/octet-stream")
-	if cache != nil {
-		encoded, encodeErr := json.Marshal(cache)
+	if header != "" {
+		encoded, encodeErr := json.Marshal(metadata)
 		if encodeErr != nil {
 			return nil, encodeErr
 		}
-		request.Header.Set(CacheRequestHeader, string(encoded))
+		request.Header.Set(header, string(encoded))
 		if body != nil {
-			request.ContentLength = cache.Size
+			request.ContentLength = size
 		}
 	}
 	client := *c.client
@@ -207,6 +268,10 @@ func (c *Client) transfer(ctx context.Context, path, token, digest string, body 
 }
 
 func (c *Client) post(ctx context.Context, path, token string, payload, result any) error {
+	return c.postJSON(ctx, path, token, payload, result, MaxPayload)
+}
+
+func (c *Client) postJSON(ctx context.Context, path, token string, payload, result any, limit int64) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -222,12 +287,15 @@ func (c *Client) post(ctx context.Context, path, token string, payload, result a
 		return err
 	}
 	defer func() { _ = response.Body.Close() }()
-	decoder := json.NewDecoder(io.LimitReader(response.Body, MaxPayload))
 	if (result == nil && response.StatusCode == http.StatusNoContent) || (result != nil && response.StatusCode == http.StatusOK) {
 		if result == nil {
 			return nil
 		}
-		return decoder.Decode(result)
+		var body io.Reader = response.Body
+		if limit > 0 {
+			body = io.LimitReader(body, limit)
+		}
+		return json.NewDecoder(body).Decode(result)
 	}
 	return readStatusError(response)
 }

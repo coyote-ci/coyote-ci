@@ -255,6 +255,74 @@ func TestAdmittedEvidencePreparationAndPublicationDrain(t *testing.T) {
 	}
 }
 
+func TestExecutionArtifactPodCredentialIsObserverOnly(t *testing.T) {
+	step := workersvc.WorkerRunnableStep{JobID: "job-1", ClaimToken: "claim", Command: "sh", Image: "golang:1.27.1"}
+	config := EvidenceJobConfig{WorkerImage: "managed:version", ServiceAccount: "coyote-workspace-helper", HTTPSOrigin: "https://coyote.internal", ArtifactEnabled: true}
+	repo := &evidenceJobRepository{}
+	job, err := PrepareEvidenceJob(t.Context(), repo, "ci", step, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.descriptor.Operations) != 1 || repo.descriptor.Operations[domain.EvidenceArtifactCollect] != domain.EvidenceConditional {
+		t.Fatalf("unexpected artifact-only operations: %+v", repo.descriptor.Operations)
+	}
+	role := domain.WorkspaceHelperRoleEvidenceArtifact
+	audience, audienceErr := workspaceHelperAudience(role)
+	if audienceErr != nil || audience == "" {
+		t.Fatal(audience, audienceErr)
+	}
+	pod := validHelperPod()
+	pod.Spec = *job.Spec.Template.Spec.DeepCopy()
+	pod.Annotations = job.Spec.Template.DeepCopy().Annotations
+	volumeName := ""
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Projected == nil {
+			continue
+		}
+		for _, source := range volume.Projected.Sources {
+			if source.ServiceAccountToken != nil && source.ServiceAccountToken.Audience == audience {
+				volumeName = volume.Name
+			}
+		}
+	}
+	if volumeName == "" {
+		t.Fatal("artifact role token not projected")
+	}
+	observer := &pod.Spec.Containers[1]
+	var roleMount corev1.VolumeMount
+	var workspaceIndex = -1
+	for index, mount := range observer.VolumeMounts {
+		if mount.Name == volumeName {
+			roleMount = mount
+		}
+		if mount.Name == "workspace" && mount.MountPath == "/workspace" && mount.ReadOnly {
+			workspaceIndex = index
+		}
+	}
+	if roleMount.Name == "" || !roleMount.ReadOnly || workspaceIndex < 0 {
+		t.Fatal("observer lacks read-only artifact authority or workspace")
+	}
+	for _, container := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers[0]) {
+		for _, mount := range container.VolumeMounts {
+			if mount.Name == volumeName {
+				t.Fatalf("artifact credential leaked to %s", container.Name)
+			}
+		}
+	}
+	if layoutErr := validateEvidencePodLayout(pod, step.JobID, config); layoutErr != nil {
+		t.Fatal(layoutErr)
+	}
+	observer.VolumeMounts[workspaceIndex].ReadOnly = false
+	if layoutErr := validateEvidencePodLayout(pod, step.JobID, config); !errors.Is(layoutErr, errIncompatibleEvidencePod) {
+		t.Fatalf("writable artifact scanner mount accepted: %v", layoutErr)
+	}
+	observer.VolumeMounts[workspaceIndex].ReadOnly = true
+	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, roleMount)
+	if layoutErr := validateEvidencePodLayout(pod, step.JobID, config); !errors.Is(layoutErr, errIncompatibleEvidencePod) {
+		t.Fatalf("build artifact credential accepted: %v", layoutErr)
+	}
+}
+
 func TestExecutionEvidenceLaunchAvailability(t *testing.T) {
 	for _, scenario := range []struct {
 		name string

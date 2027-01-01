@@ -162,7 +162,7 @@ func workspaceHelperAudience(role domain.WorkspaceHelperRole) (string, error) {
 		return "coyote-ci-evidence-observe", nil
 	case domain.WorkspaceHelperRoleEvidenceTimeout:
 		return "coyote-ci-evidence-timeout-prepare", nil
-	case domain.WorkspaceHelperRoleEvidencePrepare, domain.WorkspaceHelperRoleEvidencePublish, domain.WorkspaceHelperRoleEvidenceCacheRestore, domain.WorkspaceHelperRoleEvidenceCacheSave:
+	case domain.WorkspaceHelperRoleEvidencePrepare, domain.WorkspaceHelperRoleEvidencePublish, domain.WorkspaceHelperRoleEvidenceCacheRestore, domain.WorkspaceHelperRoleEvidenceCacheSave, domain.WorkspaceHelperRoleEvidenceArtifact:
 		return "coyote-ci-" + string(role), nil
 	default:
 		return "", fmt.Errorf("%w: unsupported helper role", ErrWorkloadIdentityUnauthorized)

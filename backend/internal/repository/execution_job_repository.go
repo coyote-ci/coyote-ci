@@ -77,6 +77,28 @@ type ExecutionJobCompletionRepository interface {
 	CompleteFailedStepAndJob(context.Context, CompleteFailedStepAndJobRequest) (CompleteStepResult, domain.ExecutionJob, StepCompletionOutcome, error)
 }
 
+var ErrExecutionEvidenceRequired = errors.New("execution attempt requires authoritative evidence finalization")
+
+type ExecutionEvidenceFinalizationRepository interface {
+	FinalizeExecutionEvidence(context.Context, FinalizeExecutionEvidenceRequest) (ExecutionEvidenceFinalization, error)
+}
+
+type FinalizeExecutionEvidenceRequest struct {
+	BuildID, JobID, ClaimToken string
+	PrelaunchLimit             time.Duration
+	PostCommandLimit           time.Duration
+	InterruptionDrain          time.Duration
+	AdvisoryDrain              time.Duration
+}
+
+type ExecutionEvidenceFinalization struct {
+	Step     CompleteStepResult
+	Job      domain.ExecutionJob
+	Decision domain.ExecutionEvidenceDecision
+	Phase    domain.ExecutionReconciliationPhase
+	Deadline *time.Time
+}
+
 // CompleteSuccessfulStepAndJobRequest atomically exposes successful step and
 // execution-job state after trusted runtime work has completed.
 type CompleteSuccessfulStepAndJobRequest struct {

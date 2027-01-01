@@ -346,6 +346,14 @@ func TestExecutionAttemptEvidenceTerminalRace_Postgres(t *testing.T) {
 			report := repository.ExecutionEvidenceReport{Claim: claim, Workload: workload, Producer: repository.EvidenceRuntimeObserver,
 				Fact: domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted, ObservedAt: now}}
 			requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, report), nil)
+			factCount := 1
+			if !cancel {
+				code := 1
+				terminal := report
+				terminal.Fact = domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandExited, ObservedAt: now, ExitCode: &code}
+				requireEvidenceError(t, repo.RecordEvidence(fixture.ctx, terminal), nil)
+				factCount++
+			}
 			gate, blocker := fixture.lockBuild(t)
 			terminal := make(chan error, 1)
 			go func() {
@@ -354,7 +362,8 @@ func TestExecutionAttemptEvidenceTerminalRace_Postgres(t *testing.T) {
 					terminal <- err
 					return
 				}
-				terminal <- fixture.complete(0, domain.BuildStepStatusSuccess, true, fixture.tokens[0]).err
+				_, finalizeErr := repo.FinalizeExecutionEvidence(fixture.ctx, finalizationRequest(fixture))
+				terminal <- finalizeErr
 			}()
 			fixture.waitBuildWaiters(t, blocker, 1)
 			result := make(chan error, 1)
@@ -366,7 +375,7 @@ func TestExecutionAttemptEvidenceTerminalRace_Postgres(t *testing.T) {
 			requireEvidenceError(t, gate.Commit(), nil)
 			requireEvidenceError(t, <-terminal, nil)
 			requireEvidenceError(t, <-result, repository.ErrExecutionEvidenceInactive)
-			if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != 1 || evidence.Launch == nil {
+			if evidence := readEvidence(t, repo, fixture, claim.JobID); len(evidence.Facts) != factCount || evidence.Launch == nil {
 				t.Fatalf("terminal race modified evidence: %+v", evidence)
 			}
 		})
@@ -651,6 +660,11 @@ func TestExecutionAttemptEvidencePublicationFences_Postgres(t *testing.T) {
 			requireEvidenceError(t, beginErr, nil)
 			_, beginErr = entries.BeginExecutionCachePublication(ctx, claim, workload, cache, time.Hour)
 			requireEvidenceError(t, beginErr, nil)
+			if transition == "terminal" {
+				_, waitErr := jobs.FinalizeExecutionEvidence(ctx, finalizationRequest(fixture))
+				requireEvidenceError(t, waitErr, nil)
+				expireFinalizationDeadline(t, fixture)
+			}
 			gate, blocker := fixture.lockBuild(t)
 			var transitionResult chan error
 			want := repository.ErrExecutionEvidenceInactive
@@ -666,7 +680,8 @@ func TestExecutionAttemptEvidencePublicationFences_Postgres(t *testing.T) {
 						transitionResult <- cancelErr
 						return
 					}
-					transitionResult <- fixture.complete(0, domain.BuildStepStatusSuccess, true, fixture.tokens[0]).err
+					_, finalizeErr := jobs.FinalizeExecutionEvidence(ctx, finalizationRequest(fixture))
+					transitionResult <- finalizeErr
 				}()
 				fixture.waitBuildWaiters(t, blocker, 1)
 			}

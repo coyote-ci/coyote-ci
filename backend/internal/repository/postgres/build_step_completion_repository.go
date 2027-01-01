@@ -125,10 +125,31 @@ func advanceBuildAndCommitTx(ctx context.Context, tx *sql.Tx, buildID string, st
 }
 
 func applyStepCompletionUpdateTx(ctx context.Context, tx *sql.Tx, buildID string, stepIndex int, claimToken *string, update repository.StepUpdate) (domain.BuildStep, bool, error) {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM build_jobs j JOIN execution_attempt_evidence e ON e.execution_job_id=j.id
+		WHERE j.build_id=$1 AND j.step_index=$2 AND j.status IN ('queued','running'))`, buildID, stepIndex).Scan(&exists)
+	if err != nil {
+		return domain.BuildStep{}, false, err
+	}
+	if exists {
+		return domain.BuildStep{}, false, repository.ErrExecutionEvidenceRequired
+	}
+	return applyStepCompletionTx(ctx, tx, buildID, stepIndex, claimToken, update, false)
+}
+
+func applyEvidenceStepCompletionUpdateTx(ctx context.Context, tx *sql.Tx, buildID string, stepIndex int, claimToken *string, update repository.StepUpdate) (domain.BuildStep, bool, error) {
+	return applyStepCompletionTx(ctx, tx, buildID, stepIndex, claimToken, update, true)
+}
+
+func applyStepCompletionTx(ctx context.Context, tx *sql.Tx, buildID string, stepIndex int, claimToken *string, update repository.StepUpdate, authoritativeExitCode bool) (domain.BuildStep, bool, error) {
 	claimTokenExpr := "CASE WHEN $3 IN ('success', 'failed') THEN NULL ELSE claim_token END"
 	claimedAtExpr := "CASE WHEN $3 IN ('success', 'failed') THEN NULL ELSE claimed_at END"
 	leaseExpr := "CASE WHEN $3 IN ('success', 'failed') THEN NULL ELSE lease_expires_at END"
 	claimGuard := ""
+	exitCodeExpr := "COALESCE($7, exit_code)"
+	if authoritativeExitCode {
+		exitCodeExpr = "$7"
+	}
 
 	args := []any{buildID, stepIndex, string(update.Status), update.WorkerID, update.StartedAt, update.FinishedAt, update.ExitCode, update.Stdout, update.Stderr, update.ErrorMessage}
 	if claimToken != nil {
@@ -148,7 +169,7 @@ func applyStepCompletionUpdateTx(ctx context.Context, tx *sql.Tx, buildID string
 			lease_expires_at = %s,
 			started_at = COALESCE($5, started_at),
 			finished_at = COALESCE($6, finished_at),
-			exit_code = COALESCE($7, exit_code),
+			exit_code = %s,
 			stdout = COALESCE($8, stdout),
 			stderr = COALESCE($9, stderr),
 			error_message = CASE
@@ -160,7 +181,7 @@ func applyStepCompletionUpdateTx(ctx context.Context, tx *sql.Tx, buildID string
 		  AND step_index = $2
 		  AND status = 'running'%s
 		RETURNING `+stepColumns+`
-	`, claimTokenExpr, claimedAtExpr, leaseExpr, claimGuard)
+	`, claimTokenExpr, claimedAtExpr, leaseExpr, exitCodeExpr, claimGuard)
 
 	step, err := scanStep(tx.QueryRowContext(ctx, query, args...))
 	if err == nil {

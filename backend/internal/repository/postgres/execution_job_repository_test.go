@@ -173,10 +173,14 @@ func TestExecutionJobRepository_RenewAndComplete(t *testing.T) {
 		t.Fatalf("expected completed outcome, got %q", outcome)
 	}
 
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, lease, "running", "claim-1"))
+	expectLegacyJobEvidenceGuard(mock, "job-1")
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = \$3`).WithArgs("job-1", "claim-1", "success", finished, nil, nil, 0, `[]`).WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
 			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "success", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, nil, nil, 0, `[]`, nil),
 	)
+	mock.ExpectCommit()
 
 	_, outcome, err = repo.CompleteJobSuccess(context.Background(), "job-1", "claim-1", finished, 0, nil)
 	if err != nil {
@@ -317,10 +321,14 @@ func TestExecutionJobRepository_CompleteJobFailurePersistsFailureKind(t *testing
 	finished := now.Add(time.Minute)
 	exitCode := -1
 
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-timeout").WillReturnRows(atomicCompletionJobRows(now, finished, "running", "claim-timeout"))
+	expectLegacyJobEvidenceGuard(mock, "job-timeout")
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = \$3`).
 		WithArgs("job-timeout", "claim-timeout", "failed", finished, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode, `[]`).
 		WillReturnRows(sqlmock.NewRows(executionJobMockColumns).
 			AddRow("job-timeout", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "failed", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, "step timed out", "timeout", -1, `[]`, nil))
+	mock.ExpectCommit()
 	mock.ExpectClose()
 
 	job, outcome, completeErr := repo.CompleteJobFailure(context.Background(), "job-timeout", "claim-timeout", finished, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode, nil)
@@ -458,13 +466,12 @@ func TestExecutionJobRepository_CompleteJobSuccess_CanceledJobIsDuplicateTermina
 	now := time.Now().UTC()
 	finished := now.Add(2 * time.Minute)
 
-	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = \$3`).
-		WithArgs("job-1", "claim-1", "success", finished, nil, nil, 0, `[]`).
-		WillReturnError(sql.ErrNoRows)
-	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1`).WithArgs("job-1").WillReturnRows(
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(
 		sqlmock.NewRows(executionJobMockColumns).
 			AddRow("job-1", "build-1", "step-1", nil, nil, "[]", "test", 0, 1, nil, nil, "canceled", nil, "golang:1.24", ".", `["sh","-c","go test ./..."]`, `{"A":"1"}`, nil, nil, nil, "https://github.com/acme/repo.git", "abc123", nil, nil, nil, 1, nil, `{}`, nil, nil, nil, now, now, finished, "operator canceled", nil, nil, `[]`, nil),
 	)
+	mock.ExpectRollback()
 
 	job, outcome, err := repo.CompleteJobSuccess(context.Background(), "job-1", "claim-1", finished, 0, nil)
 	if err != nil {
@@ -498,6 +505,7 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_CommitsStepAndJobSu
 	mock.ExpectBegin()
 	expectBuildCompletionLock(mock)
 	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", claimToken))
+	expectLegacyJobEvidenceGuard(mock, "job-1")
 	mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "success", &exitCode))
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'success'`).WithArgs("job-1", finishedAt, exitCode, "null").WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "success", ""))
 	mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -540,6 +548,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_CommitsStepAndJobFailur
 	mock.ExpectBegin()
 	expectBuildCompletionLock(mock)
 	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", claimToken))
+	expectLegacyJobEvidenceGuard(mock, "job-1")
 	mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "failed", &exitCode))
 	mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", finishedAt, "step timed out", domain.ExecutionFailureKindTimeout, &exitCode, diagnosticJSON).WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", "", diagnosticJSON))
 	mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\)::int AS total_count").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).AddRow(2, 0, 1, 1, 0))
@@ -569,6 +578,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_RollsBackMutationFailur
 			name: "step mutation failure",
 			configure: func(mock sqlmock.Sqlmock, now time.Time, claimExpiresAt time.Time) {
 				mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
+				expectLegacyJobEvidenceGuard(mock, "job-1")
 				mock.ExpectQuery("UPDATE build_steps").WillReturnError(errors.New("step update failed"))
 			},
 		},
@@ -577,6 +587,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_RollsBackMutationFailur
 			configure: func(mock sqlmock.Sqlmock, now time.Time, claimExpiresAt time.Time) {
 				exitCode := 1
 				mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
+				expectLegacyJobEvidenceGuard(mock, "job-1")
 				mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "failed", &exitCode))
 				mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WillReturnError(errors.New("job update failed"))
 			},
@@ -682,6 +693,7 @@ func TestExecutionJobRepository_CompleteFailedStepAndJob_DuplicateTerminalAndCom
 		mock.ExpectBegin()
 		expectBuildCompletionLock(mock)
 		mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
+		expectLegacyJobEvidenceGuard(mock, "job-1")
 		mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "failed", &exitCode))
 		mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'failed'`).WithArgs("job-1", now.Add(2*time.Minute), "step failed", domain.ExecutionFailureKindExecution, &exitCode, "null").WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "failed", ""))
 		mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\)::int AS total_count").WithArgs("build-1").WillReturnRows(sqlmock.NewRows([]string{"total_count", "success_count", "failed_count", "pending_count", "running_count"}).AddRow(1, 0, 1, 0, 0))
@@ -716,6 +728,7 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_RollsBackMutationFa
 			name: "step mutation failure",
 			configure: func(mock sqlmock.Sqlmock, now time.Time, claimExpiresAt time.Time) {
 				mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
+				expectLegacyJobEvidenceGuard(mock, "job-1")
 				mock.ExpectQuery("UPDATE build_steps").WillReturnError(errors.New("step update failed"))
 			},
 		},
@@ -724,6 +737,7 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_RollsBackMutationFa
 			configure: func(mock sqlmock.Sqlmock, now time.Time, claimExpiresAt time.Time) {
 				exitCode := 0
 				mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
+				expectLegacyJobEvidenceGuard(mock, "job-1")
 				mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "success", &exitCode))
 				mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'success'`).WillReturnError(errors.New("job update failed"))
 			},
@@ -835,6 +849,7 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_DuplicateTerminalAn
 		mock.ExpectBegin()
 		expectBuildCompletionLock(mock)
 		mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
+		expectLegacyJobEvidenceGuard(mock, "job-1")
 		mock.ExpectQuery("UPDATE build_steps").WillReturnRows(atomicCompletionStepRows(now, "success", &exitCode))
 		mock.ExpectQuery(`UPDATE build_jobs\s+SET status = 'success'`).WillReturnRows(atomicCompletionJobRows(now, time.Time{}, "success", ""))
 		mock.ExpectExec("UPDATE builds").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -904,6 +919,7 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_StepConflictDoesNot
 	mock.ExpectBegin()
 	expectBuildCompletionLock(mock)
 	mock.ExpectQuery(`SELECT .* FROM build_jobs WHERE id = \$1 FOR UPDATE`).WithArgs("job-1").WillReturnRows(atomicCompletionJobRows(now, claimExpiresAt, "running", "claim-1"))
+	expectLegacyJobEvidenceGuard(mock, "job-1")
 	mock.ExpectQuery("UPDATE build_steps").WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("SELECT id, build_id, step_index").WithArgs("build-1", 0).WillReturnRows(atomicCompletionStepRows(now, "running", nil))
 	mock.ExpectCommit()
@@ -920,6 +936,14 @@ func TestExecutionJobRepository_CompleteSuccessfulStepAndJob_StepConflictDoesNot
 func expectBuildCompletionLock(mock sqlmock.Sqlmock) {
 	expectBuildStatusLock(mock, "running")
 	mock.ExpectExec(`SELECT id FROM build_jobs .* ORDER BY id FOR UPDATE`).WithArgs("build-1").WillReturnResult(sqlmock.NewResult(0, 0))
+}
+
+func expectLegacyJobEvidenceGuard(mock sqlmock.Sqlmock, jobID string) {
+	mock.ExpectQuery(`SELECT EXISTS.*FROM execution_attempt_evidence`).WithArgs(jobID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+}
+
+func expectLegacyStepEvidenceGuard(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT EXISTS.*JOIN execution_attempt_evidence`).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 }
 
 func expectBuildStatusLock(mock sqlmock.Sqlmock, status string) {

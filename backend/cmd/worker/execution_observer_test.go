@@ -347,10 +347,16 @@ func TestExecutionObserverRetainsOnlyUsableObservationAuthority(t *testing.T) {
 				if err := errors.Join(
 					encoder.Encode(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted, ObservedAt: started}),
 					encoder.Encode(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandSignaled, ObservedAt: started.Add(time.Second), Signal: 15}),
-					encoder.Encode(domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: started.Add(2 * time.Second)}),
-					connection.CloseWrite(),
 				); err != nil {
 					t.Fatal(err)
+				}
+				if scenario.wantAck {
+					if err := errors.Join(
+						encoder.Encode(domain.ExecutionEvidenceFact{Kind: domain.EvidenceWorkspaceQuiesced, ObservedAt: started.Add(2 * time.Second)}),
+						connection.CloseWrite(),
+					); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if scenario.wantAck {

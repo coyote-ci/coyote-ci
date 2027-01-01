@@ -357,8 +357,9 @@ func TestExecutionObserverRetainsOnlyUsableObservationAuthority(t *testing.T) {
 				readObserverMarker(t, connection, executionprotocol.LocalAck)
 			} else {
 				var marker [1]byte
-				if _, err := io.ReadFull(connection, marker[:]); !errors.Is(err, io.EOF) {
-					t.Fatalf("failed authorization received marker %d: %v", marker[0], err)
+				count, readErr := io.ReadFull(connection, marker[:])
+				if count != 0 || (!errors.Is(readErr, io.EOF) && !errors.Is(readErr, syscall.ECONNRESET)) {
+					t.Fatalf("expected connection close without an ACK, read %d bytes (marker %d): %v", count, marker[0], readErr)
 				}
 			}
 			if err := <-result; (err == nil) != scenario.wantAck || len(client.exchanges) != scenario.wantReviews || len(client.launches) != 1 {

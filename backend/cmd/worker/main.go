@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,6 +33,7 @@ import (
 	platformdb "github.com/coyote-ci/coyote-ci/backend/internal/platform/db"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/dbopen"
 	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/executionprotocol"
 	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
 	platformsecret "github.com/coyote-ci/coyote-ci/backend/internal/platform/secret"
 	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
@@ -323,11 +325,18 @@ func resolveExecutionControllerWithImageBuild(cfg config.Config, workerService *
 	if helperErr != nil {
 		return nil, helperErr
 	}
+	evidenceConfig, evidenceReady, evidenceErr := kubernetesEvidenceJobConfig(cfg, helpersEnabled)
+	if evidenceErr != nil {
+		return nil, evidenceErr
+	}
 	client, err := newKubernetesClient(cfg.WorkerKubernetesKubeconfig)
 	if err != nil {
 		return nil, err
 	}
 	controller := kubernetesexec.NewController(client, workerService, logSink, cfg.WorkerKubernetesNamespace)
+	if evidenceReady {
+		controller.WithEvidenceJobs(evidenceConfig, cfg.KubernetesEvidenceAdmission)
+	}
 	controller.WithMaxInFlightJobs(cfg.WorkerKubernetesMaxInFlightJobs)
 	controller.WithTestStepNodeNames(kubernetesTestStepNodes(cfg.WorkerKubernetesTestStepNodes))
 	workerService.SetKubernetesWorkspaceLifecycleEnabled(helpersEnabled)
@@ -362,6 +371,27 @@ func resolveExecutionControllerWithImageBuild(cfg config.Config, workerService *
 		controller.WithImageBuildController(imageController)
 	}
 	return controller, nil
+}
+
+var evidenceImagePin = regexp.MustCompile(`^[^\s@]+@sha256:[a-f0-9]{64}$`)
+
+func kubernetesEvidenceJobConfig(cfg config.Config, helpersEnabled bool) (kubernetesexec.EvidenceJobConfig, bool, error) {
+	var settings kubernetesexec.EvidenceJobConfig
+	if cfg.KubernetesEvidenceOrigin == "" && cfg.KubernetesEvidenceCAConfigMap == "" && !cfg.KubernetesEvidenceAdmission {
+		return settings, false, nil
+	}
+	if !helpersEnabled || cfg.KubernetesEvidenceCAConfigMap == "" || !evidenceImagePin.MatchString(cfg.WorkerKubernetesHelperImage) {
+		return settings, false, errors.New("execution evidence requires workspace helpers, a digest-pinned helper image and an execution CA ConfigMap")
+	}
+	if _, err := executionprotocol.NewClient(cfg.KubernetesEvidenceOrigin, nil); err != nil {
+		return settings, false, err
+	}
+	return kubernetesexec.EvidenceJobConfig{
+		WorkerImage: cfg.WorkerKubernetesHelperImage, HTTPSOrigin: cfg.KubernetesEvidenceOrigin,
+		ServiceAccount: cfg.WorkspaceHelperServiceAccount, CAConfigMap: cfg.KubernetesEvidenceCAConfigMap,
+		CommandTimeoutEnabled: true, WorkspaceEnabled: true,
+		CacheEnabled: cfg.KubernetesCacheHelperEnabled, ArtifactEnabled: cfg.KubernetesArtifactHelperEnabled,
+	}, true, nil
 }
 
 func kubernetesTestStepNodes(value string) []string {

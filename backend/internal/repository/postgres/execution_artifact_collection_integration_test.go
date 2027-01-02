@@ -24,7 +24,7 @@ type artifactCollectionFixture struct {
 
 func newArtifactCollectionFixture(t *testing.T, exitCode int) *artifactCollectionFixture {
 	t.Helper()
-	db, _, _ := authCatalogTestDB(t, "00087")
+	db, _, _ := authCatalogTestDB(t, "00089")
 	fixture := buildCompletionFixtureForDB(t, db, 2)
 	repo := NewExecutionJobRepository(db)
 	claim, workload := evidenceAuthority(fixture)

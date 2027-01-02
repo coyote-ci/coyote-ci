@@ -34,6 +34,12 @@ type Config struct {
 	WorkerKubernetesMaxInFlightJobs        int
 	WorkerKubernetesHelperImage            string
 	WorkerKubernetesInternalAPIURL         string
+	KubernetesEvidenceAdmission            bool
+	KubernetesEvidenceOrigin               string
+	KubernetesEvidenceCAConfigMap          string
+	KubernetesEvidenceListenAddr           string
+	KubernetesEvidenceTLSCertFile          string
+	KubernetesEvidenceTLSKeyFile           string
 	WorkerKubernetesTestStepNodes          string
 	WorkspaceHelperCapabilityEnabled       bool
 	WorkspaceHelperKubeconfig              string
@@ -176,6 +182,12 @@ func Load() Config {
 		WorkerKubernetesMaxInFlightJobs:        getEnvPositiveInt("WORKER_KUBERNETES_MAX_IN_FLIGHT_JOBS", 1),
 		WorkerKubernetesHelperImage:            getEnv("WORKER_KUBERNETES_HELPER_IMAGE", ""),
 		WorkerKubernetesInternalAPIURL:         getEnv("WORKER_KUBERNETES_INTERNAL_API_URL", ""),
+		KubernetesEvidenceAdmission:            getEnvBool("COYOTE_KUBERNETES_EVIDENCE_ADMISSION", false),
+		KubernetesEvidenceOrigin:               getEnv("COYOTE_KUBERNETES_EVIDENCE_ORIGIN", ""),
+		KubernetesEvidenceCAConfigMap:          getEnv("COYOTE_KUBERNETES_EVIDENCE_CA_CONFIG_MAP", ""),
+		KubernetesEvidenceListenAddr:           getEnv("COYOTE_KUBERNETES_EVIDENCE_LISTEN_ADDR", ""),
+		KubernetesEvidenceTLSCertFile:          getEnv("COYOTE_KUBERNETES_EVIDENCE_TLS_CERT_FILE", ""),
+		KubernetesEvidenceTLSKeyFile:           getEnv("COYOTE_KUBERNETES_EVIDENCE_TLS_KEY_FILE", ""),
 		WorkerKubernetesTestStepNodes:          getEnv("WORKER_KUBERNETES_TEST_STEP_NODES", ""),
 		WorkspaceHelperCapabilityEnabled:       getEnvBool("COYOTE_WORKSPACE_HELPER_ENABLED", false),
 		WorkspaceHelperKubeconfig:              getEnv("COYOTE_WORKSPACE_HELPER_KUBECONFIG", ""),

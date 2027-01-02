@@ -56,6 +56,12 @@ type evidenceProgress struct {
 	jobUID         string
 }
 
+func (config EvidenceJobConfig) workloadTrust() domain.ExecutionEvidenceKubernetesTrust {
+	return domain.ExecutionEvidenceKubernetesTrust{
+		WorkerImage: config.WorkerImage, HTTPSOrigin: config.HTTPSOrigin, CAConfigMap: config.CAConfigMap,
+	}
+}
+
 func PrepareEvidenceJob(ctx context.Context, evidence evidencePreparer, namespace string, step workersvc.WorkerRunnableStep, config EvidenceJobConfig) (*batchv1.Job, error) {
 	if evidence == nil || step.ClaimToken == "" || step.Command == "" || config.WorkerImage == "" || config.ServiceAccount == "" {
 		return nil, fmt.Errorf("evidence Job requires a claimed command, trusted worker image, service account and durable repository: %w", repository.ErrExecutionEvidenceInvalid)
@@ -77,6 +83,7 @@ func PrepareEvidenceJob(ctx context.Context, evidence evidencePreparer, namespac
 		ProtocolVersion: 1, Backend: domain.EvidenceBackendKubernetes,
 		LauncherArgsDigest: evidenceWorkloadDigest(job.Spec.Template.Spec.Containers[0].Args, job.Spec.Template.Annotations[evidenceCachePlanAnnotation]),
 		Operations:         make(map[domain.ExecutionEvidenceOperation]domain.ExecutionEvidencePolicy),
+		KubernetesTrust:    config.workloadTrust(),
 	}
 	if config.CommandTimeoutEnabled && step.TimeoutSeconds > 0 {
 		descriptor.Operations[domain.EvidenceTimeoutPrepare] = domain.EvidenceRequired
@@ -242,6 +249,7 @@ func (c *Controller) createEvidenceJob(ctx context.Context, service evidenceExec
 		return repository.ErrExecutionLaunchStaleClaim
 	}
 	if state.Evidence.ExecutionJobID != step.JobID || !supportedEvidenceDescriptor(state.Evidence.Descriptor) ||
+		state.Evidence.Descriptor.KubernetesTrust != config.workloadTrust() ||
 		state.Evidence.Descriptor.LauncherArgsDigest != evidenceWorkloadDigest(job.Spec.Template.Spec.Containers[0].Args, job.Spec.Template.Annotations[evidenceCachePlanAnnotation]) ||
 		state.Evidence.Launch != nil || state.Binding != (repository.WorkloadBinding{}) {
 		return repository.ErrExecutionEvidenceConflict
@@ -520,7 +528,7 @@ func renderEvidenceJob(namespace string, step workersvc.WorkerRunnableStep, conf
 }
 
 func evidenceCachePrepareSpec(jobID string, config EvidenceJobConfig, cachePlan string) (corev1.Container, corev1.Volume) {
-	container := corev1.Container{Name: "execution-cache-restore", Image: config.WorkerImage, ImagePullPolicy: corev1.PullAlways, Resources: helperContainerResources(),
+	container := corev1.Container{Name: "execution-cache-restore", Image: config.WorkerImage, ImagePullPolicy: corev1.PullIfNotPresent, Resources: helperContainerResources(),
 		Command:      []string{"/app/worker", "execution-evidence", "prepare-cache"},
 		Env:          append(evidenceHelperEnvironment(jobID, config), corev1.EnvVar{Name: "COYOTE_EXECUTION_CACHE_PLAN", Value: cachePlan}),
 		VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: "/workspace", ReadOnly: true}, {Name: "cache", MountPath: cacheHelperRoot}, {Name: "cache-helper-state", MountPath: cacheHelperStateRoot}},
@@ -537,7 +545,7 @@ func addEvidenceCacheSave(observer *corev1.Container, cachePlan string) corev1.V
 }
 
 func evidenceWorkspacePrepareSpec(jobID string, config EvidenceJobConfig) (corev1.Container, corev1.Volume) {
-	container := corev1.Container{Name: "execution-workspace-prepare", Image: config.WorkerImage, ImagePullPolicy: corev1.PullAlways, Resources: helperContainerResources(),
+	container := corev1.Container{Name: "execution-workspace-prepare", Image: config.WorkerImage, ImagePullPolicy: corev1.PullIfNotPresent, Resources: helperContainerResources(),
 		Command: []string{"/app/worker", "execution-evidence", "prepare-workspace"}, Env: evidenceHelperEnvironment(jobID, config),
 		VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: "/workspace"}, {Name: "execution-preparation", MountPath: "/coyote-execution-preparation"}},
 	}
@@ -548,7 +556,7 @@ func evidenceWorkspacePrepareSpec(jobID string, config EvidenceJobConfig) (corev
 
 func evidenceInstallerSpec(jobID string, config EvidenceJobConfig, timed bool) (corev1.Container, []corev1.Volume) {
 	installer := corev1.Container{
-		Name: evidenceInstallerName, Image: config.WorkerImage, ImagePullPolicy: corev1.PullAlways, Resources: evidenceCompanionResources(),
+		Name: evidenceInstallerName, Image: config.WorkerImage, ImagePullPolicy: corev1.PullIfNotPresent, Resources: evidenceCompanionResources(),
 		Command: []string{"/app/worker", "execution-evidence", "install"}, VolumeMounts: []corev1.VolumeMount{{Name: "execution-tools", MountPath: "/coyote-execution"}},
 	}
 	if !timed {
@@ -563,7 +571,7 @@ func evidenceInstallerSpec(jobID string, config EvidenceJobConfig, timed bool) (
 
 func evidenceObserverSpec(jobID string, config EvidenceJobConfig) (corev1.Container, []corev1.Volume) {
 	observer := corev1.Container{
-		Name: evidenceObserverName, Image: config.WorkerImage, ImagePullPolicy: corev1.PullAlways, Resources: evidenceCompanionResources(),
+		Name: evidenceObserverName, Image: config.WorkerImage, ImagePullPolicy: corev1.PullIfNotPresent, Resources: evidenceCompanionResources(),
 		Command:      []string{"/app/worker", "execution-evidence", "observe"},
 		Env:          evidenceHelperEnvironment(jobID, config),
 		VolumeMounts: []corev1.VolumeMount{{Name: "execution-control", MountPath: "/coyote-execution-control"}},

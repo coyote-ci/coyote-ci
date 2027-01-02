@@ -37,6 +37,37 @@ import (
 
 type kubernetesfakeClient struct{}
 
+func TestKubernetesEvidenceJobConfig(t *testing.T) {
+	valid := config.Config{
+		WorkerKubernetesHelperImage:   "example.test/worker@sha256:" + strings.Repeat("a", 64),
+		WorkspaceHelperServiceAccount: "helper", KubernetesEvidenceOrigin: "https://evidence.internal:8443",
+		KubernetesEvidenceCAConfigMap: "evidence-ca", KubernetesCacheHelperEnabled: true, KubernetesArtifactHelperEnabled: true,
+	}
+	for _, test := range []struct {
+		name                    string
+		settings                config.Config
+		helpers, ready, invalid bool
+	}{
+		{name: "unconfigured"},
+		{name: "recovery without admission", settings: valid, helpers: true, ready: true},
+		{name: "missing settings", settings: config.Config{KubernetesEvidenceAdmission: true}, invalid: true},
+		{name: "no workspace lifecycle", settings: valid, invalid: true},
+		{name: "mutable image", settings: config.Config{KubernetesEvidenceCAConfigMap: "ca", WorkerKubernetesHelperImage: "worker:latest"}, helpers: true, invalid: true},
+		{name: "insecure origin", settings: config.Config{KubernetesEvidenceCAConfigMap: "ca", WorkerKubernetesHelperImage: valid.WorkerKubernetesHelperImage, KubernetesEvidenceOrigin: "http://localhost"}, helpers: true, invalid: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			settings, ready, err := kubernetesEvidenceJobConfig(test.settings, test.helpers)
+			if ready != test.ready || (err != nil) != test.invalid {
+				t.Fatalf("ready=%t error=%v", ready, err)
+			}
+			if ready && (!settings.WorkspaceEnabled || !settings.CommandTimeoutEnabled || !settings.ArtifactEnabled || !settings.CacheEnabled ||
+				settings.WorkerImage != valid.WorkerKubernetesHelperImage || settings.HTTPSOrigin != valid.KubernetesEvidenceOrigin || settings.ServiceAccount != valid.WorkspaceHelperServiceAccount || settings.CAConfigMap != valid.KubernetesEvidenceCAConfigMap) {
+				t.Fatalf("incorrect recovery configuration: %+v", settings)
+			}
+		})
+	}
+}
+
 func TestDatabaseConfigError(t *testing.T) {
 	if got, want := databaseConfigError(errors.New("mounted URL is empty")), "failed to resolve database configuration: mounted URL is empty"; got != want {
 		t.Fatalf("database configuration error=%q, want %q", got, want)

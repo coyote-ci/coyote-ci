@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +18,9 @@ import (
 	"github.com/coyote-ci/coyote-ci/backend/internal/auth"
 	"github.com/coyote-ci/coyote-ci/backend/internal/authorization"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
+	"github.com/coyote-ci/coyote-ci/backend/internal/http/handler"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/config"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/executionprotocol"
 	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	memoryrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/memory"
 	postgresrepo "github.com/coyote-ci/coyote-ci/backend/internal/repository/postgres"
@@ -22,6 +29,73 @@ import (
 
 type stubProjectRepository struct {
 	project domain.Project
+}
+
+func TestPrivateExecutionEvidenceListener(t *testing.T) {
+	if authority, err := newExecutionEvidenceAuthority(config.Config{}, nil, nil); err != nil || authority != nil {
+		t.Fatalf("unconfigured authority=%v error=%v", authority, err)
+	}
+	cfg := config.Config{KubernetesEvidenceListenAddr: "127.0.0.1:0"}
+	if _, err := newExecutionEvidenceAuthority(cfg, nil, nil); err == nil {
+		t.Fatal("expected invalid partial configuration to fail")
+	}
+	if server, listener, err := newExecutionEvidenceListener(cfg, nil); err != nil || server != nil || listener != nil {
+		t.Fatalf("unconfigured listener: %v %v %v", server, listener, err)
+	}
+	evidence := &handler.ExecutionEvidenceHandler{}
+	if _, _, err := newExecutionEvidenceListener(cfg, evidence); err == nil {
+		t.Fatal("expected missing TLS credentials to fail")
+	}
+	template := httptest.NewTLSServer(http.NotFoundHandler())
+	defer template.Close()
+	key, err := x509.MarshalPKCS8PrivateKey(template.TLS.Certificates[0].PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cfg.KubernetesEvidenceTLSCertFile = filepath.Join(dir, "tls.crt")
+	cfg.KubernetesEvidenceTLSKeyFile = filepath.Join(dir, "tls.key")
+	for path, block := range map[string]*pem.Block{
+		cfg.KubernetesEvidenceTLSCertFile: {Type: "CERTIFICATE", Bytes: template.Certificate().Raw},
+		cfg.KubernetesEvidenceTLSKeyFile:  {Type: "PRIVATE KEY", Bytes: key},
+	} {
+		if writeErr := os.WriteFile(path, pem.EncodeToMemory(block), 0600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	invalid := cfg
+	invalid.KubernetesEvidenceListenAddr = "invalid"
+	if _, _, bindErr := newExecutionEvidenceListener(invalid, evidence); bindErr == nil {
+		t.Fatal("expected invalid address to fail")
+	}
+	server, listener, err := newExecutionEvidenceListener(cfg, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveExecutionEvidence(ctx, server, listener)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	for _, test := range []struct {
+		path string
+		want int
+	}{
+		{path: "/readyz", want: http.StatusNoContent},
+		{path: "/api/info", want: http.StatusNotFound},
+		{path: executionprotocol.ExchangePath, want: http.StatusNotFound},
+	} {
+		response, requestErr := template.Client().Get("https://" + listener.Addr().String() + test.path)
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != test.want {
+			t.Errorf("%s status=%d want=%d", test.path, response.StatusCode, test.want)
+		}
+	}
 }
 
 func TestNotificationRecoveryEmailSender(t *testing.T) {
@@ -221,6 +295,44 @@ func TestConfigureWorkspaceHelperServices(t *testing.T) {
 	artifactResolver := artifact.NewStoreResolver(domain.StorageProviderFilesystem, map[domain.StorageProvider]artifact.Store{domain.StorageProviderFilesystem: artifact.NewFilesystemStore(t.TempDir())})
 	if configureErr := configureWorkspaceHelperServices(artifactConfig, workspaceHelperHandler, executionJobs, memoryrepo.NewBuildRepository(), revisions, nil, artifactRepositoryStub{}, artifactResolver); configureErr != nil {
 		t.Fatalf("configure artifact helper services: %v", configureErr)
+	}
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	if writeErr := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: local, cluster: {server: https://127.0.0.1:1}}]
+contexts: [{name: local, context: {cluster: local, user: local}}]
+current-context: local
+users: [{name: local, user: {token: test}}]
+`), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	settings := cacheConfig
+	settings.WorkspaceHelperCapabilityEnabled = true
+	settings.WorkspaceHelperCapabilitySecret = strings.Repeat("a", 32)
+	settings.WorkspaceHelperServiceAccount = "helper"
+	settings.WorkspaceHelperKubeconfig = kubeconfig
+	settings.WorkerKubernetesNamespace = "execution"
+	settings.KubernetesEvidenceListenAddr = ":8443"
+	settings.KubernetesEvidenceTLSCertFile = "cert"
+	settings.KubernetesEvidenceTLSKeyFile = "key"
+	settings.KubernetesArtifactHelperEnabled = true
+	settings.WorkspaceHelperMaxUploadSizeMB = 3
+	settings.WorkspaceHelperCacheMaxUploadSizeMB = 7
+	jobs := postgresrepo.NewExecutionJobRepository(nil)
+	builds := memoryrepo.NewBuildRepository()
+	authority, authorityErr := newExecutionEvidenceAuthority(settings, jobs, builds)
+	if authorityErr != nil {
+		t.Fatal(authorityErr)
+	}
+	evidence := &handler.ExecutionEvidenceHandler{Authority: authority}
+	if configureErr := configureWorkspaceHelperServices(settings, workspaceHelperHandler, jobs, builds, postgresrepo.NewWorkspaceRevisionRepository(nil), nil, artifactRepositoryStub{}, artifactResolver, postgresrepo.NewCacheEntryRepository(nil), evidence, authority); configureErr != nil {
+		t.Fatal(configureErr)
+	}
+	if evidence.Workspace == nil || evidence.Cache == nil || evidence.Artifacts == nil {
+		t.Fatal("missing evidence publication adapter")
+	}
+	if evidence.ArtifactMaxUploadBytes != 3*1024*1024 || evidence.CacheMaxUploadBytes != 7*1024*1024 {
+		t.Fatalf("unexpected evidence upload caps: artifact=%d cache=%d", evidence.ArtifactMaxUploadBytes, evidence.CacheMaxUploadBytes)
 	}
 }
 

@@ -55,8 +55,7 @@ func (r *ExecutionJobRepository) FinalizeExecutionEvidence(ctx context.Context, 
 	}
 
 	var prior executionReconciliationDeadline
-	const selectReconciliationEvidence = `SELECT execution_job_id, protocol_version, backend, operation_policy, launcher_args_digest,
-		runtime_instance_id, launch_request_id, launch_authorized_at, facts,
+	const selectReconciliationEvidence = `SELECT ` + executionEvidenceColumns + `,
 		reconciliation_phase, reconciliation_deadline, reconciliation_interruption_deadline
 		FROM execution_attempt_evidence WHERE execution_job_id=$1 FOR UPDATE`
 	evidence, err := scanExecutionEvidenceWithDeadline(tx.QueryRowContext(ctx, selectReconciliationEvidence, job.ID), &prior)

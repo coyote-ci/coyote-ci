@@ -40,6 +40,13 @@ type ExecutionEvidenceDescriptor struct {
 	Backend            ExecutionEvidenceBackend
 	Operations         map[ExecutionEvidenceOperation]ExecutionEvidencePolicy
 	LauncherArgsDigest string
+	KubernetesTrust    ExecutionEvidenceKubernetesTrust
+}
+
+type ExecutionEvidenceKubernetesTrust struct {
+	WorkerImage string `json:"worker_image,omitempty"`
+	HTTPSOrigin string `json:"https_origin,omitempty"`
+	CAConfigMap string `json:"ca_config_map,omitempty"`
 }
 
 var executionLauncherArgsDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)

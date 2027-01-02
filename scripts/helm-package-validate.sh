@@ -55,7 +55,13 @@ validate_archive_contents() {
 }
 
 normalize_manifest() {
-  sed -E '/^# Source: /d'
+  awk '
+    /^---$/ { evidence = 0 }
+    /^# Source: / { next }
+    /^  name: coyote-execution-evidence-(tls|ca)$/ { evidence = 1 }
+    evidence && /^  (tls\.crt|tls\.key|ca\.crt): / { sub(/: .*/, ": <generated>") }
+    { print }
+  '
 }
 
 render_and_compare() {

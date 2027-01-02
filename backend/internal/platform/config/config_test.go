@@ -8,6 +8,24 @@ import (
 	"time"
 )
 
+func TestLoadKubernetesEvidenceSettings(t *testing.T) {
+	t.Setenv("COYOTE_KUBERNETES_EVIDENCE_ADMISSION", "")
+	if Load().KubernetesEvidenceAdmission {
+		t.Fatal("evidence admission must be disabled by default")
+	}
+	t.Setenv("COYOTE_KUBERNETES_EVIDENCE_ADMISSION", "true")
+	t.Setenv("COYOTE_KUBERNETES_EVIDENCE_ORIGIN", "https://private.example.test")
+	t.Setenv("COYOTE_KUBERNETES_EVIDENCE_CA_CONFIG_MAP", "test-ca")
+	t.Setenv("COYOTE_KUBERNETES_EVIDENCE_LISTEN_ADDR", ":8443")
+	t.Setenv("COYOTE_KUBERNETES_EVIDENCE_TLS_CERT_FILE", "/tls/cert")
+	t.Setenv("COYOTE_KUBERNETES_EVIDENCE_TLS_KEY_FILE", "/tls/key")
+	got := Load()
+	if !got.KubernetesEvidenceAdmission || got.KubernetesEvidenceOrigin != "https://private.example.test" || got.KubernetesEvidenceCAConfigMap != "test-ca" ||
+		got.KubernetesEvidenceListenAddr != ":8443" || got.KubernetesEvidenceTLSCertFile != "/tls/cert" || got.KubernetesEvidenceTLSKeyFile != "/tls/key" {
+		t.Fatal("evidence settings were not loaded")
+	}
+}
+
 func TestLoadServiceAccountCredentials(t *testing.T) {
 	const enabled = "COYOTE_SERVICE_ACCOUNT_CREDENTIALS_ENABLED"
 	const defaultLifetime = "COYOTE_SERVICE_ACCOUNT_CREDENTIAL_DEFAULT_LIFETIME"

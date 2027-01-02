@@ -101,6 +101,7 @@ type Controller struct {
 	workspacePublicationEnabled bool
 	workspaceHelper             WorkspaceHelperConfig
 	evidenceJobs                *EvidenceJobConfig
+	evidenceAdmission           bool
 	evidenceActive              map[string]*evidenceProgress
 	pendingEvidenceCleanup      map[string]string
 	testStepNodeNames           []string
@@ -124,8 +125,9 @@ func NewController(client Client, service executionService, logSink logs.LogSink
 	return &Controller{client: client, service: service, logSink: logSink, namespace: defaultNamespace(namespace), maxInFlightJobs: 1, active: map[string]*workersvc.WorkerRunnableStep{}, activeImageBuilds: map[string]*workersvc.WorkerRunnableStep{}, evidenceActive: map[string]*evidenceProgress{}, terminalLogsPersisted: map[string]bool{}, evidenceUnavailableSince: map[string]time.Time{}, observedWorkloads: map[string]workloadObservation{}, now: func() time.Time { return time.Now().UTC() }}
 }
 
-func (c *Controller) WithEvidenceJobs(config EvidenceJobConfig) *Controller {
+func (c *Controller) WithEvidenceJobs(config EvidenceJobConfig, admit bool) *Controller {
 	c.evidenceJobs = &config
+	c.evidenceAdmission = admit
 	return c
 }
 
@@ -187,7 +189,7 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 	claim := c.service.ClaimRunnableStep
 	if evidenceClaimer, ok := c.service.(interface {
 		ClaimKubernetesRunnableStep(context.Context) (workersvc.WorkerRunnableStep, bool, error)
-	}); ok {
+	}); ok && c.evidenceJobs != nil {
 		claim = evidenceClaimer.ClaimKubernetesRunnableStep
 	}
 	for c.inFlightCount() < c.maxInFlightJobs {
@@ -208,7 +210,7 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 }
 
 func (c *Controller) reconcileClaimed(ctx context.Context, step workersvc.WorkerRunnableStep) error {
-	freshEvidence := !step.EvidenceBacked && step.FreshClaim && c.evidenceJobs != nil && step.ExecutionKind != domain.ExecutionKindImageBuild
+	freshEvidence := !step.EvidenceBacked && step.FreshClaim && c.evidenceAdmission && step.ExecutionKind != domain.ExecutionKindImageBuild
 	if step.EvidenceBacked || freshEvidence {
 		step.EvidenceBacked = true
 		c.active[step.JobID] = &step

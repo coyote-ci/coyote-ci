@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -415,6 +416,87 @@ func TestExecutionEvidenceDetachedTransferHTTPS(t *testing.T) {
 	ExecutionEvidenceHandler{Authority: evidenceHTTPAuthority{}, Cache: evidenceCacheHTTP{}}.ServeHTTP(response, malformed)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("malformed transfer returned %d", response.Code)
+	}
+}
+
+type evidenceUploadRecorder struct {
+	evidenceArtifactHTTP
+	evidenceCacheHTTP
+	calls        atomic.Int32
+	publications atomic.Int32
+}
+
+func (recorder *evidenceUploadRecorder) consume(size int64, source io.Reader) error {
+	recorder.calls.Add(1)
+	read, err := io.Copy(io.Discard, io.LimitReader(source, size+1))
+	if err != nil {
+		return err
+	}
+	if read != size {
+		return repository.ErrExecutionEvidenceInvalid
+	}
+	recorder.publications.Add(1)
+	return nil
+}
+
+func (recorder *evidenceUploadRecorder) Upload(_ context.Context, _ string, upload domain.ExecutionArtifactUpload, source io.Reader) (domain.ExecutionArtifactAck, error) {
+	return domain.ExecutionArtifactAck{}, recorder.consume(upload.Size, source)
+}
+
+func (recorder *evidenceUploadRecorder) Publish(_ context.Context, _ string, _ repository.ExecutionCachePublication, size int64, source io.Reader) (domain.ExecutionEvidenceFact, error) {
+	return domain.ExecutionEvidenceFact{}, recorder.consume(size, source)
+}
+
+func TestExecutionEvidenceHTTPSUploadLimits(t *testing.T) {
+	for _, endpoint := range []struct {
+		name, path, header string
+		metadata           func(int64) any
+	}{
+		{"artifact", executionprotocol.ArtifactUploadPath, executionprotocol.ArtifactUploadHeader, func(size int64) any { return domain.ExecutionArtifactUpload{Size: size} }},
+		{"cache", executionprotocol.CacheSavePath, executionprotocol.CacheRequestHeader, func(size int64) any { return executionprotocol.CacheRequest{Size: size} }},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			for _, test := range []struct {
+				name, body          string
+				declared            int64
+				chunked             bool
+				status              int
+				calls, publications int32
+			}{
+				{"known length over limit", "abcde", 4, false, http.StatusRequestEntityTooLarge, 0, 0},
+				{"streamed declaration over limit", "abcde", 5, true, http.StatusRequestEntityTooLarge, 0, 0},
+				{"streamed body over limit", "abcde", 4, true, http.StatusRequestEntityTooLarge, 1, 0},
+				{"streamed body at limit", "abcd", 4, true, http.StatusOK, 1, 1},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					recorder := &evidenceUploadRecorder{}
+					server := httptest.NewTLSServer(ExecutionEvidenceHandler{Authority: evidenceHTTPAuthority{}, Artifacts: recorder, Cache: recorder, ArtifactMaxUploadBytes: 4, CacheMaxUploadBytes: 4})
+					defer server.Close()
+					var body io.Reader = strings.NewReader(test.body)
+					if test.chunked {
+						body = io.NopCloser(body)
+					}
+					request, err := http.NewRequest(http.MethodPost, server.URL+endpoint.path, body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					metadata, marshalErr := json.Marshal(endpoint.metadata(test.declared))
+					if marshalErr != nil {
+						t.Fatal(marshalErr)
+					}
+					request.Header.Set(endpoint.header, string(metadata))
+					request.Header.Set("Authorization", "Bearer capability")
+					response, err := server.Client().Do(request)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = response.Body.Close() }()
+					if response.StatusCode != test.status || recorder.calls.Load() != test.calls || recorder.publications.Load() != test.publications {
+						t.Fatalf("status=%d calls=%d publications=%d; want %d, %d, %d", response.StatusCode, recorder.calls.Load(), recorder.publications.Load(), test.status, test.calls, test.publications)
+					}
+				})
+			}
+		})
 	}
 }
 

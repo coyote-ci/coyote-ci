@@ -486,7 +486,7 @@ def unified(root, overrides = {}, failure: nil, upgrade: false)
   documents = YAML.load_stream(output).compact
   keys = documents.map { |doc| [doc["kind"], doc.dig("metadata", "namespace"), doc.dig("metadata", "name")] }
   abort "duplicate resource identities" unless keys.uniq == keys
-  abort "chart must not own namespaces or native Secrets" if documents.any? { |doc| %w[Namespace Secret].include?(doc["kind"]) }
+  abort "chart must not own namespaces or operator Secrets" if documents.any? { |doc| doc["kind"] == "Namespace" || (doc["kind"] == "Secret" && doc.dig("metadata", "name") != "coyote-execution-evidence-tls") }
   documents
 end
 def find_resource(documents, kind, name, namespace = "portable-execution")
@@ -516,6 +516,13 @@ abort "worker must mount only its database" unless pod.fetch("volumes").length =
 env = pod.fetch("containers").first.fetch("env").to_h { |entry| [entry["name"], entry["value"]] }
 abort "incorrect runtime namespace/helper" unless env["WORKER_KUBERNETES_NAMESPACE"] == "portable-execution" && env["COYOTE_WORKSPACE_HELPER_SERVICE_ACCOUNT"] == "coyote-workspace-helper"
 abort "helper must use the release worker image" unless env["WORKER_KUBERNETES_HELPER_IMAGE"] == pod.fetch("containers").first.fetch("image")
+abort "new evidence admission must be dormant" unless env["COYOTE_KUBERNETES_EVIDENCE_ADMISSION"] == "false"
+abort "incorrect private evidence origin" unless env["COYOTE_KUBERNETES_EVIDENCE_ORIGIN"] == "https://coyote-execution-evidence.portable-control.svc:8443"
+evidence_ca = find_resource(documents, "ConfigMap", env.fetch("COYOTE_KUBERNETES_EVIDENCE_CA_CONFIG_MAP"))
+evidence_tls = find_resource(documents, "Secret", "coyote-execution-evidence-tls", "portable-control")
+abort "worker CA is not the private listener CA" unless evidence_ca.dig("metadata", "namespace") == "portable-execution" && evidence_ca.dig("data", "ca.crt") == evidence_tls.dig("data", "ca.crt").unpack1("m")
+evidence_service = find_resource(documents, "Service", "coyote-execution-evidence", "portable-control")
+abort "evidence service must remain private" unless evidence_service.dig("spec", "type") == "ClusterIP" && evidence_service.dig("spec", "ports", 0, "targetPort") == "evidence-https"
 abort "incorrect internal API URL" unless find_resource(documents, "ConfigMap", "coyote-worker").dig("data", "WORKER_KUBERNETES_INTERNAL_API_URL") == "http://coyote-server.portable-control.svc.cluster.local:8080"
 abort "helper must not have cloud identity" if find_resource(documents, "ServiceAccount", "coyote-workspace-helper").fetch("metadata").key?("annotations")
 worker_rules = find_resource(documents, "Role", "coyote-kubernetes-worker").fetch("rules")
@@ -523,9 +530,10 @@ abort "worker RBAC changed" unless worker_rules == [
   {"apiGroups" => ["batch"], "resources" => ["jobs"], "verbs" => %w[get list watch create delete]},
   {"apiGroups" => [""], "resources" => ["pods"], "verbs" => %w[get list watch]},
   {"apiGroups" => [""], "resources" => ["pods/log"], "verbs" => ["get"]}]
-%w[coyote-workspace-helper coyote-server-workspace-verifier].each do |name|
-  abort "excessive helper/verifier RBAC" unless find_resource(documents, "Role", name).fetch("rules") == [{"apiGroups" => [""], "resources" => ["pods"], "verbs" => ["get"]}]
-end
+pod_read = {"apiGroups" => [""], "resources" => ["pods"], "verbs" => ["get"]}
+job_read = {"apiGroups" => ["batch"], "resources" => ["jobs"], "verbs" => ["get"]}
+abort "excessive helper RBAC" unless find_resource(documents, "Role", "coyote-workspace-helper").fetch("rules") == [pod_read]
+abort "incorrect verifier RBAC" unless find_resource(documents, "Role", "coyote-server-workspace-verifier").fetch("rules") == [pod_read, job_read]
 verifier = find_resource(documents, "RoleBinding", "coyote-server-workspace-verifier")
 abort "verifier subject incorrect" unless verifier["subjects"] == [{"kind" => "ServiceAccount", "name" => "coyote-server", "namespace" => "portable-control"}]
 documents.select { |doc| %w[RoleBinding ClusterRoleBinding].include?(doc["kind"]) }.each do |binding|
@@ -536,7 +544,14 @@ documents.select { |doc| %w[RoleBinding ClusterRoleBinding].include?(doc["kind"]
 end
 disabled = unified(root, {"worker" => {"enabled" => false, "secrets" => {"existingSecrets" => {"databaseUrl" => {"name" => "", "key" => ""}}}}, "images" => {"worker" => ""}})
 abort "disabled worker resources rendered" if disabled.any? { |doc| doc.dig("metadata", "namespace") == "portable-execution" }
-abort "disabled worker altered control-plane resources" unless disabled == documents.reject { |doc| doc.dig("metadata", "namespace") == "portable-execution" }
+control_with_worker = Marshal.load(Marshal.dump(documents)).reject { |doc| doc.dig("metadata", "namespace") == "portable-execution" || %w[coyote-execution-evidence coyote-execution-evidence-tls].include?(doc.dig("metadata", "name")) }
+find_resource(control_with_worker, "ConfigMap", "coyote-control-plane", "portable-control").fetch("data").delete_if { |key, _| key.start_with?("COYOTE_KUBERNETES_EVIDENCE_") }
+server_pod = find_resource(control_with_worker, "Deployment", "coyote-server", "portable-control").dig("spec", "template", "spec")
+server_container = server_pod.fetch("containers").find { |container| container["name"] == "server" }
+server_container.fetch("ports").reject! { |port| port["name"] == "evidence-https" }
+server_container.fetch("volumeMounts").reject! { |mount| mount["name"] == "evidence-tls" }
+server_pod.fetch("volumes").reject! { |volume| volume["name"] == "evidence-tls" }
+abort "disabled worker altered unrelated control-plane resources" unless disabled == control_with_worker
 scheduling = {"replicas" => 3, "resources" => {"requests" => {"cpu" => "100m"}}, "nodeSelector" => {"pool" => "workers"}, "affinity" => {"podAntiAffinity" => {"preferredDuringSchedulingIgnoredDuringExecution" => []}}, "tolerations" => [{"key" => "ci", "operator" => "Exists", "effect" => "NoSchedule"}], "extraEnvSecrets" => {"GITHUB_STATUS_TOKEN" => {"name" => "github", "key" => "token"}}}
 custom = unified(root, {"worker" => scheduling, "serviceAccounts" => {"worker" => {"name" => "controller", "annotations" => {"example.org/identity" => "worker"}}, "workspaceHelperName" => "helper"}})
 custom_worker = find_resource(custom, "Deployment", "coyote-kubernetes-worker")

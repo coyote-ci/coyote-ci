@@ -28,6 +28,14 @@ The neutral [unified](examples/generic-values.yaml) and [control-plane-only](exa
 
 `worker.enabled` defaults to false. Configure controller replicas, resources, `maxInFlightJobs`, node selector, affinity and tolerations separately from build Pods. `worker.replicasManagedExternally` defaults to false. The controller and helper have separate service accounts; `serviceAccounts.worker` supports identity annotations, and `serviceAccounts.workspaceHelperName` must match across server and worker. The helper uses `images.worker` and a projected token that build containers do not receive. Separate namespaces limit RBAC scope but do not by themselves provide network isolation. Server verification uses Pod get in the execution namespace and cluster-scoped TokenReview create. `worker.internalAPIURL` overrides the derived service URL when needed.
 
+### Kubernetes execution evidence
+
+When workers are installed, the chart also installs a private evidence Service, generates its TLS Secret in the control namespace, and distributes only its CA to the execution namespace. The chart reuses that Secret across ordinary Helm upgrades. Do not replace it, rename the endpoint, or change the helper identity or capability signing Secret while evidence-backed attempts are draining. The existing `worker.internalAPIURL` setting still controls legacy transport only.
+
+`worker.evidenceAdmission` defaults to `false`. First install or upgrade with admission off. Verify that **all** servers and workers eligible for the queue run a compatible release, have rolled out, and have the private evidence transport ready before setting it to `true` in the site's normal values. Keep that value through subsequent version-only compatible upgrades. Do not mix evidence-capable workers with older workers that do not enforce the evidence claim predicate.
+
+For rollback, set `worker.evidenceAdmission: false` and keep the evidence-capable server and workers, storage, and TLS identity available while unfinished attempts drain. Do not turn off `worker.enabled`, uninstall, rotate trust, or roll back to an incompatible binary while those attempts exist. See [execution evidence](../../backend/docs/kubernetes-execution.md#durable-execution-evidence) for the persisted and runtime boundaries.
+
 ### PostgreSQL and Secrets
 
 The server, worker, MCP and migrator accept `DATABASE_URL_FILE`. With native Secrets, configure control-plane references under `secrets.existingSecrets` and a namespace-local `worker.secrets.existingSecrets.databaseUrl` for workers. GKE CSI and native Secret references must not be mixed for the same credential. The optional [Cloud SQL configuration](../docs/gcp-cloud-sql-postgres.md) covers both runtime and migration database access. Use verified TLS and a trusted CA for external PostgreSQL when the connection is not protected by a local proxy.

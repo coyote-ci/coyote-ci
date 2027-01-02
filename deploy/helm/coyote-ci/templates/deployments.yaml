@@ -62,12 +62,19 @@ spec:
               valueFrom:
                 secretKeyRef: {{- toYaml $reference | nindent 18 }}
             {{- end }}
-          ports: [{name: http, containerPort: 8080}]
+          ports:
+            - {name: http, containerPort: 8080}
+            {{- if .Values.worker.enabled }}
+            - {name: evidence-https, containerPort: 8443}
+            {{- end }}
           startupProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 5, failureThreshold: 24}
           livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 15, failureThreshold: 3}
           readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 5, failureThreshold: 3}
           resources: {{- toYaml .Values.server.resources | nindent 12 }}
           volumeMounts:
+            {{- if .Values.worker.enabled }}
+            - {name: evidence-tls, mountPath: /var/run/coyote-evidence-tls, readOnly: true}
+            {{- end }}
             - {name: control-plane-secrets, mountPath: /var/run/secrets/coyote, readOnly: true}
             {{- if or $recovery.name $keyring.name }}
             - {name: application-auth-files, mountPath: /var/run/secrets/coyote-auth, readOnly: true}
@@ -89,6 +96,10 @@ spec:
           resources: {{- toYaml .Values.cloudSql.proxy.resources | nindent 12 }}
         {{- end }}
       volumes:
+        {{- if .Values.worker.enabled }}
+        - name: evidence-tls
+          secret: {secretName: coyote-execution-evidence-tls}
+        {{- end }}
         {{- include "coyote-ci.secretVolume" (dict "root" . "name" "control-plane-secrets" "providerClass" "coyote-server-secrets" "databaseOnly" false) | nindent 8 }}
         {{- if or $recovery.name $keyring.name }}
         - name: application-auth-files

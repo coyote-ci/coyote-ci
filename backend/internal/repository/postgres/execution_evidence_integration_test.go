@@ -23,6 +23,7 @@ func TestExecutionAttemptEvidenceMigration_Postgres(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	applyNotificationMigrationFile(t, ctx, conn, "00085_add_execution_attempt_evidence.sql")
 	applyNotificationMigrationFile(t, ctx, conn, "00086_bind_execution_launcher_args.sql")
+	applyNotificationMigrationFile(t, ctx, conn, "00089_bind_execution_workload_trust.sql")
 	if after := fixture.snapshot(t); before != after {
 		t.Fatal("migration modified legacy execution state")
 	}
@@ -58,6 +59,10 @@ func TestExecutionAttemptEvidencePrepareAndGrant_Postgres(t *testing.T) {
 	repo := NewExecutionJobRepository(fixture.db)
 	claim, workload := evidenceAuthority(fixture)
 	descriptor := evidenceDescriptor(workload)
+	descriptor.KubernetesTrust = domain.ExecutionEvidenceKubernetesTrust{
+		WorkerImage: "example.test/coyote/worker@sha256:" + strings.Repeat("a", 64),
+		HTTPSOrigin: "https://evidence.example.test", CAConfigMap: "execution-ca",
+	}
 	otherDescriptor := domain.ExecutionEvidenceDescriptor{ProtocolVersion: 1, Backend: domain.EvidenceBackendDocker}
 	request := uuid.NewString()
 	_, grantErr := repo.GrantLaunch(fixture.ctx, claim, workload, request)
@@ -74,6 +79,12 @@ func TestExecutionAttemptEvidencePrepareAndGrant_Postgres(t *testing.T) {
 	changedDescriptor := descriptor
 	changedDescriptor.LauncherArgsDigest = differentArgs
 	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, changedDescriptor), repository.ErrExecutionEvidenceConflict)
+	changedDescriptor = descriptor
+	changedDescriptor.KubernetesTrust.WorkerImage = "example.test/coyote/worker@sha256:" + strings.Repeat("b", 64)
+	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, changedDescriptor), repository.ErrExecutionEvidenceConflict)
+	if stored := readEvidence(t, repo, fixture, claim.JobID); stored.Descriptor.KubernetesTrust != descriptor.KubernetesTrust {
+		t.Fatalf("stored trust = %+v, want %+v", stored.Descriptor.KubernetesTrust, descriptor.KubernetesTrust)
+	}
 	wrong := workload
 	wrong.LauncherArgsDigest = differentArgs
 	_, grantErr = repo.GrantLaunch(fixture.ctx, claim, wrong, request)
@@ -750,7 +761,7 @@ func preparePublicationFixture(t *testing.T, fixture *buildCompletionFixture, jo
 }
 
 func TestExecutionAttemptEvidenceCommitRollback_Postgres(t *testing.T) {
-	db, _, _ := authCatalogTestDB(t, "00086")
+	db, _, _ := authCatalogTestDB(t, "00089")
 	fixture := buildCompletionFixtureForDB(t, db, 1)
 	repo := NewExecutionJobRepository(db)
 	claim, workload := evidenceAuthority(fixture)
@@ -793,7 +804,7 @@ func TestExecutionAttemptEvidenceCommitRollback_Postgres(t *testing.T) {
 }
 
 func TestExecutionAttemptEvidenceTypedTerminalFacts_Postgres(t *testing.T) {
-	db, _, _ := authCatalogTestDB(t, "00086")
+	db, _, _ := authCatalogTestDB(t, "00089")
 	fixture := buildCompletionFixtureForDB(t, db, 1)
 	repo := NewExecutionJobRepository(db)
 	claim, workload := evidenceAuthority(fixture)
@@ -829,7 +840,7 @@ func TestExecutionAttemptEvidenceTypedTerminalFacts_Postgres(t *testing.T) {
 }
 
 func TestExecutionAttemptEvidenceSupervisorFailureWithoutCommandResult_Postgres(t *testing.T) {
-	db, _, _ := authCatalogTestDB(t, "00086")
+	db, _, _ := authCatalogTestDB(t, "00089")
 	fixture := buildCompletionFixtureForDB(t, db, 1)
 	repo := NewExecutionJobRepository(db)
 	claim, workload := evidenceAuthority(fixture)
@@ -869,6 +880,7 @@ func TestExecutionAttemptEvidenceMigrationDoesNotAuthorizeUnboundArgs_Postgres(t
 	defer func() { _ = conn.Close() }()
 	applyNotificationMigrationFile(t, ctx, conn, "00086_bind_execution_launcher_args.sql")
 	repo := NewExecutionJobRepository(db)
+	applyNotificationMigrationFile(t, ctx, conn, "00089_bind_execution_workload_trust.sql")
 	requireEvidenceError(t, repo.PrepareEvidence(fixture.ctx, claim, evidenceDescriptor(workload)), repository.ErrExecutionEvidenceConflict)
 	_, grantErr := repo.GrantLaunch(fixture.ctx, claim, workload, uuid.NewString())
 	requireEvidenceError(t, grantErr, repository.ErrWorkloadDenied)

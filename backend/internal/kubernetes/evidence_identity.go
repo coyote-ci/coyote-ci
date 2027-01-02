@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	cachepkg "github.com/coyote-ci/coyote-ci/backend/internal/cache"
 	"github.com/coyote-ci/coyote-ci/backend/internal/domain"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/executionprotocol"
+	"github.com/coyote-ci/coyote-ci/backend/internal/repository"
 	"github.com/coyote-ci/coyote-ci/backend/internal/service"
 	"github.com/coyote-ci/coyote-ci/backend/internal/workspace"
 	batchv1 "k8s.io/api/batch/v1"
@@ -26,7 +28,9 @@ var evidenceContainerID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}:/
 
 type EvidenceIdentityVerifier struct {
 	Workloads *WorkloadIdentityVerifier
-	Config    EvidenceJobConfig
+	Evidence  interface {
+		ReadEvidence(context.Context, string) (domain.ExecutionAttemptEvidence, error)
+	}
 }
 
 func (v EvidenceIdentityVerifier) VerifyEvidence(ctx context.Context, token, executionJobID, podUID string, role domain.WorkspaceHelperRole, renewObservation bool) (service.VerifiedWorkloadIdentity, service.VerifiedEvidenceRuntime, error) {
@@ -34,7 +38,7 @@ func (v EvidenceIdentityVerifier) VerifyEvidence(ctx context.Context, token, exe
 	if role != domain.WorkspaceHelperRoleEvidenceLaunch && role != domain.WorkspaceHelperRoleEvidenceObserve && role.EvidenceOperation() == "" {
 		return service.VerifiedWorkloadIdentity{}, runtime, ErrWorkloadIdentityUnauthorized
 	}
-	if v.Workloads == nil || v.Config.WorkerImage == "" || v.Config.HTTPSOrigin == "" {
+	if v.Workloads == nil || v.Evidence == nil {
 		return service.VerifiedWorkloadIdentity{}, runtime, service.ErrResourceEvidenceUnavailable
 	}
 	identity, err := v.Workloads.VerifyWorkspaceHelper(ctx, token, executionJobID, podUID, role)
@@ -65,7 +69,7 @@ func (v EvidenceIdentityVerifier) CheckEvidencePostCommand(ctx context.Context, 
 
 func (v EvidenceIdentityVerifier) checkEvidence(ctx context.Context, identity service.VerifiedWorkloadIdentity, starting, running, preparing bool, resources *domain.ExecutionResources) (service.VerifiedEvidenceRuntime, error) {
 	var runtime service.VerifiedEvidenceRuntime
-	if v.Workloads == nil || v.Config.WorkerImage == "" || v.Config.HTTPSOrigin == "" || identity.Namespace != v.Workloads.expectedNamespace {
+	if v.Workloads == nil || v.Evidence == nil || identity.Namespace != v.Workloads.expectedNamespace {
 		return runtime, ErrWorkloadIdentityUnauthorized
 	}
 	client, ok := v.Workloads.client.(interface {
@@ -99,7 +103,32 @@ func (v EvidenceIdentityVerifier) checkEvidence(ctx context.Context, identity se
 	if err = validateEvidenceBuildIsolation(pod); err != nil {
 		return runtime, fmt.Errorf("%w: %w", service.ErrEvidenceIsolation, err)
 	}
-	if err = validateEvidencePodLayout(pod, identity.ExecutionJobID, v.Config); err != nil {
+	attempt, err := v.Evidence.ReadEvidence(ctx, identity.ExecutionJobID)
+	if errors.Is(err, repository.ErrExecutionEvidenceNotFound) {
+		return runtime, ErrWorkloadIdentityUnauthorized
+	}
+	if err != nil {
+		return runtime, fmt.Errorf("%w: read workload trust: %w", service.ErrResourceEvidenceUnavailable, err)
+	}
+	descriptor := attempt.Descriptor
+	trust := descriptor.KubernetesTrust
+	if attempt.ExecutionJobID != identity.ExecutionJobID || !supportedEvidenceDescriptor(descriptor) || trust.WorkerImage == "" || trust.HTTPSOrigin == "" {
+		return runtime, ErrWorkloadIdentityUnauthorized
+	}
+	config := EvidenceJobConfig{
+		WorkerImage: trust.WorkerImage, HTTPSOrigin: trust.HTTPSOrigin, CAConfigMap: trust.CAConfigMap,
+		CommandTimeoutEnabled: descriptor.HasOperation(domain.EvidenceTimeoutPrepare),
+		WorkspaceEnabled:      descriptor.HasOperation(domain.EvidenceWorkspacePrepare),
+		ArtifactEnabled:       descriptor.HasOperation(domain.EvidenceArtifactCollect),
+	}
+	for operation := range descriptor.Operations {
+		base, _ := operation.CacheComponent()
+		if base == domain.EvidenceCacheRestore {
+			config.CacheEnabled = true
+			break
+		}
+	}
+	if err = validateEvidencePodLayout(pod, identity.ExecutionJobID, config); err != nil {
 		return runtime, fmt.Errorf("%w: %w", service.ErrEvidenceIsolation, err)
 	}
 	if err = verifyPodResources(pod, resources); err != nil {

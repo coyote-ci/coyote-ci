@@ -22,10 +22,12 @@ type executionEvidenceAuthority interface {
 }
 
 type ExecutionEvidenceHandler struct {
-	Authority executionEvidenceAuthority
-	Workspace executionWorkspaceAuthority
-	Cache     executionCacheAuthority
-	Artifacts executionArtifactAuthority
+	Authority              executionEvidenceAuthority
+	Workspace              executionWorkspaceAuthority
+	Cache                  executionCacheAuthority
+	Artifacts              executionArtifactAuthority
+	ArtifactMaxUploadBytes int64
+	CacheMaxUploadBytes    int64
 }
 
 type executionArtifactAuthority interface {
@@ -233,8 +235,14 @@ func (h ExecutionEvidenceHandler) serveArtifactUpload(ctx context.Context, write
 	header := request.Header.Get(executionprotocol.ArtifactUploadHeader)
 	decoder := json.NewDecoder(strings.NewReader(header))
 	decoder.DisallowUnknownFields()
-	if len(header) > executionprotocol.MaxArtifactMetadata || decodeEvidenceRequest(decoder, &payload) != nil ||
-		(request.ContentLength >= 0 && request.ContentLength != payload.Size) {
+	if len(header) > executionprotocol.MaxArtifactMetadata || decodeEvidenceRequest(decoder, &payload) != nil {
+		reportEvidenceError(writer, repository.ErrExecutionEvidenceInvalid)
+		return
+	}
+	if !limitEvidenceUpload(writer, request, payload.Size, h.ArtifactMaxUploadBytes) {
+		return
+	}
+	if request.ContentLength >= 0 && request.ContentLength != payload.Size {
 		reportEvidenceError(writer, repository.ErrExecutionEvidenceInvalid)
 		return
 	}
@@ -297,6 +305,9 @@ func (h ExecutionEvidenceHandler) serveCache(ctx context.Context, writer http.Re
 	if request.URL.Path == executionprotocol.CacheReceiptPath {
 		fact, err = h.Cache.ReadPublication(ctx, token, publication)
 	} else {
+		if !limitEvidenceUpload(writer, request, payload.Size, h.CacheMaxUploadBytes) {
+			return
+		}
 		fact, err = h.Cache.Publish(ctx, token, publication, payload.Size, request.Body)
 	}
 	if err != nil {
@@ -304,6 +315,17 @@ func (h ExecutionEvidenceHandler) serveCache(ctx context.Context, writer http.Re
 		return
 	}
 	writeEvidenceJSON(writer, http.StatusOK, fact)
+}
+
+func limitEvidenceUpload(writer http.ResponseWriter, request *http.Request, declaredSize, maxBytes int64) bool {
+	if maxBytes > 0 {
+		if declaredSize > maxBytes || request.ContentLength > maxBytes {
+			reportEvidenceError(writer, &http.MaxBytesError{Limit: maxBytes})
+			return false
+		}
+		request.Body = http.MaxBytesReader(writer, request.Body, maxBytes)
+	}
+	return true
 }
 
 func writeEvidenceArchive(writer http.ResponseWriter, archive io.ReadCloser, publication domain.WorkspaceRevisionPublication) {
@@ -327,7 +349,10 @@ func decodeEvidenceRequest(decoder *json.Decoder, pointer any) error {
 }
 
 func reportEvidenceError(writer http.ResponseWriter, err error) {
+	var sizeErr *http.MaxBytesError
 	switch {
+	case errors.As(err, &sizeErr):
+		writeEvidenceError(writer, http.StatusRequestEntityTooLarge, "upload_too_large", "")
 	case errors.Is(err, repository.ErrWorkloadLeaseTransition), errors.Is(err, repository.ErrExecutionLaunchStaleClaim):
 		writeEvidenceError(writer, http.StatusTooEarly, "execution_claim_transition", "")
 	case errors.Is(err, service.ErrResourceEvidenceUnavailable):

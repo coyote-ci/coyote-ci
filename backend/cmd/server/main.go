@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"expvar"
 	"fmt"
 	"log"
+	"net"
 	nethttp "net/http"
 	"os"
 	"os/signal"
@@ -31,6 +33,7 @@ import (
 	platformdb "github.com/coyote-ci/coyote-ci/backend/internal/platform/db"
 	"github.com/coyote-ci/coyote-ci/backend/internal/platform/dbopen"
 	platformemail "github.com/coyote-ci/coyote-ci/backend/internal/platform/email"
+	"github.com/coyote-ci/coyote-ci/backend/internal/platform/executionprotocol"
 	platformgithubapp "github.com/coyote-ci/coyote-ci/backend/internal/platform/githubapp"
 	platformsecret "github.com/coyote-ci/coyote-ci/backend/internal/platform/secret"
 	platformslack "github.com/coyote-ci/coyote-ci/backend/internal/platform/slack"
@@ -398,7 +401,15 @@ func composeServer(ctx context.Context, cfg config.Config, db *sql.DB, authMode 
 	if workspaceHelperErr != nil {
 		return serverRuntime{}, fmt.Errorf("failed to configure workspace helper capability exchange: %w", workspaceHelperErr)
 	}
-	if workspaceHelperErr := configureWorkspaceHelperServices(cfg, workspaceHelperHandler, executionJobRepo, buildRepo, workspaceRevisionRepo, checkoutResolver, artifactRepo, artifactResolver, cacheEntryRepo, cleanup); workspaceHelperErr != nil {
+	evidenceAuthority, evidenceErr := newExecutionEvidenceAuthority(cfg, executionJobRepo, buildRepo)
+	if evidenceErr != nil {
+		return serverRuntime{}, evidenceErr
+	}
+	var evidenceHandler *handler.ExecutionEvidenceHandler
+	if evidenceAuthority != nil {
+		evidenceHandler = &handler.ExecutionEvidenceHandler{Authority: evidenceAuthority}
+	}
+	if workspaceHelperErr := configureWorkspaceHelperServices(cfg, workspaceHelperHandler, executionJobRepo, buildRepo, workspaceRevisionRepo, checkoutResolver, artifactRepo, artifactResolver, cacheEntryRepo, cleanup, evidenceHandler, evidenceAuthority); workspaceHelperErr != nil {
 		return serverRuntime{}, fmt.Errorf("failed to configure workspace helper services: %w", workspaceHelperErr)
 	}
 	buildHandler.SetVersionTagService(versionTagService)
@@ -604,8 +615,15 @@ func composeServer(ctx context.Context, cfg config.Config, db *sql.DB, authMode 
 	mux.Handle("/api/readyz", nethttp.HandlerFunc(readyHandler.Ready))
 	mux.Handle("/", router)
 
+	evidenceServer, evidenceListener, listenerErr := newExecutionEvidenceListener(cfg, evidenceHandler)
+	if listenerErr != nil {
+		return serverRuntime{}, listenerErr
+	}
 	return serverRuntime{handler: installationServerHandler(router, mux, completion), close: cleanup.close, run: func(ctx context.Context) {
 		var wg sync.WaitGroup
+		if evidenceServer != nil {
+			wg.Go(func() { serveExecutionEvidence(ctx, evidenceServer, evidenceListener) })
+		}
 		wg.Go(func() { runOIDCLoginCleanup(ctx, loginRequests) })
 		if directoryReconciler != nil {
 			wg.Go(func() { directoryReconciler.Run(ctx) })
@@ -707,6 +725,70 @@ func newWorkspaceHelperHandler(cfg config.Config, executionJobs repository.Execu
 	})
 }
 
+func newExecutionEvidenceAuthority(cfg config.Config, jobs *repositorypostgres.ExecutionJobRepository, builds repository.BuildRepository) (*service.ExecutionEvidenceService, error) {
+	if cfg.KubernetesEvidenceListenAddr == "" && cfg.KubernetesEvidenceTLSCertFile == "" && cfg.KubernetesEvidenceTLSKeyFile == "" {
+		return nil, nil
+	}
+	if !cfg.WorkspaceHelperCapabilityEnabled || jobs == nil || cfg.KubernetesEvidenceListenAddr == "" || cfg.KubernetesEvidenceTLSCertFile == "" || cfg.KubernetesEvidenceTLSKeyFile == "" {
+		return nil, errors.New("execution evidence requires workspace helper capabilities, Postgres and private TLS listener settings")
+	}
+	verifier, err := kubernetesexec.NewWorkloadIdentityVerifier(cfg.WorkspaceHelperKubeconfig, cfg.WorkspaceHelperServiceAccount, cfg.WorkerKubernetesNamespace)
+	if err != nil {
+		return nil, err
+	}
+	secret, err := cfg.WorkspaceHelperCapabilitySecretValue()
+	if err != nil {
+		return nil, err
+	}
+	capabilities, err := service.NewWorkspaceHelperCapabilityService(jobs, builds, verifier, secret)
+	if err != nil {
+		return nil, err
+	}
+	return service.NewExecutionEvidenceService(capabilities, kubernetesexec.EvidenceIdentityVerifier{Workloads: verifier, Evidence: jobs}, jobs)
+}
+
+func newExecutionEvidenceListener(cfg config.Config, evidenceHandler *handler.ExecutionEvidenceHandler) (*nethttp.Server, net.Listener, error) {
+	if evidenceHandler == nil {
+		return nil, nil, nil
+	}
+	certificate, err := tls.LoadX509KeyPair(cfg.KubernetesEvidenceTLSCertFile, cfg.KubernetesEvidenceTLSKeyFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load execution evidence TLS credentials: %w", err)
+	}
+	listener, err := net.Listen("tcp", cfg.KubernetesEvidenceListenAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bind execution evidence TLS listener: %w", err)
+	}
+	mux := nethttp.NewServeMux()
+	prefix, _, _ := strings.Cut(executionprotocol.ExchangePath, "/capabilities")
+	mux.Handle(prefix+"/", evidenceHandler)
+	mux.HandleFunc("GET /readyz", func(writer nethttp.ResponseWriter, _ *nethttp.Request) {
+		writer.WriteHeader(nethttp.StatusNoContent)
+	})
+	return &nethttp.Server{
+		Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second,
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}},
+	}, listener, nil
+}
+
+func serveExecutionEvidence(ctx context.Context, server *nethttp.Server, listener net.Listener) {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		drain, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := server.Shutdown(drain); err != nil {
+			_ = server.Close()
+		}
+	})
+	if err := server.ServeTLS(listener, "", ""); err != nil && !errors.Is(err, nethttp.ErrServerClosed) {
+		log.Printf("execution evidence TLS listener failed: %v", err)
+	}
+	if !stop() {
+		<-done
+	}
+}
+
 func workspaceRevisionStoreFromConfig(cfg config.Config) (workspacepkg.WorkspaceRevisionStore, error) {
 	settings := serverWorkspaceRevisionConfig(cfg)
 	provider := strings.ToLower(strings.TrimSpace(settings.Provider))
@@ -739,6 +821,8 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 	var artifactResolver *artifact.StoreResolver
 	var cacheEntries []repository.CacheEntryRepository
 	var cleanup *runtimeCleanup
+	var evidence *handler.ExecutionEvidenceHandler
+	var evidenceAuthority *service.ExecutionEvidenceService
 	for _, dependency := range dependencies {
 		switch value := dependency.(type) {
 		case repository.ArtifactRepository:
@@ -749,6 +833,10 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 			cacheEntries = append(cacheEntries, value)
 		case *runtimeCleanup:
 			cleanup = value
+		case *handler.ExecutionEvidenceHandler:
+			evidence = value
+		case *service.ExecutionEvidenceService:
+			evidenceAuthority = value
 		}
 	}
 	if workspaceHelperHandler == nil {
@@ -795,6 +883,13 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 		return publishErr
 	}
 	workspaceHelperHandler.SetPublishService(publishService)
+	if evidence != nil {
+		workspace, err := service.NewExecutionWorkspaceService(evidenceAuthority, prepareService, publishService)
+		if err != nil {
+			return err
+		}
+		evidence.Workspace = workspace
+	}
 	if cfg.KubernetesArtifactHelperEnabled {
 		if artifactRepo == nil || artifactResolver == nil || artifactResolver.Default() == nil {
 			return errors.New("kubernetes artifact helper requires artifact repository and store")
@@ -804,7 +899,20 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 			return artifactServiceErr
 		}
 		workspaceHelperHandler.SetArtifactService(artifactService)
-		workspaceHelperHandler.SetArtifactMaxUploadBytes(int64(cfg.WorkspaceHelperMaxUploadSizeMB) * 1024 * 1024)
+		maxUploadBytes := int64(cfg.WorkspaceHelperMaxUploadSizeMB) * 1024 * 1024
+		workspaceHelperHandler.SetArtifactMaxUploadBytes(maxUploadBytes)
+		if evidence != nil {
+			publications, ok := executionJobs.(repository.ExecutionArtifactCollectionRepository)
+			if !ok {
+				return errors.New("execution evidence requires a durable artifact collection repository")
+			}
+			artifacts, err := service.NewExecutionArtifactService(evidenceAuthority, publications, artifact.NewCollector(artifactResolver.Default()), artifactResolver.DefaultProvider())
+			if err != nil {
+				return err
+			}
+			evidence.Artifacts = artifacts
+			evidence.ArtifactMaxUploadBytes = maxUploadBytes
+		}
 	}
 	if cfg.KubernetesCacheHelperEnabled {
 		if len(cacheEntries) != 1 || cacheEntries[0] == nil {
@@ -820,7 +928,16 @@ func configureWorkspaceHelperServices(cfg config.Config, workspaceHelperHandler 
 			return cacheServiceErr
 		}
 		workspaceHelperHandler.SetCacheService(cacheService)
-		workspaceHelperHandler.SetCacheMaxUploadBytes(int64(cfg.WorkspaceHelperCacheMaxUploadSizeMB) * 1024 * 1024)
+		maxUploadBytes := int64(cfg.WorkspaceHelperCacheMaxUploadSizeMB) * 1024 * 1024
+		workspaceHelperHandler.SetCacheMaxUploadBytes(maxUploadBytes)
+		if evidence != nil {
+			cache, err := service.NewExecutionCacheService(evidenceAuthority, cacheService)
+			if err != nil {
+				return err
+			}
+			evidence.Cache = cache
+			evidence.CacheMaxUploadBytes = maxUploadBytes
+		}
 	}
 	return nil
 }

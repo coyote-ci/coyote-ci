@@ -21,8 +21,10 @@ var _ repository.ExecutionEvidenceReconciliationRepository = (*ExecutionJobRepos
 
 var executionRuntimeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:/_.-]{0,255}$`)
 
-const selectExecutionEvidence = `SELECT execution_job_id, protocol_version, backend, operation_policy, launcher_args_digest,
-	runtime_instance_id, launch_request_id, launch_authorized_at, facts FROM execution_attempt_evidence WHERE execution_job_id=$1`
+const executionEvidenceColumns = `execution_job_id, protocol_version, backend, operation_policy, launcher_args_digest, kubernetes_trust,
+	runtime_instance_id, launch_request_id, launch_authorized_at, facts`
+
+const selectExecutionEvidence = `SELECT ` + executionEvidenceColumns + ` FROM execution_attempt_evidence WHERE execution_job_id=$1`
 
 func (r *ExecutionJobRepository) ReadEvidence(ctx context.Context, jobID string) (domain.ExecutionAttemptEvidence, error) {
 	return scanExecutionEvidence(r.db.QueryRowContext(ctx, selectExecutionEvidence, jobID))
@@ -30,7 +32,7 @@ func (r *ExecutionJobRepository) ReadEvidence(ctx context.Context, jobID string)
 
 func (r *ExecutionJobRepository) ReadEvidenceReconciliation(ctx context.Context, jobID string) (repository.ExecutionEvidenceReconciliation, error) {
 	const query = `SELECT COALESCE(e.execution_job_id::text, ''), COALESCE(e.protocol_version, 0), COALESCE(e.backend, ''),
-		COALESCE(e.operation_policy, '{}'::jsonb), COALESCE(e.launcher_args_digest, ''),
+		COALESCE(e.operation_policy, '{}'::jsonb), COALESCE(e.launcher_args_digest, ''), COALESCE(e.kubernetes_trust, '{}'::jsonb),
 		e.runtime_instance_id, e.launch_request_id, e.launch_authorized_at, COALESCE(e.facts, '{}'::jsonb),
 		e.reconciliation_phase, e.reconciliation_deadline, e.reconciliation_interruption_deadline,
 		j.status, j.claim_token, j.claim_expires_at,
@@ -61,7 +63,8 @@ func (r *ExecutionJobRepository) PrepareEvidence(ctx context.Context, claim repo
 		if evidence != nil {
 			prior := evidence.Descriptor
 			if prior.ProtocolVersion != descriptor.ProtocolVersion || prior.Backend != descriptor.Backend ||
-				prior.LauncherArgsDigest != descriptor.LauncherArgsDigest || !maps.Equal(prior.Operations, descriptor.Operations) {
+				prior.LauncherArgsDigest != descriptor.LauncherArgsDigest || prior.KubernetesTrust != descriptor.KubernetesTrust ||
+				!maps.Equal(prior.Operations, descriptor.Operations) {
 				return repository.ErrExecutionEvidenceConflict
 			}
 			return nil
@@ -80,8 +83,12 @@ func (r *ExecutionJobRepository) PrepareEvidence(ctx context.Context, claim repo
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO execution_attempt_evidence (execution_job_id, protocol_version, backend, operation_policy, launcher_args_digest)
-			VALUES ($1,$2,$3,$4,$5)`, claim.JobID, descriptor.ProtocolVersion, descriptor.Backend, string(policy), descriptor.LauncherArgsDigest)
+		trust, marshalErr := json.Marshal(descriptor.KubernetesTrust)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO execution_attempt_evidence (execution_job_id, protocol_version, backend, operation_policy, launcher_args_digest, kubernetes_trust)
+			VALUES ($1,$2,$3,$4,$5,$6)`, claim.JobID, descriptor.ProtocolVersion, descriptor.Backend, string(policy), descriptor.LauncherArgsDigest, string(trust))
 		return err
 	})
 }
@@ -417,10 +424,10 @@ func scanExecutionEvidence(row *sql.Row) (domain.ExecutionAttemptEvidence, error
 
 func scanExecutionEvidenceWithDeadline(row *sql.Row, deadline *executionReconciliationDeadline, additional ...any) (domain.ExecutionAttemptEvidence, error) {
 	var evidence domain.ExecutionAttemptEvidence
-	var policy, facts []byte
+	var policy, trust, facts []byte
 	var runtimeID, requestID sql.NullString
 	var authorizedAt sql.NullTime
-	columns := []any{&evidence.ExecutionJobID, &evidence.Descriptor.ProtocolVersion, &evidence.Descriptor.Backend, &policy, &evidence.Descriptor.LauncherArgsDigest, &runtimeID, &requestID, &authorizedAt, &facts}
+	columns := []any{&evidence.ExecutionJobID, &evidence.Descriptor.ProtocolVersion, &evidence.Descriptor.Backend, &policy, &evidence.Descriptor.LauncherArgsDigest, &trust, &runtimeID, &requestID, &authorizedAt, &facts}
 	if deadline != nil {
 		columns = append(columns, &deadline.phase, &deadline.phaseAt, &deadline.interruptionAt)
 	}
@@ -432,6 +439,9 @@ func scanExecutionEvidenceWithDeadline(row *sql.Row, deadline *executionReconcil
 		return domain.ExecutionAttemptEvidence{}, err
 	}
 	if decodeErr := json.Unmarshal(policy, &evidence.Descriptor.Operations); decodeErr != nil {
+		return domain.ExecutionAttemptEvidence{}, decodeErr
+	}
+	if decodeErr := json.Unmarshal(trust, &evidence.Descriptor.KubernetesTrust); decodeErr != nil {
 		return domain.ExecutionAttemptEvidence{}, decodeErr
 	}
 	if decodeErr := json.Unmarshal(facts, &evidence.Facts); decodeErr != nil {

@@ -2,6 +2,7 @@
 {{- $namespace := .Values.executionNamespace -}}
 {{- $controlNamespace := include "coyote-ci.namespace" . -}}
 {{- $worker := .Values.worker -}}
+{{- if and $worker.evidenceAdmission .Release.IsInstall }}{{ fail "install Kubernetes evidence support with worker.evidenceAdmission=false before enabling admission" }}{{ end -}}
 {{- $account := .Values.serviceAccounts.worker -}}
 {{- $helper := .Values.serviceAccounts.workspaceHelperName -}}
 {{- $csi := and .Values.gke.enabled .Values.gke.secretManagerCSI.enabled -}}
@@ -81,7 +82,9 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: coyote-workspac
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: coyote-server-workspace-verifier, namespace: {{ $namespace }}}
-rules: [{apiGroups: [""], resources: ["pods"], verbs: ["get"]}]
+rules:
+  - {apiGroups: [""], resources: ["pods"], verbs: ["get"]}
+  - {apiGroups: ["batch"], resources: ["jobs"], verbs: ["get"]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -157,6 +160,9 @@ spec:
             {{- end }}
             - {name: WORKER_KUBERNETES_MAX_IN_FLIGHT_JOBS, value: {{ $worker.maxInFlightJobs | quote }}}
             - {name: WORKER_KUBERNETES_HELPER_IMAGE, value: {{ .Values.images.worker | quote }}}
+            - {name: COYOTE_KUBERNETES_EVIDENCE_ADMISSION, value: {{ $worker.evidenceAdmission | quote }}}
+            - {name: COYOTE_KUBERNETES_EVIDENCE_ORIGIN, value: {{ printf "https://coyote-execution-evidence.%s.svc:8443" $controlNamespace | quote }}}
+            - {name: COYOTE_KUBERNETES_EVIDENCE_CA_CONFIG_MAP, value: coyote-execution-evidence-ca}
             - name: WORKER_KUBERNETES_INTERNAL_API_URL
               valueFrom: {configMapKeyRef: {name: {{ $worker.configMapName }}, key: WORKER_KUBERNETES_INTERNAL_API_URL}}
             - {name: COYOTE_WORKSPACE_HELPER_SERVICE_ACCOUNT, value: {{ $helper }}}

@@ -10,6 +10,20 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+{{- if .Values.worker.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coyote-execution-evidence
+  namespace: {{ include "coyote-ci.namespace" . }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: coyote-server
+  ports:
+    - {name: https, port: 8443, targetPort: evidence-https}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

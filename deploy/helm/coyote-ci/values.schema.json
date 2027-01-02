@@ -96,6 +96,7 @@
         "tolerations": {"type": "array", "items": {"type": "object"}},
         "extraEnvSecrets": {"$ref": "#/definitions/envSecrets"},
         "internalAPIURL": {"type": "string", "pattern": "^(|https?://.+)$"},
+        "evidenceAdmission": {"type": "boolean"},
         "secrets": {
           "type": "object", "additionalProperties": false,
           "required": ["existingSecrets", "project", "databaseUrl"],

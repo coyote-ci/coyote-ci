@@ -55,6 +55,22 @@ func (fixture *controllerEvidenceFixture) ReadEvidenceReconciliation(context.Con
 	return state, fixture.readErr
 }
 
+func (fixture *controllerEvidenceFixture) ReadEvidence(_ context.Context, jobID string) (domain.ExecutionAttemptEvidence, error) {
+	if fixture.state.Evidence.ExecutionJobID != jobID {
+		return domain.ExecutionAttemptEvidence{}, repository.ErrExecutionEvidenceNotFound
+	}
+	return fixture.state.Evidence, fixture.readErr
+}
+
+func preparedEvidenceFixture(t *testing.T, step workersvc.WorkerRunnableStep, config EvidenceJobConfig) *controllerEvidenceFixture {
+	t.Helper()
+	fixture := &controllerEvidenceFixture{}
+	if _, prepareErr := PrepareEvidenceJob(t.Context(), fixture, "ci", step, config); prepareErr != nil {
+		t.Fatal(prepareErr)
+	}
+	return fixture
+}
+
 func (fixture *controllerEvidenceFixture) PrepareEvidence(_ context.Context, claim repository.ExecutionEvidenceClaim, descriptor domain.ExecutionEvidenceDescriptor) error {
 	if !fixture.prepareWithoutCommit {
 		fixture.state.Evidence = domain.ExecutionAttemptEvidence{ExecutionJobID: claim.JobID, Descriptor: descriptor, Facts: map[string]domain.ExecutionEvidenceFact{}}
@@ -142,6 +158,53 @@ func (fixture *controllerEvidenceFixture) controller(client *evidenceCleanupClie
 	return controller
 }
 
+type evidenceClaimFixture struct {
+	*controllerEvidenceFixture
+	compatibleClaims int
+}
+
+func (fixture *evidenceClaimFixture) ClaimKubernetesRunnableStep(ctx context.Context) (workersvc.WorkerRunnableStep, bool, error) {
+	fixture.compatibleClaims++
+	return fixture.ClaimRunnableStep(ctx)
+}
+
+func TestEvidenceControllerAdmissionAndRecoveryAreIndependent(t *testing.T) {
+	for _, scenario := range []struct {
+		name                           string
+		configured, admission, recover bool
+	}{
+		{name: "unconfigured"},
+		{name: "configured without admission", configured: true},
+		{name: "recover with admission off", configured: true, recover: true},
+		{name: "fresh evidence admission", configured: true, admission: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			fixture, client, config := newControllerEvidenceFixture()
+			if scenario.recover {
+				fixture.bindWorkload(t, client, config)
+			}
+			claims := &evidenceClaimFixture{controllerEvidenceFixture: fixture}
+			controller := NewController(client, claims, nil, "ci")
+			controller.now = func() time.Time { return fixture.now }
+			if scenario.configured {
+				controller.WithEvidenceJobs(config, scenario.admission)
+			}
+			if reconcileErr := controller.Reconcile(t.Context()); reconcileErr != nil {
+				t.Fatal(reconcileErr)
+			}
+			if compatible := claims.compatibleClaims > 0; compatible != scenario.configured {
+				t.Fatalf("compatible claim path = %t, want %t", compatible, scenario.configured)
+			}
+			if evidence := controller.evidenceActive[fixture.step.JobID] != nil; evidence != (scenario.admission || scenario.recover) {
+				t.Fatalf("unexpected reconciliation path: evidence = %t", evidence)
+			}
+			if scenario.recover && client.createCalls != 0 {
+				t.Fatal("recovery must not create another Job")
+			}
+		})
+	}
+}
+
 func TestEvidenceControllerRetriesFreshPreparationBeforeCommit(t *testing.T) {
 	for _, scenario := range []string{"read", "validation dependency", "prepare"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -155,7 +218,7 @@ func TestEvidenceControllerRetriesFreshPreparationBeforeCommit(t *testing.T) {
 			case "prepare":
 				fixture.prepareErr, fixture.prepareWithoutCommit = transient, true
 			}
-			controller := fixture.controller(client).WithEvidenceJobs(config)
+			controller := fixture.controller(client).WithEvidenceJobs(config, true)
 			if err := controller.Reconcile(t.Context()); !errors.Is(err, transient) || fixture.state.Evidence.ExecutionJobID != "" ||
 				fixture.renewCalls != 1 || fixture.completeCalls != 0 || client.createCalls != 0 || len(controller.active) != 1 {
 				t.Fatalf("transient failure did not retain the descriptor-less claim: %v", err)
@@ -192,7 +255,7 @@ func TestEvidenceControllerPermanentlyRejectsFreshPreparation(t *testing.T) {
 			case "validation":
 				fixture.validateErr = &workersvc.KubernetesExecutionCapabilityError{Feature: "the requested execution"}
 			}
-			controller := NewController(client, service, nil, "ci").WithEvidenceJobs(config)
+			controller := NewController(client, service, nil, "ci").WithEvidenceJobs(config, true)
 			controller.now = func() time.Time { return fixture.now }
 			writeErr := errors.New("completion write unavailable")
 			fixture.completeErr = writeErr
@@ -224,7 +287,7 @@ func TestEvidenceControllerNeverRepeatsFirstCreate(t *testing.T) {
 			case "SCM denied":
 				fixture.launchErr = repository.ErrSCMProjectAccessDenied
 			}
-			controller := fixture.controller(client).WithEvidenceJobs(config)
+			controller := fixture.controller(client).WithEvidenceJobs(config, true)
 			if err := controller.Reconcile(t.Context()); err == nil || fixture.state.Evidence.ExecutionJobID == "" {
 				t.Fatalf("first create did not leave a recoverable descriptor: %v", err)
 			}
@@ -239,7 +302,7 @@ func TestEvidenceControllerNeverRepeatsFirstCreate(t *testing.T) {
 			fixture.claimUsed = false
 			fixture.step.ClaimToken, fixture.step.FreshClaim, fixture.step.EvidenceBacked = "rotated", false, true
 			fixture.state.ClaimToken = &fixture.step.ClaimToken
-			if err := fixture.controller(client).WithEvidenceJobs(config).Reconcile(t.Context()); err != nil {
+			if err := fixture.controller(client).WithEvidenceJobs(config, true).Reconcile(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			if client.createCalls != wantCreates || fixture.completeCalls != 0 || len(fixture.requests) != 2 || fixture.requests[1].ClaimToken != "rotated" {
@@ -250,7 +313,7 @@ func TestEvidenceControllerNeverRepeatsFirstCreate(t *testing.T) {
 }
 
 func TestEvidenceControllerRechecksPreCreateAuthority(t *testing.T) {
-	for _, scenario := range []string{"claim rotated", "canceled", "read failed", "launch already granted"} {
+	for _, scenario := range []string{"claim rotated", "canceled", "read failed", "launch already granted", "different workload trust"} {
 		t.Run(scenario, func(t *testing.T) {
 			fixture, client, config := newControllerEvidenceFixture()
 			want := repository.ErrExecutionLaunchStaleClaim
@@ -267,9 +330,12 @@ func TestEvidenceControllerRechecksPreCreateAuthority(t *testing.T) {
 				case "launch already granted":
 					fixture.state.Evidence.Launch = &domain.ExecutionLaunchGrant{}
 					want = repository.ErrExecutionEvidenceConflict
+				case "different workload trust":
+					fixture.state.Evidence.Descriptor.KubernetesTrust.WorkerImage = "different:version"
+					want = repository.ErrExecutionEvidenceConflict
 				}
 			}
-			if err := fixture.controller(client).WithEvidenceJobs(config).Reconcile(t.Context()); !errors.Is(err, want) || client.createCalls != 0 {
+			if err := fixture.controller(client).WithEvidenceJobs(config, true).Reconcile(t.Context()); !errors.Is(err, want) || client.createCalls != 0 {
 				t.Fatalf("stale launch authority allowed create: err=%v want=%v creates=%d", err, want, client.createCalls)
 			}
 		})
@@ -367,7 +433,7 @@ func TestEvidenceControllerRecordsLossWhenEvictedRuntimeCannotBeVerified(t *test
 			fixture.observe(domain.ExecutionEvidenceFact{Kind: domain.EvidenceCommandStarted})
 			pod.Status.ContainerStatuses[0].ContainerID = scenario.containerID
 			pod.Status.ContainerStatuses[0].RestartCount = scenario.restartCount
-			controller := fixture.controller(client).WithEvidenceJobs(config)
+			controller := fixture.controller(client).WithEvidenceJobs(config, true)
 			if err := controller.Reconcile(t.Context()); err != nil || len(fixture.reports) != 0 || fixture.state.Deadline != nil {
 				t.Fatalf("running Pod status should not imply loss: %v %+v", err, fixture.reports)
 			}
@@ -391,7 +457,7 @@ func TestEvidenceControllerConsumedGrantAndCleanupFences(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			fixture, client, config := newControllerEvidenceFixture()
 			job, _ := fixture.bindWorkload(t, client, config)
-			controller := fixture.controller(client).WithEvidenceJobs(config)
+			controller := fixture.controller(client).WithEvidenceJobs(config, true)
 			switch scenario {
 			case "missing pod":
 				client.pods = nil
@@ -439,7 +505,7 @@ func TestEvidenceControllerRetriesUnboundTerminalCleanup(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			fixture, client, config := newControllerEvidenceFixture()
-			controller := fixture.controller(client).WithEvidenceJobs(config)
+			controller := fixture.controller(client).WithEvidenceJobs(config, true)
 			if err := controller.Reconcile(t.Context()); err != nil || client.createCalls != 1 {
 				t.Fatalf("failed to create evidence Job: %v", err)
 			}
@@ -595,7 +661,7 @@ func (repo *evidenceJobRepository) RecordEvidence(_ context.Context, report repo
 }
 
 func (repo *evidenceJobRepository) ReadEvidence(context.Context, string) (domain.ExecutionAttemptEvidence, error) {
-	return domain.ExecutionAttemptEvidence{Descriptor: repo.descriptor, Launch: repo.grant}, nil
+	return domain.ExecutionAttemptEvidence{ExecutionJobID: repo.claim.JobID, Descriptor: repo.descriptor, Launch: repo.grant}, nil
 }
 
 type evidenceActiveJob struct {
@@ -717,13 +783,57 @@ func TestAdmittedEvidenceRuntimeBinding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			verifier := EvidenceIdentityVerifier{Workloads: base, Config: config}
+			verifier := EvidenceIdentityVerifier{Workloads: base, Evidence: preparedEvidenceFixture(t, step, config)}
 			identity, runtime, err := verifier.VerifyEvidence(t.Context(), "projected", "job-1", "pod-1", domain.WorkspaceHelperRoleEvidenceLaunch, false)
 			if !errors.Is(err, scenario.want) {
 				t.Fatalf("identity=%+v runtime=%+v error=%v want %v", identity, runtime, err, scenario.want)
 			}
 			if err == nil && (runtime.InstanceID != "job-uid/pod-1/containerd://original" || runtime.LauncherArgsDigest != domain.ExecutionLauncherArgsDigest(job.Spec.Template.Spec.Containers[0].Args) || identity.Namespace != "ci") {
 				t.Fatalf("incomplete identity: %+v %+v", identity, runtime)
+			}
+		})
+	}
+}
+
+func TestEvidenceIdentityUsesAttemptTrust(t *testing.T) {
+	step := workersvc.WorkerRunnableStep{JobID: "job-1", ClaimToken: "claim", Command: "sh"}
+	config := EvidenceJobConfig{WorkerImage: "worker@sha256:" + strings.Repeat("a", 64), ServiceAccount: "coyote-workspace-helper", HTTPSOrigin: "https://coyote.internal", CAConfigMap: "evidence-trust"}
+	job := renderEvidenceJob("ci", step, config)
+	job.UID = "job-uid"
+	pod := validHelperPod()
+	pod.Spec = *job.Spec.Template.Spec.DeepCopy()
+	pod.Annotations = job.Spec.Template.DeepCopy().Annotations
+	client := &evidenceIdentityClient{fakeWorkloadIdentityClient: fakeWorkloadIdentityClient{pod: pod, review: validTokenReview()}, job: job}
+	audience, audienceErr := workspaceHelperAudience(domain.WorkspaceHelperRoleEvidencePrepare)
+	if audienceErr != nil {
+		t.Fatal(audienceErr)
+	}
+	client.review.Status.Audiences = []string{audience}
+	base, err := NewWorkloadIdentityVerifierWithClient(client, config.ServiceAccount, "ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []struct {
+		name   string
+		mutate func(*controllerEvidenceFixture)
+		want   error
+	}{
+		{"persisted digest", func(*controllerEvidenceFixture) {}, nil},
+		{"different admitted digest", func(fixture *controllerEvidenceFixture) {
+			fixture.state.Evidence.Descriptor.KubernetesTrust.WorkerImage = "worker@sha256:" + strings.Repeat("b", 64)
+		}, service.ErrEvidenceIsolation},
+		{"missing attempt", func(fixture *controllerEvidenceFixture) { fixture.state.Evidence.ExecutionJobID = "other" }, ErrWorkloadIdentityUnauthorized},
+		{"missing trust", func(fixture *controllerEvidenceFixture) {
+			fixture.state.Evidence.Descriptor.KubernetesTrust = domain.ExecutionEvidenceKubernetesTrust{}
+		}, ErrWorkloadIdentityUnauthorized},
+		{"unavailable ledger", func(fixture *controllerEvidenceFixture) { fixture.readErr = errors.New("unavailable") }, service.ErrResourceEvidenceUnavailable},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			fixture := preparedEvidenceFixture(t, step, config)
+			scenario.mutate(fixture)
+			verifier := EvidenceIdentityVerifier{Workloads: base, Evidence: fixture}
+			if _, _, verifyErr := verifier.VerifyEvidence(t.Context(), "projected", step.JobID, "pod-1", domain.WorkspaceHelperRoleEvidencePrepare, false); !errors.Is(verifyErr, scenario.want) {
+				t.Fatalf("got %v, want %v", verifyErr, scenario.want)
 			}
 		})
 	}
@@ -783,7 +893,7 @@ func TestAdmittedEvidencePreparationAndPublicationDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifier := EvidenceIdentityVerifier{Workloads: base, Config: config}
+	verifier := EvidenceIdentityVerifier{Workloads: base, Evidence: preparedEvidenceFixture(t, step, config)}
 	audience, audienceErr := workspaceHelperAudience(domain.WorkspaceHelperRoleEvidencePrepare)
 	if audienceErr != nil {
 		t.Fatal(audienceErr)
@@ -913,7 +1023,7 @@ func TestExecutionEvidenceLaunchAvailability(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			authority, err := service.NewExecutionEvidenceService(caps, EvidenceIdentityVerifier{Workloads: base, Config: config}, repo)
+			authority, err := service.NewExecutionEvidenceService(caps, EvidenceIdentityVerifier{Workloads: base, Evidence: repo}, repo)
 			if err != nil {
 				t.Fatal(err)
 			}
